@@ -3357,6 +3357,7 @@ export function accountImportNotice(result, baseMessage) {
         const btnEnterSystem = document.getElementById('btn-enter-system');
         if (btnEnterSystem) {
             btnEnterSystem.addEventListener('mouseenter', () => {
+                if (isAuthenticating) return;
                 scrambleText(btnEnterSystem, btnEnterSystem.getAttribute('data-text') || '[ ACCESS WORKSPACE ]', 360);
             });
         }
@@ -3502,23 +3503,15 @@ export function accountImportNotice(result, baseMessage) {
         }
 
         function setLoginBusy(busy) {
+            // 保持与上一版完全一致的视觉表现：不改按钮文案、不设 disabled 避免剥离 :hover 触发闪烁，
+            // 仅以 aria-busy 与 isAuthenticating 阻止重复提交。
             const btn = document.getElementById('btn-enter-system');
             if (btn) {
-                btn.disabled = Boolean(busy);
                 if (busy) {
                     btn.setAttribute('aria-busy', 'true');
-                    const text = '[ VERIFYING ACCESS KEY... ]';
-                    btn.textContent = text;
-                    btn.setAttribute('data-text', text);
                 } else {
                     btn.removeAttribute('aria-busy');
                 }
-            }
-            const hint = document.getElementById('password-hint');
-            if (hint && busy) {
-                hint.classList.remove('text-[#ff5c74]');
-                hint.textContent = '[ AUTHENTICATING // VERIFYING ACCESS KEY ]';
-                hint.style.opacity = '1';
             }
         }
 

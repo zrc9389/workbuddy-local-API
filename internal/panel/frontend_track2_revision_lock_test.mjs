@@ -59,6 +59,7 @@ function element(id = '') {
 test('login immediately locks the submit button and input events never reset isAuthenticating', async () => {
     const button = element('btn-enter-system');
     button.tagName = 'BUTTON';
+    button.textContent = '[ ACCESS WORKSPACE ]';
     const input = element('input-access-key');
     const hint = element('password-hint');
     const container = element('password-container');
@@ -112,14 +113,14 @@ test('login immediately locks the submit button and input events never reset isA
     input.value = 'secret';
     const first = submit(false);
     assert.equal(loginCalls, 1);
-    assert.equal(button.disabled, true);
+    assert.equal(button.disabled, false);
     assert.equal(button.getAttribute('aria-busy'), 'true');
-    assert.match(button.textContent, /VERIFYING ACCESS KEY/);
+    assert.equal(button.textContent, '[ ACCESS WORKSPACE ]');
 
     await input.fire('input');
     await submit(false);
     assert.equal(loginCalls, 1, 'repeat submit must be blocked while authenticating');
-    assert.equal(button.disabled, true);
+    assert.equal(button.disabled, false);
     assert.equal(button.getAttribute('aria-busy'), 'true');
 
     resolveLogin({ status: 401, ok: false, json: async () => ({}) });
