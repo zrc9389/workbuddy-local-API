@@ -2307,6 +2307,7 @@ export function accountImportNotice(result, baseMessage) {
             WBState.usageHoverIdx = -1;
             persistUsagePreference('wb_usage_range', range);
             if (WBState.currentChapter === 'usage') {
+                requestStageTransition('tab-swap');
                 updateEditorialKeyFigures(false);
                 renderEditorialStage(true);
                 syncDynamicBottomButtons();
@@ -2388,6 +2389,7 @@ export function accountImportNotice(result, baseMessage) {
             WBState.usageHoverIdx = -1;
             persistUsagePreference('wb_usage_view', 'CURVE');
             if (WBState.currentChapter === 'usage') {
+                requestStageTransition('drill-in');
                 updateEditorialKeyFigures(false);
                 renderEditorialStage(true);
                 syncDynamicBottomButtons();
@@ -2406,6 +2408,7 @@ export function accountImportNotice(result, baseMessage) {
             WBState.usageHoverIdx = -1;
             persistUsagePreference('wb_usage_view', 'RANK');
             if (WBState.currentChapter === 'usage') {
+                requestStageTransition('drill-out');
                 updateEditorialKeyFigures(false);
                 renderEditorialStage(true);
                 syncDynamicBottomButtons();
@@ -3342,7 +3345,7 @@ export function accountImportNotice(result, baseMessage) {
                                 if (accessKeyInput) accessKeyInput.focus();
                                 void checkPasswordSessionInitialState();
                             });
-                        }, 240);
+                        }, 300);
                     }
                 }
             }
@@ -5208,6 +5211,20 @@ export function accountImportNotice(result, baseMessage) {
          * ========================================================================= */
         let mainWorldRafId = null;
         let lastMainWorldNow = 0;
+        let lastMainWorldPaintAt = 0;
+        const MAIN_WORLD_PAGE_FRAME_MS = 64;
+
+        function shouldThrottleMainWorldFrame(now) {
+            if (pageTransition.state !== 'IN_PAGE') {
+                lastMainWorldPaintAt = 0;
+                return false;
+            }
+            if (!lastMainWorldPaintAt || now - lastMainWorldPaintAt >= MAIN_WORLD_PAGE_FRAME_MS) {
+                lastMainWorldPaintAt = now;
+                return false;
+            }
+            return true;
+        }
 
         function renderMainWorld(now) {
             if (mainWorldRafId) {
@@ -5225,6 +5242,10 @@ export function accountImportNotice(result, baseMessage) {
                 return;
             }
             if (!now) now = performance.now();
+            if (shouldThrottleMainWorldFrame(now)) {
+                mainWorldRafId = requestAnimationFrame(renderMainWorld);
+                return;
+            }
             if (!lastMainWorldNow) lastMainWorldNow = now;
             const rawDt = now - lastMainWorldNow;
             const dtMs = rawDt > 0 ? Math.min(48, rawDt) : 16.67;
@@ -6018,6 +6039,8 @@ export function accountImportNotice(result, baseMessage) {
             hoveredTag: '',
             lastChartRevealAt: 0,
             chartClipSeq: 0,
+            chapterEpoch: 0,
+            stageTransitionMode: 'silent',
             revisions: {
                 config: 0,
                 preferences: 0,
@@ -6440,6 +6463,47 @@ export function accountImportNotice(result, baseMessage) {
             ]
         };
         window.WBState = WBState; window.soundscape = soundscape; window.spawnGridHighlightWave = spawnGridHighlightWave; window.gridHighlightWaves = gridHighlightWaves;
+
+        const STAGE_CHAPTER_ORDER = ['overview', 'accounts', 'egress', 'models', 'tasks', 'usage', 'packages', 'logs', 'encryption', 'customization'];
+        const STAGE_TRANSITION_MODES = new Set(['chapter-next', 'chapter-prev', 'drill-in', 'drill-out', 'tab-swap', 'silent']);
+        let chapterEpoch = 0;
+        let pendingStageTransitionMode = null;
+        let activeStageTransitionMode = 'silent';
+        let stageTransitionSeq = 0;
+        let activeStageExitLayer = null;
+        let activeStageExitTimer = null;
+        let activeStageExitCleanup = null;
+        let chartRevealEpoch = 0;
+        let chartRevealSignatures = Object.create(null);
+        let lastStageRouteSnapshot = null;
+
+        function prefersReducedMotion() {
+            try {
+                return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+                    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function requestStageTransition(mode) {
+            if (STAGE_TRANSITION_MODES.has(mode)) pendingStageTransitionMode = mode;
+        }
+
+        function advanceChapterEpoch() {
+            chapterEpoch += 1;
+            WBState.chapterEpoch = chapterEpoch;
+            chartRevealEpoch += 1;
+            chartRevealSignatures = Object.create(null);
+        }
+
+        function isChapterEpochCurrent(epoch, chapterId) {
+            return epoch === chapterEpoch
+                && WBState.chapterEpoch === epoch
+                && chapterId === WBState.currentChapter;
+        }
+
+        window.requestStageTransition = requestStageTransition;
         if (IS_PROD_ENV) {
             WBState.accounts = [];
             WBState.nodes = [];
@@ -7229,12 +7293,207 @@ export function accountImportNotice(result, baseMessage) {
             }
         }
 
-        function commitStageMarkup(container, innerHtml, animate) {
-            if (animate) {
-                container.innerHTML = `<div class="w-full editorial-soft-swap">${innerHtml}</div>`;
-            } else {
-                container.innerHTML = `<div class="w-full">${innerHtml}</div>`;
+        function getStageRouteSnapshot() {
+            const tasks = WBState.tasks || {};
+            return {
+                chapter: WBState.currentChapter,
+                accountDrill: WBState.selectedAccountUid || (WBState.selectingSystemDefault ? 'default' : null) || WBState.accountSubmode || null,
+                taskDrill: tasks.selectedStepCode || null,
+                usageDrill: WBState.selectedUsageModel || null,
+                packageDrill: WBState.selectedPackageUid || null,
+                logDrill: WBState.selectedLogId || null
+            };
+        }
+
+        function chapterOrderIndex(chapterId) {
+            const idx = STAGE_CHAPTER_ORDER.indexOf(chapterId);
+            if (idx >= 0) return idx;
+            if (chapterId === 'gateway') return 0;
+            if (chapterId === 'scheduler') return STAGE_CHAPTER_ORDER.indexOf('tasks');
+            return 0;
+        }
+
+        function classifyStageTransition(previous, current, animate = true) {
+            if (!animate) return 'silent';
+            if (!previous || !current) return 'tab-swap';
+            if (previous.chapter !== current.chapter) {
+                return chapterOrderIndex(current.chapter) >= chapterOrderIndex(previous.chapter)
+                    ? 'chapter-next'
+                    : 'chapter-prev';
             }
+            const drillKeys = ['accountDrill', 'taskDrill', 'usageDrill', 'packageDrill', 'logDrill'];
+            const drillChanged = drillKeys.some(key => previous[key] !== current[key]);
+            if (drillChanged) {
+                const wasDetail = drillKeys.some(key => !!previous[key]);
+                const isDetail = drillKeys.some(key => !!current[key]);
+                return isDetail || !wasDetail ? 'drill-in' : 'drill-out';
+            }
+            return 'tab-swap';
+        }
+
+        function resolveStageTransitionMode(input) {
+            const animate = typeof input === 'string' ? input !== 'silent' : input !== false;
+            const current = getStageRouteSnapshot();
+            let mode = 'silent';
+            if (animate) {
+                if (typeof input === 'string' && STAGE_TRANSITION_MODES.has(input)) {
+                    mode = input;
+                } else if (pendingStageTransitionMode) {
+                    mode = pendingStageTransitionMode;
+                } else {
+                    mode = classifyStageTransition(lastStageRouteSnapshot, current, true);
+                }
+            }
+            pendingStageTransitionMode = null;
+            lastStageRouteSnapshot = current;
+            activeStageTransitionMode = mode;
+            WBState.stageTransitionMode = mode;
+            return mode;
+        }
+
+        function shouldRevealStageChart(chartKey, signature, animate) {
+            if (!animate || prefersReducedMotion()) return false;
+            const token = `${chartRevealEpoch}:${chartKey}:${signature}`;
+            if (chartRevealSignatures[chartKey] === token) return false;
+            chartRevealSignatures[chartKey] = token;
+            WBState.lastChartRevealAt = performance.now();
+            return true;
+        }
+
+        function clearRetiringStageLayer() {
+            if (activeStageExitTimer) {
+                clearTimeout(activeStageExitTimer);
+                activeStageExitTimer = null;
+            }
+            if (typeof activeStageExitCleanup === 'function') {
+                activeStageExitCleanup();
+                activeStageExitCleanup = null;
+            }
+            const layer = activeStageExitLayer;
+            activeStageExitLayer = null;
+            if (layer && layer.parentNode) {
+                if (typeof layer.remove === 'function') layer.remove();
+                else if (typeof layer.parentNode.removeChild === 'function') layer.parentNode.removeChild(layer);
+            }
+        }
+
+        function stripRetiringLayerIdentifiers(layer) {
+            if (!layer || typeof layer.querySelectorAll !== 'function') return;
+            Array.from(layer.querySelectorAll('[id]')).forEach(node => node.removeAttribute('id'));
+            Array.from(layer.querySelectorAll('[for]')).forEach(node => node.removeAttribute('for'));
+            layer.setAttribute('aria-hidden', 'true');
+        }
+
+        let stagePeripheralSoftenTimer = null;
+        function softenChapterStagePeripherals() {
+            if (prefersReducedMotion()) return;
+            const stage = document.getElementById('editorial-stage-body');
+            const targets = [
+                document.getElementById('editorial-kpi-strip'),
+                stage && stage.nextElementSibling
+            ].filter(Boolean);
+            if (!targets.length) return;
+            if (stagePeripheralSoftenTimer) clearTimeout(stagePeripheralSoftenTimer);
+            targets.forEach(target => {
+                target.classList.remove('page-chapter-soften');
+                try { void target.offsetWidth; } catch (_) {}
+                target.classList.add('page-chapter-soften');
+            });
+            stagePeripheralSoftenTimer = setTimeout(() => {
+                targets.forEach(target => target.classList.remove('page-chapter-soften'));
+                stagePeripheralSoftenTimer = null;
+            }, 220);
+        }
+
+        function commitStageMarkup(container, innerHtml, animate, transitionMode) {
+            const mode = STAGE_TRANSITION_MODES.has(transitionMode)
+                ? transitionMode
+                : (STAGE_TRANSITION_MODES.has(activeStageTransitionMode)
+                    ? activeStageTransitionMode
+                    : (animate ? 'tab-swap' : 'silent'));
+            const reduced = prefersReducedMotion();
+            clearRetiringStageLayer();
+
+            if (mode === 'silent' || reduced || !animate) {
+                while (container.firstChild) container.removeChild(container.firstChild);
+                const enterLayer = document.createElement('div');
+                enterLayer.className = 'w-full';
+                enterLayer.setAttribute('data-page-enter', 'instant');
+                enterLayer.innerHTML = innerHtml;
+                container.appendChild(enterLayer);
+                if (!container.childNodes) container.innerHTML = innerHtml;
+                return;
+            }
+
+            const transitionSeq = ++stageTransitionSeq;
+            let exitX = 0;
+            let enterX = 0;
+            let exitMs = 180;
+            let enterMs = 260;
+            if (mode === 'chapter-next') {
+                exitX = -10; enterX = 10;
+            } else if (mode === 'chapter-prev') {
+                exitX = 10; enterX = -10;
+            } else if (mode === 'drill-in') {
+                exitX = -14; enterX = 14;
+            } else if (mode === 'drill-out') {
+                exitX = 14; enterX = -14;
+            } else {
+                exitX = -4; enterX = 4;
+                exitMs = 120;
+                enterMs = 180;
+            }
+
+            const oldNodes = Array.from(container.childNodes || container.children || []);
+            if (oldNodes.length) {
+                const exitLayer = document.createElement('div');
+                const containerStyle = typeof getComputedStyle === 'function' ? getComputedStyle(container) : null;
+                exitLayer.setAttribute('data-page-exit-layer', mode);
+                exitLayer.style.position = 'absolute';
+                exitLayer.style.top = (containerStyle && containerStyle.paddingTop) ? containerStyle.paddingTop : '0';
+                exitLayer.style.left = '0';
+                exitLayer.style.right = '0';
+                exitLayer.style.width = '100%';
+                exitLayer.style.pointerEvents = 'none';
+                exitLayer.style.zIndex = '0';
+                exitLayer.style.setProperty('--page-exit-x', `${exitX}px`);
+                exitLayer.style.setProperty('--page-exit-duration', `${exitMs}ms`);
+                exitLayer.className = 'w-full page-stage-exit';
+                oldNodes.forEach(node => exitLayer.appendChild(node));
+                stripRetiringLayerIdentifiers(exitLayer);
+                container.appendChild(exitLayer);
+                activeStageExitLayer = exitLayer;
+
+                const finishExit = (event) => {
+                    if (event && event.target !== exitLayer) return;
+                    if (activeStageExitLayer !== exitLayer || transitionSeq !== stageTransitionSeq) return;
+                    clearRetiringStageLayer();
+                };
+                const onAnimationEnd = (event) => finishExit(event);
+                const onTransitionEnd = (event) => finishExit(event);
+                exitLayer.addEventListener('animationend', onAnimationEnd);
+                exitLayer.addEventListener('transitionend', onTransitionEnd);
+                activeStageExitCleanup = () => {
+                    if (typeof exitLayer.removeEventListener === 'function') {
+                        exitLayer.removeEventListener('animationend', onAnimationEnd);
+                        exitLayer.removeEventListener('transitionend', onTransitionEnd);
+                    }
+                };
+                activeStageExitTimer = setTimeout(finishExit, exitMs + 140);
+            }
+
+            const enterLayer = document.createElement('div');
+            enterLayer.setAttribute('data-page-enter', mode);
+            enterLayer.style.position = 'relative';
+            enterLayer.style.zIndex = '1';
+            enterLayer.style.setProperty('--page-enter-x', `${enterX}px`);
+            enterLayer.style.setProperty('--page-enter-duration', `${enterMs}ms`);
+            enterLayer.className = 'w-full page-stage-enter';
+            enterLayer.innerHTML = innerHtml;
+            container.appendChild(enterLayer);
+            if (!container.childNodes) container.innerHTML = innerHtml;
+
+            if (mode === 'chapter-next' || mode === 'chapter-prev') softenChapterStagePeripherals();
         }
 
         function buildUsageCursorReadoutMarkup(momentLabel, outVal, inVal) {
@@ -7392,14 +7651,12 @@ export function accountImportNotice(result, baseMessage) {
         function renderEditorialStage(animate = false) {
             const container = document.getElementById('editorial-stage-body');
             if (!container) return;
+            const stageTransitionMode = resolveStageTransitionMode(animate);
+            animate = stageTransitionMode !== 'silent';
             updateEditorialKeyFigures(false);
             syncDynamicBottomButtons();
 
             const ch = WBState.currentChapter;
-            if (animate) {
-                WBState.lastChartRevealAt = performance.now();
-            }
-
             // 1. 系统概览 / 网关通道 / 谐振球体（带从左向右由快到慢蔓延曲线动画 ）
             if (ch === 'customization') {
                 const cust = WBState.customization;
@@ -7614,9 +7871,10 @@ export function accountImportNotice(result, baseMessage) {
                     : (WBState.trafficAvailable ? WBState.upMbps.toFixed(2) + ' MB/s' : '—');
                 const metric1Hover = isRes ? `MEM // ${WBState.memMb.toFixed(1)}MB` : `UP // ${WBState.upMbps.toFixed(2)}MB/s`;
 
+                const revealOverviewChart = shouldRevealStageChart('overview', `${WBState.currentChapter}:${isRes ? 'RESOURCE' : 'TRAFFIC'}`, animate);
                 const clipId = 'ov-clip-' + (++WBState.chartClipSeq);
-                const clipDef = animate ? ('<defs><clipPath id="' + clipId + '"><rect x="0" y="-6" width="540" height="84" class="svg-clip-spread-rect" /></clipPath></defs>') : '';
-                const clipAttr = animate ? ('clip-path="url(#' + clipId + ')"') : '';
+                const clipDef = revealOverviewChart ? ('<defs><clipPath id="' + clipId + '"><rect x="0" y="-6" width="540" height="84" class="svg-clip-spread-rect" /></clipPath></defs>') : '';
+                const clipAttr = revealOverviewChart ? ('clip-path="url(#' + clipId + ')"') : '';
 
                 commitStageMarkup(container, `
                     <div class="flex flex-col justify-start space-y-4 pt-1">
@@ -8400,9 +8658,10 @@ export function accountImportNotice(result, baseMessage) {
                          ></div>
                 `).join('');
 
+                const revealUsageChart = shouldRevealStageChart('usage', `${range}:${model ? `MODEL:${model}` : 'RANK'}:${WBState.usageView}`, animate);
                 const clipId = 'usg-clip-' + (++WBState.chartClipSeq);
-                const clipDef = animate ? `<defs><clipPath id="${clipId}"><rect x="0" y="0" width="540" height="140" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
-                const clipAttr = animate ? `clip-path="url(#${clipId})"` : '';
+                const clipDef = revealUsageChart ? `<defs><clipPath id="${clipId}"><rect x="0" y="0" width="540" height="140" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
+                const clipAttr = revealUsageChart ? `clip-path="url(#${clipId})"` : '';
 
                 const activeTotals = model ? WBState.usageModelTotals : WBState.usageTotals;
                 const totalOut = (range === '24H' && activeTotals)
@@ -8585,9 +8844,10 @@ export function accountImportNotice(result, baseMessage) {
                             const p = points[idx];
                             return `${x},${p ? p.y : baselineY}`;
                         }).join(' ');
+                        const revealPackageAccountChart = shouldRevealStageChart('package-account', `${WBState.packageView}:${WBState.packageModelMode}:${WBState.packageExpiringOnly ? 'EXPIRING' : 'ALL'}`, animate);
                         const clipId = 'acc-clip-' + (++WBState.chartClipSeq);
-                        const clipDef = animate ? `<defs><clipPath id="${clipId}"><rect x="0" y="-6" width="540" height="84" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
-                        const clipAttr = animate ? `clip-path="url(#${clipId})"` : '';
+                        const clipDef = revealPackageAccountChart ? `<defs><clipPath id="${clipId}"><rect x="0" y="-6" width="540" height="84" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
+                        const clipAttr = revealPackageAccountChart ? `clip-path="url(#${clipId})"` : '';
                         const initP = points.find(p => p.acc.uid === WBState.packageModelAccountUid) || points[0] || { acc: { name: '--' }, x: PKG_MODEL_X_COORDS[0], y: baselineY, bal: 0, quota: 0 };
                         const initPacks = getAccountActivePackages(initP.acc);
                         const slotCards = points.map((p, idx) => `
@@ -8631,9 +8891,10 @@ export function accountImportNotice(result, baseMessage) {
                     // 模型 1: 互斥到期时间区间分桶统计折线图（无换页）
                     const points = getWeibullModelPoints();
                     const curvePts = points.map(p => `${p.x},${p.y}`).join(' ');
+                    const revealPackageExpiryChart = shouldRevealStageChart('package-expiry', `${WBState.packageView}:${WBState.packageModelMode}:${WBState.packageExpiringOnly ? 'EXPIRING' : 'ALL'}`, animate);
                     const clipId = 'pkg-clip-' + (++WBState.chartClipSeq);
-                    const clipDef = animate ? `<defs><clipPath id="${clipId}"><rect x="0" y="-6" width="540" height="84" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
-                    const clipAttr = animate ? `clip-path="url(#${clipId})"` : '';
+                    const clipDef = revealPackageExpiryChart ? `<defs><clipPath id="${clipId}"><rect x="0" y="-6" width="540" height="84" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
+                    const clipAttr = revealPackageExpiryChart ? `clip-path="url(#${clipId})"` : '';
                     const initP = points[Math.max(0, Math.min(points.length - 1, WBState.packageModelHoverIdx))];
 
                     commitStageMarkup(container, `
@@ -8864,9 +9125,10 @@ export function accountImportNotice(result, baseMessage) {
                         return `<line class="err-model-impulse-bar" data-count="${cnt}" x1="${bx}" y1="${baselineY}" x2="${bx}" y2="${by}" stroke="rgba(255,255,255,0.34)" stroke-width="1.5" vector-effect="non-scaling-stroke" />`;
                     }).join('');
 
+                    const revealLogsChart = shouldRevealStageChart('logs', `${WBState.logView}:${WBState.logModelMode}:${WBState.logFilterCode}`, animate);
                     const clipId = 'err-clip-' + (++WBState.chartClipSeq);
-                    const clipDef = animate ? `<defs><clipPath id="${clipId}"><rect x="0" y="0" width="540" height="140" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
-                    const clipAttr = animate ? `clip-path="url(#${clipId})"` : '';
+                    const clipDef = revealLogsChart ? `<defs><clipPath id="${clipId}"><rect x="0" y="0" width="540" height="140" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
+                    const clipAttr = revealLogsChart ? `clip-path="url(#${clipId})"` : '';
 
                     commitStageMarkup(container, `
                         <div class="space-y-2.5 pt-0.5 text-left">
@@ -9213,7 +9475,8 @@ export function accountImportNotice(result, baseMessage) {
                 soundscape.triggerTileNote(6);
             }
             notifyEditorialStatus('SYSTEM CONFIG -> ' + (tab === 'memory' ? 'MEMORY SETTINGS' : 'BASE SETTINGS'));
-            renderEditorialStage(false);
+            requestStageTransition('tab-swap');
+            renderEditorialStage(true);
         };
 
         window.restoreMemorySettingsDefaults = function() {
@@ -9624,8 +9887,11 @@ export function accountImportNotice(result, baseMessage) {
             window.triggerModelSpinAcceleration(1200);
             soundscape.triggerTileNote(6);
             notifyEditorialStatus(`PROBING NODE ${target.name}...`);
+            const probeChapterEpoch = chapterEpoch;
+            const probeChapter = WBState.currentChapter;
 
             setTimeout(() => {
+                if (!isChapterEpochCurrent(probeChapterEpoch, probeChapter)) return;
                 if (target.timeout) {
                     // 3. 刷新失败：圆圈直接变红并颤抖
                     setPreviewFrameState('error', 800);
@@ -10209,8 +10475,14 @@ export function accountImportNotice(result, baseMessage) {
             const poll = async () => {
                 if (maintenanceFastPollInFlight) return;
                 maintenanceFastPollInFlight = true;
+                const pollChapterEpoch = chapterEpoch;
+                const pollChapter = WBState.currentChapter;
                 try {
                     const status = await safeApiFetch('/panel/api/maintenance/status', {}, 4000);
+                    if (!isChapterEpochCurrent(pollChapterEpoch, pollChapter)) {
+                        stopMaintenanceFastPolling();
+                        return;
+                    }
                     if (status) {
                         const changed = syncMaintenanceData(status);
                         if (changed) {
@@ -11091,7 +11363,9 @@ export function accountImportNotice(result, baseMessage) {
             else if (rawId === 'SOCIALS') resolvedId = 'gateway';
 
             const meta = CHAPTER_META[resolvedId] || CHAPTER_META.overview;
+            const previousChapter = WBState.currentChapter;
             WBState.currentChapter = resolvedId;
+            if (previousChapter !== resolvedId) advanceChapterEpoch();
             WBState.overrideSphere = false;
             WBState.selectedAccountUid = null;
             WBState.accountNodePage = 0;
@@ -11155,7 +11429,8 @@ export function accountImportNotice(result, baseMessage) {
             WBState.customization.page = 0;
             WBState.customization.isAdding = false;
             soundscape.triggerTileNote(3);
-            renderEditorialStage(false);
+            requestStageTransition('tab-swap');
+            renderEditorialStage(true);
             syncDynamicBottomButtons();
         }
 
@@ -12018,6 +12293,9 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         function switchChapterInPlace(chapterId) {
             WBState.egressProbed = false;
             if (WBState.currentChapter === chapterId) return;
+            requestStageTransition(chapterOrderIndex(chapterId) >= chapterOrderIndex(WBState.currentChapter)
+                ? 'chapter-next'
+                : 'chapter-prev');
             soundscape.triggerTileNote(6);
             populateProjectPageContent(chapterId, true);
             const m = CHAPTER_META[chapterId];
@@ -12042,6 +12320,10 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             gridTiles.forEach(t => { t._disintegrated = false; });
             disperseTransitionParticles = [];
 
+            const enterStageTransitionMode = chapterOrderIndex(projectId) >= chapterOrderIndex(WBState.currentChapter)
+                ? 'chapter-next'
+                : 'chapter-prev';
+            requestStageTransition('silent');
             populateProjectPageContent(projectId, true);
 
             const weatherBar = document.getElementById('weather-switcher');
@@ -12121,6 +12403,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     if (tagEl) scrambleText(tagEl, tagEl.textContent, 320);
                     if (titleEl) scrambleText(titleEl, titleEl.textContent, 360);
                     if (roleEl) scrambleText(roleEl, roleEl.textContent, 340);
+                    requestStageTransition(enterStageTransitionMode);
                     renderEditorialStage(true); // 进入内页时执行舞台初始动画
                 });
             }, 640);
@@ -12131,6 +12414,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             WBState.egressProbed = false;
             if (WBState.tasks) WBState.tasks.twoStageTokenArmed = false;
             if (pageTransition.state !== 'IN_PAGE' && pageTransition.state !== 'EXPANDING_TO_PAGE') return;
+            advanceChapterEpoch();
 
             soundscape.triggerTransitionSweep(false);
             projectPageView.style.opacity = '0';
@@ -12215,6 +12499,8 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         setInterval(async () => {
             if (!IS_PROD_ENV || !mainSceneActive || statusPollRunning) return;
             statusPollRunning = true;
+            const statusChapterEpoch = chapterEpoch;
+            const statusChapter = WBState.currentChapter;
             try {
                 const overview = await safeApiFetch('/panel/api/overview', {}, 10000);
                 if (overview) {
@@ -12235,6 +12521,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 if (WBState.serviceMemoryAvailable) {
                     WBState.memHistory.shift(); WBState.memHistory.push(WBState.memMb);
                 }
+                if (!isChapterEpochCurrent(statusChapterEpoch, statusChapter)) return;
                 if (pageTransition.state === 'IN_PAGE' && ['tasks', 'scheduler'].includes(WBState.currentChapter)) {
                     const status = await safeApiFetch('/panel/api/maintenance/status', {}, 10000);
                     if (status && syncMaintenanceData(status)) renderEditorialStage(false);
@@ -12256,8 +12543,11 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         async function sampleTelemetryNow() {
             if (!IS_PROD_ENV || telemetryPollRunning) return;
             telemetryPollRunning = true;
+            const telemetryChapterEpoch = chapterEpoch;
+            const telemetryChapter = WBState.currentChapter;
             try {
                 const data = await safeApiFetch('/api/telemetry', {}, 1500);
+                if (!isChapterEpochCurrent(telemetryChapterEpoch, telemetryChapter)) return;
                 if (data) {
                     WBState.cpuAvailable = data.service_cpu_available === true;
                     if (WBState.cpuAvailable && typeof data.service_cpu_percent === 'number') {
@@ -13529,6 +13819,14 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             const mainFooter = document.getElementById('main-footer');
             const projectPageView = document.getElementById('project-page-view');
 
+            const finishIntroFade = (event) => {
+                if (event && event.target !== introLayer) return;
+                if (transitionEpoch !== authTransitionEpoch) return;
+                introLayer.classList.add('hidden');
+                introLayer.removeEventListener('transitionend', finishIntroFade);
+            };
+            introLayer.addEventListener('transitionend', finishIntroFade);
+            setTimeout(finishIntroFade, 720);
             introLayer.style.opacity = '0';
             introLayer.style.pointerEvents = 'none';
             mainScene.style.transition = 'opacity 900ms ease-in-out';
@@ -13546,7 +13844,6 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             setTimeout(() => {
                 if (transitionEpoch !== authTransitionEpoch) return;
                 introActive = false;
-                introLayer.classList.add('hidden');
                 mainScene.classList.remove('pointer-events-none');
                 mainScene.style.opacity = '1';
 
@@ -13556,12 +13853,25 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 
                 setTimeout(() => {
                     if (transitionEpoch !== authTransitionEpoch) return;
+                    const reduced = prefersReducedMotion();
+                    topControls.style.transition = 'none';
+                    topControls.style.opacity = reduced ? '1' : '0';
+                    topControls.style.transform = reduced ? 'translateY(0)' : 'translateY(-4px)';
                     topControls.classList.remove('hidden');
                     topControls.classList.add('flex');
                     weatherSwitcher.classList.remove('hidden');
                     weatherSwitcher.classList.add('flex');
                     mainFooter.style.opacity = '1';
                     scrambleText(document.getElementById('hover-sound-status'), '[ HOVER TO GENERATE SOUNDS ]', 650);
+                    if (!reduced) {
+                        try { void topControls.offsetWidth; } catch (_) {}
+                        requestAnimationFrame(() => {
+                            if (transitionEpoch !== authTransitionEpoch) return;
+                            topControls.style.transition = 'opacity 300ms var(--ease-page-enter), transform 300ms var(--ease-page-enter)';
+                            topControls.style.opacity = '1';
+                            topControls.style.transform = 'translateY(0)';
+                        });
+                    }
                 }, 850);
             }, 420);
         }
@@ -13729,6 +14039,10 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         async function refreshEgressView(nodeID = null) {
             if (WBState._egressRefreshing) return;
             WBState._egressRefreshing = true;
+            const refreshChapterEpoch = WBState.chapterEpoch;
+            const refreshChapter = WBState.currentChapter;
+            const refreshChapterCurrent = () => refreshChapterEpoch === WBState.chapterEpoch
+                && refreshChapter === WBState.currentChapter;
             // 大按钮始终保留原样；批量操作只驱动右侧圆环。
             const finishFeedback = !nodeID
                 ? Object.assign((state, ringState = state) => setPreviewFrameState(ringState, 1500), { rebind: () => {} })
@@ -13761,13 +14075,29 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     let status = job;
                     let pollDelay = 250;
                     while (status.running) {
+                        if (!refreshChapterCurrent()) {
+                            finishFeedback('idle');
+                            return;
+                        }
                         await new Promise(resolve => setTimeout(resolve, pollDelay));
+                        if (!refreshChapterCurrent()) {
+                            finishFeedback('idle');
+                            return;
+                        }
                         pollDelay = 1000;
                         status = await safeApiFetch('/panel/api/meta/tests', {}, 10000);
+                        if (!refreshChapterCurrent()) {
+                            finishFeedback('idle');
+                            return;
+                        }
                         if (!status || status.id !== job.id) { notifyEditorialStatus('节点测速状态读取失败'); finishFeedback('error'); return; }
                         if (Array.isArray(status.nodes)) syncEgressData({ nodes: status.nodes });
                         if (WBState.ringState !== 'busy' && typeof setPreviewFrameState === 'function') {
                             setPreviewFrameState('busy', 0);
+                        }
+                        if (!refreshChapterCurrent()) {
+                            finishFeedback('idle');
+                            return;
                         }
                         renderEditorialStage(false);
                         finishFeedback.rebind();
@@ -13776,6 +14106,10 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                         syncEgressData({ nodes: status.nodes });
                     } else {
                         const finalNodes = await safeApiFetch('/panel/api/meta/nodes', {}, 10000);
+                        if (!refreshChapterCurrent()) {
+                            finishFeedback('idle');
+                            return;
+                        }
                         if (!finalNodes || !Array.isArray(finalNodes.nodes)) {
                             notifyEditorialStatus('节点测速结果读取失败'); finishFeedback('error'); return;
                         }
@@ -13815,6 +14149,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     notifyEditorialStatus(statusMsg);
                     finishFeedback(isFailed ? 'error' : 'success', ringFailed ? 'error' : 'success');
                 }
+                if (!refreshChapterCurrent()) return;
                 renderEditorialStage(false);
                 finishFeedback.rebind();
             } finally { WBState._egressRefreshing = false; }

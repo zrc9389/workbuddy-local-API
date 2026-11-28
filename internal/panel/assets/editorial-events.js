@@ -9,12 +9,17 @@ export function handleDataAction(el, ev) {
     if (!action) return false;
     const globalObj = typeof window !== 'undefined' ? window : globalThis;
     const wb = globalObj.WBState;
+    const hintStageTransition = (mode) => {
+        if (typeof globalObj.requestStageTransition === 'function') globalObj.requestStageTransition(mode);
+    };
 
     switch (action) {
         case 'switch-system-settings-tab':
+            hintStageTransition('tab-swap');
             if (typeof globalObj.switchSystemSettingsTab === 'function') globalObj.switchSystemSettingsTab(el.dataset.tab);
             return true;
         case 'switch-customization-tab':
+            hintStageTransition('tab-swap');
             if (typeof globalObj.switchCustomizationTab === 'function') globalObj.switchCustomizationTab(el.dataset.tab);
             return true;
         case 'select-custom-music':
@@ -45,6 +50,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.copyOAuthLoginLink === 'function') globalObj.copyOAuthLoginLink();
             return true;
         case 'open-default-egress-stage':
+            hintStageTransition('drill-in');
             if (wb) {
                 wb.selectingSystemDefault = true;
                 wb.accountNodePage = 0;
@@ -53,6 +59,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'toggle-default-egress-picker':
+            hintStageTransition('tab-swap');
             if (wb) wb.pickingDefaultEgress = !wb.pickingDefaultEgress;
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(false);
             return true;
@@ -78,10 +85,12 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.deleteAccountItem === 'function') globalObj.deleteAccountItem(el.dataset.uid);
             return true;
         case 'clear-selected-account':
+            hintStageTransition('drill-out');
             if (wb) { wb.selectedAccountUid = null; wb.frozenAccountNodeIds = null; wb.frozenAccountNodesUid = null; }
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'select-account-egress':
+            hintStageTransition('drill-in');
             if (wb) {
                 wb.selectedAccountUid = el.dataset.uid;
                 wb.accountNodePage = 0;
@@ -90,6 +99,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'set-account-filter':
+            hintStageTransition('tab-swap');
             if (wb) {
                 wb.accountFilter = el.dataset.filter;
                 wb.accountPage = 0;
@@ -99,6 +109,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'set-egress-tab':
+            hintStageTransition('tab-swap');
             if (wb) {
                 wb.egressTab = el.dataset.tab;
                 wb.egressPage = 0;
@@ -125,10 +136,12 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.togglePauseAllTasks === 'function') globalObj.togglePauseAllTasks();
             return true;
         case 'set-task-step':
+            hintStageTransition(el.dataset.stepCode ? 'drill-in' : 'drill-out');
             if (wb && wb.tasks) wb.tasks.selectedStepCode = el.dataset.stepCode || null;
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'set-usage-range':
+            hintStageTransition('tab-swap');
             if (typeof globalObj.setUsageRange === 'function') {
                 globalObj.setUsageRange(el.dataset.range);
             } else if (wb) {
@@ -141,9 +154,11 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.openUsageModel === 'function') globalObj.openUsageModel(el.dataset.model);
             return true;
         case 'close-usage-model':
+            hintStageTransition('drill-out');
             if (typeof globalObj.closeUsageModel === 'function') globalObj.closeUsageModel();
             return true;
         case 'set-package-view':
+            hintStageTransition(wb?.selectedPackageUid ? 'drill-out' : 'tab-swap');
             if (wb) {
                 wb.packageView = el.dataset.view;
                 if (el.dataset.expiring !== undefined) {
@@ -154,6 +169,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'select-package-uid':
+            hintStageTransition('drill-in');
             if (wb) {
                 wb.selectedPackageUid = el.dataset.uid || null;
                 wb.packageDetailPage = 0;
@@ -161,6 +177,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'set-log-filter':
+            hintStageTransition('tab-swap');
             if (wb) {
                 wb.logFilterCode = el.dataset.filter;
                 wb.logPage = 0;
@@ -169,6 +186,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'select-log':
+            hintStageTransition('drill-in');
             if (typeof globalObj.selectLogDetail === 'function') {
                 globalObj.selectLogDetail(el.dataset.id);
                 return true;
@@ -178,6 +196,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'clear-selected-log':
+            hintStageTransition('drill-out');
             if (wb) wb.selectedLogId = null;
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
