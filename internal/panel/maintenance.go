@@ -137,21 +137,29 @@ func (p *Panel) maintenancePause(w http.ResponseWriter, r *http.Request) {
 }
 func (p *Panel) toggleDisabled(w http.ResponseWriter, r *http.Request) {
 	var v struct {
-		Disabled *bool `json:"disabled"`
+		Disabled         *bool `json:"disabled"`
+		ExpectedRevision int64 `json:"expected_revision"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&v) != nil || v.Disabled == nil {
 		writeErr(w, 400, "disabled boolean required")
 		return
 	}
-	if st, ok := p.cfg.Pool.Status(r.PathValue("uid")); ok && st.DeletionPending {
+	uid := r.PathValue("uid")
+	lock := p.lockAccount(uid)
+	defer lock.Unlock()
+	revision := p.accountRevision(uid)
+	if expected := requestRevision(r, v.ExpectedRevision); expected > 0 && expected != revision {
+		writeRevisionConflict(w, revision, p.accountLatestSnapshot(uid, r))
+		return
+	}
+	if st, ok := p.cfg.Pool.Status(uid); ok && st.DeletionPending {
 		writeErr(w, http.StatusConflict, "account deletion pending")
 		return
 	}
-	if st, ok := p.cfg.Pool.Status(r.PathValue("uid")); ok && st.Blocked && !*v.Disabled {
+	if st, ok := p.cfg.Pool.Status(uid); ok && st.Blocked && !*v.Disabled {
 		writeErr(w, http.StatusConflict, "account requires reauthorization")
 		return
 	}
-	uid := r.PathValue("uid")
 	name := p.accountDisplayName(uid)
 	if !p.cfg.Pool.SetManualDisabled(uid, *v.Disabled) {
 		writeErr(w, 404, "account not found")
@@ -163,8 +171,15 @@ func (p *Panel) toggleDisabled(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.recordAccountState("ok", "manual", "手动启用账号: "+name, "解除人工停用，恢复参与选号与维护任务", uid, name, "")
 	}
+	revision = p.bumpAccountRevision(uid)
 	st, _ := p.cfg.Pool.Status(uid)
-	writeJSON(w, 200, map[string]any{"ok": true, "account": st})
+	writeJSON(w, 200, map[string]any{
+		"ok":       true,
+		"account":  accountWithRevision{Status: st, Revision: revision},
+		"revision": revision,
+		"overview": p.overviewSnapshot(r),
+		"nodes":    p.nodesSnapshot(),
+	})
 }
 func (p *Panel) preferencesGet(w http.ResponseWriter, r *http.Request) {
 	theme := "dark"
@@ -251,6 +266,10 @@ func (p *Panel) preferencesGet(w http.ResponseWriter, r *http.Request) {
 		"min_disk_free_gb":           minDiskFreeGB,
 		"queue_timeout_sec":          queueTimeoutSec,
 	}
+	p.customMu.RLock()
+	revision := p.preferencesRev
+	p.customMu.RUnlock()
+	res["revision"] = revision
 	writeJSON(w, 200, res)
 }
 
@@ -265,20 +284,22 @@ func (p *Panel) preferencesSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid preferences")
 		return
 	}
+	delete(rawMap, "expected_revision")
 	if len(rawMap) == 0 {
 		writeErr(w, 400, "preferences required")
 		return
 	}
 
 	var v struct {
-		Low             *int64   `json:"credit_guard_low"`
-		RefreshHours    *int     `json:"subscription_refresh_hours"`
-		Theme           string   `json:"theme"`
-		AnimationStyle  string   `json:"animation_style"`
-		MaxBodyMB       *int     `json:"max_body_mb"`
-		MaxConcurrent   *int     `json:"max_concurrent"`
-		MinDiskFreeGB   *float64 `json:"min_disk_free_gb"`
-		QueueTimeoutSec *int     `json:"queue_timeout_sec"`
+		Low              *int64   `json:"credit_guard_low"`
+		RefreshHours     *int     `json:"subscription_refresh_hours"`
+		Theme            string   `json:"theme"`
+		AnimationStyle   string   `json:"animation_style"`
+		MaxBodyMB        *int     `json:"max_body_mb"`
+		MaxConcurrent    *int     `json:"max_concurrent"`
+		MinDiskFreeGB    *float64 `json:"min_disk_free_gb"`
+		QueueTimeoutSec  *int     `json:"queue_timeout_sec"`
+		ExpectedRevision int64    `json:"expected_revision"`
 	}
 	if json.Unmarshal(bodyBytes, &v) != nil {
 		writeErr(w, 400, "invalid preferences")
@@ -332,15 +353,27 @@ func (p *Panel) preferencesSet(w http.ResponseWriter, r *http.Request) {
 			k == "max_concurrent" || k == "min_disk_free_gb" || k == "queue_timeout_sec"
 	}
 
-	// 将任意个性化/扩展配置持久存储在内存中（排除受管字段）
 	p.customMu.Lock()
+	if p.preferencesRev < 1 {
+		p.preferencesRev = 1
+	}
+	revision := p.preferencesRev
+	if expected := requestRevision(r, v.ExpectedRevision); expected > 0 && expected != revision {
+		p.customMu.Unlock()
+		writeRevisionConflict(w, revision, p.preferencesSnapshot(r))
+		return
+	}
+
+	// Build the next state on a deep copy so a failed disk write cannot leak
+	// nested mutations back into the live customization tree.
+	next := cloneJSONMap(p.customData)
 	for k, val := range rawMap {
 		if !isCoreOrMemoryKey(k) {
-			p.customData[k] = val
+			next[k] = cloneJSONValue(val)
 		}
 	}
-	p.customMu.Unlock()
 
+	savedConfig := false
 	if p.cfg.SaveConfig != nil {
 		patch := map[string]any{}
 		if v.Low != nil {
@@ -384,9 +417,17 @@ func (p *Panel) preferencesSet(w http.ResponseWriter, r *http.Request) {
 
 		raw, _ := json.Marshal(patch)
 		if _, e := p.cfg.SaveConfig(raw); e != nil {
+			p.customMu.Unlock()
 			writeErr(w, 500, e.Error())
 			return
 		}
+		savedConfig = true
+	}
+	p.customData = next
+	p.preferencesRev = revision + 1
+	p.customMu.Unlock()
+	if savedConfig {
+		p.bumpConfigRevision()
 	}
 	if v.Low != nil {
 		if *v.Low < 0 {

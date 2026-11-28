@@ -31,11 +31,13 @@ func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "load config: "+err.Error())
 		return
 	}
+	revision := p.currentConfigRevision()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
-		"data":   map[string]any{"path": p.cfg.ConfigPath, "config": cfg},
-		"path":   p.cfg.ConfigPath,
-		"config": cfg,
+		"ok":       true,
+		"data":     map[string]any{"path": p.cfg.ConfigPath, "config": cfg, "revision": revision},
+		"path":     p.cfg.ConfigPath,
+		"config":   cfg,
+		"revision": revision,
 	})
 }
 
@@ -67,9 +69,36 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed JSON: invalid json syntax")
 		return
 	}
+	var bodyRevision int64
+	var object map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &object) == nil && object != nil {
+		if raw, exists := object["expected_revision"]; exists {
+			_ = json.Unmarshal(raw, &bodyRevision)
+			delete(object, "expected_revision")
+			trimmed, _ = json.Marshal(object)
+		}
+	}
+	expected := requestRevision(r, bodyRevision)
 
-	restartRequired, err := p.cfg.SaveConfig(raw)
+	p.configMu.Lock()
+	if p.configRevision < 1 {
+		p.configRevision = 1
+	}
+	currentRevision := p.configRevision
+	if expected > 0 && expected != currentRevision {
+		p.configMu.Unlock()
+		latest := map[string]any{"revision": currentRevision}
+		if p.cfg.LoadConfig != nil {
+			if cfg, loadErr := p.cfg.LoadConfig(); loadErr == nil {
+				latest["config"] = cfg
+			}
+		}
+		writeRevisionConflict(w, currentRevision, latest)
+		return
+	}
+	restartRequired, err := p.cfg.SaveConfig(trimmed)
 	if err != nil {
+		p.configMu.Unlock()
 		p.recordOps(opslog.Event{
 			Time:    time.Now(),
 			Kind:    opslog.KindSystemError,
@@ -81,6 +110,9 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	p.configRevision = currentRevision + 1
+	nextRevision := p.configRevision
+	p.configMu.Unlock()
 	if restartRequired == nil {
 		restartRequired = []string{}
 	}
@@ -89,7 +121,9 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		"ok": true,
 		"data": map[string]any{
 			"restart_required": restartRequired,
+			"revision":         nextRevision,
 		},
 		"restart_required": restartRequired,
+		"revision":         nextRevision,
 	})
 }

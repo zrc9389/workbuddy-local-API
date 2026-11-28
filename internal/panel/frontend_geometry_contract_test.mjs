@@ -51,6 +51,8 @@ test('actual geometry account delete requires confirmation, calls backend and on
       soundscape: {triggerTileNote() {}},
       notifyEditorialStatus: value => notices.push(value),
       updateEditorialKeyFigures() {}, renderEditorialStage() {}, Math, encodeURIComponent,
+      feedbackTarget: null, revisionConflictEpoch: 0,
+      beginActionFeedback: () => { const finish = () => {}; finish.locked = false; return finish; },
     },
   );
   await handler('acct-1');
@@ -125,6 +127,8 @@ test('maintenance start reports conflict and authentication failures distinctly'
       safeApiFetch: async () => ({running: true, steps: []}),
       syncMaintenanceData: value => { synced = value; },
       renderEditorialStage() {}, notifyEditorialStatus: value => notices.push(value),
+      feedbackTarget: null,
+      beginActionFeedback: () => { const finish = () => {}; finish.locked = false; return finish; },
     },
   );
   await start();
@@ -156,6 +160,7 @@ test('music upload retains the previous state on failure and sends the original 
   const save = runFunction(functionSource('        let musicQueue =', '        async function saveCustomSlogan()'), 'saveCustomMusic', {
     document:{getElementById:id => id === 'custom-music-name-input' ? {value:'新音频'} : {files:[file]}},
     WBState:state, Promise, encodeURIComponent, setTimeout: fn => fn(),
+    revisionConflictEpoch: 0,
     safeApiFetch: async (...args) => { calls.push(args); return success ? {musicList:[{id:'new'}],activeMusicId:'m-default',randomMusic:false} : null; },
     beginActionFeedback: () => () => {}, setPreviewFrameState(){}, notifyEditorialStatus: value => notices.push(value), soundscape:{triggerTileNote(){}},
     updateEditorialKeyFigures(){},renderEditorialStage(){},syncDynamicBottomButtons(){}
@@ -174,7 +179,7 @@ test('shared action feedback follows outcomes and ignores stale concurrent resul
   const helper = runFunction(
     functionSource('        let feedbackTarget = null;', '        window.setPreviewFrameState = setPreviewFrameState;'),
     'beginActionFeedback',
-    {document: {addEventListener: (name, fn) => { listeners[name] = fn; }}, setPreviewFrameState: state => states.push(state), setTimeout: fn => timers.push(fn)}
+    {document: {addEventListener: (name, fn) => { listeners[name] = fn; }}, setPreviewFrameState: state => states.push(state), setTimeout: fn => timers.push(fn), inFlightActionKeys: new Set(), feedbackTarget: null}
   );
   const first = helper(button);
   assert.ok(button.classList.values.has('action-feedback-busy'));
@@ -227,7 +232,7 @@ test('feedback rebinds to the same node after redraw and finishes on the new ele
   const make = id => ({dataset:{action:'probe-node', nodeId:id}, classList:classes(), closest:()=>null});
   const old = make('a'), unrelated = make('b'), next = make('a');
   const helper = runFunction(functionSource('        let feedbackTarget = null;', '        window.setPreviewFrameState = setPreviewFrameState;'), 'beginActionFeedback', {
-    document:{addEventListener(){}, querySelectorAll:()=>candidates}, setPreviewFrameState:x=>states.push(x), setTimeout:fn=>timers.push(fn)
+    document:{addEventListener(){}, querySelectorAll:()=>candidates}, setPreviewFrameState:x=>states.push(x), setTimeout:fn=>timers.push(fn), inFlightActionKeys:new Set(), feedbackTarget:null
   });
   const finish = helper(old);
   candidates.push(unrelated, next);

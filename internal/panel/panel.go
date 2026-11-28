@@ -129,11 +129,26 @@ type Panel struct {
 	deletedAccounts   *DeletionBlacklistStore
 	customMu          sync.RWMutex
 	customData        map[string]any
+	preferencesRev    int64
+	customizationRev  int64
 	updateMu          sync.Mutex
 	updateArtifact    *UpdateArtifact
 	quarantineWake    chan struct{}
 	balanceInFlightMu sync.Mutex
 	balanceInFlight   map[string]*inFlightBalanceCall
+
+	configMu         sync.Mutex
+	configRevision   int64
+	scheduleMu       sync.Mutex
+	scheduleRev      int64
+	egressWriteMu    sync.Mutex
+	egressRevMu      sync.Mutex
+	egressRev        int64
+	accountLocksMu   sync.Mutex
+	accountLocks     map[string]*sync.Mutex
+	accountRevisions map[string]int64
+	bulkMu           sync.Mutex
+	bulkOps          map[string]bool
 }
 
 type inFlightBalanceCall struct {
@@ -286,15 +301,23 @@ func New(cfg Config) *Panel {
 		cfg.RedisMode = "noop"
 	}
 	p := &Panel{
-		cfg:             cfg,
-		mux:             http.NewServeMux(),
-		started:         time.Now(),
-		logs:            NewRing(500),
-		modelsCache:     map[string]*panelModelsSnapshot{},
-		logins:          map[string]loginSession{},
-		bootstraps:      map[string]bootstrapSession{},
-		balanceInFlight: map[string]*inFlightBalanceCall{},
-		modelPolicy:     cfg.ModelPolicy,
+		cfg:              cfg,
+		mux:              http.NewServeMux(),
+		started:          time.Now(),
+		logs:             NewRing(500),
+		modelsCache:      map[string]*panelModelsSnapshot{},
+		logins:           map[string]loginSession{},
+		bootstraps:       map[string]bootstrapSession{},
+		balanceInFlight:  map[string]*inFlightBalanceCall{},
+		modelPolicy:      cfg.ModelPolicy,
+		preferencesRev:   1,
+		customizationRev: 1,
+		configRevision:   1,
+		scheduleRev:      1,
+		egressRev:        1,
+		accountLocks:     map[string]*sync.Mutex{},
+		accountRevisions: map[string]int64{},
+		bulkOps:          map[string]bool{},
 		customData: map[string]any{
 			"theme":      "dark",
 			"musicMode":  "manual",
@@ -754,6 +777,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 			blocked++
 		}
 	}
+	accountsWithRev := p.accountsWithRevision(accounts)
 	reqTotal := int64(0)
 	reqSuccessRate := 100.0
 	if p.cfg.RequestLog != nil {
@@ -816,7 +840,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"unauthorized":             blocked,
 		"request_total_24h":        reqTotal,
 		"request_success_rate":     reqSuccessRate,
-		"accounts":                 accounts,
+		"accounts":                 accountsWithRev,
 		"model_locks":              modelLocks,
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -843,7 +867,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"unauthorized":             blocked,
 		"request_total_24h":        reqTotal,
 		"request_success_rate":     reqSuccessRate,
-		"accounts":                 accounts,
+		"accounts":                 accountsWithRev,
 		"model_locks":              modelLocks,
 		"data":                     data,
 	})
@@ -1358,6 +1382,13 @@ func (p *Panel) modelProbes(w http.ResponseWriter, r *http.Request) {
 // accountRevive 手动复活：清禁用 + 冷却 + 熔断（运维口径无条件恢复）。
 func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	lock := p.lockAccount(uid)
+	defer lock.Unlock()
+	revision := p.accountRevision(uid)
+	if expected := optionalExpectedRevision(r); expected > 0 && expected != revision {
+		writeRevisionConflict(w, revision, p.accountLatestSnapshot(uid, r))
+		return
+	}
 	st, ok := p.cfg.Pool.Status(uid)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "account not found")
@@ -1371,12 +1402,19 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 	p.cfg.Pool.Revive(uid)
 	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
 	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("复活账号: %s", name), "人工清除禁用、冷却与熔断状态", uid, name, "")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	p.writeAccountMutationResult(w, r, uid, p.bumpAccountRevision(uid))
 }
 
 // accountDisable 人工禁用（不再参与选号，需面板 revive 或重登恢复）。
 func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	lock := p.lockAccount(uid)
+	defer lock.Unlock()
+	revision := p.accountRevision(uid)
+	if expected := optionalExpectedRevision(r); expected > 0 && expected != revision {
+		writeRevisionConflict(w, revision, p.accountLatestSnapshot(uid, r))
+		return
+	}
 	if _, ok := p.cfg.Pool.Status(uid); !ok {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
@@ -1385,7 +1423,7 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 	p.cfg.Pool.SetManualDisabled(uid, true)
 	log.Printf("panel: disable uid=%s（人工禁用）", uid)
 	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("手动停用账号: %s", name), "人工停用，不参与选号与自动维护任务", uid, name, "")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	p.writeAccountMutationResult(w, r, uid, p.bumpAccountRevision(uid))
 }
 
 // accountPause 暂停选号：账号退出选号候选，但**照常参与**签到 / 活跃上报 / 保活 /
@@ -1393,6 +1431,13 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 // 让位」而非「判死」，点「恢复选号」即可立刻回到池子（无需重登或解冻）。
 func (p *Panel) accountPause(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	lock := p.lockAccount(uid)
+	defer lock.Unlock()
+	revision := p.accountRevision(uid)
+	if expected := optionalExpectedRevision(r); expected > 0 && expected != revision {
+		writeRevisionConflict(w, revision, p.accountLatestSnapshot(uid, r))
+		return
+	}
 	name := p.accountDisplayName(uid)
 	if !p.cfg.Pool.Pause(uid) {
 		writeErr(w, http.StatusNotFound, "account not found")
@@ -1400,12 +1445,19 @@ func (p *Panel) accountPause(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("panel: pause uid=%s（暂停选号，保号任务照常）", uid)
 	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("暂停选号: %s", name), "临时退出网关选号候选，保号任务照常", uid, name, "")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	p.writeAccountMutationResult(w, r, uid, p.bumpAccountRevision(uid))
 }
 
 // accountResume 解除暂停选号（幂等，对未暂停账号为空操作）。
 func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	lock := p.lockAccount(uid)
+	defer lock.Unlock()
+	revision := p.accountRevision(uid)
+	if expected := optionalExpectedRevision(r); expected > 0 && expected != revision {
+		writeRevisionConflict(w, revision, p.accountLatestSnapshot(uid, r))
+		return
+	}
 	name := p.accountDisplayName(uid)
 	if !p.cfg.Pool.Resume(uid) {
 		writeErr(w, http.StatusNotFound, "account not found")
@@ -1413,7 +1465,7 @@ func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("panel: resume uid=%s（恢复参与选号）", uid)
 	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("恢复选号: %s", name), "恢复参与网关选号候选", uid, name, "")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	p.writeAccountMutationResult(w, r, uid, p.bumpAccountRevision(uid))
 }
 
 // accountCheckin 单号签到：DailyCheckin + 余额查询解冻（已签到等业务错误不阻塞余额刷新），
@@ -1836,7 +1888,14 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": false})
 		return
 	}
-	go p.cfg.Scheduler.RunCheckinNow()
+	if !p.beginBulkOperation("checkin_all") {
+		writeBulkConflict(w)
+		return
+	}
+	go func() {
+		defer p.endBulkOperation("checkin_all")
+		p.cfg.Scheduler.RunCheckinNow()
+	}()
 	log.Printf("panel: 手动全量签到已触发（含猫猫旅行）")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
@@ -1847,7 +1906,12 @@ func (p *Panel) travelAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": false})
 		return
 	}
+	if !p.beginBulkOperation("travel_all") {
+		writeBulkConflict(w)
+		return
+	}
 	go func() {
+		defer p.endBulkOperation("travel_all")
 		p.cfg.Scheduler.RunTravelNow()
 		p.cfg.Scheduler.RunBalanceRefreshNow()
 	}()
@@ -1861,7 +1925,14 @@ func (p *Panel) activityAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": false})
 		return
 	}
-	go p.cfg.Scheduler.RunActivityNow()
+	if !p.beginBulkOperation("activity_all") {
+		writeBulkConflict(w)
+		return
+	}
+	go func() {
+		defer p.endBulkOperation("activity_all")
+		p.cfg.Scheduler.RunActivityNow()
+	}()
 	log.Printf("panel: 手动全量活跃上报已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }

@@ -21,14 +21,22 @@ import (
 )
 
 type anthropicContentBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	Thinking  string          `json:"thinking,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   json.RawMessage `json:"content,omitempty"`
+	Type      string           `json:"type"`
+	Text      string           `json:"text,omitempty"`
+	Thinking  string           `json:"thinking,omitempty"`
+	ID        string           `json:"id,omitempty"`
+	Name      string           `json:"name,omitempty"`
+	Input     json.RawMessage  `json:"input,omitempty"`
+	ToolUseID string           `json:"tool_use_id,omitempty"`
+	Content   json.RawMessage  `json:"content,omitempty"`
+	Source    *anthropicSource `json:"source,omitempty"`
+}
+
+type anthropicSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
 }
 
 type anthropicMsg struct {
@@ -37,14 +45,18 @@ type anthropicMsg struct {
 }
 
 type anthropicRequest struct {
-	Model       string          `json:"model"`
-	Messages    []anthropicMsg  `json:"messages"`
-	System      json.RawMessage `json:"system,omitempty"`
-	Tools       []anthropicTool `json:"tools,omitempty"`
-	Metadata    map[string]any  `json:"metadata,omitempty"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Stream      bool            `json:"stream,omitempty"`
-	Temperature *float64        `json:"temperature,omitempty"`
+	Model         string          `json:"model"`
+	Messages      []anthropicMsg  `json:"messages"`
+	System        json.RawMessage `json:"system,omitempty"`
+	Tools         []anthropicTool `json:"tools,omitempty"`
+	Metadata      map[string]any  `json:"metadata,omitempty"`
+	MaxTokens     int             `json:"max_tokens,omitempty"`
+	Stream        bool            `json:"stream,omitempty"`
+	Temperature   *float64        `json:"temperature,omitempty"`
+	TopP          *float64        `json:"top_p,omitempty"`
+	StopSequences []string        `json:"stop_sequences,omitempty"`
+	ToolChoice    json.RawMessage `json:"tool_choice,omitempty"`
+	Thinking      json.RawMessage `json:"thinking,omitempty"`
 }
 
 type anthropicTool struct {
@@ -107,33 +119,192 @@ func parseMessageContent(raw json.RawMessage) string {
 	return ""
 }
 
-// anthropicMessageToOpenAI preserves tool blocks while converting the
-// Anthropic message envelope into Chat Completions messages.
-func anthropicMessageToOpenAI(m anthropicMsg) []map[string]any {
+func anthropicBadRequest(format string, args ...any) error {
+	return anthropicBadRequestError{msg: fmt.Sprintf(format, args...)}
+}
+
+func anthropicImageURL(src *anthropicSource) (string, error) {
+	if src == nil {
+		return "", anthropicBadRequest("image.source is required")
+	}
+	switch src.Type {
+	case "base64":
+		if src.MediaType == "" || src.Data == "" {
+			return "", anthropicBadRequest("image.source.media_type and image.source.data are required for base64 images")
+		}
+		return "data:" + src.MediaType + ";base64," + src.Data, nil
+	case "url":
+		if strings.TrimSpace(src.URL) == "" {
+			return "", anthropicBadRequest("image.source.url is required for url images")
+		}
+		return src.URL, nil
+	default:
+		return "", anthropicBadRequest("unsupported image.source.type %q", src.Type)
+	}
+}
+
+func anthropicDocumentText(block anthropicContentBlock) (string, error) {
+	if block.Source == nil {
+		return "", anthropicBadRequest("document.source is required")
+	}
+	if block.Source.Type != "text" {
+		return "", anthropicBadRequest("unsupported document.source.type %q; only text documents are accepted", block.Source.Type)
+	}
+	return block.Source.Data, nil
+}
+
+type anthropicOpenAIContentBuilder struct {
+	texts    []string
+	parts    []any
+	hasImage bool
+}
+
+func (b *anthropicOpenAIContentBuilder) addText(text string) {
+	if text == "" {
+		return
+	}
+	b.texts = append(b.texts, text)
+	b.parts = append(b.parts, map[string]any{"type": "text", "text": text})
+}
+
+func (b *anthropicOpenAIContentBuilder) addImage(url string) {
+	b.hasImage = true
+	b.parts = append(b.parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}})
+}
+
+func (b *anthropicOpenAIContentBuilder) content() any {
+	if b.hasImage {
+		return b.parts
+	}
+	return strings.Join(b.texts, "\n")
+}
+
+func anthropicBlocksToOpenAIContent(blocks []anthropicContentBlock) (any, error) {
+	var b anthropicOpenAIContentBuilder
+	for _, block := range blocks {
+		switch block.Type {
+		case "text":
+			b.addText(block.Text)
+		case "thinking":
+			if block.Thinking != "" {
+				b.addText(block.Thinking)
+			} else {
+				b.addText(block.Text)
+			}
+		case "image":
+			url, err := anthropicImageURL(block.Source)
+			if err != nil {
+				return nil, err
+			}
+			b.addImage(url)
+		case "document":
+			text, err := anthropicDocumentText(block)
+			if err != nil {
+				return nil, err
+			}
+			b.addText(text)
+		default:
+			return nil, anthropicBadRequest("unsupported content block type %q", block.Type)
+		}
+	}
+	return b.content(), nil
+}
+
+func anthropicToolResultContent(raw json.RawMessage) (any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
 	var text string
-	if json.Unmarshal(m.Content, &text) == nil {
-		return []map[string]any{{"role": m.Role, "content": text}}
+	if err := json.Unmarshal(trimmed, &text); err == nil {
+		// Preserve the empty string exactly. Never fall back to string(raw),
+		// which previously produced the literal two-character value "".
+		return text, nil
 	}
 	var blocks []anthropicContentBlock
-	if json.Unmarshal(m.Content, &blocks) != nil {
-		return []map[string]any{{"role": m.Role, "content": ""}}
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
+		return nil, anthropicBadRequest("tool_result.content must be a string or an array of blocks")
 	}
-	var textParts []string
+	return anthropicBlocksToOpenAIContent(blocks)
+}
+
+func convertAnthropicToolChoice(raw json.RawMessage) (any, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false, nil
+	}
+	var value struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return nil, false, anthropicBadRequest("parse tool_choice: %v", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(value.Type)) {
+	case "auto":
+		return "auto", true, nil
+	case "any":
+		return "required", true, nil
+	case "none":
+		return "none", true, nil
+	case "tool":
+		if strings.TrimSpace(value.Name) == "" {
+			return nil, false, anthropicBadRequest("tool_choice.name is required when type is tool")
+		}
+		return map[string]any{"type": "function", "function": map[string]any{"name": value.Name}}, true, nil
+	default:
+		return nil, false, anthropicBadRequest("unsupported tool_choice.type %q", value.Type)
+	}
+}
+
+func applyAnthropicOpenAIParams(dst map[string]any, req anthropicRequest) error {
+	if req.TopP != nil {
+		dst["top_p"] = *req.TopP
+	}
+	if len(req.StopSequences) > 0 {
+		dst["stop"] = req.StopSequences
+	}
+	toolChoice, ok, err := convertAnthropicToolChoice(req.ToolChoice)
+	if err != nil {
+		return err
+	}
+	if ok {
+		dst["tool_choice"] = toolChoice
+	}
+	if thinking := bytes.TrimSpace(req.Thinking); len(thinking) > 0 && !bytes.Equal(thinking, []byte("null")) {
+		dst["thinking"] = json.RawMessage(thinking)
+	}
+	return nil
+}
+
+// anthropicMessageToOpenAIWithError preserves tool blocks while converting
+// the Anthropic message envelope into Chat Completions messages.
+func anthropicMessageToOpenAIWithError(m anthropicMsg) ([]map[string]any, error) {
+	var text string
+	if json.Unmarshal(m.Content, &text) == nil {
+		return []map[string]any{{"role": m.Role, "content": text}}, nil
+	}
+	var blocks []anthropicContentBlock
+	if err := json.Unmarshal(m.Content, &blocks); err != nil {
+		return nil, anthropicBadRequest("message.content must be a string or an array of blocks")
+	}
+
+	var builder anthropicOpenAIContentBuilder
 	var toolCalls []any
 	var out []map[string]any
 	for _, block := range blocks {
 		switch block.Type {
-		case "text", "thinking":
-			text := block.Text
-			if block.Type == "thinking" && block.Thinking != "" {
-				text = block.Thinking
-			}
-			if text != "" {
-				textParts = append(textParts, text)
+		case "text":
+			builder.addText(block.Text)
+		case "thinking":
+			if block.Thinking != "" {
+				builder.addText(block.Thinking)
+			} else {
+				builder.addText(block.Text)
 			}
 		case "tool_use":
 			args := string(block.Input)
-			if args == "" {
+			if args == "" || args == "null" {
 				args = "{}"
 			}
 			toolCalls = append(toolCalls, map[string]any{
@@ -141,26 +312,52 @@ func anthropicMessageToOpenAI(m anthropicMsg) []map[string]any {
 				"function": map[string]any{"name": block.Name, "arguments": args},
 			})
 		case "tool_result":
-			content := parseMessageContent(block.Content)
-			if content == "" && len(block.Content) > 0 {
-				content = string(block.Content)
+			content, err := anthropicToolResultContent(block.Content)
+			if err != nil {
+				return nil, err
 			}
 			out = append(out, map[string]any{
 				"role": "tool", "content": content, "tool_call_id": block.ToolUseID,
 			})
+		case "image":
+			url, err := anthropicImageURL(block.Source)
+			if err != nil {
+				return nil, err
+			}
+			builder.addImage(url)
+		case "document":
+			docText, err := anthropicDocumentText(block)
+			if err != nil {
+				return nil, err
+			}
+			builder.addText(docText)
+		default:
+			return nil, anthropicBadRequest("unsupported content block type %q", block.Type)
 		}
 	}
+
 	if m.Role == "assistant" || len(toolCalls) > 0 {
-		assistant := map[string]any{"role": "assistant", "content": strings.Join(textParts, "\n")}
+		assistant := map[string]any{"role": "assistant", "content": builder.content()}
 		if len(toolCalls) > 0 {
 			assistant["tool_calls"] = toolCalls
 		}
 		out = append([]map[string]any{assistant}, out...)
-	} else if len(textParts) > 0 {
-		out = append([]map[string]any{{"role": m.Role, "content": strings.Join(textParts, "\n")}}, out...)
+	} else if len(builder.texts) > 0 || builder.hasImage {
+		out = append([]map[string]any{{"role": m.Role, "content": builder.content()}}, out...)
 	}
 	if len(out) == 0 {
 		out = append(out, map[string]any{"role": m.Role, "content": ""})
+	}
+	return out, nil
+}
+
+// anthropicMessageToOpenAI keeps the historical helper signature for internal
+// callers that only need a best-effort conversion. Request handling uses the
+// error-aware variant so unsupported blocks are rejected explicitly.
+func anthropicMessageToOpenAI(m anthropicMsg) []map[string]any {
+	out, err := anthropicMessageToOpenAIWithError(m)
+	if err != nil {
+		return []map[string]any{{"role": m.Role, "content": ""}}
 	}
 	return out
 }
@@ -227,7 +424,12 @@ func (h *Handler) claudeMessages(w http.ResponseWriter, r *http.Request) {
 			if role != "user" && role != "assistant" {
 				role = "user"
 			}
-			for _, converted := range anthropicMessageToOpenAI(m) {
+			convertedList, convErr := anthropicMessageToOpenAIWithError(m)
+			if convErr != nil {
+				writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", convErr.Error())
+				return
+			}
+			for _, converted := range convertedList {
 				if converted["role"] != "tool" {
 					converted["role"] = role
 				}
@@ -241,6 +443,10 @@ func (h *Handler) claudeMessages(w http.ResponseWriter, r *http.Request) {
 			"stream":         true,
 			"stream_options": map[string]any{"include_usage": true},
 			"temperature":    req.Temperature,
+		}
+		if err := applyAnthropicOpenAIParams(openAIMap, req); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
 		}
 		if req.MaxTokens > 0 {
 			openAIMap["max_tokens"] = req.MaxTokens
@@ -273,7 +479,7 @@ func (h *Handler) claudeMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		var cerr error
-		reqModel, reqStream, convID, openAIPayload, cerr = convertAnthropicSpoolPayload(payload)
+		reqModel, reqStream, convID, openAIPayload, cerr = convertAnthropicSpoolPayloadTo(payload, h.tempDirPath())
 		if cerr != nil {
 			var badReq anthropicBadRequestError
 			if errors.As(cerr, &badReq) {
@@ -643,6 +849,10 @@ type anthropicBadRequestError struct {
 func (e anthropicBadRequestError) Error() string { return e.msg }
 
 func convertAnthropicSpoolPayload(in *RequestPayload) (model string, stream bool, convID string, out *RequestPayload, err error) {
+	return convertAnthropicSpoolPayloadTo(in, "")
+}
+
+func convertAnthropicSpoolPayloadTo(in *RequestPayload, tempDir string) (model string, stream bool, convID string, out *RequestPayload, err error) {
 	ra, closer, err := in.OpenReaderAt()
 	if err != nil {
 		return "", false, "", nil, err
@@ -714,7 +924,7 @@ func convertAnthropicSpoolPayload(in *RequestPayload) (model string, stream bool
 		}
 	}
 
-	tmpFile, err := os.CreateTemp("", "wb_anthropic_oai_*.tmp")
+	tmpFile, err := os.CreateTemp(tempDir, "wb_anthropic_oai_*.tmp")
 	if err != nil {
 		return "", false, "", nil, fmt.Errorf("create anthropic openai spool file: %w", err)
 	}
@@ -751,6 +961,10 @@ func convertAnthropicSpoolPayload(in *RequestPayload) (model string, stream bool
 			cleanupOnError()
 			return "", false, "", nil, err
 		}
+	}
+	if err = writeAnthropicSpoolParams(bw, ra, byKey); err != nil {
+		cleanupOnError()
+		return "", false, "", nil, err
 	}
 
 	if toolsSpan, hasTools := byKey["tools"]; hasTools {
@@ -810,7 +1024,12 @@ func convertAnthropicSpoolPayload(in *RequestPayload) (model string, stream bool
 					if role != "user" && role != "assistant" {
 						role = "user"
 					}
-					for _, converted := range anthropicMessageToOpenAI(m) {
+					convertedList, convErr := anthropicMessageToOpenAIWithError(m)
+					if convErr != nil {
+						cleanupOnError()
+						return "", false, "", nil, convErr
+					}
+					for _, converted := range convertedList {
 						if converted["role"] != "tool" {
 							converted["role"] = role
 						}
@@ -887,6 +1106,102 @@ func readAnthropicSpanBytes(ra io.ReaderAt, sp jsonscan.Span) ([]byte, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+func writeAnthropicSpoolParams(bw *bufio.Writer, ra io.ReaderAt, byKey map[string]jsonscan.Span) error {
+	if sp, ok := byKey["top_p"]; ok {
+		if sp.End-sp.Start > 1024 {
+			return anthropicBadRequest("top_p field too large")
+		}
+		raw, err := readAnthropicSpanBytes(ra, sp)
+		if err != nil {
+			return err
+		}
+		var topP *float64
+		if err := json.Unmarshal(raw, &topP); err != nil {
+			return anthropicBadRequest("parse top_p: %v", err)
+		}
+		if topP != nil {
+			if _, err := bw.WriteString(`,"top_p":`); err != nil {
+				return err
+			}
+			if _, err := bw.Write(raw); err != nil {
+				return err
+			}
+		}
+	}
+	if sp, ok := byKey["stop_sequences"]; ok {
+		if sp.End-sp.Start > 1<<20 {
+			return anthropicBadRequest("stop_sequences field too large")
+		}
+		raw, err := readAnthropicSpanBytes(ra, sp)
+		if err != nil {
+			return err
+		}
+		var stops []string
+		if err := json.Unmarshal(raw, &stops); err != nil {
+			return anthropicBadRequest("parse stop_sequences: %v", err)
+		}
+		if len(stops) > 0 {
+			encoded, err := json.Marshal(stops)
+			if err != nil {
+				return err
+			}
+			if _, err := bw.WriteString(`,"stop":`); err != nil {
+				return err
+			}
+			if _, err := bw.Write(encoded); err != nil {
+				return err
+			}
+		}
+	}
+	if sp, ok := byKey["tool_choice"]; ok {
+		if sp.End-sp.Start > 64<<10 {
+			return anthropicBadRequest("tool_choice field too large")
+		}
+		raw, err := readAnthropicSpanBytes(ra, sp)
+		if err != nil {
+			return err
+		}
+		toolChoice, present, err := convertAnthropicToolChoice(raw)
+		if err != nil {
+			return err
+		}
+		if present {
+			encoded, err := json.Marshal(toolChoice)
+			if err != nil {
+				return err
+			}
+			if _, err := bw.WriteString(`,"tool_choice":`); err != nil {
+				return err
+			}
+			if _, err := bw.Write(encoded); err != nil {
+				return err
+			}
+		}
+	}
+	if sp, ok := byKey["thinking"]; ok {
+		if sp.End-sp.Start > 64<<10 {
+			return anthropicBadRequest("thinking field too large")
+		}
+		raw, err := readAnthropicSpanBytes(ra, sp)
+		if err != nil {
+			return err
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if trimmed[0] != '{' {
+				return anthropicBadRequest("thinking must be an object")
+			}
+			if _, err := bw.WriteString(`,"thinking":`); err != nil {
+				return err
+			}
+			if _, err := bw.Write(trimmed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func scanObjectSpansAt(ra io.ReaderAt, sp jsonscan.Span) (map[string]jsonscan.Span, error) {
@@ -1233,6 +1548,173 @@ func writeAnthropicSystemMessage(bw *bufio.Writer, ra io.ReaderAt, sysSpan jsons
 	}
 }
 
+type largeAnthropicPart struct {
+	textSpan    jsonscan.Span
+	imageSource jsonscan.Span
+	isImage     bool
+}
+
+func largeAnthropicPartFromBlock(ra io.ReaderAt, fields map[string]jsonscan.Span, blockType string) (largeAnthropicPart, bool, error) {
+	switch blockType {
+	case "text":
+		if sp, ok := fields["text"]; ok && isNonEmptyStringSpan(ra, sp) {
+			return largeAnthropicPart{textSpan: sp}, true, nil
+		}
+		return largeAnthropicPart{}, false, nil
+	case "thinking":
+		if sp, ok := fields["thinking"]; ok && isNonEmptyStringSpan(ra, sp) {
+			return largeAnthropicPart{textSpan: sp}, true, nil
+		}
+		if sp, ok := fields["text"]; ok && isNonEmptyStringSpan(ra, sp) {
+			return largeAnthropicPart{textSpan: sp}, true, nil
+		}
+		return largeAnthropicPart{}, false, nil
+	case "image":
+		src, ok := fields["source"]
+		if !ok || src.End <= src.Start {
+			return largeAnthropicPart{}, false, anthropicBadRequest("image.source is required")
+		}
+		return largeAnthropicPart{imageSource: src, isImage: true}, true, nil
+	case "document":
+		src, ok := fields["source"]
+		if !ok || src.End <= src.Start {
+			return largeAnthropicPart{}, false, anthropicBadRequest("document.source is required")
+		}
+		srcFields, err := scanObjectSpansAt(ra, src)
+		if err != nil {
+			return largeAnthropicPart{}, false, err
+		}
+		srcType, err := readAnthropicStringField(ra, srcFields, "type", false)
+		if err != nil {
+			return largeAnthropicPart{}, false, err
+		}
+		if srcType != "text" {
+			return largeAnthropicPart{}, false, anthropicBadRequest("unsupported document.source.type %q; only text documents are accepted", srcType)
+		}
+		data, ok := srcFields["data"]
+		if !ok || !isNonEmptyStringSpan(ra, data) {
+			return largeAnthropicPart{}, false, anthropicBadRequest("document.source.data is required for text documents")
+		}
+		return largeAnthropicPart{textSpan: data}, true, nil
+	default:
+		return largeAnthropicPart{}, false, nil
+	}
+}
+
+func copyJSONStringContent(bw *bufio.Writer, ra io.ReaderAt, sp jsonscan.Span) error {
+	if sp.End-sp.Start < 2 {
+		return anthropicBadRequest("json string is empty")
+	}
+	var first [1]byte
+	if _, err := ra.ReadAt(first[:], sp.Start); err != nil {
+		return err
+	}
+	if first[0] != '"' {
+		return anthropicBadRequest("expected JSON string")
+	}
+	return jsonscan.CopySpan(bw, ra, jsonscan.Span{Start: sp.Start + 1, End: sp.End - 1})
+}
+
+func writeAnthropicLargeImageSource(bw *bufio.Writer, ra io.ReaderAt, sourceSpan jsonscan.Span) error {
+	fields, err := scanObjectSpansAt(ra, sourceSpan)
+	if err != nil {
+		return err
+	}
+	srcType, err := readAnthropicStringField(ra, fields, "type", false)
+	if err != nil {
+		return err
+	}
+	switch srcType {
+	case "base64":
+		mediaType, ok := fields["media_type"]
+		if !ok || !isNonEmptyStringSpan(ra, mediaType) {
+			return anthropicBadRequest("image.source.media_type is required for base64 images")
+		}
+		data, ok := fields["data"]
+		if !ok || !isNonEmptyStringSpan(ra, data) {
+			return anthropicBadRequest("image.source.data is required for base64 images")
+		}
+		if _, err := bw.WriteString(`{"type":"image_url","image_url":{"url":"data:`); err != nil {
+			return err
+		}
+		if err := copyJSONStringContent(bw, ra, mediaType); err != nil {
+			return err
+		}
+		if _, err := bw.WriteString(`;base64,`); err != nil {
+			return err
+		}
+		if err := copyJSONStringContent(bw, ra, data); err != nil {
+			return err
+		}
+		_, err = bw.WriteString(`"}}`)
+		return err
+	case "url":
+		url, ok := fields["url"]
+		if !ok || !isNonEmptyStringSpan(ra, url) {
+			return anthropicBadRequest("image.source.url is required for url images")
+		}
+		if _, err := bw.WriteString(`{"type":"image_url","image_url":{"url":`); err != nil {
+			return err
+		}
+		if err := jsonscan.CopySpan(bw, ra, url); err != nil {
+			return err
+		}
+		_, err = bw.WriteString(`}}`)
+		return err
+	default:
+		return anthropicBadRequest("unsupported image.source.type %q", srcType)
+	}
+}
+
+func writeLargeAnthropicContentParts(bw *bufio.Writer, ra io.ReaderAt, parts []largeAnthropicPart) error {
+	hasImage := false
+	for _, part := range parts {
+		if part.isImage {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		texts := make([]jsonscan.Span, 0, len(parts))
+		for _, part := range parts {
+			texts = append(texts, part.textSpan)
+		}
+		if len(texts) == 0 {
+			_, err := bw.WriteString(`""`)
+			return err
+		}
+		return writeJoinedJSONStringSpans(bw, ra, texts)
+	}
+	if err := bw.WriteByte('['); err != nil {
+		return err
+	}
+	wrote := false
+	for _, part := range parts {
+		if wrote {
+			if err := bw.WriteByte(','); err != nil {
+				return err
+			}
+		}
+		if part.isImage {
+			if err := writeAnthropicLargeImageSource(bw, ra, part.imageSource); err != nil {
+				return err
+			}
+		} else {
+			if _, err := bw.WriteString(`{"type":"text","text":`); err != nil {
+				return err
+			}
+			if err := jsonscan.CopySpan(bw, ra, part.textSpan); err != nil {
+				return err
+			}
+			if err := bw.WriteByte('}'); err != nil {
+				return err
+			}
+		}
+		wrote = true
+	}
+	return bw.WriteByte(']')
+}
+
 func writeLargeAnthropicMessage(bw *bufio.Writer, ra io.ReaderAt, msp jsonscan.Span, wroteMsg bool) (bool, error) {
 	fields, err := scanObjectSpansAt(ra, msp)
 	if err != nil {
@@ -1297,13 +1779,16 @@ func writeLargeAnthropicMessage(bw *bufio.Writer, ra io.ReaderAt, msp jsonscan.S
 		}
 		return true, nil
 	}
-	if first[0] != '[' {
+	if first[0] == 'n' {
 		return writeEmptyRoleMsg()
+	}
+	if first[0] != '[' {
+		return false, anthropicBadRequest("message.content must be a string or an array of blocks")
 	}
 
 	blockSpans, err := jsonscan.Array(io.NewSectionReader(ra, csp.Start, csp.End-csp.Start))
 	if err != nil {
-		return writeEmptyRoleMsg()
+		return false, anthropicBadRequest("parse message.content: %v", err)
 	}
 
 	type toolUseInfo struct {
@@ -1318,7 +1803,7 @@ func writeLargeAnthropicMessage(bw *bufio.Writer, ra io.ReaderAt, msp jsonscan.S
 		hasContent  bool
 	}
 
-	var textSpans []jsonscan.Span
+	var parts []largeAnthropicPart
 	var toolUseBlocks []toolUseInfo
 	var toolResultBlocks []toolResultInfo
 
@@ -1327,19 +1812,19 @@ func writeLargeAnthropicMessage(bw *bufio.Writer, ra io.ReaderAt, msp jsonscan.S
 		bsp.End += csp.Start
 		bf, berr := scanObjectSpansAt(ra, bsp)
 		if berr != nil {
-			return writeEmptyRoleMsg()
+			return false, berr
 		}
 		blockType, terr := readAnthropicStringField(ra, bf, "type", false)
 		if terr != nil {
 			return false, terr
 		}
+		if part, ok, perr := largeAnthropicPartFromBlock(ra, bf, blockType); perr != nil {
+			return false, perr
+		} else if ok {
+			parts = append(parts, part)
+			continue
+		}
 		switch blockType {
-		case "text", "thinking":
-			if blockType == "thinking" && isNonEmptyStringSpan(ra, bf["thinking"]) {
-				textSpans = append(textSpans, bf["thinking"])
-			} else if isNonEmptyStringSpan(ra, bf["text"]) {
-				textSpans = append(textSpans, bf["text"])
-			}
 		case "tool_use":
 			id, err := readAnthropicStringField(ra, bf, "id", false)
 			if err != nil {
@@ -1367,6 +1852,8 @@ func writeLargeAnthropicMessage(bw *bufio.Writer, ra io.ReaderAt, msp jsonscan.S
 				contentSpan: rcsp,
 				hasContent:  hasRcsp && rcsp.End > rcsp.Start,
 			})
+		default:
+			return false, anthropicBadRequest("unsupported content block type %q", blockType)
 		}
 	}
 
@@ -1391,7 +1878,7 @@ func writeLargeAnthropicMessage(bw *bufio.Writer, ra io.ReaderAt, msp jsonscan.S
 		if _, err := bw.WriteString(`,"content":`); err != nil {
 			return false, err
 		}
-		if err := writeJoinedJSONStringSpans(bw, ra, textSpans); err != nil {
+		if err := writeLargeAnthropicContentParts(bw, ra, parts); err != nil {
 			return false, err
 		}
 		if len(toolUseBlocks) > 0 {
@@ -1442,7 +1929,7 @@ func writeLargeAnthropicMessage(bw *bufio.Writer, ra io.ReaderAt, msp jsonscan.S
 			return false, err
 		}
 		emittedHere = true
-	} else if len(textSpans) > 0 {
+	} else if len(parts) > 0 {
 		if err := emitComma(); err != nil {
 			return false, err
 		}
@@ -1455,7 +1942,7 @@ func writeLargeAnthropicMessage(bw *bufio.Writer, ra io.ReaderAt, msp jsonscan.S
 		if _, err := bw.WriteString(`,"content":`); err != nil {
 			return false, err
 		}
-		if err := writeJoinedJSONStringSpans(bw, ra, textSpans); err != nil {
+		if err := writeLargeAnthropicContentParts(bw, ra, parts); err != nil {
 			return false, err
 		}
 		if err := bw.WriteByte('}'); err != nil {
@@ -1505,50 +1992,38 @@ func writeToolResultContentSpan(bw *bufio.Writer, ra io.ReaderAt, csp jsonscan.S
 	switch first[0] {
 	case '"':
 		return jsonscan.CopySpan(bw, ra, csp)
+	case 'n':
+		_, err := bw.WriteString(`""`)
+		return err
 	case '[':
-		if csp.End-csp.Start <= DefaultMemoryBufferThreshold {
-			raw, err := readAnthropicSpanBytes(ra, csp)
-			if err != nil {
-				return err
-			}
-			content := parseMessageContent(raw)
-			if content == "" && len(raw) > 0 {
-				content = string(raw)
-			}
-			encoded, err := json.Marshal(content)
-			if err != nil {
-				return err
-			}
-			_, err = bw.Write(encoded)
-			return err
-		}
 		blockSpans, err := jsonscan.Array(io.NewSectionReader(ra, csp.Start, csp.End-csp.Start))
 		if err != nil {
-			return writeJSONEscapedSpan(bw, ra, csp)
+			return anthropicBadRequest("parse tool_result.content: %v", err)
 		}
-		var textSpans []jsonscan.Span
+		var parts []largeAnthropicPart
 		for _, bsp := range blockSpans {
 			bsp.Start += csp.Start
 			bsp.End += csp.Start
 			bf, berr := scanObjectSpansAt(ra, bsp)
 			if berr != nil {
-				textSpans = nil
-				break
+				return berr
 			}
 			typ, terr := readAnthropicStringField(ra, bf, "type", false)
-			if terr != nil || typ != "text" {
-				continue
+			if terr != nil {
+				return terr
 			}
-			if tsp, ok := bf["text"]; ok && isNonEmptyStringSpan(ra, tsp) {
-				textSpans = append(textSpans, tsp)
+			part, ok, perr := largeAnthropicPartFromBlock(ra, bf, typ)
+			if perr != nil {
+				return perr
 			}
+			if !ok {
+				return anthropicBadRequest("unsupported tool_result content block type %q", typ)
+			}
+			parts = append(parts, part)
 		}
-		if len(textSpans) > 0 {
-			return writeJoinedJSONStringSpans(bw, ra, textSpans)
-		}
-		return writeJSONEscapedSpan(bw, ra, csp)
+		return writeLargeAnthropicContentParts(bw, ra, parts)
 	default:
-		return writeJSONEscapedSpan(bw, ra, csp)
+		return anthropicBadRequest("tool_result.content must be a string or an array of blocks")
 	}
 }
 

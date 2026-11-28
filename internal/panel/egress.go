@@ -135,3 +135,10 @@ func (p *Panel) EgressMatrix(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, accountEgressService.Matrix(accounts))
 }
+
+func accountEgressSnapshot(a *auth.Auth) any {
+	if a == nil {
+		return map[string]any{}
+	}
+	return accountEgressService.Matrix([]*auth.Auth{a})
+}

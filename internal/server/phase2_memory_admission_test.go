@@ -139,18 +139,20 @@ func TestDiskGuard_SafetyBreaker507(t *testing.T) {
 // TestStartupCleanup_OrphanTempFiles 验证开机启动清理 /tmp 下历史崩溃残留文件
 func TestStartupCleanup_OrphanTempFiles(t *testing.T) {
 	tempDir := t.TempDir()
-	t.Setenv("TMPDIR", tempDir)
 
 	// 创建几个孤儿临时文件
 	file1 := filepath.Join(tempDir, "wb_req_spool_orphan1.tmp")
 	file2 := filepath.Join(tempDir, "wb_spool_prep_orphan2.tmp")
 	fileOther := filepath.Join(tempDir, "other_normal_file.txt")
+	otherInstanceDir := t.TempDir()
+	fileOtherInstance := filepath.Join(otherInstanceDir, "wb_req_spool_other_instance.tmp")
 
 	_ = os.WriteFile(file1, []byte("garbage1"), 0600)
 	_ = os.WriteFile(file2, []byte("garbage2"), 0600)
 	_ = os.WriteFile(fileOther, []byte("keep"), 0600)
+	_ = os.WriteFile(fileOtherInstance, []byte("keep-other-instance"), 0600)
 
-	CleanOrphanTempFiles()
+	CleanOrphanTempFiles(tempDir)
 
 	if _, err := os.Stat(file1); !os.IsNotExist(err) {
 		t.Errorf("file1 was not cleaned up: %v", err)
@@ -160,6 +162,9 @@ func TestStartupCleanup_OrphanTempFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(fileOther); err != nil {
 		t.Errorf("other file was wrongly removed: %v", err)
+	}
+	if _, err := os.Stat(fileOtherInstance); err != nil {
+		t.Errorf("other instance temp file was wrongly removed: %v", err)
 	}
 }
 

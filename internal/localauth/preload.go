@@ -1,6 +1,7 @@
 package localauth
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -63,6 +64,8 @@ type PreloadManager struct {
 	refreshing  chan struct{}
 	refreshAt   time.Time
 	refreshData []byte
+	asyncMu     sync.Mutex
+	asyncWarm   bool
 
 	ipMu     sync.Mutex
 	ipLimits map[string]*ipAttemptState
@@ -111,6 +114,135 @@ func (pm *PreloadManager) defaultSensitiveDataProvider() ([]byte, error) {
 	return json.Marshal(data)
 }
 
+func (pm *PreloadManager) bundleResponseLocked(now time.Time) *PreloadBundleResponse {
+	remaining := int(BundleLifetime.Seconds() - now.Sub(pm.cachedAt).Seconds())
+	if remaining < 0 {
+		remaining = 0
+	}
+	return &PreloadBundleResponse{
+		Ciphertext: base64.StdEncoding.EncodeToString(pm.ciphertext),
+		IV:         base64.StdEncoding.EncodeToString(pm.iv),
+		ExpiresIn:  remaining,
+		CachedAt:   pm.cachedAt.Unix(),
+	}
+}
+
+func (pm *PreloadManager) installBundleLocked(plaintext []byte, now time.Time) (*PreloadBundleResponse, error) {
+	pm.eraseDataKeyLocked()
+
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("crypto rand key: %w", err)
+	}
+	iv := make([]byte, 12)
+	if _, err := rand.Read(iv); err != nil {
+		return nil, fmt.Errorf("crypto rand iv: %w", err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("aes cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("cipher gcm: %w", err)
+	}
+	pm.dataKey = key
+	pm.iv = iv
+	pm.ciphertext = gcm.Seal(nil, iv, plaintext, nil)
+	pm.cachedAt = now
+	return &PreloadBundleResponse{
+		Ciphertext: base64.StdEncoding.EncodeToString(pm.ciphertext),
+		IV:         base64.StdEncoding.EncodeToString(iv),
+		ExpiresIn:  int(BundleLifetime.Seconds()),
+		CachedAt:   now.Unix(),
+	}, nil
+}
+
+func (pm *PreloadManager) freshRefreshData() []byte {
+	pm.refreshMu.Lock()
+	defer pm.refreshMu.Unlock()
+	if len(pm.refreshData) == 0 || time.Since(pm.refreshAt) >= 180*time.Second {
+		return nil
+	}
+	return append([]byte(nil), pm.refreshData...)
+}
+
+// warmSensitiveDataAsync refreshes the provider snapshot in the background.
+// The bundle itself is not replaced here: replacing the key while a client is
+// unlocking a bundle fetched in the same cycle would break decryption.
+func (pm *PreloadManager) warmSensitiveDataAsync() {
+	pm.refreshMu.Lock()
+	fresh := len(pm.refreshData) > 0 && time.Since(pm.refreshAt) < 180*time.Second
+	pm.refreshMu.Unlock()
+	if fresh {
+		return
+	}
+	pm.asyncMu.Lock()
+	if pm.asyncWarm {
+		pm.asyncMu.Unlock()
+		return
+	}
+	pm.asyncWarm = true
+	pm.asyncMu.Unlock()
+	go func() {
+		defer func() {
+			pm.asyncMu.Lock()
+			pm.asyncWarm = false
+			pm.asyncMu.Unlock()
+		}()
+		_, _ = pm.refreshedSensitiveData()
+	}()
+}
+
+// GetCachedOrCreateBundle returns a bundle immediately. A stale cached bundle
+// is returned as-is while the provider is warmed in the background; only the
+// first ever request needs to build an initial bundle without upstream I/O.
+func (pm *PreloadManager) GetCachedOrCreateBundle() (*PreloadBundleResponse, error) {
+	pm.mu.Lock()
+	now := time.Now()
+	hasCached := pm.dataKey != nil && pm.ciphertext != nil
+	if hasCached && now.Sub(pm.cachedAt) < BundleLifetime {
+		response := pm.bundleResponseLocked(now)
+		pm.mu.Unlock()
+		pm.warmSensitiveDataAsync()
+		return response, nil
+	}
+	stale := (*PreloadBundleResponse)(nil)
+	if hasCached {
+		stale = pm.bundleResponseLocked(now)
+	}
+	pm.mu.Unlock()
+
+	plaintext := pm.freshRefreshData()
+	if len(plaintext) == 0 && stale != nil {
+		pm.warmSensitiveDataAsync()
+		return stale, nil
+	}
+	if len(plaintext) == 0 {
+		var err error
+		plaintext, err = pm.defaultSensitiveDataProvider()
+		if err != nil {
+			return nil, fmt.Errorf("provider: %w", err)
+		}
+	}
+
+	pm.mu.Lock()
+	now = time.Now()
+	if pm.dataKey != nil && pm.ciphertext != nil && now.Sub(pm.cachedAt) < BundleLifetime {
+		response := pm.bundleResponseLocked(now)
+		pm.mu.Unlock()
+		pm.warmSensitiveDataAsync()
+		return response, nil
+	}
+	response, err := pm.installBundleLocked(plaintext, now)
+	pm.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	pm.warmSensitiveDataAsync()
+	return response, nil
+}
+
 // GetOrCreateBundle 互斥惰性获取或生成 60 秒加密包（Singleflight 模式）
 func (pm *PreloadManager) GetOrCreateBundle() (*PreloadBundleResponse, error) {
 	pm.mu.Lock()
@@ -141,48 +273,9 @@ func (pm *PreloadManager) GetOrCreateBundle() (*PreloadBundleResponse, error) {
 	defer pm.mu.Unlock()
 	now = time.Now()
 	if pm.dataKey != nil && pm.ciphertext != nil && now.Sub(pm.cachedAt) < BundleLifetime {
-		remaining := int(BundleLifetime.Seconds() - now.Sub(pm.cachedAt).Seconds())
-		if remaining < 0 {
-			remaining = 0
-		}
-		return &PreloadBundleResponse{Ciphertext: base64.StdEncoding.EncodeToString(pm.ciphertext), IV: base64.StdEncoding.EncodeToString(pm.iv), ExpiresIn: remaining, CachedAt: pm.cachedAt.Unix()}, nil
+		return pm.bundleResponseLocked(now), nil
 	}
-
-	// 缓存未命中或已过期：擦除旧密钥内存，生成新 Bundle
-	pm.eraseDataKeyLocked()
-
-	// 生成随机 32 字节 Key 与 12 字节 IV
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return nil, fmt.Errorf("crypto rand key: %w", err)
-	}
-	iv := make([]byte, 12)
-	if _, err := rand.Read(iv); err != nil {
-		return nil, fmt.Errorf("crypto rand iv: %w", err)
-	}
-
-	// AES-256-GCM 加密
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, fmt.Errorf("aes cipher: %w", err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("cipher gcm: %w", err)
-	}
-	ciphertext := gcm.Seal(nil, iv, plaintext, nil)
-
-	pm.dataKey = key
-	pm.iv = iv
-	pm.ciphertext = ciphertext
-	pm.cachedAt = now
-
-	return &PreloadBundleResponse{
-		Ciphertext: base64.StdEncoding.EncodeToString(ciphertext),
-		IV:         base64.StdEncoding.EncodeToString(iv),
-		ExpiresIn:  int(BundleLifetime.Seconds()),
-		CachedAt:   now.Unix(),
-	}, nil
+	return pm.installBundleLocked(plaintext, now)
 }
 
 func (pm *PreloadManager) refreshedSensitiveData() ([]byte, error) {
@@ -314,30 +407,37 @@ func (pm *PreloadManager) Unlock(ip, password string) (string, error) {
 	}
 
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
 	now := time.Now()
 	if pm.dataKey == nil || pm.ciphertext == nil || now.Sub(pm.cachedAt) >= BundleLifetime {
+		pm.mu.Unlock()
 		return "", ErrBundleExpired
 	}
+	key := append([]byte(nil), pm.dataKey...)
+	pm.mu.Unlock()
 
 	// 2. 常量时间校验密码
 	valid := false
 	if pm.auth != nil && len(password) <= 1024 {
-		pm.auth.mu.Lock()
-		valid = !pm.auth.record.Default && pm.auth.matches(password)
-		pm.auth.mu.Unlock()
+		var rec passwordRecord
+		valid, rec = pm.auth.verifyPasswordSnapshot(password)
+		valid = valid && !rec.Default
 	}
 	if !valid {
 		pm.noteIPAttemptResult(ip, false)
 		return "", ErrIncorrectPassword
 	}
+	pm.mu.Lock()
+	if !bytes.Equal(pm.dataKey, key) {
+		pm.mu.Unlock()
+		return "", ErrBundleExpired
+	}
+	pm.mu.Unlock()
 
 	// 校验成功，清零当前 IP 错误计数
 	pm.noteIPAttemptResult(ip, true)
 
 	// 3. 返回密钥（保持在 60 秒生命周期内可被同周期的合法多标签页复用，绝不擅自清空全局 Bundle）
-	keyB64 := base64.StdEncoding.EncodeToString(pm.dataKey)
+	keyB64 := base64.StdEncoding.EncodeToString(key)
 	return keyB64, nil
 }
 
@@ -363,7 +463,7 @@ func clientIP(r *http.Request) string {
 func (pm *PreloadManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/preload-bundle" && r.Method == http.MethodGet:
-		bundle, err := pm.GetOrCreateBundle()
+		bundle, err := pm.GetCachedOrCreateBundle()
 		if err != nil {
 			deny(w, http.StatusInternalServerError, "failed to create preload bundle: "+err.Error())
 			return

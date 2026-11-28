@@ -40,6 +40,7 @@ type DefaultEgressInfo struct {
 	NodeID   string `json:"node_id"`
 	NodeName string `json:"node_name"`
 	ProxyURL string `json:"proxy_url,omitempty"`
+	Revision int64  `json:"revision"`
 }
 
 func (p *Panel) GetDefaultEgress(w http.ResponseWriter, r *http.Request) {
@@ -63,20 +64,29 @@ func (p *Panel) GetDefaultEgress(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"node_id":   nodeID,
 		"node_name": nodeName,
+		"revision":  p.currentEgressRevision(),
 	})
 }
 
 func (p *Panel) SetDefaultEgress(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	m := p.metaManager(w)
-	if m == nil {
-		return
-	}
+	p.egressWriteMu.Lock()
+	defer p.egressWriteMu.Unlock()
 	var v struct {
-		Node string `json:"node"`
+		Node             string `json:"node"`
+		ExpectedRevision int64  `json:"expected_revision"`
 	}
 	if decodeSingleJSON(w, r, 1024, &v) != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	revision := p.currentEgressRevision()
+	if expected := requestRevision(r, v.ExpectedRevision); expected > 0 && expected != revision {
+		writeRevisionConflict(w, revision, p.defaultEgressSnapshot())
+		return
+	}
+	m := p.metaManager(w)
+	if m == nil {
 		return
 	}
 
@@ -92,7 +102,8 @@ func (p *Panel) SetDefaultEgress(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = setLoginProxyWithProfile("", p.loginTLSProfile())
 		p.persistDefaultEgress("")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": ""})
+		nextRevision := p.bumpEgressRevision()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": "", "revision": nextRevision})
 		return
 	}
 
@@ -142,7 +153,18 @@ func (p *Panel) SetDefaultEgress(w http.ResponseWriter, r *http.Request) {
 		"node_id":   v.Node,
 		"node_name": target.Name,
 		"binding":   b,
+		"revision":  p.bumpEgressRevision(),
 	})
+}
+
+func (p *Panel) bumpEgressRevision() int64 {
+	p.egressRevMu.Lock()
+	defer p.egressRevMu.Unlock()
+	if p.egressRev < 1 {
+		p.egressRev = 1
+	}
+	p.egressRev++
+	return p.egressRev
 }
 
 // persistDefaultEgress 将选定的默认出口持久化写回 config.json，与 cmd/server/main.go 共享 ConfigSaveMu 互斥锁。

@@ -227,7 +227,7 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.recordOps(subscriptionCheckEvent(subLabel, redactedURL, result.Nodes))
-		writeJSON(w, http.StatusOK, result)
+		p.writeMetaInventory(w, http.StatusOK, result)
 		return
 	case "toggle":
 		if v.ID == "" || v.Enabled == nil {
@@ -239,7 +239,7 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 			metaError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "subscription": subscription})
+		p.writeMetaInventory(w, http.StatusOK, map[string]any{"ok": true, "subscription": subscription})
 		return
 	case "rename":
 		if v.ID == "" || v.Name == nil {
@@ -251,7 +251,31 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 			metaError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "subscription": subscription})
+		p.writeMetaInventory(w, http.StatusOK, map[string]any{"ok": true, "subscription": subscription})
+		return
+	case "refresh_all":
+		subscriptions := m.Subscriptions()
+		results := make([]map[string]any, 0, len(subscriptions))
+		failed := 0
+		for _, subscription := range subscriptions {
+			item := map[string]any{"id": subscription.ID, "name": subscription.Name, "ok": true}
+			result, err := m.RefreshSubscription(ctx, subscription.ID)
+			if err != nil {
+				failed++
+				item["ok"] = false
+				item["error"] = err.Error()
+			} else {
+				item["result"] = result
+			}
+			results = append(results, item)
+		}
+		p.writeMetaInventory(w, http.StatusOK, map[string]any{
+			"ok":        failed == 0,
+			"total":     len(subscriptions),
+			"completed": len(subscriptions) - failed,
+			"failed":    failed,
+			"results":   results,
+		})
 		return
 	case "refresh":
 		if v.ID == "" {
@@ -288,7 +312,7 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.recordOps(subscriptionCheckEvent(subName, "", result.Nodes))
-		writeJSON(w, http.StatusOK, result)
+		p.writeMetaInventory(w, http.StatusOK, result)
 		return
 	case "delete":
 		if v.ID == "" {
@@ -342,13 +366,13 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 		}); err != nil {
 			if errors.Is(err, metacore.ErrSubscriptionNotFound) {
 				// 幂等静默设计：若订阅已被删除，直接返回成功达成终态吸收
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": v.ID, "already_removed": true})
+				p.writeMetaInventory(w, http.StatusOK, map[string]any{"ok": true, "id": v.ID, "already_removed": true})
 				return
 			}
 			metaError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": v.ID})
+		p.writeMetaInventory(w, http.StatusOK, map[string]any{"ok": true, "id": v.ID})
 		return
 	default:
 		writeErr(w, 400, "unsupported subscription action")
@@ -362,13 +386,19 @@ func subscriptionName(name *string) string {
 	return strings.TrimSpace(*name)
 }
 
+func (p *Panel) writeMetaInventory(w http.ResponseWriter, status int, payload any) {
+	body := jsonObject(payload)
+	p.attachMetaInventory(body)
+	writeJSON(w, status, body)
+}
+
 func (p *Panel) MetaTests(w http.ResponseWriter, r *http.Request) {
 	m := p.metaManager(w)
 	if m == nil {
 		return
 	}
 	if r.Method == http.MethodGet {
-		writeJSON(w, 200, m.Tests())
+		writeJSON(w, 200, p.metaTestsSnapshot(m.Tests()))
 		return
 	}
 	var v struct {
@@ -456,7 +486,16 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 		metaError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "binding": b, "demo": m.Status().Demo})
+	nodes := p.nodesSnapshot()
+	egress := accountEgressSnapshot(a)
+	writeJSON(w, 200, map[string]any{
+		"ok":       true,
+		"binding":  b,
+		"demo":     m.Status().Demo,
+		"nodes":    nodes,
+		"egress":   egress,
+		"snapshot": map[string]any{"nodes": nodes, "egress": egress},
+	})
 }
 func (p *Panel) MetaAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")

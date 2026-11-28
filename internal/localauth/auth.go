@@ -43,6 +43,12 @@ type loginAttemptState struct {
 	lockedUntil   time.Time
 	lastSeen      time.Time
 }
+type authInput struct {
+	Password string `json:"password"`
+	Old      string `json:"old_password"`
+	New      string `json:"new_password"`
+	Confirm  string `json:"confirm_password"`
+}
 type Auth struct {
 	mu                sync.Mutex
 	path              string
@@ -135,10 +141,13 @@ func (a *Auth) setPassword(p string) error {
 	return a.setPasswordRecord(p, false)
 }
 
-func (a *Auth) setPasswordRecord(p string, isDefault bool) error {
+func (a *Auth) newPasswordRecord(p string, isDefault bool) passwordRecord {
 	salt := randomToken()
 	raw, _ := hex.DecodeString(salt)
-	rec := passwordRecord{salt, hex.EncodeToString(derive(p, raw)), isDefault}
+	return passwordRecord{salt, hex.EncodeToString(derive(p, raw)), isDefault}
+}
+
+func (a *Auth) persistPasswordRecord(rec passwordRecord) error {
 	b, _ := json.Marshal(rec)
 	if err := os.MkdirAll(filepath.Dir(a.path), 0700); err != nil {
 		return err
@@ -161,15 +170,45 @@ func (a *Auth) setPasswordRecord(p string, isDefault bool) error {
 	if err = os.Rename(tmp, a.path); err != nil {
 		return err
 	}
+	return nil
+}
+
+func (a *Auth) commitPasswordRecordLocked(rec passwordRecord) error {
+	if err := a.persistPasswordRecord(rec); err != nil {
+		return err
+	}
 	a.record = rec
 	a.sessions = map[string]session{}
 	return nil
 }
-func (a *Auth) matches(p string) bool {
-	a.verifyCount++
-	salt, _ := hex.DecodeString(a.record.Salt)
-	want, _ := hex.DecodeString(a.record.Hash)
+
+func (a *Auth) setPasswordRecord(p string, isDefault bool) error {
+	return a.commitPasswordRecordLocked(a.newPasswordRecord(p, isDefault))
+}
+
+func verifyPasswordRecord(p string, rec passwordRecord) bool {
+	salt, _ := hex.DecodeString(rec.Salt)
+	want, _ := hex.DecodeString(rec.Hash)
 	return subtle.ConstantTimeCompare(derive(p, salt), want) == 1
+}
+
+func samePasswordRecord(a, b passwordRecord) bool {
+	return a.Salt == b.Salt && a.Hash == b.Hash && a.Default == b.Default
+}
+
+// verifyPasswordSnapshot samples the current record under the state lock and
+// performs the expensive derivation after unlocking. Callers that need to
+// commit based on the sampled state compare the returned record first.
+func (a *Auth) verifyPasswordSnapshot(p string) (bool, passwordRecord) {
+	a.mu.Lock()
+	a.verifyCount++
+	rec := a.record
+	a.mu.Unlock()
+	return verifyPasswordRecord(p, rec), rec
+}
+
+func (a *Auth) matches(p string) bool {
+	return verifyPasswordRecord(p, a.record)
 }
 func jsonReply(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -346,12 +385,7 @@ func (a *Auth) serve(w http.ResponseWriter, r *http.Request) {
 		deny(w, 405, "method not allowed")
 		return
 	}
-	var input struct {
-		Password string `json:"password"`
-		Old      string `json:"old_password"`
-		New      string `json:"new_password"`
-		Confirm  string `json:"confirm_password"`
-	}
+	var input authInput
 	// Read untrusted input outside the state lock; cap slow-body occupancy.
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -360,112 +394,157 @@ func (a *Auth) serve(w http.ResponseWriter, r *http.Request) {
 		deny(w, 400, "invalid JSON")
 		return
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	s, authenticated := a.current(r)
 	if r.URL.Path == "/auth/login" {
-		// 参数校验：拒绝空密码或超长密码并返回 400（不计入失败次数、不触发锁或哈希计算）
-		pwd := input.Password
-		if pwd == "" {
-			deny(w, 400, "password cannot be empty")
-			return
-		}
-		if len(pwd) > 1024 {
-			deny(w, 400, "password too long")
-			return
-		}
+		a.serveLogin(w, r, input)
+		return
+	}
+	a.serveAccountMutation(w, r, input)
+}
 
-		now := a.currentTime()
-		ip := loginClientIP(r)
-		if a.loginAttempts == nil {
-			a.loginAttempts = map[string]*loginAttemptState{}
-		}
-		if len(a.loginAttempts) > 64 {
-			for k, st := range a.loginAttempts {
-				if !now.Before(st.lockedUntil) && now.Sub(st.lastSeen) > 15*time.Minute {
-					delete(a.loginAttempts, k)
-				}
+func (a *Auth) serveLogin(w http.ResponseWriter, r *http.Request, input authInput) {
+	// 参数校验：拒绝空密码或超长密码并返回 400（不计入失败次数、不触发锁或哈希计算）
+	pwd := input.Password
+	if pwd == "" {
+		deny(w, 400, "password cannot be empty")
+		return
+	}
+	if len(pwd) > 1024 {
+		deny(w, 400, "password too long")
+		return
+	}
+
+	a.mu.Lock()
+	now := a.currentTime()
+	ip := loginClientIP(r)
+	if a.loginAttempts == nil {
+		a.loginAttempts = map[string]*loginAttemptState{}
+	}
+	if len(a.loginAttempts) > 64 {
+		for k, st := range a.loginAttempts {
+			if !now.Before(st.lockedUntil) && now.Sub(st.lastSeen) > 15*time.Minute {
+				delete(a.loginAttempts, k)
 			}
 		}
+	}
 
-		entry := a.loginAttempts[ip]
-		if entry != nil && now.Before(entry.lockedUntil) {
-			// 冷却期内静默返回 401，跳过 PBKDF2 校验且不延长锁定时间
-			deny(w, 401, "incorrect password")
+	entry := a.loginAttempts[ip]
+	if entry != nil && now.Before(entry.lockedUntil) {
+		// 冷却期内静默返回 401，跳过 PBKDF2 校验且不延长锁定时间
+		a.mu.Unlock()
+		deny(w, 401, "incorrect password")
+		return
+	}
+	if entry != nil && now.Sub(entry.lastSeen) > 15*time.Minute {
+		// 距上次失败超过 15 分钟自动清零重新计数（含阶段重置）
+		delete(a.loginAttempts, ip)
+		entry = nil
+	}
+
+	record := a.record
+	if record.Default {
+		// 第一次登录允许输入任意非空密码；PBKDF2 与磁盘写入都在全局锁外准备。
+		a.mu.Unlock()
+		prepared := a.newPasswordRecord(pwd, false)
+		a.mu.Lock()
+		if !samePasswordRecord(record, a.record) || !a.record.Default {
+			a.mu.Unlock()
+			deny(w, 409, "password already configured, please login again")
 			return
 		}
-		if entry != nil && now.Sub(entry.lastSeen) > 15*time.Minute {
-			// 距上次失败超过 15 分钟自动清零重新计数（含阶段重置）
-			delete(a.loginAttempts, ip)
-			entry = nil
+		if err := a.commitPasswordRecordLocked(prepared); err != nil {
+			a.mu.Unlock()
+			deny(w, 500, "could not save password")
+			return
 		}
-
-		if a.record.Default {
-			// 第一次登录（处于初始默认密码状态）：允许输入任意密码并自动记住持久化
-			if err := a.setPassword(pwd); err != nil {
-				deny(w, 500, "could not save password")
-				return
-			}
-		} else {
-			if !a.matches(pwd) {
-				if entry == nil {
-					entry = &loginAttemptState{}
-					a.loginAttempts[ip] = entry
-				}
-				entry.failures++
-				entry.lastSeen = now
-				switch {
-				case entry.cooldownStage == 0:
-					if entry.failures >= 5 {
-						entry.cooldownStage = 1
-						entry.lockedUntil = now.Add(15 * time.Second)
-					}
-				case entry.cooldownStage == 1:
-					entry.cooldownStage = 2
-					entry.lockedUntil = now.Add(30 * time.Second)
-				default:
-					entry.cooldownStage = 3
-					entry.lockedUntil = now.Add(60 * time.Second)
-				}
-				if entry.cooldownStage > 0 && a.onCooldownLock != nil {
-					cb := a.onCooldownLock
-					st := entry.cooldownStage
-					until := entry.lockedUntil
-					go cb(st, until)
-				}
+	} else {
+		a.verifyCount++
+		a.mu.Unlock()
+		valid := verifyPasswordRecord(pwd, record)
+		a.mu.Lock()
+		if !samePasswordRecord(record, a.record) {
+			a.mu.Unlock()
+			deny(w, 409, "password changed, please login again")
+			return
+		}
+		if !valid {
+			now = a.currentTime()
+			if entry = a.loginAttempts[ip]; entry != nil && now.Before(entry.lockedUntil) {
+				a.mu.Unlock()
 				deny(w, 401, "incorrect password")
 				return
 			}
-		}
-
-		delete(a.loginAttempts, ip)
-
-		for k, v := range a.sessions {
-			if now.After(v.Expires) {
-				delete(a.sessions, k)
-			}
-		}
-		if len(a.sessions) >= 64 {
-			deny(w, 429, "too many active sessions")
+			a.noteLoginFailureLocked(ip, now)
+			a.mu.Unlock()
+			deny(w, 401, "incorrect password")
 			return
 		}
-		token := randomToken()
-		s = session{randomToken(), now.Add(sessionLifetime)}
-		a.sessions[token] = s
-		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLifetime.Seconds())})
-		jsonReply(w, 200, map[string]any{"authenticated": true, "csrf_token": s.CSRF, "default_password": a.record.Default})
+	}
+
+	now = a.currentTime()
+	delete(a.loginAttempts, ip)
+	for k, v := range a.sessions {
+		if now.After(v.Expires) {
+			delete(a.sessions, k)
+		}
+	}
+	if len(a.sessions) >= 64 {
+		a.mu.Unlock()
+		deny(w, 429, "too many active sessions")
 		return
 	}
+	token := randomToken()
+	s := session{randomToken(), now.Add(sessionLifetime)}
+	a.sessions[token] = s
+	a.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLifetime.Seconds())})
+	jsonReply(w, 200, map[string]any{"authenticated": true, "csrf_token": s.CSRF, "default_password": false})
+}
+
+func (a *Auth) noteLoginFailureLocked(ip string, now time.Time) {
+	entry := a.loginAttempts[ip]
+	if entry == nil {
+		entry = &loginAttemptState{}
+		a.loginAttempts[ip] = entry
+	}
+	entry.failures++
+	entry.lastSeen = now
+	switch {
+	case entry.cooldownStage == 0:
+		if entry.failures >= 5 {
+			entry.cooldownStage = 1
+			entry.lockedUntil = now.Add(15 * time.Second)
+		}
+	case entry.cooldownStage == 1:
+		entry.cooldownStage = 2
+		entry.lockedUntil = now.Add(30 * time.Second)
+	default:
+		entry.cooldownStage = 3
+		entry.lockedUntil = now.Add(60 * time.Second)
+	}
+	if entry.cooldownStage > 0 && a.onCooldownLock != nil {
+		cb := a.onCooldownLock
+		st := entry.cooldownStage
+		until := entry.lockedUntil
+		go cb(st, until)
+	}
+}
+
+func (a *Auth) serveAccountMutation(w http.ResponseWriter, r *http.Request, input authInput) {
+	a.mu.Lock()
+	s, authenticated := a.current(r)
 	// 处于默认密码状态下，允许免登录直接调用保存接口设定密码
 	isDefaultPasswordSetup := a.record.Default && r.URL.Path == "/auth/password"
 	if !authenticated && !isDefaultPasswordSetup && r.URL.Path != "/auth/logout" {
+		a.mu.Unlock()
 		deny(w, 401, "login required")
 		return
 	}
 	if authenticated && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(s.CSRF)) != 1 {
+		a.mu.Unlock()
 		deny(w, 403, "invalid csrf token")
 		return
 	}
+
 	switch r.URL.Path {
 	case "/auth/password":
 		newPwd := input.New
@@ -473,17 +552,37 @@ func (a *Auth) serve(w http.ResponseWriter, r *http.Request) {
 			newPwd = input.Password
 		}
 		if newPwd == "" || newPwd != input.Confirm {
+			a.mu.Unlock()
 			deny(w, 400, "password must be non-empty and match confirmation")
 			return
 		}
-		// 若处于默认密码模式，免验证旧密码；否则强制比对旧密码
-		if !a.record.Default {
-			if !a.matches(input.Old) {
+		record := a.record
+		if !record.Default {
+			a.verifyCount++
+			a.mu.Unlock()
+			valid := verifyPasswordRecord(input.Old, record)
+			a.mu.Lock()
+			if !samePasswordRecord(record, a.record) {
+				a.mu.Unlock()
+				deny(w, 409, "password changed, please login again")
+				return
+			}
+			if !valid {
+				a.mu.Unlock()
 				deny(w, 403, "incorrect old password")
 				return
 			}
 		}
-		if err := a.setPassword(newPwd); err != nil {
+		a.mu.Unlock()
+		prepared := a.newPasswordRecord(newPwd, false)
+		a.mu.Lock()
+		if !samePasswordRecord(record, a.record) {
+			a.mu.Unlock()
+			deny(w, 409, "password changed, please login again")
+			return
+		}
+		if err := a.commitPasswordRecordLocked(prepared); err != nil {
+			a.mu.Unlock()
 			deny(w, 500, "could not save password")
 			return
 		}
@@ -492,15 +591,8 @@ func (a *Auth) serve(w http.ResponseWriter, r *http.Request) {
 			token := randomToken()
 			s = session{randomToken(), now.Add(sessionLifetime)}
 			a.sessions[token] = s
-			http.SetCookie(w, &http.Cookie{
-				Name:     cookieName,
-				Value:    token,
-				Path:     "/",
-				HttpOnly: true,
-				Secure:   r.TLS != nil,
-				SameSite: http.SameSiteStrictMode,
-				MaxAge:   int(sessionLifetime.Seconds()),
-			})
+			a.mu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLifetime.Seconds())})
 			jsonReply(w, 200, map[string]any{"ok": true, "authenticated": true, "csrf_token": s.CSRF, "default_password": false})
 			return
 		}
@@ -509,9 +601,11 @@ func (a *Auth) serve(w http.ResponseWriter, r *http.Request) {
 			delete(a.sessions, c.Value)
 		}
 	default:
+		a.mu.Unlock()
 		deny(w, 404, "not found")
 		return
 	}
+	a.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	jsonReply(w, 200, map[string]any{"ok": true, "authenticated": false})
 }

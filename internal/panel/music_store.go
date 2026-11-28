@@ -26,6 +26,13 @@ type musicState struct {
 	MusicList     []musicItem `json:"musicList"`
 	ActiveMusicID string      `json:"activeMusicId"`
 	RandomMusic   bool        `json:"randomMusic"`
+	Revision      int64       `json:"revision"`
+}
+
+func normalizeMusicRevision(s *musicState) {
+	if s != nil && s.Revision < 1 {
+		s.Revision = 1
+	}
 }
 
 func (p *Panel) musicDir() string {
@@ -35,13 +42,14 @@ func (p *Panel) musicDir() string {
 	return filepath.Join(filepath.Dir(p.cfg.ConfigPath), "panel-audio")
 }
 func (p *Panel) readMusic() (musicState, error) {
-	s := musicState{MusicList: []musicItem{{ID: "m-default", Date: "2026-10-24 12:00", Name: "Canopy Ambient // 默认雨林氛围音", IsDefault: true}}, ActiveMusicID: "m-default"}
+	s := musicState{MusicList: []musicItem{{ID: "m-default", Date: "2026-10-24 12:00", Name: "Canopy Ambient // 默认雨林氛围音", IsDefault: true}}, ActiveMusicID: "m-default", Revision: 1}
 	b, e := os.ReadFile(filepath.Join(p.musicDir(), "state.json"))
 	if os.IsNotExist(e) {
 		if legacy, ok := p.customData["customization"].(map[string]any); ok {
 			if raw, err := json.Marshal(legacy); err == nil {
 				var restored musicState
 				if json.Unmarshal(raw, &restored) == nil && len(restored.MusicList) > 0 {
+					normalizeMusicRevision(&restored)
 					return restored, nil
 				}
 			}
@@ -52,6 +60,7 @@ func (p *Panel) readMusic() (musicState, error) {
 		return s, e
 	}
 	e = json.Unmarshal(b, &s)
+	normalizeMusicRevision(&s)
 	return s, e
 }
 func (p *Panel) writeMusic(s musicState) error {
@@ -98,6 +107,7 @@ func (p *Panel) musicGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "audio state unavailable")
 		return
 	}
+	normalizeMusicRevision(&s)
 	writeJSON(w, 200, s)
 }
 func (p *Panel) musicUpload(w http.ResponseWriter, r *http.Request) {
@@ -154,12 +164,18 @@ func (p *Panel) musicUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "audio state unavailable")
 		return
 	}
+	normalizeMusicRevision(&s)
+	if expected := requestRevision(r, 0); expected > 0 && expected != s.Revision {
+		writeRevisionConflict(w, s.Revision, s)
+		return
+	}
 	if e = os.Rename(tmp, path); e != nil {
 		writeErr(w, 500, "audio upload failed")
 		return
 	}
 	item := musicItem{ID: id, Date: time.Now().Format("2006-01-02 15:04"), Name: name, URL: "/panel/api/music/file/" + id, MIME: mime}
 	s.MusicList = append([]musicItem{item}, s.MusicList...)
+	s.Revision++
 	if e = p.writeMusic(s); e != nil {
 		os.Remove(path)
 		writeErr(w, 500, "audio state save failed")
@@ -169,8 +185,9 @@ func (p *Panel) musicUpload(w http.ResponseWriter, r *http.Request) {
 }
 func (p *Panel) musicAction(w http.ResponseWriter, r *http.Request) {
 	var v struct {
-		Action string `json:"action"`
-		ID     string `json:"id"`
+		Action           string `json:"action"`
+		ID               string `json:"id"`
+		ExpectedRevision int64  `json:"expected_revision"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&v) != nil {
 		writeErr(w, 400, "invalid action")
@@ -185,6 +202,11 @@ func (p *Panel) musicAction(w http.ResponseWriter, r *http.Request) {
 	s, e := p.readMusic()
 	if e != nil {
 		writeErr(w, 500, "audio state unavailable")
+		return
+	}
+	normalizeMusicRevision(&s)
+	if expected := requestRevision(r, v.ExpectedRevision); expected > 0 && expected != s.Revision {
+		writeRevisionConflict(w, s.Revision, s)
 		return
 	}
 	idx := -1
@@ -216,6 +238,7 @@ func (p *Panel) musicAction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid action")
 		return
 	}
+	s.Revision++
 	if e = p.writeMusic(s); e != nil {
 		writeErr(w, 500, "audio state save failed")
 		return

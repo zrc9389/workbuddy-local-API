@@ -1414,6 +1414,207 @@ export function accountImportNotice(result, baseMessage) {
         let backendPreloadSuccess = false;
         let backendPreloadEpoch = 0;
         let memoryEncryptedBundle = null;
+        const REVISION_CONFLICT_MESSAGE = '数据已被另一设备更新，已自动同步最新状态，请确认后重试';
+        const apiRevisions = {
+            config: 0,
+            preferences: 0,
+            schedule: 0,
+            defaultEgress: 0,
+            customization: 0,
+            music: 0,
+            modelPolicy: 0
+        };
+        const accountRevisionCache = Object.create(null);
+        const inFlightActionKeys = new Set();
+        let revisionConflictEpoch = 0;
+
+        function normalizeRevision(value) {
+            const num = Number(value);
+            return Number.isFinite(num) && num > 0 ? Math.trunc(num) : 0;
+        }
+
+        function rememberApiRevision(kind, revision) {
+            const value = normalizeRevision(revision);
+            if (kind && Object.prototype.hasOwnProperty.call(apiRevisions, kind) && value > 0) {
+                apiRevisions[kind] = value;
+                const runtimeState = typeof window !== 'undefined' ? window.WBState : null;
+                if (runtimeState) {
+                    if (!runtimeState.revisions || typeof runtimeState.revisions !== 'object') {
+                        runtimeState.revisions = { config: 0, preferences: 0, schedule: 0, defaultEgress: 0, customization: 0, music: 0, modelPolicy: 0, accounts: {} };
+                    }
+                    runtimeState.revisions[kind] = value;
+                }
+            }
+            return value;
+        }
+
+        function rememberAccountRevision(uid, revision) {
+            const key = String(uid || '');
+            const value = normalizeRevision(revision);
+            if (key && value > 0) {
+                accountRevisionCache[key] = value;
+                const revisions = typeof window !== 'undefined' ? window.WBState?.revisions : null;
+                if (revisions) {
+                    if (!revisions.accounts || typeof revisions.accounts !== 'object') revisions.accounts = {};
+                    revisions.accounts[key] = value;
+                }
+            }
+            return value;
+        }
+
+        function requestPath(url) {
+            return String(url || '').split('?')[0];
+        }
+
+        function revisionKindForUrl(url, method = 'POST') {
+            if (String(method || 'GET').toUpperCase() === 'GET') return '';
+            const path = requestPath(url);
+            if (path === '/panel/api/config') return 'config';
+            if (path === '/panel/api/preferences') return 'preferences';
+            if (path === '/panel/api/tasks/schedule') return 'schedule';
+            if (path === '/panel/api/egress/default') return 'defaultEgress';
+            if (path === '/panel/api/customization') return 'customization';
+            if (path === '/panel/api/music/action' || path === '/panel/api/music/upload') return 'music';
+            if (path === '/panel/api/model_policy') return 'modelPolicy';
+            if (/^\/panel\/api\/accounts\/[^/]+\/(?:toggle_disabled|disable|enable|pause|resume|revive|remove)$/.test(path)) return 'account';
+            return '';
+        }
+
+        function accountUidFromUrl(url) {
+            const match = requestPath(url).match(/^\/panel\/api\/accounts\/([^/]+)\//);
+            if (!match) return '';
+            try { return decodeURIComponent(match[1]); } catch (_) { return match[1]; }
+        }
+
+        function expectedRevisionForRequest(url, method) {
+            const kind = revisionKindForUrl(url, method);
+            if (!kind) return 0;
+            if (kind === 'account') {
+                const uid = accountUidFromUrl(url);
+                return rememberAccountRevision(uid, accountRevisionCache[uid] || window.WBState?.revisions?.accounts?.[uid]);
+            }
+            return apiRevisions[kind] || normalizeRevision(window.WBState?.revisions?.[kind]);
+        }
+
+        function attachExpectedRevision(url, options) {
+            const method = String(options?.method || 'GET').toUpperCase();
+            if (method === 'GET' || method === 'HEAD') return options;
+            const revision = expectedRevisionForRequest(url, method);
+            if (!revision) return options;
+            const headers = Object.assign({}, options.headers || {});
+            if (!headers['If-Match'] && !headers['if-match']) headers['If-Match'] = String(revision);
+            let body = options.body;
+            const contentType = String(headers['Content-Type'] || headers['content-type'] || '');
+            const canPatchJSON = body == null || (typeof body === 'string' && (!contentType || /json/i.test(contentType)));
+            if (canPatchJSON) {
+                try {
+                    const parsed = body == null || String(body).trim() === '' ? {} : JSON.parse(body);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.expected_revision == null) {
+                        parsed.expected_revision = revision;
+                        body = JSON.stringify(parsed);
+                    }
+                } catch (_) {}
+            }
+            return Object.assign({}, options, { body, headers });
+        }
+
+        function rememberRevisionFromResponse(url, payload) {
+            if (!payload || typeof payload !== 'object') return;
+            const path = requestPath(url);
+            if (path === '/panel/api/overview' && Array.isArray(payload.accounts)) {
+                for (const account of payload.accounts) {
+                    if (!account || account.uid == null) continue;
+                    const revision = rememberAccountRevision(account.uid, account.revision);
+                    if (revision > 0) account.revision = revision;
+                }
+            }
+            const kind = revisionKindForUrl(url, 'POST') || (path === '/panel/api/music' ? 'music' : '');
+            if (!kind) return;
+            if (kind === 'account') {
+                const uid = accountUidFromUrl(url);
+                const revision = rememberAccountRevision(uid, payload.account?.revision ?? payload.revision);
+                if (payload.account && typeof payload.account === 'object' && revision > 0) payload.account.revision = revision;
+                return;
+            }
+            rememberApiRevision(kind, payload.revision ?? payload.data?.revision);
+        }
+
+        function applyLatestRevisionSnapshot(payload, url) {
+            const state = (typeof window !== 'undefined' && window.WBState) ? window.WBState : null;
+            if (!state || !payload || typeof payload !== 'object') return;
+            const latest = payload.latest;
+            const revision = normalizeRevision(payload.revision);
+            const kind = revisionKindForUrl(url, 'POST');
+            if (kind && revision > 0) rememberApiRevision(kind, revision);
+
+            if (kind === 'account') {
+                const uid = accountUidFromUrl(url);
+                const latestAccount = latest?.account || null;
+                const accountRevision = rememberAccountRevision(uid, latestAccount?.revision ?? payload.revision);
+                if (latest?.overview) syncOverviewData(latest.overview);
+                const account = (state.accounts || []).find(item => item && item.uid === uid);
+                if (account && latestAccount) {
+                    account.revision = accountRevision || account.revision || 0;
+                    account.manualOn = !latestAccount.manual_disabled;
+                    account.blocked = Boolean(latestAccount.blocked);
+                    account.deletionPending = Boolean(latestAccount.deletion_pending);
+                    account.state = latestAccount.blocked ? 'BLOCKED' : (latestAccount.cooling ? 'COOLING' : (latestAccount.state || account.state));
+                }
+                if (latest?.nodes) syncEgressData(Array.isArray(latest.nodes) ? { nodes: latest.nodes } : latest.nodes);
+            } else if (kind === 'preferences') {
+                syncPreferencesData(latest);
+            } else if (kind === 'config') {
+                state.configSnapshot = latest?.config && typeof latest.config === 'object' ? latest.config : latest;
+            } else if (kind === 'customization') {
+                applyCustomizationSnapshot(latest);
+            } else if (kind === 'music') {
+                if (latest && Array.isArray(latest.musicList)) applyMusicState(latest);
+            } else if (kind === 'schedule') {
+                state.tasks = state.tasks || {};
+                const schedules = latest?.schedules || latest?.data?.schedules || null;
+                state.tasks.scheduleRevisions = schedules || state.tasks.scheduleRevisions || null;
+                let enabled = latest && typeof latest.enabled === 'boolean' ? latest.enabled : null;
+                if (enabled === null && schedules) {
+                    enabled = ['checkin_enabled', 'travel_enabled', 'activity_enabled', 'keepalive_enabled']
+                        .every(key => schedules[key] === true);
+                }
+                if (enabled !== null) updateTaskScheduleVisual(enabled, false);
+            } else if (kind === 'defaultEgress') {
+                if (latest && typeof latest.node_id === 'string') {
+                    state.systemDefaultNode = latest.node_id;
+                    state.systemDefaultNodeName = latest.node_name || '';
+                }
+            } else if (kind === 'modelPolicy') {
+                state.modelPolicyModels = latest?.models || {};
+            }
+
+            if (typeof updateEditorialKeyFigures === 'function') updateEditorialKeyFigures(false);
+            const keepFormOpen = state.accountSubmode || state.importingSub || state.customization?.isAdding;
+            if (!keepFormOpen && typeof renderEditorialStage === 'function') renderEditorialStage(false);
+        }
+
+        function handleRevisionConflictPayload(payload, url) {
+            if (!payload || typeof payload !== 'object') return false;
+            if (payload.code === 'revision_conflict') {
+                revisionConflictEpoch++;
+                applyLatestRevisionSnapshot(payload, url);
+                if (typeof notifyEditorialStatus === 'function') notifyEditorialStatus(REVISION_CONFLICT_MESSAGE);
+                return true;
+            }
+            if (payload.code === 'operation_in_progress') {
+                const path = requestPath(url);
+                const message = path === '/panel/api/checkin_all'
+                    ? '一键签到正在执行中，请等待当前任务完成后再试'
+                    : path === '/panel/api/travel_all'
+                        ? '一键旅行状态刷新正在执行中，请等待当前任务完成后再试'
+                        : path === '/panel/api/activity_all'
+                            ? '一键活跃上报正在执行中，请等待当前任务完成后再试'
+                            : '当前任务正在执行中，请等待完成后再试';
+                if (typeof notifyEditorialStatus === 'function') notifyEditorialStatus(message);
+                return true;
+            }
+            return false;
+        }
 
         async function decryptBundleWithKey(bundle, base64Key) {
             try {
@@ -1437,18 +1638,25 @@ export function accountImportNotice(result, baseMessage) {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
-                const headers = Object.assign({ 'Accept': 'application/json' }, options.headers || {});
-                if (options.body != null && !headers['Content-Type'] && !headers['content-type']) {
+                const preparedOptions = attachExpectedRevision(url, options);
+                const headers = Object.assign({ 'Accept': 'application/json' }, preparedOptions.headers || {});
+                if (preparedOptions.body != null && !headers['Content-Type'] && !headers['content-type']) {
                     headers['Content-Type'] = 'application/json';
                 }
                 const effectiveCsrf = csrfToken || window.csrfToken || localStorage.getItem('wb_csrf_token') || '';
-                if (effectiveCsrf && options.method && options.method !== 'GET') {
+                if (effectiveCsrf && preparedOptions.method && preparedOptions.method !== 'GET') {
                     headers['X-CSRF-Token'] = effectiveCsrf;
                 }
-                const res = await fetch(url, { ...options, headers, credentials: 'same-origin', signal: controller.signal });
+                const res = await fetch(url, { ...preparedOptions, headers, credentials: 'same-origin', signal: controller.signal });
                 clearTimeout(timer);
-                if (!res.ok && !acceptErrorJSON) return null;
-                return await res.json();
+                let payload = null;
+                try { payload = await res.json(); } catch (_) {}
+                if (!res.ok) {
+                    handleRevisionConflictPayload(payload, url);
+                    return acceptErrorJSON ? payload : null;
+                }
+                rememberRevisionFromResponse(url, payload);
+                return payload;
             } catch (err) {
                 clearTimeout(timer);
                 return null;
@@ -1464,6 +1672,130 @@ export function accountImportNotice(result, baseMessage) {
             if (trimmedUid) return 'User-' + trimmedUid.slice(0, 8);
             return defaultLabel || '未命名';
         }
+
+        function syncPreferencesData(preferences) {
+            if (!preferences || typeof preferences !== 'object') return false;
+            if (Number.isInteger(preferences.credit_guard_low)) WBState.configThreshold = preferences.credit_guard_low;
+            if (Number.isInteger(preferences.subscription_refresh_hours)) WBState.configCacheHours = preferences.subscription_refresh_hours;
+            if (preferences.customization && typeof preferences.customization === 'object') {
+                const c = preferences.customization;
+                if (Number.isFinite(c.max_body_mb)) WBState.configMemory.maxBodyMb = c.max_body_mb;
+                if (Number.isFinite(c.max_concurrent)) WBState.configMemory.maxConcurrent = c.max_concurrent;
+                if (Number.isFinite(c.min_disk_free_gb)) WBState.configMemory.minDiskFreeGb = c.min_disk_free_gb;
+                if (Number.isFinite(c.queue_timeout_sec)) WBState.configMemory.queueTimeoutSec = c.queue_timeout_sec;
+            }
+            if (Number.isFinite(preferences.max_body_mb)) WBState.configMemory.maxBodyMb = preferences.max_body_mb;
+            if (Number.isFinite(preferences.max_concurrent)) WBState.configMemory.maxConcurrent = preferences.max_concurrent;
+            if (Number.isFinite(preferences.min_disk_free_gb)) WBState.configMemory.minDiskFreeGb = preferences.min_disk_free_gb;
+            if (Number.isFinite(preferences.queue_timeout_sec)) WBState.configMemory.queueTimeoutSec = preferences.queue_timeout_sec;
+            rememberApiRevision('preferences', preferences.revision);
+            return true;
+        }
+
+        function applyCustomizationSnapshot(customRes) {
+            if (!customRes || typeof customRes !== 'object') return false;
+            const container = customRes.data && typeof customRes.data === 'object' ? customRes.data : customRes;
+            const saved = container.customization && typeof container.customization === 'object' ? container.customization : container;
+            rememberApiRevision('customization', customRes.revision ?? container.revision);
+            if (Array.isArray(saved.sloganList)) {
+                WBState.customization.sloganList = saved.sloganList.filter(s => s && typeof s.id === 'string' && typeof s.name === 'string' && typeof s.text === 'string');
+            }
+            if (typeof saved.activeSloganId === 'string' && WBState.customization.sloganList.some(s => s.id === saved.activeSloganId)) {
+                WBState.customization.activeSloganId = saved.activeSloganId;
+            }
+            if (typeof saved.randomMotto === 'boolean') WBState.customization.randomMotto = saved.randomMotto;
+            if (typeof saved.activeTheme === 'string') {
+                WBState.customization.activeTheme = saved.activeTheme;
+                try { if (typeof localStorage !== 'undefined') localStorage.setItem('wb_active_theme', saved.activeTheme); } catch (_) {}
+                if (typeof switchWeatherTheme === 'function') switchWeatherTheme(saved.activeTheme);
+            }
+            if (typeof saved.is_muted === 'boolean' && typeof soundscape !== 'undefined' && soundscape) {
+                soundscape.isMuted = saved.is_muted;
+                const ml = document.getElementById('mute-label');
+                if (ml) ml.textContent = saved.is_muted ? 'Unmute' : 'Mute';
+            }
+            try {
+                if (typeof localStorage !== 'undefined') {
+                    if (Array.isArray(saved.sloganList)) localStorage.setItem('wb_slogan_list', JSON.stringify(WBState.customization.sloganList));
+                    if (typeof saved.activeSloganId === 'string') localStorage.setItem('wb_active_slogan_id', WBState.customization.activeSloganId);
+                    localStorage.setItem('wb_active_theme', WBState.customization.activeTheme);
+                }
+            } catch (_) {}
+            if (typeof applyCurrentMottoToHome === 'function') applyCurrentMottoToHome();
+            return true;
+        }
+
+        function syncSubscriptionsData(payload) {
+            const list = Array.isArray(payload?.subscriptions) ? payload.subscriptions
+                : (Array.isArray(payload) ? payload : null);
+            if (!list) return false;
+            WBState.subscriptions = list.map(item => {
+                const refreshed = Date.parse(item.last_refresh_at || '');
+                return {
+                    id: item.id, name: item.name, disabled: !item.enabled, hasURL: item.has_url === true,
+                    lastError: String(item.last_error || ''), url: item.url_preview || '',
+                    ageHours: Number.isFinite(refreshed) && refreshed > 0 ? Math.max(0, (Date.now() - refreshed) / 3600000) : null
+                };
+            });
+            const savedActiveSub = (typeof localStorage !== 'undefined' && localStorage.getItem('wb_active_sub_id')) || '';
+            if (savedActiveSub && WBState.subscriptions.some(item => item.id === savedActiveSub)) {
+                WBState.activeSubId = savedActiveSub;
+            } else if (!WBState.subscriptions.some(item => item.id === WBState.activeSubId)) {
+                WBState.activeSubId = WBState.subscriptions[0]?.id || '';
+                if (WBState.activeSubId && typeof localStorage !== 'undefined') {
+                    try { localStorage.setItem('wb_active_sub_id', WBState.activeSubId); } catch (_) {}
+                }
+            }
+            return true;
+        }
+
+        function metaNodeSnapshotFromPayload(payload) {
+            if (!payload || typeof payload !== 'object') return null;
+            if (Array.isArray(payload.nodes)) {
+                return { nodes: payload.nodes, bindings: Array.isArray(payload.bindings) ? payload.bindings : null };
+            }
+            if (Array.isArray(payload.nodes_list)) {
+                return { nodes: payload.nodes_list, bindings: Array.isArray(payload.snapshot?.bindings) ? payload.snapshot.bindings : null };
+            }
+            if (payload.nodes && Array.isArray(payload.nodes.nodes)) return payload.nodes;
+            if (payload.snapshot && Array.isArray(payload.snapshot.nodes)) {
+                return { nodes: payload.snapshot.nodes, bindings: Array.isArray(payload.snapshot.bindings) ? payload.snapshot.bindings : null };
+            }
+            return null;
+        }
+
+        function applyMetaInventory(payload) {
+            if (!payload || typeof payload !== 'object') return null;
+            syncSubscriptionsData(payload);
+            const nodeSnapshot = metaNodeSnapshotFromPayload(payload);
+            if (nodeSnapshot) syncEgressData(nodeSnapshot);
+            if (payload.egress && typeof payload.egress === 'object') syncEgressMatrixData(payload.egress);
+            return nodeSnapshot;
+        }
+
+        function applyAccountMutationSnapshot(result) {
+            if (!result || typeof result !== 'object') return false;
+            let applied = false;
+            if (result.overview) { syncOverviewData(result.overview); applied = true; }
+            if (result.account && result.account.uid != null) {
+                const uid = String(result.account.uid);
+                const account = (WBState.accounts || []).find(item => item && item.uid === uid);
+                if (account) {
+                    const revision = rememberAccountRevision(uid, result.account.revision ?? result.revision);
+                    if (revision > 0) account.revision = revision;
+                    if (typeof result.account.manual_disabled === 'boolean') account.manualOn = !result.account.manual_disabled;
+                    if (typeof result.account.blocked === 'boolean') account.blocked = result.account.blocked;
+                    if (typeof result.account.deletion_pending === 'boolean') account.deletionPending = result.account.deletion_pending;
+                    if (typeof result.account.cooling === 'boolean') account.state = result.account.blocked ? 'BLOCKED' : (result.account.cooling ? 'COOLING' : (result.account.state || account.state));
+                    applied = true;
+                }
+            }
+            const nodeSnapshot = metaNodeSnapshotFromPayload(result);
+            if (nodeSnapshot) { syncEgressData(nodeSnapshot); applied = true; }
+            if (result.egress && typeof result.egress === 'object') { syncEgressMatrixData(result.egress); applied = true; }
+            return applied;
+        }
+
         function syncOverviewData(ov) {
             if (!ov) return;
             if (typeof ov.version === 'string' && ov.version.trim()) {
@@ -1482,8 +1814,10 @@ export function accountImportNotice(result, baseMessage) {
                     const isCooling = Boolean(raw.cooling);
                     const isManualOff = Boolean(raw.manual_disabled);
                     const uidStr = String(raw.uid || ("acc-" + (idx + 1)));
+                    const revision = rememberAccountRevision(uidStr, raw.revision) || previous?.revision || 0;
                     return {
                         uid: uidStr,
+                        revision,
                         name: resolveAccountDisplayName(raw.nickname, uidStr, "账号-" + (idx + 1)),
                         region: (raw.realm === 'global' ? 'GLOBAL' : 'CN'),
                         balance: typeof raw.credits === 'number' ? raw.credits : 0,
@@ -2508,22 +2842,29 @@ export function accountImportNotice(result, baseMessage) {
         const DAILY_TASK_STEPS = ['checkin', 'activity', 'travel', 'blackcat'];
         let taskActionPending = false;
         async function setDailyTasksEnabled(enabled, silent = false) {
+            const finishFeedback = beginActionFeedback(feedbackTarget, null, 'tasks:schedule');
+            if (finishFeedback.locked) return false;
             if (!IS_PROD_ENV) {
                 updateTaskScheduleVisual(enabled);
                 setPreviewFrameState(enabled ? 'success' : 'busy', enabled ? 800 : 600);
                 notifyEditorialStatus(enabled ? 'ALL DAILY TASKS ENABLED' : 'ALL DAILY TASKS DISABLED');
+                finishFeedback('success');
                 return true;
             }
             if (!silent) setPreviewFrameState(enabled ? 'busy' : 'idle', 0);
             notifyEditorialStatus(enabled ? 'ENABLING ALL DAILY TASKS…' : 'DISABLING ALL DAILY TASKS…');
+            const conflictEpoch = revisionConflictEpoch;
             const data = await safeApiFetch('/panel/api/tasks/schedule', {
                 method: 'POST', body: JSON.stringify({enabled: !!enabled})
             }, 10000);
             if (!data || typeof data.enabled !== 'boolean') {
+                const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                finishFeedback(conflictHandled ? 'idle' : 'error');
                 setPreviewFrameState('error', 800);
-                notifyEditorialStatus('每日排程更新失败，任务未启动');
+                if (!conflictHandled) notifyEditorialStatus('每日排程更新失败，任务未启动');
                 return false;
             }
+            rememberApiRevision('schedule', data.revision);
             const changed = WBState.tasks.scheduleEnabled !== data.enabled;
             if (!silent || changed) {
                 updateTaskScheduleVisual(data.enabled, !silent);
@@ -2531,6 +2872,7 @@ export function accountImportNotice(result, baseMessage) {
             if (!silent) setPreviewFrameState(data.enabled === !!enabled ? 'success' : 'error', 800);
             if (WBState.tasks.running) if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
             notifyEditorialStatus(data.enabled ? 'ALL DAILY TASKS ENABLED' : 'ALL DAILY TASKS DISABLED');
+            finishFeedback(data.enabled === !!enabled ? 'success' : 'error');
             return data.enabled === !!enabled;
         }
 
@@ -2614,6 +2956,7 @@ export function accountImportNotice(result, baseMessage) {
                 WBState.customization.musicList = music.musicList;
                 WBState.customization.activeMusicId = music.activeMusicId;
                 WBState.customization.randomMusic = music.randomMusic;
+                rememberApiRevision('music', music.revision);
             }
             const active = music && Array.isArray(music.musicList)
                 ? (WBState.customization.musicList.find(m => m.id === WBState.customization.activeMusicId)
@@ -2632,13 +2975,15 @@ export function accountImportNotice(result, baseMessage) {
             if (!IS_PROD_ENV) return;
             const epoch = authTransitionEpoch;
             try {
-                const sessionRes = await safeApiFetch('/auth/session', {}, 2000);
-                if (epoch !== authTransitionEpoch) return;
-                if (sessionRes && sessionRes.csrf_token) {
-                    csrfToken = sessionRes.csrf_token;
-                    serverSession = sessionRes;
+                if (!csrfToken) {
+                    const sessionRes = await safeApiFetch('/auth/session', {}, 2000);
+                    if (epoch !== authTransitionEpoch) return;
+                    if (sessionRes && sessionRes.csrf_token) {
+                        csrfToken = sessionRes.csrf_token;
+                        serverSession = sessionRes;
+                    }
                 }
-                const [ovRes, egressRes, egressMatrixRes, pkgRes, logsRes, usageRes, customRes, modelsRes, defEgressRes] = await Promise.all([
+                const [ovRes, egressRes, egressMatrixRes, pkgRes, logsRes, usageRes, customRes, modelsRes, defEgressRes, preferences, maintenance, schedule, subscriptions] = await Promise.all([
                     safeApiFetch('/panel/api/overview', {}, 3500),
                     safeApiFetch('/panel/api/meta/nodes', {}, 3500),
                     safeApiFetch('/panel/api/egress', {}, 3500),
@@ -2647,72 +2992,31 @@ export function accountImportNotice(result, baseMessage) {
                     safeApiFetch('/panel/api/usage?hours=24', {}, 3500),
                     safeApiFetch('/panel/api/customization', {}, 3500),
                     safeApiFetch('/panel/api/models', {}, 10000),
-                    safeApiFetch('/panel/api/egress/default', {}, 3500)
+                    safeApiFetch('/panel/api/egress/default', {}, 3500),
+                    safeApiFetch('/panel/api/preferences', {}, 3500),
+                    safeApiFetch('/panel/api/maintenance/status', {}, 10000),
+                    safeApiFetch('/panel/api/tasks/schedule', {}, 10000),
+                    safeApiFetch('/panel/api/meta/subscriptions', {}, 10000)
                 ]);
                 if (epoch !== authTransitionEpoch) return;
                 if (ovRes) syncOverviewData(ovRes);
-                const preferences = await safeApiFetch('/panel/api/preferences', {}, 3500);
-                if (epoch !== authTransitionEpoch) return;
-                if (Number.isInteger(preferences?.credit_guard_low)) WBState.configThreshold = preferences.credit_guard_low;
-                if (Number.isInteger(preferences?.subscription_refresh_hours)) WBState.configCacheHours = preferences.subscription_refresh_hours;
-                if (preferences?.customization && typeof preferences.customization === 'object') {
-                    const c = preferences.customization;
-                    if (Number.isFinite(c.max_body_mb)) WBState.configMemory.maxBodyMb = c.max_body_mb;
-                    if (Number.isFinite(c.max_concurrent)) WBState.configMemory.maxConcurrent = c.max_concurrent;
-                    if (Number.isFinite(c.min_disk_free_gb)) WBState.configMemory.minDiskFreeGb = c.min_disk_free_gb;
-                    if (Number.isFinite(c.queue_timeout_sec)) WBState.configMemory.queueTimeoutSec = c.queue_timeout_sec;
-                }
-                if (Number.isFinite(preferences?.max_body_mb)) WBState.configMemory.maxBodyMb = preferences.max_body_mb;
-                if (Number.isFinite(preferences?.max_concurrent)) WBState.configMemory.maxConcurrent = preferences.max_concurrent;
-                if (Number.isFinite(preferences?.min_disk_free_gb)) WBState.configMemory.minDiskFreeGb = preferences.min_disk_free_gb;
-                if (Number.isFinite(preferences?.queue_timeout_sec)) WBState.configMemory.queueTimeoutSec = preferences.queue_timeout_sec;
+                syncPreferencesData(preferences);
                 if (egressRes) syncEgressData(egressRes);
                 if (egressMatrixRes) syncEgressMatrixData(egressMatrixRes);
                 if (pkgRes) syncPackagesData(pkgRes);
-                if (defEgressRes?.ok && typeof defEgressRes.node_id === 'string') { WBState.systemDefaultNode = defEgressRes.node_id; WBState.systemDefaultNodeName = defEgressRes.node_name || ''; }
+                if (defEgressRes?.ok && typeof defEgressRes.node_id === 'string') {
+                    WBState.systemDefaultNode = defEgressRes.node_id;
+                    WBState.systemDefaultNodeName = defEgressRes.node_name || '';
+                    rememberApiRevision('defaultEgress', defEgressRes.revision);
+                }
                 if (logsRes) syncLogsData(logsRes);
                 if (usageRes) syncUsageData(usageRes);
-                const maintenance = await safeApiFetch('/panel/api/maintenance/status', {}, 10000);
-                if (epoch !== authTransitionEpoch) return;
                 syncMaintenanceData(maintenance);
-                const schedule = await safeApiFetch('/panel/api/tasks/schedule', {}, 10000);
-                if (epoch !== authTransitionEpoch) return;
                 syncTaskScheduleData(schedule);
-                const subscriptions = await safeApiFetch('/panel/api/meta/subscriptions', {}, 10000);
-                if (epoch !== authTransitionEpoch) return;
-                if (Array.isArray(subscriptions?.subscriptions)) {
-                    WBState.subscriptions = subscriptions.subscriptions.map(item => {
-                        const refreshed = Date.parse(item.last_refresh_at || '');
-                        return {
-                            id: item.id, name: item.name, disabled: !item.enabled, hasURL: item.has_url === true,
-                            lastError: String(item.last_error || ''),
-                            url: item.url_preview || '', ageHours: Number.isFinite(refreshed) && refreshed > 0 ? Math.max(0, (Date.now() - refreshed) / 3600000) : null
-                        };
-                    });
-                    const savedActiveSub = (typeof localStorage !== 'undefined' && localStorage.getItem('wb_active_sub_id')) || '';
-                    if (savedActiveSub && WBState.subscriptions.some(item => item.id === savedActiveSub)) {
-                        WBState.activeSubId = savedActiveSub;
-                    } else if (!WBState.subscriptions.some(item => item.id === WBState.activeSubId)) {
-                        WBState.activeSubId = WBState.subscriptions[0]?.id || '';
-                        if (WBState.activeSubId && typeof localStorage !== 'undefined') {
-                            try { localStorage.setItem('wb_active_sub_id', WBState.activeSubId); } catch (_) {}
-                        }
-                    }
-                }
+                rememberApiRevision('schedule', schedule?.revision);
+                syncSubscriptionsData(subscriptions);
                 syncModelsData(modelsRes);
-                if (customRes && typeof customRes === 'object') {
-                    const container = customRes.data && typeof customRes.data === 'object' ? customRes.data : customRes;
-                    const saved = container.customization && typeof container.customization === 'object' ? container.customization : container;
-                    // 音乐由 /panel/api/music 单独加载，避免旧个性化快照覆盖最新选择。
-                    if (Array.isArray(saved.sloganList)) WBState.customization.sloganList = saved.sloganList.filter(s => s && typeof s.id === 'string' && typeof s.name === 'string' && typeof s.text === 'string' && typeof s.date === 'string');
-                    if (typeof saved.activeSloganId === 'string' && WBState.customization.sloganList.some(s => s.id === saved.activeSloganId)) WBState.customization.activeSloganId = saved.activeSloganId;
-                    if (typeof saved.randomMotto === 'boolean') WBState.customization.randomMotto = saved.randomMotto;
-                    if (typeof saved.is_muted === 'boolean' && typeof soundscape !== 'undefined' && soundscape) {
-                        soundscape.isMuted = saved.is_muted;
-                        const ml = document.getElementById('mute-label');
-                        if (ml) ml.textContent = saved.is_muted ? 'Unmute' : 'Mute';
-                    }
-                }
+                applyCustomizationSnapshot(customRes);
             } catch (e) {
                 console.warn('Authenticated panel preload failed:', e);
             }
@@ -2830,6 +3134,7 @@ export function accountImportNotice(result, baseMessage) {
                         WBState.customization.musicList = music.musicList;
                         WBState.customization.activeMusicId = music.activeMusicId;
                         WBState.customization.randomMusic = music.randomMusic;
+                        rememberApiRevision('music', music.revision);
                         const curMusic = music.musicList.find(m => m.id === music.activeMusicId);
                         if (curMusic && typeof localStorage !== 'undefined') {
                             localStorage.setItem('wb_active_music_id', curMusic.id || '');
@@ -2858,6 +3163,7 @@ export function accountImportNotice(result, baseMessage) {
                         if (typeof applyCurrentMottoToHome === 'function') {
                             applyCurrentMottoToHome();
                         }
+                        rememberApiRevision('customization', customRes.revision ?? container.revision);
                     }
                 } catch (_) {}
             })();
@@ -3191,11 +3497,33 @@ export function accountImportNotice(result, baseMessage) {
             }, 1200);
         }
 
+        function setLoginBusy(busy) {
+            const btn = document.getElementById('btn-enter-system');
+            if (btn) {
+                btn.disabled = Boolean(busy);
+                if (busy) {
+                    btn.setAttribute('aria-busy', 'true');
+                    const text = '[ VERIFYING ACCESS KEY... ]';
+                    btn.textContent = text;
+                    btn.setAttribute('data-text', text);
+                } else {
+                    btn.removeAttribute('aria-busy');
+                }
+            }
+            const hint = document.getElementById('password-hint');
+            if (hint && busy) {
+                hint.classList.remove('text-[#ff5c74]');
+                hint.textContent = '[ AUTHENTICATING // VERIFYING ACCESS KEY ]';
+                hint.style.opacity = '1';
+            }
+        }
+
         async function submitPasswordAndEnter(withSound = true) {
             if (logoutResetTimer) return;
             if (isAuthenticating) return;
             clearTimeout(passwordResetTimer);
             isAuthenticating = true;
+            setLoginBusy(true);
             // 在真实点击或回车的同步调用栈中解锁音频上下文；不能等网络
             // 登录返回后再 resume，否则浏览器可能把它当成无手势自动播放。
             if (withSound && soundscape) {
@@ -3212,6 +3540,7 @@ export function accountImportNotice(result, baseMessage) {
                 if (!(await logoutPromise)) {
                     soundscape.releasePreparedAudio();
                     triggerAccessDeniedAnimation('[ LOGOUT FAILED // RETRY ]');
+                    setLoginBusy(false);
                     return;
                 }
             }
@@ -3233,6 +3562,7 @@ export function accountImportNotice(result, baseMessage) {
                     isAuthenticating = false;
                 }, 1200);
                 isAuthenticating = false;
+                setLoginBusy(false);
                 return;
             }
 
@@ -3253,7 +3583,7 @@ export function accountImportNotice(result, baseMessage) {
                 if (response.status === 401) failureMessage = '[ ACCESS DENIED // INVALID ACCESS KEY ]';
                 else if (response.status === 429) failureMessage = '[ TOO MANY ATTEMPTS // WAIT AND RETRY ]';
                 else if (!response.ok) failureMessage = '[ LOGIN FAILED // RETRY ]';
-                if (transitionEpoch !== authTransitionEpoch) return;
+                if (transitionEpoch !== authTransitionEpoch) { setLoginBusy(false); return; }
                 if (loginRes && loginRes.authenticated) {
                     authenticated = true;
                     if (loginRes.csrf_token) {
@@ -3280,7 +3610,7 @@ export function accountImportNotice(result, baseMessage) {
             if (authenticated) {
                 if (accessKeyInput) accessKeyInput.value = '';
                 await authenticatedPanelReady.catch(() => {});
-                if (transitionEpoch !== authTransitionEpoch) { isAuthenticating = false; return; }
+                if (transitionEpoch !== authTransitionEpoch) { isAuthenticating = false; setLoginBusy(false); return; }
                 soundscape.stopLoginAudio();
                 const pwdContainer = document.getElementById('password-container');
                 const pwdHint = document.getElementById('password-hint');
@@ -3299,6 +3629,7 @@ export function accountImportNotice(result, baseMessage) {
                     }
                     enterMainExperience(withSound);
                     isAuthenticating = false;
+                    setLoginBusy(false);
                 }, 420);
             } else {
                 soundscape.releasePreparedAudio();
@@ -3315,6 +3646,7 @@ export function accountImportNotice(result, baseMessage) {
                         updatePasswordUiState(defaultPasswordSetup ? 'INIT' : 'AUTH');
                     }
                 }, 1200);
+                setLoginBusy(false);
             }
         }
 
@@ -3330,7 +3662,6 @@ export function accountImportNotice(result, baseMessage) {
                 if (e.key === 'Enter') submitPasswordAndEnter(true);
             });
             accessKeyInput.addEventListener('input', () => {
-                isAuthenticating = false;
                 clearTimeout(passwordResetTimer);
                 if (passwordUiMode === 'DENIED' || passwordUiMode === 'EMPTY_DENIED') {
                     accessKeyInput.classList.remove('access-denied-border');
@@ -5687,6 +6018,16 @@ export function accountImportNotice(result, baseMessage) {
             hoveredTag: '',
             lastChartRevealAt: 0,
             chartClipSeq: 0,
+            revisions: {
+                config: 0,
+                preferences: 0,
+                schedule: 0,
+                defaultEgress: 0,
+                customization: 0,
+                music: 0,
+                modelPolicy: 0,
+                accounts: {}
+            },
 
             overviewMode: (typeof localStorage !== 'undefined' && localStorage.getItem('wb_overview_mode')) || 'TRAFFIC', // 'TRAFFIC' | 'RESOURCE'
             uptimeSec: 412929,
@@ -6517,7 +6858,42 @@ export function accountImportNotice(result, baseMessage) {
         document.addEventListener('click', ev => {
             feedbackTarget = ev.target?.closest?.('button, [data-action]') || null;
         }, true);
-        function beginActionFeedback(target = feedbackTarget, line = null) {
+        function actionKeyForTarget(target) {
+            const dataset = target?.dataset || {};
+            const action = dataset.action || dataset.uid || dataset.accountUid || '';
+            const entity = dataset.nodeId || dataset.subId || dataset.uid || dataset.accountUid || '';
+            return action ? `${action}:${entity}` : '';
+        }
+        function lockActionElement(el) {
+            if (!el) return;
+            if (el.tagName === 'BUTTON' && el._actionFeedbackDisabled === undefined) {
+                el._actionFeedbackDisabled = el.disabled === true;
+                el.disabled = true;
+            }
+            if (el._actionFeedbackAriaBusy === undefined) el._actionFeedbackAriaBusy = el.getAttribute?.('aria-busy') ?? null;
+            el.setAttribute?.('aria-busy', 'true');
+        }
+        function unlockActionElement(el) {
+            if (!el) return;
+            if (el.tagName === 'BUTTON' && el._actionFeedbackDisabled !== undefined) {
+                el.disabled = el._actionFeedbackDisabled;
+                delete el._actionFeedbackDisabled;
+            }
+            if (el._actionFeedbackAriaBusy !== undefined) {
+                if (el._actionFeedbackAriaBusy === null) el.removeAttribute?.('aria-busy');
+                else el.setAttribute?.('aria-busy', el._actionFeedbackAriaBusy);
+                delete el._actionFeedbackAriaBusy;
+            }
+        }
+        function beginActionFeedback(target = feedbackTarget, line = null, explicitKey = '') {
+            const key = explicitKey || actionKeyForTarget(target);
+            if (key && inFlightActionKeys.has(key)) {
+                const locked = () => {};
+                locked.locked = true;
+                locked.rebind = () => {};
+                return locked;
+            }
+            if (key) inFlightActionKeys.add(key);
             const token = ++feedbackSequence;
             const row = target?.closest?.('.editorial-row');
             const elements = [...new Set([target, row, line].filter(Boolean))];
@@ -6537,6 +6913,8 @@ export function accountImportNotice(result, baseMessage) {
                     replacementRow._actionFeedbackToken = token;
                     elements.push(replacementRow);
                 }
+                lockActionElement(replacement);
+                if (replacementRow) lockActionElement(replacementRow);
                 paint(currentState);
             };
             const paint = state => {
@@ -6549,16 +6927,20 @@ export function accountImportNotice(result, baseMessage) {
                 });
             };
             paint('busy');
+            elements.forEach(lockActionElement);
             if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
             let finished = false;
             const finish = (state, ringState = state) => {
                 if (finished) return;
                 finished = true;
+                if (key) inFlightActionKeys.delete(key);
+                elements.forEach(unlockActionElement);
                 paint(state);
                 if (token === feedbackSequence) setPreviewFrameState(ringState, 800);
                 setTimeout(() => paint('idle'), 1200);
             };
             finish.rebind = rebind;
+            finish.locked = false;
             return finish;
         }
         window.setPreviewFrameState = setPreviewFrameState;
@@ -9346,8 +9728,11 @@ export function accountImportNotice(result, baseMessage) {
             const urlEl = document.getElementById('inp-sub-url');
             const nameVal = (nameEl?.value || '').trim() || '新增专线订阅';
             const urlVal = (urlEl?.value || '').trim();
+            const finishFeedback = beginActionFeedback(urlEl, null, 'subscription:add');
+            if (finishFeedback.locked) return;
 
             const triggerError = () => {
+                finishFeedback('error');
                 WBState._isPullingSub = false;
                 setPreviewFrameState('error', 700);
                 if (urlEl) {
@@ -9414,6 +9799,7 @@ export function accountImportNotice(result, baseMessage) {
             notifyEditorialStatus('PULLING SUBSCRIPTION ENDPOINT...');
 
             // 协同后端拉取并保持约 350ms 的轻微晃动验证动效
+            let importedResult = null;
             const verifyPromise = (async () => {
                 if (!isValidHttpUrl(urlVal)) {
                     throw new Error('INVALID_URL');
@@ -9424,6 +9810,7 @@ export function accountImportNotice(result, baseMessage) {
                         body: JSON.stringify({ url: urlVal, name: nameVal })
                     }, 65000);
                     if (!res || res.ok !== true) throw new Error('PULL_FAILED');
+                    return res;
                 }
                 return true;
             })();
@@ -9431,7 +9818,9 @@ export function accountImportNotice(result, baseMessage) {
             const animDelay = new Promise(resolve => setTimeout(resolve, 350));
 
             try {
-                await Promise.all([verifyPromise, animDelay]);
+                const [verified] = await Promise.all([verifyPromise, animDelay]);
+                importedResult = verified;
+                finishFeedback('success');
 
                 // 3. 成功显示绿线 500ms，随后立即进入订阅页；数据刷新在后台进行。
                 if (urlEl) {
@@ -9451,12 +9840,10 @@ export function accountImportNotice(result, baseMessage) {
                 setTimeout(() => {
                     WBState._isPullingSub = false;
                     if (IS_PROD_ENV) {
+                        applyMetaInventory(importedResult);
                         WBState.importingSub = false;
                         WBState.egressTab = 'SUBS';
                         renderEditorialStage(true);
-                        loadAuthenticatedPanelData().then(() => {
-                            if (WBState.currentChapter === 'egress' && WBState.egressTab === 'SUBS' && !WBState.importingSub) renderEditorialStage(false);
-                        });
                         return;
                     }
                     const nextId = `SUB-0${WBState.subscriptions.length + 1}`;
@@ -9855,6 +10242,8 @@ export function accountImportNotice(result, baseMessage) {
         async function startMaintenance(steps = null) {
             if (maintenanceStarting) return;
             maintenanceStarting = true;
+            const finishFeedback = beginActionFeedback(feedbackTarget, null, 'tasks:run');
+            if (finishFeedback.locked) { maintenanceStarting = false; return; }
             if (typeof WBState !== 'undefined' && WBState?.tasks) WBState.tasks.justFinishedState = 'none';
             if (typeof syncDynamicBottomButtons === 'function') syncDynamicBottomButtons();
             if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
@@ -9873,12 +10262,15 @@ export function accountImportNotice(result, baseMessage) {
                     if (status && syncMaintenanceData(status)) renderEditorialStage(false);
                     if (typeof ensureMaintenanceFastPolling === 'function') ensureMaintenanceFastPolling();
                     notifyEditorialStatus('任务正在运行，请等待完成');
+                    finishFeedback('error');
                 } else if (response.status === 401 || response.status === 403) {
                     if (typeof setPreviewFrameState === 'function') setPreviewFrameState('error', 800);
                     notifyEditorialStatus('登录已失效或验证失败，请重新登录');
+                    finishFeedback('error');
                 } else if (!response.ok) {
                     if (typeof setPreviewFrameState === 'function') setPreviewFrameState('error', 800);
                     notifyEditorialStatus('任务启动失败，服务返回 HTTP ' + response.status);
+                    finishFeedback('error');
                 } else {
                     if (typeof WBState !== 'undefined' && WBState?.tasks) {
                         WBState.tasks.twoStageTokenArmed = false;
@@ -9893,10 +10285,12 @@ export function accountImportNotice(result, baseMessage) {
                     }
                     if (typeof ensureMaintenanceFastPolling === 'function') ensureMaintenanceFastPolling();
                     notifyEditorialStatus('日常任务已启动，令牌续期由系统自动托管');
+                    finishFeedback('success');
                 }
             } catch (_) {
                 if (typeof setPreviewFrameState === 'function') setPreviewFrameState('error', 800);
                 notifyEditorialStatus('任务启动请求失败，请检查服务连接');
+                finishFeedback('error');
             } finally {
                 maintenanceStarting = false;
                 if (typeof syncDynamicBottomButtons === 'function') syncDynamicBottomButtons();
@@ -9998,13 +10392,16 @@ export function accountImportNotice(result, baseMessage) {
                 if (!WBState.tasks.running) { notifyEditorialStatus('当前没有正在运行的任务'); return; }
                 if (taskActionPending) return;
                 taskActionPending = true;
+                const finishFeedback = beginActionFeedback(feedbackTarget, null, 'tasks:pause');
+                if (finishFeedback.locked) { taskActionPending = false; return; }
                 try {
                     const status = await safeApiFetch('/panel/api/maintenance/pause', {method: 'POST', body: JSON.stringify({paused: !WBState.tasks.pausedAll})}, 10000);
-                    if (!status) { notifyEditorialStatus('任务状态更新失败，请重试'); return; }
+                    if (!status) { finishFeedback('error'); notifyEditorialStatus('任务状态更新失败，请重试'); return; }
                     syncMaintenanceData(status);
                     renderEditorialStage(false);
                     notifyEditorialStatus(status.paused ? '当前账号处理结束后暂停本次任务' : '本次任务已继续');
-                } finally { taskActionPending = false; }
+                    finishFeedback('success');
+                } finally { taskActionPending = false; finishFeedback('idle'); }
                 return;
             }
             clearPipelineTimers();
@@ -11276,13 +11673,15 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             const types = { mp3:'audio/mpeg', wav:'audio/wav', flac:'audio/flac', m4a:'audio/mp4', aac:'audio/aac', ogg:'audio/ogg', opus:'audio/ogg', webm:'audio/webm' };
             const mime = file?.type?.startsWith('audio/') ? file.type : types[file?.name?.split('.').pop().toLowerCase()];
             const line = document.getElementById('custom-music-name-input');
-            const finishFeedback = beginActionFeedback(line);
+            const finishFeedback = beginActionFeedback(line, null, 'music:upload');
+            if (finishFeedback.locked) return;
             if (!name || !file || !mime || !file.size) {
                 finishFeedback('error');
                 notifyEditorialStatus('MUSIC // ENTER A NAME AND SELECT AN AUDIO FILE');
                 return;
             }
             return queueMusic(async () => {
+                const conflictEpoch = revisionConflictEpoch;
                 const started = Date.now();
                 let uploadPayload = file;
                 let uploadMime = mime;
@@ -11331,7 +11730,8 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 const result = await safeApiFetch('/panel/api/music/upload', {method:'POST', headers:{'Content-Type':uploadMime, 'X-Audio-Name':encodeURIComponent(name)}, body:uploadPayload}, 0x7fffffff);
                 await new Promise(resolve => setTimeout(resolve, Math.max(0, 350 - (Date.now() - started))));
                 if (!result || !Array.isArray(result.musicList)) {
-                    finishFeedback('error');
+                    const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                    finishFeedback(conflictHandled ? 'idle' : 'error');
                     const inputLine = document.getElementById('custom-music-name-input');
                     if (inputLine && inputLine.style) {
                         inputLine.style.borderBottomColor = '#ff5c74';
@@ -11347,7 +11747,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     if (typeof soundscape !== 'undefined' && soundscape && typeof soundscape.triggerErrorSound === 'function') {
                         soundscape.triggerErrorSound();
                     }
-                    notifyEditorialStatus('MUSIC // SAVE FAILED');
+                    if (!conflictHandled) notifyEditorialStatus('MUSIC // SAVE FAILED');
                     return;
                 }
                 finishFeedback('success');
@@ -11360,14 +11760,22 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         }
         function musicAction(action, id) {
             return queueMusic(async () => {
+                const finishFeedback = beginActionFeedback(feedbackTarget, null, `music:${action}:${id || 'all'}`);
+                if (finishFeedback.locked) return;
                 if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
+                const conflictEpoch = revisionConflictEpoch;
                 const result = await safeApiFetch('/panel/api/music/action', {method:'POST', body:JSON.stringify({action, id})}, 30000);
                 if (!result || !Array.isArray(result.musicList)) {
-                    setPreviewFrameState('error', 800); notifyEditorialStatus('MUSIC // SAVE FAILED'); return;
+                    const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                    finishFeedback(conflictHandled ? 'idle' : 'error');
+                    setPreviewFrameState('error', 800);
+                    if (!conflictHandled) notifyEditorialStatus('MUSIC // SAVE FAILED');
+                    return;
                 }
                 applyMusicState(result);
                 const current = result.musicList.find(m => m.id === result.activeMusicId);
                 if (current) soundscape.playCustomBackgroundTrack(current.url, current.isDefault || current.id === 'm-default');
+                finishFeedback('success');
                 setPreviewFrameState('success', 800);
             });
         }
@@ -11403,26 +11811,29 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             const item = { id: newId, date: dateStr, name, text };
             const nextList = [item, ...WBState.customization.sloganList];
             const nextCustomization = { ...WBState.customization, sloganList: nextList, activeSloganId: newId, isAdding: false };
-            WBState.customization.sloganList = nextList;
-            WBState.customization.activeSloganId = newId;
-            try {
-                if (typeof localStorage !== 'undefined') {
-                    localStorage.setItem('wb_active_slogan_id', newId);
-                    localStorage.setItem('wb_slogan_list', JSON.stringify(nextList));
-                }
-            } catch (_) {}
-            const finishFeedback = beginActionFeedback(textInp);
+            const previousState = customizationSnapshot();
+            const finishFeedback = beginActionFeedback(textInp, null, 'customization:slogan:save');
+            if (finishFeedback.locked) return;
+            const conflictEpoch = revisionConflictEpoch;
             const started = Date.now();
             const result = IS_PROD_ENV ? await safeApiFetch('/panel/api/customization', { method: 'POST', body: JSON.stringify({ customization: nextCustomization }) }, 30000) : { ok: true };
             await new Promise(resolve => setTimeout(resolve, Math.max(0, 350 - (Date.now() - started))));
             if (!result || result.ok !== true) {
-                finishFeedback('error');
-                notifyEditorialStatus('MOTTO // SAVE FAILED');
+                const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                finishFeedback(conflictHandled ? 'idle' : 'error');
+                if (!conflictHandled) {
+                    restoreCustomizationSnapshot(previousState);
+                    notifyEditorialStatus('标语保存失败，已恢复原值并重新同步权威数据');
+                    loadAuthenticatedPanelData().then(() => renderEditorialStage(false)).catch(() => {});
+                }
+                renderEditorialStage(false);
                 return;
             }
             finishFeedback('success');
             await new Promise(resolve => setTimeout(resolve, 500));
             WBState.customization = nextCustomization;
+            persistCustomizationSnapshot();
+            rememberRevisionFromResponse('/panel/api/customization', result);
             soundscape.triggerTileNote(8);
             notifyEditorialStatus('MOTTO', 'IMPORTED -> ' + name);
             applyCurrentMottoToHome();
@@ -11431,8 +11842,42 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             syncDynamicBottomButtons();
         }
 
-        async function syncCustomizationToBackend() {
-            if (!IS_PROD_ENV) return;
+        function customizationSnapshot() {
+            return {
+                sloganList: (WBState.customization.sloganList || []).map(item => ({ ...item })),
+                activeSloganId: WBState.customization.activeSloganId,
+                randomMotto: WBState.customization.randomMotto,
+                activeTheme: WBState.customization.activeTheme,
+                randomTheme: WBState.customization.randomTheme
+            };
+        }
+
+        function persistCustomizationSnapshot() {
+            try {
+                if (typeof localStorage !== 'undefined') {
+                    localStorage.setItem('wb_active_slogan_id', WBState.customization.activeSloganId);
+                    localStorage.setItem('wb_slogan_list', JSON.stringify(WBState.customization.sloganList));
+                    localStorage.setItem('wb_active_theme', WBState.customization.activeTheme);
+                }
+            } catch (_) {}
+        }
+
+        function restoreCustomizationSnapshot(snapshot) {
+            if (!snapshot) return;
+            WBState.customization.sloganList = (snapshot.sloganList || []).map(item => ({ ...item }));
+            WBState.customization.activeSloganId = snapshot.activeSloganId;
+            WBState.customization.randomMotto = snapshot.randomMotto;
+            WBState.customization.activeTheme = snapshot.activeTheme;
+            WBState.customization.randomTheme = snapshot.randomTheme;
+            persistCustomizationSnapshot();
+            if (typeof switchWeatherTheme === 'function') switchWeatherTheme(WBState.customization.activeTheme);
+            if (typeof applyCurrentMottoToHome === 'function') applyCurrentMottoToHome();
+        }
+
+        async function syncCustomizationToBackend(previousState = null, finishAction = null) {
+            if (!IS_PROD_ENV) { finishAction?.('success'); return; }
+            const snapshot = previousState || customizationSnapshot();
+            const conflictEpoch = revisionConflictEpoch;
             try {
                 const payload = {
                     sloganList: WBState.customization.sloganList,
@@ -11441,16 +11886,39 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     activeTheme: WBState.customization.activeTheme,
                     randomTheme: WBState.customization.randomTheme
                 };
-                await safeApiFetch('/panel/api/customization', {
+                const result = await safeApiFetch('/panel/api/customization', {
                     method: 'POST',
                     body: JSON.stringify({ customization: payload })
                 }, 10000);
+                if (!result || result.ok !== true) {
+                    const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                    finishAction?.(conflictHandled ? 'idle' : 'error');
+                    if (!conflictHandled) {
+                        restoreCustomizationSnapshot(snapshot);
+                        notifyEditorialStatus('个性化设置保存失败，已恢复原值');
+                        renderEditorialStage(false);
+                        syncDynamicBottomButtons();
+                        loadAuthenticatedPanelData().then(() => renderEditorialStage(false)).catch(() => {});
+                    }
+                    return;
+                }
+                finishAction?.('success');
+                rememberRevisionFromResponse('/panel/api/customization', result);
             } catch (e) {
+                finishAction?.('error');
+                if (conflictEpoch === revisionConflictEpoch) {
+                    restoreCustomizationSnapshot(snapshot);
+                    notifyEditorialStatus('个性化设置保存超时或结果未知，已重新同步权威数据');
+                    loadAuthenticatedPanelData().then(() => renderEditorialStage(false)).catch(() => {});
+                }
                 console.warn('Sync customization to backend failed:', e);
             }
         }
 
         function selectCustomSlogan(id) {
+            const previousState = customizationSnapshot();
+            const finishFeedback = beginActionFeedback(feedbackTarget, null, `customization:slogan:select:${id}`);
+            if (finishFeedback.locked) return;
             WBState.customization.randomMotto = false;
             WBState.customization.activeSloganId = id; try { if (typeof localStorage !== 'undefined') { localStorage.setItem('wb_active_slogan_id', id); localStorage.setItem('wb_slogan_list', JSON.stringify(WBState.customization.sloganList)); } } catch (_) {}
             const s = WBState.customization.sloganList.find(x => x.id === id);
@@ -11460,10 +11928,13 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             updateEditorialKeyFigures(false);
             renderEditorialStage(false);
             syncDynamicBottomButtons();
-            syncCustomizationToBackend();
+            syncCustomizationToBackend(previousState, finishFeedback);
         }
 
         function deleteCustomSlogan(id) {
+            const previousState = customizationSnapshot();
+            const finishFeedback = beginActionFeedback(feedbackTarget, null, `customization:slogan:delete:${id}`);
+            if (finishFeedback.locked) return;
             WBState.customization.sloganList = WBState.customization.sloganList.filter(x => x.id !== id);
             if (WBState.customization.activeSloganId === id && WBState.customization.sloganList.length > 0) {
                 WBState.customization.activeSloganId = WBState.customization.sloganList[0].id;
@@ -11473,10 +11944,13 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             updateEditorialKeyFigures(false);
             renderEditorialStage(false);
             syncDynamicBottomButtons();
-            syncCustomizationToBackend();
+            syncCustomizationToBackend(previousState, finishFeedback);
         }
 
         function selectCustomTheme(themeId) {
+            const previousState = customizationSnapshot();
+            const finishFeedback = beginActionFeedback(feedbackTarget, null, `customization:theme:${themeId}`);
+            if (finishFeedback.locked) return;
             WBState.customization.randomTheme = false;
             WBState.customization.activeTheme = themeId;
             soundscape.triggerTileNote(2);
@@ -11486,7 +11960,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             renderEditorialStage(false);
             syncDynamicBottomButtons();
             try { if (typeof localStorage !== 'undefined') localStorage.setItem('wb_active_theme', themeId); } catch (_) {}
-            syncCustomizationToBackend();
+            syncCustomizationToBackend(previousState, finishFeedback);
         }
 
         function cycleCustomTheme() {
@@ -11499,10 +11973,14 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 
         function triggerRandomCustomization() {
             const cust = WBState.customization;
+            const finishFeedback = beginActionFeedback(feedbackTarget, null, `customization:random:${cust.currentTab}`);
+            if (finishFeedback.locked) return;
+            const previousState = customizationSnapshot();
             soundscape.triggerTileNote(7);
             if (cust.currentTab === 'music') {
                 const pool = cust.musicList;
                 const pick = pool[Math.floor(Math.random() * pool.length)];
+                finishFeedback('idle');
                 if (pick) musicAction('random', pick.id);
                 return;
             } else if (cust.currentTab === 'slogan') {
@@ -11523,6 +12001,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             updateEditorialKeyFigures(false);
             renderEditorialStage(false);
             syncDynamicBottomButtons();
+            syncCustomizationToBackend(previousState, finishFeedback);
         }
 
         function applyCurrentMottoToHome() {
@@ -12368,25 +12847,41 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     if (checkInputChanged(elDisk, rawDisk, disk, WBState.configMemory.minDiskFreeGb)) changedInputs.push(elDisk);
                     if (checkInputChanged(elTimeout, rawTimeout, timeout, WBState.configMemory.queueTimeoutSec)) changedInputs.push(elTimeout);
 
-                    WBState.configMemory.maxBodyMb = normalizedMb;
-                    WBState.configMemory.maxConcurrent = normalizedConc;
-                    WBState.configMemory.minDiskFreeGb = normalizedDisk;
-                    WBState.configMemory.queueTimeoutSec = normalizedTimeout;
-
-                    try {
-                        if (typeof localStorage !== 'undefined') {
-                            localStorage.setItem('wb_config_memory', JSON.stringify(WBState.configMemory));
+                    const previousMemory = { ...WBState.configMemory };
+                    const previousInputs = [
+                        [elMb, previousMemory.maxBodyMb],
+                        [elConc, previousMemory.maxConcurrent],
+                        [elDisk, previousMemory.minDiskFreeGb],
+                        [elTimeout, previousMemory.queueTimeoutSec]
+                    ];
+                    const commitMemory = () => {
+                        WBState.configMemory.maxBodyMb = normalizedMb;
+                        WBState.configMemory.maxConcurrent = normalizedConc;
+                        WBState.configMemory.minDiskFreeGb = normalizedDisk;
+                        WBState.configMemory.queueTimeoutSec = normalizedTimeout;
+                        try {
+                            if (typeof localStorage !== 'undefined') {
+                                localStorage.setItem('wb_config_memory', JSON.stringify(WBState.configMemory));
+                            }
+                        } catch (_) {}
+                        if (elMb) { elMb.value = String(normalizedMb); elMb.dataset.baseline = String(normalizedMb); }
+                        if (elConc) { elConc.value = String(normalizedConc); elConc.dataset.baseline = String(normalizedConc); }
+                        if (elDisk) { elDisk.value = String(normalizedDisk); elDisk.dataset.baseline = String(normalizedDisk); }
+                        if (elTimeout) { elTimeout.value = String(normalizedTimeout); elTimeout.dataset.baseline = String(normalizedTimeout); }
+                    };
+                    const restoreMemory = () => {
+                        WBState.configMemory = { ...previousMemory };
+                        for (const [inputEl, value] of previousInputs) {
+                            if (!inputEl) continue;
+                            inputEl.value = String(value);
+                            inputEl.dataset.baseline = String(value);
                         }
-                    } catch (_) {}
-
-                    // 保存后将 DOM 中的值与基线值同步归一化（如输入 -2 会平滑更新为 -1 并更新基线）
-                    if (elMb) { elMb.value = String(normalizedMb); elMb.dataset.baseline = String(normalizedMb); }
-                    if (elConc) { elConc.value = String(normalizedConc); elConc.dataset.baseline = String(normalizedConc); }
-                    if (elDisk) { elDisk.value = String(normalizedDisk); elDisk.dataset.baseline = String(normalizedDisk); }
-                    if (elTimeout) { elTimeout.value = String(normalizedTimeout); elTimeout.dataset.baseline = String(normalizedTimeout); }
+                    };
 
                     // 保证按钮自身绝对不变绿（传入 null 阻止 beginActionFeedback 捕获当前点击按钮）
-                    const finishFeedback = beginActionFeedback(null);
+                    const finishFeedback = beginActionFeedback(null, null, 'preferences:memory');
+                    if (finishFeedback.locked) return;
+                    const conflictEpoch = revisionConflictEpoch;
                     const btnChord = document.getElementById('btn-page-chord');
                     if (btnChord) {
                         btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
@@ -12423,17 +12918,29 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                                 queue_timeout_sec: normalizedTimeout
                             })
                         }, 10000).then(result => {
-                            finishFeedback(result ? 'success' : 'error');
+                            const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                            if (result) commitMemory();
+                            else if (!conflictHandled) restoreMemory();
+                            finishFeedback(result ? 'success' : (conflictHandled ? 'idle' : 'error'));
                             if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
                             if (result) applyChangedInputsSuccess();
-                            notifyEditorialStatus(result ? `SAVED // MEMORY: ${descMb} / ${descConc} / ${descDisk} / ${descTimeout}` : '内存设置保存失败');
+                            if (result) {
+                                notifyEditorialStatus(`SAVED // MEMORY: ${descMb} / ${descConc} / ${descDisk} / ${descTimeout}`);
+                            } else if (!conflictHandled) {
+                                notifyEditorialStatus('内存设置保存失败，已恢复原值');
+                                loadAuthenticatedPanelData().then(() => renderEditorialStage(false)).catch(() => {});
+                            }
                             updateEditorialKeyFigures(true);
                         }).catch(() => {
+                            const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                            if (!conflictHandled) restoreMemory();
                             finishFeedback('error');
                             if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
-                            notifyEditorialStatus('内存设置保存失败');
+                            if (!conflictHandled) notifyEditorialStatus('内存设置保存超时或结果未知，已重新同步权威数据');
+                            loadAuthenticatedPanelData().then(() => renderEditorialStage(false)).catch(() => {});
                         });
                     } else {
+                        commitMemory();
                         finishFeedback('success');
                         if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
                         applyChangedInputsSuccess();
@@ -12499,7 +13006,9 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                         inputEl.classList.add('input-verifying-sway');
                         inputEl.style.setProperty('border-bottom-color', '#f0c987', 'important');
                     });
-                    const finishFeedback = beginActionFeedback(null);
+                    const finishFeedback = beginActionFeedback(null, null, 'preferences:core');
+                    if (finishFeedback.locked) return;
+                    const conflictEpoch = revisionConflictEpoch;
                     const btnChord = document.getElementById('btn-page-chord');
                     if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
                     safeApiFetch('/panel/api/preferences', {method: 'POST', body: JSON.stringify({credit_guard_low: threshold, subscription_refresh_hours: refreshHours})}, 10000).then(result => {
@@ -12508,9 +13017,13 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                             inputEl.style.removeProperty('border-bottom-color');
                         });
                         if (!result) {
-                            finishFeedback('error');
+                            const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                            finishFeedback(conflictHandled ? 'idle' : 'error');
                             if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
-                            flashInvalidInputs(changedInputs, '设置保存失败');
+                            if (!conflictHandled) {
+                                flashInvalidInputs(changedInputs, '设置保存失败，已重新同步权威数据');
+                                loadAuthenticatedPanelData().then(() => renderEditorialStage(false)).catch(() => {});
+                            }
                             return;
                         }
                         finishFeedback('success');
@@ -12524,8 +13037,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                                 inputEl.style.borderBottomColor = '';
                             }, 1200);
                         });
-                        WBState.configThreshold = result.credit_guard_low;
-                        WBState.configCacheHours = result.subscription_refresh_hours;
+                        syncPreferencesData(result);
                         WBState.accounts.forEach(a => { if (!isRawLowBalance(a)) a.forceOverride = false; });
                         notifyEditorialStatus('设置已保存');
                         updateEditorialKeyFigures(true);
@@ -12560,6 +13072,8 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     }
 
                     // (1) 输入密码后，应当只有上方的三条线有黄色抖动情况，右侧圆圈同步变黄
+                    const finishPasswordFeedback = beginActionFeedback(elRep, null, 'auth:password');
+                    if (finishPasswordFeedback.locked) return;
                     const pwdInputs = [elOld, elNew, elRep];
                     pwdInputs.forEach(el => {
                         el.classList.add('input-verifying-sway');
@@ -12568,16 +13082,44 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
                     notifyEditorialStatus('VERIFYING CREDENTIALS // PBKDF2...');
 
-                    setTimeout(async () => {
-                        const stopPasswordWait = () => pwdInputs.forEach(el => {
-                            el.classList.remove('input-verifying-sway');
-                            el.style.borderBottomColor = '';
-                        });
-
-                        let checkOk = false;
-                // (3) 新密码与确认值不同时，只标记确认输入框。
+                    const passwordAnimation = new Promise(resolve => setTimeout(resolve, 420));
+                    const stopPasswordWait = () => pwdInputs.forEach(el => {
+                        el.classList.remove('input-verifying-sway');
+                        el.style.borderBottomColor = '';
+                    });
+                    (async () => {
+                        let outcome = 'failed';
+                        // (3) 新密码与确认值不同时，只标记确认输入框。
                         if (newVal !== repVal) {
-                            stopPasswordWait();
+                            outcome = 'mismatch';
+                        } else {
+                            let checkOk = !IS_PROD_ENV;
+                            if (IS_PROD_ENV) {
+                                try {
+                                    const pwdRes = await safeApiFetch('/auth/password', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ old_password: oldVal, new_password: newVal, confirm_password: repVal })
+                                    }, 15000);
+                                    if (pwdRes && pwdRes.ok === true) {
+                                        checkOk = true;
+                                        if (pwdRes.csrf_token) {
+                                            csrfToken = pwdRes.csrf_token;
+                                            window.csrfToken = pwdRes.csrf_token;
+                                            localStorage.setItem('wb_csrf_token', pwdRes.csrf_token);
+                                        }
+                                    }
+                                } catch (e) {
+                                    checkOk = false;
+                                }
+                            }
+                            outcome = checkOk ? 'ok' : 'failed';
+                        }
+
+                        await passwordAnimation;
+                        stopPasswordWait();
+                        if (outcome === 'mismatch') {
+                            finishPasswordFeedback('error');
                             elRep.classList.add('input-error-shake');
                             elRep.style.borderBottomColor = '#ff5c74';
                             setTimeout(() => {
@@ -12588,30 +13130,8 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                             notifyEditorialStatus('CONFIRM PASSWORD MISMATCH');
                             return;
                         }
-
-                        // (4) 若全部正确，则向后端提交修改，只有确认新密码的横线变绿，右侧圆圈白色线条变绿
-                        if (IS_PROD_ENV) {
-                            try {
-                                const pwdRes = await safeApiFetch('/auth/password', {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ old_password: oldVal, new_password: newVal, confirm_password: repVal })
-                                }, 3000);
-                                if (pwdRes && pwdRes.ok === true) {
-                                    checkOk = true;
-                                    if (pwdRes.csrf_token) {
-                                        csrfToken = pwdRes.csrf_token;
-                                        window.csrfToken = pwdRes.csrf_token;
-                                        localStorage.setItem('wb_csrf_token', pwdRes.csrf_token);
-                                    }
-                                }
-                            } catch (e) {
-                                checkOk = false;
-                            }
-                        }
-
-                        stopPasswordWait();
-                        if (checkOk) {
+                        if (outcome === 'ok') {
+                            finishPasswordFeedback('success');
                             elRep.classList.add('input-success-green');
                             setTimeout(() => {
                                 elRep.classList.remove('input-success-green');
@@ -12624,6 +13144,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                             notifyEditorialStatus('PASSWORD SUCCESSFULLY UPDATED // 请重新登录');
                             if (IS_PROD_ENV) setTimeout(() => logoutToStartPage(true), 1200);
                         } else {
+                            finishPasswordFeedback('error');
                             elOld.classList.add('input-error-shake');
                             elOld.style.borderBottomColor = '#ff5c74';
                             setTimeout(() => {
@@ -12631,9 +13152,13 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                                 elOld.style.borderBottomColor = '';
                             }, 650);
                             setPreviewFrameState('error', 800);
-                            notifyEditorialStatus('PASSWORD UPDATE FAILED');
+                            notifyEditorialStatus('PASSWORD UPDATE FAILED // 请检查原密码或稍后重试');
                         }
-                    }, 420);
+                    })().catch(() => {
+                        stopPasswordWait();
+                        finishPasswordFeedback('error');
+                        notifyEditorialStatus('密码修改结果未知，请重新登录确认');
+                    });
                 }
 
                 if (IS_PROD_ENV) return;
@@ -13053,7 +13578,8 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         // 顶栏全局数据刷新（刷新账号池、用量、积分构成、错误记录）
         // 顶栏轻量快速刷新：仅刷新账号池额度、用量积分、构成和错误记录（不测速出口、不全量重置）
         async function triggerGlobalDataRefresh() {
-            const finishFeedback = beginActionFeedback(feedbackTarget);
+            const finishFeedback = beginActionFeedback(feedbackTarget, null, 'global:refresh');
+            if (finishFeedback.locked) return;
             soundscape.triggerTileNote(7);
             if (!IS_PROD_ENV) { finishFeedback('error'); notifyEditorialStatus('REFRESH UNAVAILABLE // DEMO DATA IS READ-ONLY'); return; }
             const result = await safeApiFetch('/panel/api/refresh', { method: 'POST', body: '{}' }, 30000, true);
@@ -13063,15 +13589,23 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 notifyEditorialStatus(failed.length ? '刷新失败 // 请检查 ' + failed.join('、') : '刷新失败 // 服务连接异常');
                 return;
             }
-            const [overview, egress, packages, logs, usage] = await Promise.all([
-                safeApiFetch('/panel/api/overview', {}, 10000),
-                safeApiFetch('/panel/api/meta/nodes', {}, 10000),
-                safeApiFetch('/panel/api/packages', {}, 10000),
-                safeApiFetch('/panel/api/request_logs?summary=1&limit=50', {}, 10000),
-                safeApiFetch('/panel/api/usage?hours=24', {}, 10000)
-            ]);
-            syncOverviewData(overview);
-            syncEgressData(egress);
+            const snapshot = result.snapshot && typeof result.snapshot === 'object' ? result.snapshot : null;
+            let overview = snapshot?.overview || null;
+            let egress = snapshot?.nodes || null;
+            let packages = snapshot?.packages || null;
+            let logs = snapshot?.logs || null;
+            let usage = snapshot?.usage || null;
+            if (!snapshot) {
+                [overview, egress, packages, logs, usage] = await Promise.all([
+                    safeApiFetch('/panel/api/overview', {}, 10000),
+                    safeApiFetch('/panel/api/meta/nodes', {}, 10000),
+                    safeApiFetch('/panel/api/packages', {}, 10000),
+                    safeApiFetch('/panel/api/request_logs?summary=1&limit=50', {}, 10000),
+                    safeApiFetch('/panel/api/usage?hours=24', {}, 10000)
+                ]);
+            }
+            if (overview) syncOverviewData(overview);
+            if (egress) syncEgressData(egress);
             if (packages?.accounts) syncPackagesData(packages);
             if (logs) syncLogsData(logs);
             if (usage) syncUsageData(usage);
@@ -13088,29 +13622,42 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             if (!acc) return;
             const label = acc.name || uid;
             if (!window.confirm(`永久删除账号「${label}」？出口绑定、用量与任务记录将清理，凭证隔离保留七天后清理。`)) return;
-            if (IS_PROD_ENV) {
-                const result = await safeApiFetch('/panel/api/accounts/' + encodeURIComponent(uid) + '/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }, 30000);
-                if (!result || result.ok !== true) {
-                    // 协同幂等优化：若该账号已被他人或另一端先行删除（404 / not found），视为已成功删除，平滑移除该行，绝不突兀报错
-                    const isAlreadyGone = result?.status === 404 || String(result?.error || '').toLowerCase().includes('not found') || String(result?.message || '').toLowerCase().includes('not found');
-                    if (!isAlreadyGone) {
-                        const detail = result?.stage ? ` // ${String(result.stage).toUpperCase()}` : '';
-                        notifyEditorialStatus(`ACCOUNT DELETE FAILED${detail} // 可重试`);
-                        if (typeof loadAuthenticatedPanelData === 'function') await loadAuthenticatedPanelData();
-                        if (typeof renderEditorialStage === 'function') renderEditorialStage(false);
-                        return;
+            const finishFeedback = beginActionFeedback(feedbackTarget, null, `account:${uid}:remove`);
+            if (finishFeedback.locked) return;
+            try {
+                if (IS_PROD_ENV) {
+                    const conflictEpoch = revisionConflictEpoch;
+                    const result = await safeApiFetch('/panel/api/accounts/' + encodeURIComponent(uid) + '/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }, 30000);
+                    if (!result || result.ok !== true) {
+                        // 协同幂等优化：若该账号已被他人或另一端先行删除（404 / not found），视为已成功删除，平滑移除该行，绝不突兀报错
+                        const isAlreadyGone = result?.status === 404 || String(result?.error || '').toLowerCase().includes('not found') || String(result?.message || '').toLowerCase().includes('not found');
+                        if (!isAlreadyGone) {
+                            const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                            finishFeedback(conflictHandled ? 'idle' : 'error');
+                            if (!conflictHandled) {
+                                const detail = result?.stage ? ` // ${String(result.stage).toUpperCase()}` : '';
+                                notifyEditorialStatus(`ACCOUNT DELETE FAILED${detail} // 可重试`);
+                                if (typeof loadAuthenticatedPanelData === 'function') await loadAuthenticatedPanelData();
+                                if (typeof renderEditorialStage === 'function') renderEditorialStage(false);
+                            }
+                            return;
+                        }
                     }
                 }
+                soundscape.triggerTileNote(2);
+                WBState.accounts = WBState.accounts.filter(a => a.uid !== uid);
+                const totalPages = Math.ceil(WBState.accounts.length / 4) || 1;
+                if (WBState.accountPage >= totalPages) {
+                    WBState.accountPage = Math.max(0, totalPages - 1);
+                }
+                notifyEditorialStatus(`ACCOUNT REMOVED // ${acc.name.toUpperCase()}`);
+                updateEditorialKeyFigures(true);
+                renderEditorialStage(true);
+                finishFeedback('success');
+            } catch (_) {
+                finishFeedback('error');
+                notifyEditorialStatus('ACCOUNT DELETE FAILED // 可重试');
             }
-            soundscape.triggerTileNote(2);
-            WBState.accounts = WBState.accounts.filter(a => a.uid !== uid);
-            const totalPages = Math.ceil(WBState.accounts.length / 4) || 1;
-            if (WBState.accountPage >= totalPages) {
-                WBState.accountPage = Math.max(0, totalPages - 1);
-            }
-            notifyEditorialStatus(`ACCOUNT REMOVED // ${acc.name.toUpperCase()}`);
-            updateEditorialKeyFigures(true);
-            renderEditorialStage(true);
         };
 
         document.getElementById('btn-about').addEventListener('click', () => {
@@ -13190,14 +13737,19 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             try {
                 if (!nodeID && WBState.egressTab === 'SUBS') {
                     const ids = WBState.subscriptions.map(item => item.id);
-                    let failed = 0;
-                    let parsedNodes = 0;
-                    for (const id of ids) {
-                        const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh', id})}, 65000);
-                        if (!result || result.ok !== true) failed++;
-                        else if (Number.isFinite(result.nodes)) parsedNodes += result.nodes;
+                    const conflictEpoch = revisionConflictEpoch;
+                    const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh_all'})}, 65000, true);
+                    if (conflictEpoch !== revisionConflictEpoch || !result) {
+                        const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                        finishFeedback(conflictHandled ? 'idle' : 'error', conflictHandled ? 'idle' : 'error');
+                        return;
                     }
-                    await loadAuthenticatedPanelData();
+                    applyMetaInventory(result);
+                    const failed = Number.isFinite(result.failed) ? result.failed : 0;
+                    const parsedNodes = (Array.isArray(result.results) ? result.results : []).reduce((sum, item) => {
+                        const count = Number(item?.result?.nodes);
+                        return sum + (Number.isFinite(count) ? count : 0);
+                    }, 0);
                     notifyEditorialStatus(failed
                         ? `订阅校验完成：${ids.length - failed} 成功，${failed} 失败，已解析 ${parsedNodes} 个节点（未测速）`
                         : `订阅校验成功，已解析 ${parsedNodes} 个节点（未测速）`);
@@ -13207,22 +13759,28 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     if (!job || !job.id) { notifyEditorialStatus('节点测速启动失败'); finishFeedback('error'); return; }
                     notifyEditorialStatus('节点测速进行中');
                     let status = job;
+                    let pollDelay = 250;
                     while (status.running) {
-                        await new Promise(resolve => setTimeout(resolve, 1000));
+                        await new Promise(resolve => setTimeout(resolve, pollDelay));
+                        pollDelay = 1000;
                         status = await safeApiFetch('/panel/api/meta/tests', {}, 10000);
                         if (!status || status.id !== job.id) { notifyEditorialStatus('节点测速状态读取失败'); finishFeedback('error'); return; }
-                        syncEgressData(await safeApiFetch('/panel/api/meta/nodes', {}, 10000));
+                        if (Array.isArray(status.nodes)) syncEgressData({ nodes: status.nodes });
                         if (WBState.ringState !== 'busy' && typeof setPreviewFrameState === 'function') {
                             setPreviewFrameState('busy', 0);
                         }
                         renderEditorialStage(false);
                         finishFeedback.rebind();
                     }
-                    const finalNodes = await safeApiFetch('/panel/api/meta/nodes', {}, 10000);
-                    if (!finalNodes || !Array.isArray(finalNodes.nodes)) {
-                        notifyEditorialStatus('节点测速结果读取失败'); finishFeedback('error'); return;
+                    if (Array.isArray(status.nodes)) {
+                        syncEgressData({ nodes: status.nodes });
+                    } else {
+                        const finalNodes = await safeApiFetch('/panel/api/meta/nodes', {}, 10000);
+                        if (!finalNodes || !Array.isArray(finalNodes.nodes)) {
+                            notifyEditorialStatus('节点测速结果读取失败'); finishFeedback('error'); return;
+                        }
+                        syncEgressData(finalNodes);
                     }
-                    syncEgressData(finalNodes);
                     const activeAccounts = Array.isArray(WBState.accounts) ? WBState.accounts : [];
                     const prodMode = (typeof IS_PROD_ENV !== 'undefined') ? IS_PROD_ENV : true;
                     const selected = nodeID ? WBState.nodes.find(n => n.id === nodeID) : null;
@@ -13273,21 +13831,34 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 if (!account) return;
                 if (account.deletionPending) { return window.deleteAccountItem(uid); }
                 if (account.state === 'BLOCKED') { beginActionFeedback()('error'); notifyEditorialStatus('令牌已隔离，请重新授权'); return; }
+                const finishFeedback = beginActionFeedback(feedbackTarget, null, `account:${uid}:toggle`);
+                if (finishFeedback.locked) return;
+                const conflictEpoch = revisionConflictEpoch;
                 const result = await safeApiFetch('/panel/api/accounts/' + encodeURIComponent(uid) + '/toggle_disabled', {method: 'POST', body: JSON.stringify({disabled: account.manualOn})}, 10000);
-                if (!result?.ok) { beginActionFeedback()('error'); notifyEditorialStatus(account.state === 'BLOCKED' ? '令牌已隔离，请重新授权' : '账号状态更新失败'); return; }
-                const [ov, eg] = await Promise.all([
-                    safeApiFetch('/panel/api/overview', {}, 10000),
-                    safeApiFetch('/panel/api/meta/nodes', {}, 10000)
-                ]);
-                if (ov) syncOverviewData(ov);
-                if (eg) syncEgressData(eg);
+                if (!result?.ok) {
+                    const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                    finishFeedback(conflictHandled ? 'idle' : 'error');
+                    if (!conflictHandled) notifyEditorialStatus(account.state === 'BLOCKED' ? '令牌已隔离，请重新授权' : '账号状态更新失败');
+                    return;
+                }
+                if (!applyAccountMutationSnapshot(result)) {
+                    const [overview, nodes] = await Promise.all([
+                        safeApiFetch('/panel/api/overview', {}, 3500),
+                        safeApiFetch('/panel/api/meta/nodes', {}, 3500)
+                    ]);
+                    if (overview) syncOverviewData(overview);
+                    if (nodes) syncEgressData(nodes);
+                }
+                finishFeedback('success');
                 renderEditorialStage(false);
             };
             window.bindAccountEgress = async (uid, nodeName) => {
                 const node = WBState.nodes.find(item => item.id === nodeName);
                 if (!node) return;
                 if (isEgressNodeUnavailable(node)) { beginActionFeedback()('error'); notifyEditorialStatus('节点超时或不可用，请前往账号出口刷新测速'); return; }
-                const finishFeedback = beginActionFeedback();
+                const finishFeedback = beginActionFeedback(feedbackTarget, null, `account:${uid}:bind`);
+                if (finishFeedback.locked) return;
+                const conflictEpoch = revisionConflictEpoch;
                 const doBind = (force) => safeApiFetch(
                     '/panel/api/meta/accounts/' + encodeURIComponent(uid) + '/bind',
                     {method: 'POST', body: JSON.stringify(force ? {node: node.id, force: true} : {node: node.id})},
@@ -13314,17 +13885,22 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                         result = await doBind(true);
                     }
                     if (!result?.ok) {
-                        finishFeedback('error');
-                        notifyEditorialStatus(formatEgressErrorMessage(result?.error, '出口绑定失败'));
+                        const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                        finishFeedback(conflictHandled ? 'idle' : 'error');
+                        if (!conflictHandled) notifyEditorialStatus(formatEgressErrorMessage(result?.error, '出口绑定失败'));
                         return;
                     }
                     finishFeedback('success');
-                    const [nodesRes, matrixRes] = await Promise.all([
-                        safeApiFetch('/panel/api/meta/nodes', {}, 10000),
-                        safeApiFetch('/panel/api/egress', {}, 3500)
-                    ]);
-                    if (nodesRes) syncEgressData(nodesRes);
-                    if (matrixRes) syncEgressMatrixData(matrixRes);
+                    if (result.nodes || result.snapshot?.nodes || result.egress) {
+                        applyMetaInventory(result);
+                    } else {
+                        const [nodesRes, matrixRes] = await Promise.all([
+                            safeApiFetch('/panel/api/meta/nodes', {}, 10000),
+                            safeApiFetch('/panel/api/egress', {}, 3500)
+                        ]);
+                        if (nodesRes) syncEgressData(nodesRes);
+                        if (matrixRes) syncEgressMatrixData(matrixRes);
+                    }
                     renderEditorialStage(false);
                 } catch (_) {
                     finishFeedback('error');
@@ -13409,15 +13985,20 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 renderEditorialStage(false);
             };
             const subscriptionAction = async (action, id, extra = {}) => {
-                const finishFeedback = beginActionFeedback();
+                const finishFeedback = beginActionFeedback(feedbackTarget, null, `subscription:${action}:${id || 'all'}`);
+                if (finishFeedback.locked) return;
+                const conflictEpoch = revisionConflictEpoch;
                 const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action, id, ...extra})}, 65000, true);
                 if (!result || result.ok === false) {
-                    finishFeedback('error');
-                    notifyEditorialStatus(result?.error === 'subscription has no stored URL' ? '缺少订阅链接，请重新导入' : formatEgressErrorMessage(result?.error, '订阅操作失败'));
+                    const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                    finishFeedback(conflictHandled ? 'idle' : 'error');
+                    if (!conflictHandled) {
+                        notifyEditorialStatus(result?.error === 'subscription has no stored URL' ? '缺少订阅链接，请重新导入' : formatEgressErrorMessage(result?.error, '订阅操作失败'));
+                    }
                     return;
                 }
+                applyMetaInventory(result);
                 finishFeedback('success');
-                await loadAuthenticatedPanelData();
                 renderEditorialStage(false);
                 finishFeedback.rebind();
                 if (action === 'refresh') {
@@ -13901,7 +14482,8 @@ window.resetOAuthLoginLink = () => {
                 notifyEditorialStatus('测速或订阅刷新进行中，请稍候');
                 return;
             }
-            const finishFeedback = beginActionFeedback();
+            const finishFeedback = beginActionFeedback(feedbackTarget, null, 'subscription:refresh_all');
+            if (finishFeedback.locked) return;
             if (!IS_PROD_ENV) {
                 WBState.subscriptions.forEach(sub => { sub.ageHours = 0.1; });
                 WBState.frozenAccountNodeIds = null;
@@ -13931,19 +14513,19 @@ window.resetOAuthLoginLink = () => {
                     notifyEditorialStatus('暂无可刷新的订阅来源');
                     return;
                 }
-                let failed = 0;
-                let parsedNodes = 0;
-                let firstErr = '';
-                for (const id of ids) {
-                    const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh', id})}, 65000, true);
-                    if (!result || result.ok !== true) {
-                        failed++;
-                        if (!firstErr && result?.error) firstErr = result.error;
-                    } else if (Number.isFinite(result.nodes)) {
-                        parsedNodes += result.nodes;
-                    }
+                const conflictEpoch = revisionConflictEpoch;
+                const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh_all'})}, 65000, true);
+                if (conflictEpoch !== revisionConflictEpoch || !result) {
+                    finishFeedback('error');
+                    return;
                 }
-                await loadAuthenticatedPanelData();
+                applyMetaInventory(result);
+                const failed = Number.isFinite(result.failed) ? result.failed : 0;
+                const parsedNodes = (Array.isArray(result.results) ? result.results : []).reduce((sum, item) => {
+                    const count = Number(item?.result?.nodes);
+                    return sum + (Number.isFinite(count) ? count : 0);
+                }, 0);
+                const firstErr = (Array.isArray(result.results) ? result.results : []).find(item => item && item.ok === false && item.error)?.error || '';
                 WBState.frozenAccountNodeIds = null;
                 if (failed > 0 && failed === ids.length && firstErr) {
                     notifyEditorialStatus(formatEgressErrorMessage(firstErr, '订阅刷新失败'));
@@ -13970,14 +14552,16 @@ window.resetOAuthLoginLink = () => {
                 }
             }
             const finishFeedback = beginActionFeedback();
+            const conflictEpoch = revisionConflictEpoch;
             try {
                 const res = await safeApiFetch('/panel/api/egress/default', {
                     method: 'POST',
                     body: JSON.stringify({ node: nodeID || '' })
                 }, 35000, true);
                 if (!res?.ok) {
-                    finishFeedback('error');
-                    notifyEditorialStatus('设置默认出口失败 // ' + formatEgressErrorMessage(res?.error, '网络超时'));
+                    const conflictHandled = conflictEpoch !== revisionConflictEpoch;
+                    finishFeedback(conflictHandled ? 'idle' : 'error');
+                    if (!conflictHandled) notifyEditorialStatus('设置默认出口失败 // ' + formatEgressErrorMessage(res?.error, '网络超时'));
                     return;
                 }
                 WBState.systemDefaultNode = nodeID || '';

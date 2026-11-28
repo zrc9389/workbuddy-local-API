@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,6 +75,16 @@ func Open(o Options) (*Store, error) {
 	if e != nil {
 		return nil, e
 	}
+
+	// A receipt .tmp is never authoritative. At startup no writer from this
+	// process can own one, so all such files are crash leftovers.
+	for _, f := range rows {
+		if !f.IsDir() && strings.HasSuffix(f.Name(), ".json.tmp") {
+			_ = os.Remove(filepath.Join(root, f.Name()))
+		}
+	}
+
+	kept := map[string]bool{}
 	for _, f := range rows {
 		if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
 			continue
@@ -86,25 +97,51 @@ func Open(o Options) (*Store, error) {
 		if json.Unmarshal(raw, &r) != nil || len(r.ID) != 32 || strings.Trim(r.ID, "0123456789abcdef") != "" {
 			return nil, errors.New("invalid spool receipt")
 		}
-		if r.State == "committed" || r.State == "cancelled" {
+
+		// Receipts left before upstream dispatch are safe to discard: replaying
+		// them could duplicate a request, and keeping them only leaks disk and
+		// permanently consumes the queue quota.
+		if r.State != "dispatch_intent" && r.State != "unknown" {
+			removeSpoolArtifacts(root, r.ID)
 			continue
 		}
-		st, e := os.Stat(filepath.Join(root, r.ID+".body"))
-		if errors.Is(e, os.ErrNotExist) && r.State == "receiving" {
-			continue
-		}
+
+		bodyPath := filepath.Join(root, r.ID+".body")
+		st, e := os.Stat(bodyPath)
 		if e != nil {
-			return nil, e
+			removeSpoolArtifacts(root, r.ID)
+			continue
 		}
 		r.State = "unknown"
 		j := &Job{s: s, r: r, reserved: st.Size()}
 		s.jobs[r.ID] = j
+		kept[r.ID] = true
 		s.bytes += st.Size()
-		if len(s.jobs) > o.MaxJobs || s.bytes > o.MaxBytes {
-			return nil, errors.New("unresolved spool exceeds capacity")
+	}
+
+	// Remove orphan bodies without a preserved receipt. This also covers a
+	// crash between receipt write and body creation in older versions.
+	for _, f := range rows {
+		name := f.Name()
+		if f.IsDir() || !strings.HasSuffix(name, ".body") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".body")
+		if !kept[id] {
+			_ = os.Remove(filepath.Join(root, name))
 		}
 	}
+
+	if len(s.jobs) > o.MaxJobs || s.bytes > o.MaxBytes {
+		log.Printf("[spool] recovered backlog exceeds configured capacity (jobs=%d/%d bytes=%d/%d); Open continues in read/cleanup-only state", len(s.jobs), o.MaxJobs, s.bytes, o.MaxBytes)
+	}
 	return s, nil
+}
+
+func removeSpoolArtifacts(dir, id string) {
+	_ = os.Remove(filepath.Join(dir, id+".body"))
+	_ = os.Remove(filepath.Join(dir, id+".json"))
+	_ = os.Remove(filepath.Join(dir, id+".json.tmp"))
 }
 func (s *Store) Stage(ctx context.Context, src io.Reader, max int64) (*Job, error) {
 	if max < 1 {
@@ -125,12 +162,12 @@ func (s *Store) Stage(ctx context.Context, src io.Reader, max int64) (*Job, erro
 	s.bytes += max
 	s.mu.Unlock()
 	if e := j.Mark("receiving"); e != nil {
-		j.abort()
+		j.Discard()
 		return nil, e
 	}
 	f, e := os.OpenFile(j.path(), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if e != nil {
-		j.abort()
+		j.Discard()
 		return nil, e
 	}
 	h := sha256.New()
@@ -170,8 +207,7 @@ func (s *Store) Stage(ctx context.Context, src io.Reader, max int64) (*Job, erro
 		e = ce
 	}
 	if e != nil {
-		_ = os.Remove(j.path())
-		j.abort()
+		j.Discard()
 		return nil, e
 	}
 	s.mu.Lock()
@@ -181,8 +217,7 @@ func (s *Store) Stage(ctx context.Context, src io.Reader, max int64) (*Job, erro
 	j.r.SHA256 = hex.EncodeToString(h.Sum(nil))
 	s.mu.Unlock()
 	if e = j.Mark("queued"); e != nil {
-		_ = os.Remove(j.path())
-		j.abort()
+		j.Discard()
 		return nil, e
 	}
 	return j, nil
@@ -198,11 +233,23 @@ func (s *Store) CapacityRemaining() int64 {
 }
 func (j *Job) path() string { return filepath.Join(j.s.opts.Dir, j.r.ID+".body") }
 func (j *Job) abort() {
-	_ = os.Remove(filepath.Join(j.s.opts.Dir, j.r.ID+".json"))
 	j.s.mu.Lock()
 	defer j.s.mu.Unlock()
+	if _, ok := j.s.jobs[j.r.ID]; !ok {
+		return
+	}
 	delete(j.s.jobs, j.r.ID)
 	j.s.bytes -= j.reserved
+}
+
+// Discard removes a staged job without writing another receipt. It is used
+// when the dispatch-intent receipt itself cannot be persisted.
+func (j *Job) Discard() {
+	if j == nil {
+		return
+	}
+	removeSpoolArtifacts(j.s.opts.Dir, j.r.ID)
+	j.abort()
 }
 func (j *Job) Open() (io.ReadCloser, error) {
 	f, e := os.Open(j.path())
@@ -271,13 +318,15 @@ func (j *Job) Complete(state string) error {
 		return fmt.Errorf("invalid terminal state")
 	}
 	if e := j.Mark(state); e != nil {
+		// A failed terminal receipt must not strand the body or its quota.
+		removeSpoolArtifacts(j.s.opts.Dir, j.r.ID)
+		j.abort()
 		return e
 	}
 	// 严格终态资源回收：无论最终状态为 committed、cancelled 还是 unknown，
 	// 在请求终态均必须清理私有临时文件并调用 abort() 归还 s.jobs 槽位与 s.bytes 配额，
 	// 彻底杜绝异常失败请求残留导致累计 32 次后锁死整个排队队列的重大缺陷。
-	_ = os.Remove(j.path())
-	_ = os.Remove(filepath.Join(j.s.opts.Dir, j.r.ID+".json"))
+	removeSpoolArtifacts(j.s.opts.Dir, j.r.ID)
 	j.abort()
 	return nil
 }

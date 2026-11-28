@@ -835,6 +835,9 @@ type Client struct {
 	// DeviceTokenFile 设备 token 文件路径兜底（宿主落盘的桌面端 token，5 分钟读取缓存）。
 	DeviceTokenFile string
 
+	// TempDir is the instance-private spill directory for large request
+	// preparation. Empty keeps the historical os.TempDir() fallback.
+	TempDir       string
 	ChatBaseCN    string
 	BillingBaseCN string
 	// WebBaseCN 官网（workbuddy.cn）域：部分「任务领奖」类接口只在此域提供
@@ -1318,6 +1321,7 @@ func (c *Client) ChatStreamSpoolContext(ctx context.Context, a *auth.Auth, ra io
 		efforts, defs = globalEffortMap(efforts, defs)
 	}
 	prepReader, prepSize, cleanup, perr := PrepareSpoolFile(ra, size, SpoolPrepareOptions{
+		TempDir:        c.TempDir,
 		Sanitize:       c.SanitizeFingerprints.Load(),
 		Efforts:        efforts,
 		DefaultEfforts: defs,

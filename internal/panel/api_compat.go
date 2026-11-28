@@ -2,6 +2,7 @@ package panel
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -20,7 +21,7 @@ func (p *Panel) accountsList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts":       accts,
+		"accounts":       p.accountsWithRevision(accts),
 		"total":          total,
 		"healthy":        healthy,
 		"cooling":        cooling,
@@ -111,16 +112,18 @@ func (p *Panel) capabilitiesGet(w http.ResponseWriter, r *http.Request) {
 // modelPolicyGet 返回当前模型策略快照
 func (p *Panel) modelPolicyGet(w http.ResponseWriter, r *http.Request) {
 	if p.modelPolicy != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"models": p.modelPolicy.Snapshot()})
+		models, revision := p.modelPolicy.SnapshotWithRevision()
+		writeJSON(w, http.StatusOK, map[string]any{"models": models, "revision": revision})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": map[string]any{}})
+	writeJSON(w, http.StatusOK, map[string]any{"models": map[string]any{}, "revision": 1})
 }
 
 // modelPolicySet 更新单模型策略配置
 func (p *Panel) modelPolicySet(w http.ResponseWriter, r *http.Request) {
 	var v struct {
-		ID string `json:"id"`
+		ID               string `json:"id"`
+		ExpectedRevision int64  `json:"expected_revision"`
 		modelpolicy.Rule
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&v) != nil {
@@ -128,19 +131,32 @@ func (p *Panel) modelPolicySet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.modelPolicy != nil {
-		if err := p.modelPolicy.Set(v.ID, v.Rule); err != nil {
+		revision, models, err := p.modelPolicy.SetIfRevision(requestRevision(r, v.ExpectedRevision), v.ID, v.Rule)
+		if errors.Is(err, modelpolicy.ErrRevisionConflict) {
+			writeRevisionConflict(w, revision, map[string]any{"models": models, "revision": revision})
+			return
+		}
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revision": revision, "models": models})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revision": 1, "models": map[string]any{}})
 }
 
 // customizationGet 返回前端个性化配置（音乐、文案、主题等）
 func (p *Panel) customizationGet(w http.ResponseWriter, r *http.Request) {
 	p.customMu.RLock()
 	defer p.customMu.RUnlock()
-	writeJSON(w, http.StatusOK, p.customData)
+	out := cloneJSONMap(p.customData)
+	if p.customizationRev < 1 {
+		out["revision"] = 1
+	} else {
+		out["revision"] = p.customizationRev
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // customizationSet 存储并合并前端个性化配置（音乐、文案、主题等）
@@ -154,20 +170,34 @@ func (p *Panel) customizationSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "customization patch is empty")
 		return
 	}
-	p.customMu.Lock()
-	previous := make(map[string]any, len(p.customData))
-	for k, v := range p.customData {
-		previous[k] = v
+	expected := requestRevision(r, int64FromAny(patch["expected_revision"]))
+	delete(patch, "expected_revision")
+	if len(patch) == 0 {
+		writeErr(w, http.StatusBadRequest, "customization patch is empty")
+		return
 	}
+	p.customMu.Lock()
+	if p.customizationRev < 1 {
+		p.customizationRev = 1
+	}
+	revision := p.customizationRev
+	if expected > 0 && expected != revision {
+		latest := cloneJSONMap(p.customData)
+		latest["revision"] = revision
+		p.customMu.Unlock()
+		writeRevisionConflict(w, revision, latest)
+		return
+	}
+	next := cloneJSONMap(p.customData)
 	for k, v := range patch {
-		p.customData[k] = v
+		next[k] = cloneJSONValue(v)
 	}
 
 	// 确保在 customization 子节点中也同步该属性（如 is_muted），并构造标准 panel.customization 层级持久化
-	custObj, _ := p.customData["customization"].(map[string]any)
+	custObj, _ := next["customization"].(map[string]any)
 	if custObj == nil {
 		custObj = make(map[string]any)
-		p.customData["customization"] = custObj
+		next["customization"] = custObj
 	}
 	for k, v := range patch {
 		if k != "customization" {
@@ -180,16 +210,27 @@ func (p *Panel) customizationSet(w http.ResponseWriter, r *http.Request) {
 			"customization": custObj,
 		},
 	})
-	if marshalErr == nil && p.cfg.SaveConfig != nil {
+	if marshalErr != nil {
+		p.customMu.Unlock()
+		writeErr(w, http.StatusInternalServerError, "could not persist customization")
+		return
+	}
+	savedConfig := p.cfg.SaveConfig != nil
+	if savedConfig {
 		if _, saveErr := p.cfg.SaveConfig(encoded); saveErr != nil {
-			p.customData = previous
 			p.customMu.Unlock()
 			writeErr(w, http.StatusInternalServerError, "could not persist customization")
 			return
 		}
 	}
-	outBytes, _ := json.Marshal(map[string]any{"ok": true, "data": p.customData})
+	p.customData = next
+	p.customizationRev = revision + 1
+	nextRevision := p.customizationRev
+	outBytes, _ := json.Marshal(map[string]any{"ok": true, "data": p.customData, "revision": nextRevision})
 	p.customMu.Unlock()
+	if savedConfig {
+		p.bumpConfigRevision()
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(outBytes)
@@ -201,6 +242,7 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 	// by the refresh control.  Each operation reports its own result so a
 	// failed upstream call cannot be presented as a successful full refresh.
 	result := map[string]any{}
+	var packagesSnapshot any = map[string]any{}
 	allOK := true
 	if p.cfg.Scheduler == nil {
 		result["balance"] = map[string]any{"ok": false, "error": "scheduler unavailable"}
@@ -245,6 +287,7 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if json.Unmarshal(rec.body, &body) == nil {
 				result["packages"] = map[string]any{"ok": true, "data": body}
+				packagesSnapshot = body
 			} else {
 				result["packages"] = map[string]any{"ok": false, "error": "invalid package response"}
 				allOK = false
@@ -258,7 +301,22 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 		// for a successful operation.
 		status = http.StatusServiceUnavailable
 	}
-	writeJSON(w, status, map[string]any{"ok": allOK, "components": result, "refreshed_at": time.Now().UTC()})
+	usageSnapshot := any(map[string]any{})
+	if p.cfg.Pool != nil {
+		usageSnapshot = p.usageSnapshot(r)
+	}
+	writeJSON(w, status, map[string]any{
+		"ok":         allOK,
+		"components": result,
+		"snapshot": map[string]any{
+			"overview": p.overviewSnapshot(r),
+			"nodes":    p.nodesSnapshot(),
+			"packages": packagesSnapshot,
+			"logs":     p.logsSnapshot(r),
+			"usage":    usageSnapshot,
+		},
+		"refreshed_at": time.Now().UTC(),
+	})
 }
 
 // globalSync 通用状态同步确认入口

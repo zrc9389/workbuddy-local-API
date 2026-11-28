@@ -14,13 +14,14 @@ type Rule struct {
 	ContextLength int  `json:"context_length,omitempty"`
 }
 type Store struct {
-	mu    sync.RWMutex
-	path  string
-	rules map[string]Rule
+	mu       sync.RWMutex
+	path     string
+	rules    map[string]Rule
+	revision int64
 }
 
 func Open(path string) (*Store, error) {
-	s := &Store{path: path, rules: map[string]Rule{}}
+	s := &Store{path: path, rules: map[string]Rule{}, revision: 1}
 	if path != "" {
 		b, e := os.ReadFile(path)
 		if e == nil {
@@ -36,16 +37,31 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 func (s *Store) Set(id string, r Rule) error {
+	_, _, err := s.SetIfRevision(0, id, r)
+	return err
+}
+
+// SetIfRevision updates one model rule when expected is zero (legacy caller)
+// or matches the current revision. The returned snapshot is always the latest
+// revision plus its authoritative rule set.
+func (s *Store) SetIfRevision(expected int64, id string, r Rule) (int64, map[string]Rule, error) {
 	id = canonical(id)
 	if id == "" || len(id) > 200 || strings.ContainsAny(id, "\r\n\x00") || r.ContextLength < 0 || r.ContextLength > 10000000 {
-		return errors.New("invalid model policy")
+		return 0, nil, errors.New("invalid model policy")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.revision < 1 {
+		s.revision = 1
+	}
+	if expected > 0 && expected != s.revision {
+		return s.revision, s.snapshotLocked(), ErrRevisionConflict
+	}
 	old, exists := s.rules[id]
 	s.rules[id] = r
 	if s.path == "" {
-		return nil
+		s.revision++
+		return s.revision, s.snapshotLocked(), nil
 	}
 	b, e := json.Marshal(s.rules)
 	if e == nil {
@@ -63,8 +79,10 @@ func (s *Store) Set(id string, r Rule) error {
 		} else {
 			delete(s.rules, id)
 		}
+		return s.revision, s.snapshotLocked(), e
 	}
-	return e
+	s.revision++
+	return s.revision, s.snapshotLocked(), nil
 }
 func (s *Store) Disabled(id string) bool {
 	s.mu.RLock()
@@ -74,12 +92,34 @@ func (s *Store) Disabled(id string) bool {
 func (s *Store) Snapshot() map[string]Rule {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.snapshotLocked()
+}
+
+func (s *Store) SnapshotWithRevision() (map[string]Rule, int64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	revision := s.revision
+	if revision < 1 {
+		revision = 1
+	}
+	return s.snapshotLocked(), revision
+}
+
+func (s *Store) snapshotLocked() map[string]Rule {
 	r := map[string]Rule{}
 	for k, v := range s.rules {
 		r[k] = v
 	}
 	return r
 }
+
+// ErrRevisionConflict lets the HTTP layer distinguish optimistic-lock misses
+// from validation and persistence errors.
+var ErrRevisionConflict error = revisionConflictError{}
+
+type revisionConflictError struct{}
+
+func (revisionConflictError) Error() string { return "revision conflict" }
 func (s *Store) Apply(in []map[string]any) []map[string]any {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

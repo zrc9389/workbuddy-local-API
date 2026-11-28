@@ -40,6 +40,7 @@ type SpoolMeta struct {
 
 // SpoolPrepareOptions 落盘大请求的流式改写选项（与小请求 prepareBody/handler 管线对齐）。
 type SpoolPrepareOptions struct {
+	TempDir        string
 	Sanitize       bool
 	Efforts        map[string][]string
 	DefaultEfforts map[string]string
@@ -549,7 +550,7 @@ func PrepareSpoolFile(ra io.ReaderAt, size int64, opts SpoolPrepareOptions) (io.
 		}
 	}
 
-	outFile, err := os.CreateTemp("", "wb_spool_prep_*.tmp")
+	outFile, err := os.CreateTemp(opts.TempDir, "wb_spool_prep_*.tmp")
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("create prepared spool file: %w", err)
 	}

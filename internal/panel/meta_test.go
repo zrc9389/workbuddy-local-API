@@ -200,3 +200,50 @@ func TestMetaSubscriptionIdentityBoundaries(t *testing.T) {
 		t.Fatalf("unrevealed id must not return a url: %d %s", reveal.Code, reveal.Body.String())
 	}
 }
+
+func TestMetaSingleHopInventorySnapshots(t *testing.T) {
+	p := ioTestPanel(t)
+	m, err := metacore.New(metacore.Options{Dir: t.TempDir(), Demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	p.cfg.Meta = m
+
+	tests := httptest.NewRecorder()
+	p.MetaTests(tests, httptest.NewRequest(http.MethodGet, "/panel/api/meta/tests", nil))
+	if tests.Code != http.StatusOK {
+		t.Fatalf("meta tests: %d %s", tests.Code, tests.Body.String())
+	}
+	if body := decodePanelJSON(t, tests); body["nodes"] == nil {
+		t.Fatalf("meta tests missing nodes snapshot: %v", body)
+	}
+
+	refreshAll := httptest.NewRecorder()
+	p.MetaSubscriptions(refreshAll, httptest.NewRequest(http.MethodPost, "/panel/api/meta/subscriptions", strings.NewReader(`{"action":"refresh_all"}`)))
+	if refreshAll.Code != http.StatusOK {
+		t.Fatalf("refresh_all: %d %s", refreshAll.Code, refreshAll.Body.String())
+	}
+	refreshBody := decodePanelJSON(t, refreshAll)
+	if refreshBody["subscriptions"] == nil || refreshBody["nodes_list"] == nil || refreshBody["snapshot"] == nil {
+		t.Fatalf("refresh_all missing inventory: %v", refreshBody)
+	}
+
+	nodes := m.Nodes().Nodes
+	if len(nodes) == 0 {
+		t.Fatal("demo manager returned no nodes")
+	}
+	a := &auth.Auth{UID: "meta-snapshot-account"}
+	p.cfg.Pool.Add(a)
+	bind := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/panel/api/meta/accounts/"+a.UID+"/bind", strings.NewReader(`{"node":"`+nodes[0].ID+`"}`))
+	req.SetPathValue("uid", a.UID)
+	p.MetaBind(bind, req)
+	if bind.Code != http.StatusOK {
+		t.Fatalf("meta bind: %d %s", bind.Code, bind.Body.String())
+	}
+	bindBody := decodePanelJSON(t, bind)
+	if bindBody["nodes"] == nil || bindBody["egress"] == nil || bindBody["snapshot"] == nil {
+		t.Fatalf("meta bind missing snapshots: %v", bindBody)
+	}
+}

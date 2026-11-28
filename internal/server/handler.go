@@ -14,8 +14,10 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/telemetry"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
+	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -35,6 +37,7 @@ type Config struct {
 	MinDiskFreeGB      float64
 	QueueTimeoutSec    int
 	MaxWorkingBytes    int64
+	TempDir            string
 	Pool               *pool.Pool
 	Upstream           *upstream.Client
 
@@ -44,11 +47,11 @@ type Config struct {
 	// StickyCount 返回当前粘性会话绑定数（供 /status）；nil 时报告 0。
 	StickyCount func() int
 	// RedisMode 观测字段（"upstash" / "noop"），供 /status 透出。
-	RedisMode       string
-	SoftCooldown    time.Duration // 429/限流文案软冷却基数，默认 600s（连续触发指数退避，封顶 soft_rate_max）
+	RedisMode        string
+	SoftCooldown     time.Duration // 429/限流文案软冷却基数，默认 600s（连续触发指数退避，封顶 soft_rate_max）
 	RefreshSkew      time.Duration // token 提前刷新窗口，默认 10m
 	SSEFirstBytePing time.Duration // SSE 首包等待保活心跳阈值（0=默认5s，<0禁用）
-	RestrictionHold time.Duration // 11140 风控连坐全池暂停时长（默认 30m；<0 关闭）
+	RestrictionHold  time.Duration // 11140 风控连坐全池暂停时长（默认 30m；<0 关闭）
 
 	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 /panel/ 前缀下，
 	// 会话鉴权位于 localauth 边界，面板提供内嵌静态资源。
@@ -184,15 +187,16 @@ type Handler struct {
 	degrade degradeGate
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
-	wafIP      wafIPGate
-	restrict   restrictGate
-	slots      chan struct{}
-	queue      *StreamQueue
-	diskGuard          *diskguard.Guard
-	bodyBudget         *resource.Budget
-	workBudget         *resource.Budget
-	workLimit          int64
-	lastDiskAlertUnix  atomic.Int64
+	wafIP             wafIPGate
+	restrict          restrictGate
+	slots             chan struct{}
+	queue             *StreamQueue
+	tempDir           string
+	diskGuard         *diskguard.Guard
+	bodyBudget        *resource.Budget
+	workBudget        *resource.Budget
+	workLimit         int64
+	lastDiskAlertUnix atomic.Int64
 }
 
 func (h *Handler) notifyDiskGuardAlert(err error) {
@@ -205,6 +209,29 @@ func (h *Handler) notifyDiskGuardAlert(err error) {
 		return
 	}
 	go h.cfg.OnSystemError("磁盘可用空间不足，触发 507 写入保护", err.Error())
+}
+
+func resolveTempDir(dir string) string {
+	if strings.TrimSpace(dir) == "" {
+		return os.TempDir()
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		log.Printf("[startup] resolve temp dir %q: %v; using %s", dir, err, os.TempDir())
+		return os.TempDir()
+	}
+	if err := os.MkdirAll(abs, 0700); err != nil {
+		log.Printf("[startup] create temp dir %q: %v; using %s", abs, err, os.TempDir())
+		return os.TempDir()
+	}
+	return abs
+}
+
+func (h *Handler) tempDirPath() string {
+	if h != nil && h.tempDir != "" {
+		return h.tempDir
+	}
+	return os.TempDir()
 }
 
 // NewHandler 构建 handler。
@@ -241,12 +268,14 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.MinDiskFreeGB > 0 {
 		minDiskBytes = uint64(cfg.MinDiskFreeGB * float64(1<<30))
 	}
+	tempDir := resolveTempDir(cfg.TempDir)
 	h := &Handler{
 		cfg:       cfg,
 		mux:       http.NewServeMux(),
 		slots:     make(chan struct{}, slotCap),
 		queue:     NewStreamQueue(cfg.MaxConcurrent),
-		diskGuard: diskguard.New(os.TempDir(), minDiskBytes),
+		tempDir:   tempDir,
+		diskGuard: diskguard.New(tempDir, minDiskBytes),
 	}
 	if cfg.MaxWorkingBytes <= 0 {
 		cfg.MaxWorkingBytes = 256 << 20

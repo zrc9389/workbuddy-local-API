@@ -2272,6 +2272,13 @@ type RequestPayload struct {
 
 // ReadPayload 从 http.Request 读取请求体：有界固定缓冲 + 超过阈值溢出到私有临时文件
 func ReadPayload(r *http.Request, maxBytes int64, threshold int64) (*RequestPayload, error) {
+	return ReadPayloadTo("", r, maxBytes, threshold)
+}
+
+// ReadPayloadTo is ReadPayload with an instance-private spill directory. An
+// empty dir preserves the historical os.TempDir() behavior for tests and
+// standalone callers.
+func ReadPayloadTo(tempDir string, r *http.Request, maxBytes int64, threshold int64) (*RequestPayload, error) {
 	if threshold <= 0 {
 		threshold = DefaultMemoryBufferThreshold
 	}
@@ -2308,7 +2315,7 @@ func ReadPayload(r *http.Request, maxBytes int64, threshold int64) (*RequestPayl
 	}
 
 	// 临界突破：请求体大小已确凿超过 threshold，创建私有临时文件落盘
-	tmpFile, err := os.CreateTemp("", "wb_req_spool_*.tmp")
+	tmpFile, err := os.CreateTemp(tempDir, "wb_req_spool_*.tmp")
 	if err != nil {
 		return nil, fmt.Errorf("create private spool temp file: %w", err)
 	}
@@ -2384,7 +2391,7 @@ func (h *Handler) readPayload(r *http.Request) (*RequestPayload, error) {
 	if r.Context().Value(internalResponsesKey{}) != nil {
 		limit = 520 << 20
 	}
-	return ReadPayload(r, limit, DefaultMemoryBufferThreshold)
+	return ReadPayloadTo(h.tempDirPath(), r, limit, DefaultMemoryBufferThreshold)
 }
 
 // OpenReaderAt opens the admitted payload for bounded span copies. The returned

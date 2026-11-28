@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -39,16 +40,25 @@ func TestParseSystemAndMessageContent(t *testing.T) {
 }
 
 func TestAnthropicMessageConversionPreservesTextAndTools(t *testing.T) {
-	text := anthropicMessageToOpenAI(anthropicMsg{Role: "assistant", Content: json.RawMessage(`[{"type":"thinking","thinking":"reason"},{"type":"text","text":"answer"}]`)})
+	text, err := anthropicMessageToOpenAIWithError(anthropicMsg{Role: "assistant", Content: json.RawMessage(`[{"type":"thinking","thinking":"reason"},{"type":"text","text":"answer"}]`)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(text) != 1 || text[0]["role"] != "assistant" {
 		t.Fatalf("assistant text conversion = %#v", text)
 	}
-	toolUse := anthropicMessageToOpenAI(anthropicMsg{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"call-1","name":"lookup","input":{"q":"x"}}]`)})
+	toolUse, err := anthropicMessageToOpenAIWithError(anthropicMsg{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"call-1","name":"lookup","input":{"q":"x"}}]`)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	calls, ok := toolUse[0]["tool_calls"].([]any)
 	if !ok || len(calls) != 1 {
 		t.Fatalf("tool_use conversion = %#v", toolUse)
 	}
-	toolResult := anthropicMessageToOpenAI(anthropicMsg{Role: "user", Content: json.RawMessage(`[ {"type":"tool_result","tool_use_id":"call-1","content":"done"} ]`)})
+	toolResult, err := anthropicMessageToOpenAIWithError(anthropicMsg{Role: "user", Content: json.RawMessage(`[ {"type":"tool_result","tool_use_id":"call-1","content":"done"} ]`)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(toolResult) != 1 || toolResult[0]["role"] != "tool" || toolResult[0]["tool_call_id"] != "call-1" {
 		t.Fatalf("tool_result conversion = %#v", toolResult)
 	}
@@ -342,4 +352,284 @@ func TestClaudeMessagesLargeRequestValidationAndBodyLimit(t *testing.T) {
 	}
 
 	assertNoAnthropicSpoolLeaks(t, os.TempDir())
+}
+
+func captureAnthropicRequest(t *testing.T, body []byte, dir string) (int, string, []byte) {
+	t.Helper()
+	var sent []byte
+	up := &upstream.Client{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var err error
+		sent, err = io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseOK)),
+		}, nil
+	})}, ChatBaseCN: "https://fixture.example", BillingBaseCN: "https://fixture.example"}
+	p := testPoolWith(&auth.Auth{UID: "claude-format-" + fmt.Sprint(time.Now().UnixNano()), AccessToken: "token", ExpiresAt: 9999999999})
+	h := NewHandler(Config{
+		Pool:            p,
+		Upstream:        up,
+		MaxBodyBytes:    16 << 20,
+		MaxWorkingBytes: 4 << 20,
+		TempDir:         dir,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	return res.Code, res.Body.String(), sent
+}
+
+func decodedUpstreamMessages(t *testing.T, sent []byte) []any {
+	t.Helper()
+	var parsed map[string]any
+	if err := json.Unmarshal(sent, &parsed); err != nil {
+		t.Fatalf("decode upstream body: %v", err)
+	}
+	msgs, ok := parsed["messages"].([]any)
+	if !ok {
+		t.Fatalf("upstream messages missing: %s", sent)
+	}
+	return msgs
+}
+
+func TestClaudeMessagesLargeImageToolResultAndParams(t *testing.T) {
+	dir := t.TempDir()
+	imageData := strings.Repeat("A", 300<<10)
+	toolImage := strings.Repeat("B", 280<<10)
+	payload := map[string]any{
+		"model":          "claude-test",
+		"stream":         true,
+		"max_tokens":     256,
+		"temperature":    0.3,
+		"top_p":          0.8,
+		"stop_sequences": []string{"STOP-A", "STOP-B"},
+		"tool_choice":    map[string]any{"type": "tool", "name": "lookup"},
+		"thinking":       map[string]any{"type": "enabled", "budget_tokens": 512},
+		"messages": []any{
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": "inspect"},
+				map[string]any{"type": "document", "source": map[string]any{"type": "text", "media_type": "text/plain", "data": "DOC-TEXT"}},
+				map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": imageData}},
+			}},
+			map[string]any{"role": "assistant", "content": []any{
+				map[string]any{"type": "tool_use", "id": "call_1", "name": "lookup", "input": map[string]any{"q": "x"}},
+			}},
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "tool_result", "tool_use_id": "call_1", "content": []any{
+					map[string]any{"type": "text", "text": "ok"},
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/jpeg", "data": toolImage}},
+				}},
+			}},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(raw)) <= DefaultMemoryBufferThreshold {
+		t.Fatalf("test payload must exercise spool path, got %d bytes", len(raw))
+	}
+	code, body, sent := captureAnthropicRequest(t, raw, dir)
+	if code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", code, body)
+	}
+	var upstream map[string]any
+	if err := json.Unmarshal(sent, &upstream); err != nil {
+		t.Fatalf("decode upstream: %v", err)
+	}
+	if upstream["top_p"] != 0.8 {
+		t.Fatalf("top_p not preserved: %v", upstream["top_p"])
+	}
+	stops, _ := upstream["stop"].([]any)
+	if len(stops) != 2 || stops[0] != "STOP-A" || stops[1] != "STOP-B" {
+		t.Fatalf("stop_sequences not mapped to stop: %#v", upstream["stop"])
+	}
+	if upstream["thinking"] == nil {
+		t.Fatalf("thinking not preserved: %v", upstream["thinking"])
+	}
+	tc := upstream["tool_choice"]
+	if tc != "lookup" {
+		if m, ok := tc.(map[string]any); !ok || m["type"] != "function" {
+			t.Fatalf("tool_choice not converted: %#v", tc)
+		}
+	}
+
+	msgs := decodedUpstreamMessages(t, sent)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages, got %d: %#v", len(msgs), msgs)
+	}
+	user0 := msgs[0].(map[string]any)
+	parts, ok := user0["content"].([]any)
+	if !ok || len(parts) != 3 {
+		t.Fatalf("user multimodal content not array: %#v", user0["content"])
+	}
+	img, ok := parts[2].(map[string]any)
+	if !ok || img["type"] != "image_url" {
+		t.Fatalf("large image not mapped: %#v", parts[2])
+	}
+	imgURL := img["image_url"].(map[string]any)["url"].(string)
+	if !strings.HasPrefix(imgURL, "data:image/png;base64,") || !strings.HasSuffix(imgURL, imageData) {
+		t.Fatalf("unexpected base64 image URL prefix/len=%d", len(imgURL))
+	}
+	tool0 := msgs[2].(map[string]any)
+	toolParts, ok := tool0["content"].([]any)
+	if !ok {
+		t.Fatalf("tool_result image content was stringified: %#v", tool0["content"])
+	}
+	if len(toolParts) != 2 || toolParts[1].(map[string]any)["type"] != "image_url" {
+		t.Fatalf("tool_result image not mapped: %#v", toolParts)
+	}
+	assertNoAnthropicSpoolLeaks(t, dir)
+}
+
+func TestClaudeMessagesSmallImageDocumentAndParams(t *testing.T) {
+	dir := t.TempDir()
+	payload := map[string]any{
+		"model":          "claude-test",
+		"stream":         true,
+		"top_p":          0.7,
+		"stop_sequences": []string{"END"},
+		"tool_choice":    map[string]any{"type": "any"},
+		"thinking":       map[string]any{"type": "disabled"},
+		"messages": []any{
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": "small-image"},
+				map[string]any{"type": "document", "source": map[string]any{"type": "text", "media_type": "text/plain", "data": "SMALL-DOC"}},
+				map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": "https://example.test/a.png"}},
+			}},
+			map[string]any{"role": "assistant", "content": []any{
+				map[string]any{"type": "tool_use", "id": "small_call", "name": "lookup", "input": map[string]any{}},
+			}},
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "tool_result", "tool_use_id": "small_call", "content": []any{
+					map[string]any{"type": "text", "text": "ok"},
+					map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": "https://example.test/tool.png"}},
+				}},
+			}},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	if int64(len(raw)) > DefaultMemoryBufferThreshold {
+		t.Fatalf("small path fixture too large: %d", len(raw))
+	}
+	code, body, sent := captureAnthropicRequest(t, raw, dir)
+	if code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", code, body)
+	}
+	var upstream map[string]any
+	if err := json.Unmarshal(sent, &upstream); err != nil {
+		t.Fatal(err)
+	}
+	if upstream["top_p"] != 0.7 {
+		t.Fatalf("top_p=%v", upstream["top_p"])
+	}
+	if upstream["tool_choice"] != "required" {
+		t.Fatalf("tool_choice=%#v", upstream["tool_choice"])
+	}
+	if th, ok := upstream["thinking"].(map[string]any); !ok || th["type"] != "disabled" {
+		t.Fatalf("small thinking not preserved: %#v", upstream["thinking"])
+	}
+	msgs := decodedUpstreamMessages(t, sent)
+	parts, ok := msgs[0].(map[string]any)["content"].([]any)
+	if !ok || len(parts) != 3 {
+		t.Fatalf("small image content: %#v", msgs[0])
+	}
+	img := parts[2].(map[string]any)
+	if img["image_url"].(map[string]any)["url"] != "https://example.test/a.png" {
+		t.Fatalf("url image not mapped: %#v", img)
+	}
+	msgs = decodedUpstreamMessages(t, sent)
+	toolParts, ok := msgs[len(msgs)-1].(map[string]any)["content"].([]any)
+	if !ok || len(toolParts) != 2 || toolParts[1].(map[string]any)["type"] != "image_url" {
+		t.Fatalf("small tool_result image not mapped: %#v", msgs[len(msgs)-1])
+	}
+	assertNoAnthropicSpoolLeaks(t, dir)
+}
+
+func TestClaudeMessagesUnsupportedBlocksReturn400(t *testing.T) {
+	dir := t.TempDir()
+	small := []byte(`{"model":"claude-test","messages":[{"role":"user","content":[{"type":"mystery","x":1}]}]}`)
+	if code, body, _ := captureAnthropicRequest(t, small, dir); code != http.StatusBadRequest {
+		t.Fatalf("small unknown block status=%d body=%s", code, body)
+	}
+	nonTextDoc := []byte(`{"model":"claude-test","messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}]}]}`)
+	if code, body, _ := captureAnthropicRequest(t, nonTextDoc, dir); code != http.StatusBadRequest {
+		t.Fatalf("non-text document status=%d body=%s", code, body)
+	}
+	pad := strings.Repeat("P", 300<<10)
+	largePayload := map[string]any{
+		"model": "claude-test",
+		"messages": []any{
+			map[string]any{"role": "user", "content": pad},
+			map[string]any{"role": "user", "content": []any{map[string]any{"type": "mystery"}}},
+		},
+	}
+	large, _ := json.Marshal(largePayload)
+	if int64(len(large)) <= DefaultMemoryBufferThreshold {
+		t.Fatal("large unknown fixture too small")
+	}
+	if code, body, _ := captureAnthropicRequest(t, large, dir); code != http.StatusBadRequest {
+		t.Fatalf("large unknown block status=%d body=%s", code, body)
+	}
+	largeDocPayload := map[string]any{
+		"model": "claude-test",
+		"messages": []any{
+			map[string]any{"role": "user", "content": pad},
+			map[string]any{"role": "user", "content": []any{map[string]any{"type": "document", "source": map[string]any{"type": "base64", "media_type": "application/pdf", "data": "AAAA"}}}},
+		},
+	}
+	largeDoc, _ := json.Marshal(largeDocPayload)
+	if code, body, _ := captureAnthropicRequest(t, largeDoc, dir); code != http.StatusBadRequest {
+		t.Fatalf("large non-text document status=%d body=%s", code, body)
+	}
+	assertNoAnthropicSpoolLeaks(t, dir)
+}
+
+func TestAnthropicToolResultEmptyStringParity(t *testing.T) {
+	if got, err := anthropicToolResultContent(json.RawMessage(`""`)); err != nil || got != "" {
+		t.Fatalf("empty tool_result scalar: got=%#v err=%v", got, err)
+	}
+	dir := t.TempDir()
+	smallPayload := map[string]any{
+		"model": "claude-test",
+		"messages": []any{
+			map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "c1", "name": "f", "input": map[string]any{}}}},
+			map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "c1", "content": ""}}},
+		},
+	}
+	small, _ := json.Marshal(smallPayload)
+	code, body, sent := captureAnthropicRequest(t, small, dir)
+	if code != http.StatusOK {
+		t.Fatalf("small empty tool_result status=%d body=%s", code, body)
+	}
+	msgs := decodedUpstreamMessages(t, sent)
+	toolMsg := msgs[len(msgs)-1].(map[string]any)
+	if toolMsg["content"] != "" {
+		t.Fatalf("empty tool_result became %#v", toolMsg["content"])
+	}
+
+	largePayload := map[string]any{
+		"model": "claude-test",
+		"messages": []any{
+			map[string]any{"role": "user", "content": strings.Repeat("Q", 300<<10)},
+			map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "c2", "name": "f", "input": map[string]any{}}}},
+			map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "c2", "content": ""}}},
+		},
+	}
+	large, _ := json.Marshal(largePayload)
+	code, body, sent = captureAnthropicRequest(t, large, dir)
+	if code != http.StatusOK {
+		t.Fatalf("large empty tool_result status=%d body=%s", code, body)
+	}
+	msgs = decodedUpstreamMessages(t, sent)
+	toolMsg = msgs[len(msgs)-1].(map[string]any)
+	if toolMsg["content"] != "" {
+		t.Fatalf("large empty tool_result became %#v", toolMsg["content"])
+	}
+	assertNoAnthropicSpoolLeaks(t, dir)
 }

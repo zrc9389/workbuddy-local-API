@@ -222,6 +222,7 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 			BlackcatEnabled       *bool `json:"blackcat_enabled"`
 			GrowthEnabled         *bool `json:"growth_enabled"`
 			BalanceRefreshEnabled *bool `json:"balance_refresh_enabled"`
+			ExpectedRevision      int64 `json:"expected_revision"`
 		}
 		if err := decodeJSONBodyStrict(w, r, 2048, &req, false); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -267,13 +268,32 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, "schedule configuration unavailable")
 			return
 		}
+		p.scheduleMu.Lock()
+		if p.scheduleRev < 1 {
+			p.scheduleRev = 1
+		}
+		revision := p.scheduleRev
+		if expected := requestRevision(r, req.ExpectedRevision); expected > 0 && expected != revision {
+			latest := map[string]any{"revision": revision, "schedules": p.cfg.Scheduler.ScheduleStatus()}
+			p.scheduleMu.Unlock()
+			writeRevisionConflict(w, revision, latest)
+			return
+		}
 		patch, _ := json.Marshal(map[string]any{"schedule": schedPatch})
 		if _, err := p.cfg.SaveConfig(patch); err != nil {
+			p.scheduleMu.Unlock()
 			writeErr(w, http.StatusInternalServerError, "could not save task schedule")
 			return
 		}
+		p.scheduleRev = revision + 1
+		p.scheduleMu.Unlock()
 	}
-	schedules := p.cfg.Scheduler.ScheduleStatus()
+	snapshot := p.scheduleSnapshot()
+	revision, _ := snapshot["revision"].(int64)
+	schedules, _ := snapshot["schedules"].(map[string]bool)
+	if schedules == nil {
+		schedules = map[string]bool{}
+	}
 	enabled := p.cfg.Scheduler.FourTasksEnabled()
 	allEnabled := p.cfg.Scheduler.AllTasksEnabled()
 	status := "enabled"
@@ -281,8 +301,8 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 		status = "disabled"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "enabled": enabled, "all_enabled": allEnabled, "status": status, "schedules": schedules,
-		"data": map[string]any{"enabled": enabled, "all_enabled": allEnabled, "status": status, "schedules": schedules},
+		"ok": true, "enabled": enabled, "all_enabled": allEnabled, "status": status, "schedules": schedules, "revision": revision,
+		"data": map[string]any{"enabled": enabled, "all_enabled": allEnabled, "status": status, "schedules": schedules, "revision": revision},
 	})
 }
 

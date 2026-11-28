@@ -197,6 +197,7 @@ func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (*http.Request, 
 	}
 	if e = j.Mark("dispatch_intent"); e != nil {
 		body.Close()
+		j.Discard()
 		h.workBudget.Release(workCost)
 		h.bodyBudget.Release(bodyCost)
 		if h.queue != nil {

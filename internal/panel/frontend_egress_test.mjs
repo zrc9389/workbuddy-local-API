@@ -4,7 +4,7 @@ import {setupDOM} from './frontend_helpers_test.mjs';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-test('egress binds by node ID and refreshes subscriptions individually', async () => {
+test('egress binds by node ID and refreshes all subscriptions in one action', async () => {
   const dom = setupDOM();
   dom.Element.prototype.getContext = () => ({fillRect(){}, clearRect(){}, beginPath(){}, stroke(){}, fill(){}, moveTo(){}, lineTo(){}, arc(){}, save(){}, restore(){}, setTransform(){}, resetTransform(){}, scale(){}, translate(){}, drawImage(){}, measureText(){return {width:10}}, fillText(){}, strokeText(){}, createImageData(){return {data:[]}}, getImageData(){return {data:[]}}, putImageData(){}, setLineDash(){}, strokeRect(){}});
   dom.Element.prototype.blur = () => {};
@@ -39,7 +39,7 @@ test('egress binds by node ID and refreshes subscriptions individually', async (
   await dom.$('btn-page-chord').fire('click');
   for (let i=0;i<20;i++) await new Promise(resolve=>setImmediate(resolve));
   const refreshes = calls.filter(c=>c.url.endsWith('/meta/subscriptions') && c.options.method === 'POST').map(c=>JSON.parse(c.options.body));
-  assert.deepEqual(refreshes, [{action:'refresh',id:'p1'},{action:'refresh',id:'p2'}]);
+  assert.deepEqual(refreshes, [{action:'refresh_all'}]);
   assert.ok(!calls.some(c=>c.url.endsWith('/meta/tests')));
   globalThis.confirm = () => true;
   await globalThis.deleteSubscription('p1');
@@ -83,7 +83,8 @@ test('subscription import switches view 500ms after success without waiting for 
   const state={_isPullingSub:false,importingSub:true,egressTab:'NODES',currentChapter:'egress'};
   const context={window:{},WBState:state,IS_PROD_ENV:true,URL,Date,document:{getElementById:id=>inputs[id]},
     setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length},
-    safeApiFetch:async()=>({ok:true}),setPreviewFrameState(){},notifyEditorialStatus(){},
+    beginActionFeedback:()=>{const finish=()=>{};finish.locked=false;return finish;},
+    safeApiFetch:async()=>({ok:true}),applyMetaInventory(){},setPreviewFrameState(){},notifyEditorialStatus(){},
     renderEditorialStage:()=>renders.push(state.egressTab),loadAuthenticatedPanelData:()=>new Promise(()=>{}),
     soundscape:{triggerTileNote(){}}};
   vm.runInNewContext(src.slice(start,end),context);

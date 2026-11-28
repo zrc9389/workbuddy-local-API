@@ -139,8 +139,6 @@ func run() error {
 		*cfgPath = "demo-data/config.json"
 	}
 
-	server.CleanOrphanTempFiles()
-
 	cfg, err := Load(*cfgPath)
 	if err != nil {
 		// errors.Is 才能看穿 Load 里 fmt.Errorf("%w") 的包装；os.IsNotExist 不行。
@@ -167,6 +165,13 @@ func run() error {
 		cfg.StateFile = "demo-data/state.json"
 		cfg.Upstash.URL = ""
 		cfg.Upstash.Token = ""
+	}
+	tempDir := stateSibling(cfg.StateFile, "tmp")
+	if err := os.MkdirAll(tempDir, 0700); err != nil {
+		log.Printf("temp dir %s unavailable, falling back to system temp: %v", tempDir, err)
+		tempDir = ""
+	} else {
+		server.CleanOrphanTempFiles(tempDir)
 	}
 	passwordPath := stateSibling(cfg.StateFile, "password.json")
 	if *resetPassword {
@@ -296,6 +301,7 @@ func run() error {
 	}
 
 	up := upstream.New()
+	up.TempDir = tempDir
 
 	// 积分保底的「收费」兜底判据：接上游模型目录的积分倍率表。本地实测台账无观测
 	// 时用它判收费——否则「没学过」恒等于「放行」，高价新模型会把触底号一笔打穿
@@ -693,6 +699,7 @@ func run() error {
 		MinDiskFreeGB:   cfg.Resources.MinDiskFreeGB,
 		QueueTimeoutSec: cfg.Resources.QueueTimeoutSec,
 		MaxWorkingBytes: int64(cfg.Resources.MaxHeapMB) << 19,
+		TempDir:         tempDir,
 		Pool:            p,
 		Upstream:        up,
 		Session:         sessRouter,
