@@ -2845,7 +2845,8 @@ export function accountImportNotice(result, baseMessage) {
         const DAILY_TASK_STEPS = ['checkin', 'activity', 'travel', 'blackcat'];
         let taskActionPending = false;
         async function setDailyTasksEnabled(enabled, silent = false) {
-            const finishFeedback = beginActionFeedback(feedbackTarget, null, 'tasks:schedule');
+            // 底部任务按钮始终保持默认白框，传入 null 避免按钮本身闪黄/闪绿，仅保留实体级锁与右侧圆环反馈
+            const finishFeedback = beginActionFeedback(null, null, 'tasks:schedule');
             if (finishFeedback.locked) return false;
             if (!IS_PROD_ENV) {
                 updateTaskScheduleVisual(enabled);
@@ -10416,7 +10417,8 @@ export function accountImportNotice(result, baseMessage) {
         async function startMaintenance(steps = null) {
             if (maintenanceStarting) return;
             maintenanceStarting = true;
-            const finishFeedback = beginActionFeedback(feedbackTarget, null, 'tasks:run');
+            // 底部任务按钮始终保持默认白框，传入 null 避免 [ START ALL TASKS ] 亮黄/亮绿
+            const finishFeedback = beginActionFeedback(null, null, 'tasks:run');
             if (finishFeedback.locked) { maintenanceStarting = false; return; }
             if (typeof WBState !== 'undefined' && WBState?.tasks) WBState.tasks.justFinishedState = 'none';
             if (typeof syncDynamicBottomButtons === 'function') syncDynamicBottomButtons();
@@ -10566,7 +10568,7 @@ export function accountImportNotice(result, baseMessage) {
                 if (!WBState.tasks.running) { notifyEditorialStatus('当前没有正在运行的任务'); return; }
                 if (taskActionPending) return;
                 taskActionPending = true;
-                const finishFeedback = beginActionFeedback(feedbackTarget, null, 'tasks:pause');
+                const finishFeedback = beginActionFeedback(null, null, 'tasks:pause');
                 if (finishFeedback.locked) { taskActionPending = false; return; }
                 try {
                     const status = await safeApiFetch('/panel/api/maintenance/pause', {method: 'POST', body: JSON.stringify({paused: !WBState.tasks.pausedAll})}, 10000);

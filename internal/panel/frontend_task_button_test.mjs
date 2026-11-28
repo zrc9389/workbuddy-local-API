@@ -108,6 +108,10 @@ test('task buttons enable and run immediately, disable future schedules, and sto
   assert.deepEqual(JSON.parse(repeatedRun.options.body), {steps: ['checkin', 'activity', 'travel', 'blackcat']});
   assert.equal(globalThis.WBState.tasks.twoStageTokenArmed, false);
   assert.equal(dom.$('btn-page-chord').getAttribute('data-scramble'), 'START ALL TASKS');
+  for (const btnId of ['btn-page-chord', 'btn-page-ripple']) {
+    const cls = dom.$(btnId).className || '';
+    assert.equal(/\baction-feedback-(busy|success|error)\b/.test(cls), false, `${btnId} must not flash action-feedback classes on task actions`);
+  }
 
   const source = readFileSync(new URL('./assets/geometric.js', import.meta.url), 'utf8');
   assert.ok(!source.includes('RENEW TOKENS'), 'token renewal button label must be removed');
