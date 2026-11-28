@@ -553,9 +553,9 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
     assert.doesNotMatch(errHtml, /ops-b2-ok/);
     assert.doesNotMatch(errHtml, /ops-b2-skip-ok/);
 
-    // [ ERROR MODEL ] counts ONLY error events (excludes ok and warn)
+    // [ ERROR MODEL ] aggregates all log events (ok + warn + error)
     const errSeriesSum = globalThis.WBState.errorModelSeries.rawCounts.reduce((a, b) => a + b, 0);
-    assert.equal(errSeriesSum, 1, 'errorModelSeries must count only error events, excluding ok and warn events');
+    assert.equal(errSeriesSum, 5, 'errorModelSeries must aggregate ok, warn, and error log events');
 
     // Detail card B2 hides done rows while keeping top counts, Fig 1 left-border card style & inline scrollable container
     globalThis.WBState.selectedLogId = 'ops-b2-skip-ok';

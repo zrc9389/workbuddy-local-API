@@ -1826,8 +1826,8 @@ export function accountImportNotice(result, baseMessage) {
                 else if (entry.status === 'warn') warnCounts[idx]++;
                 else errCounts[idx]++;
             }
-            const counts = errCounts.slice();
-            const events = logsInWindow.filter(entry => entry.status === 'error').map(entry => entry.ts);
+            const counts = okCounts.map((count, i) => count + warnCounts[i] + errCounts[i]);
+            const events = logsInWindow.map(entry => entry.ts);
             const mu = 0.18, alpha = 0.92, beta = 0.64;
             const lambdaVals = [];
             if (events.length === 0) {
@@ -7003,7 +7003,7 @@ export function accountImportNotice(result, baseMessage) {
             if (labelEl) {
                 labelEl.innerHTML = separate
                     ? buildLogModelSeriesReadout(geometry, hIdx)
-                    : `时段 <strong style="color:#ffffff;font-weight:400">${geometry.labels[hIdx]}</strong> &mdash; 观测报错 <strong style="color:#ffffff;font-weight:400">${geometry.rawCounts[hIdx]}</strong> 次`;
+                    : `时段 <strong style="color:#ffffff;font-weight:400">${geometry.labels[hIdx]}</strong> &mdash; 观测日志 <strong style="color:#ffffff;font-weight:400">${geometry.rawCounts[hIdx]}</strong> 条`;
             }
         };
 
@@ -8489,8 +8489,8 @@ export function accountImportNotice(result, baseMessage) {
                     commitStageMarkup(container, `
                         <div class="space-y-2.5 pt-0.5 text-left">
                             <div class="flex justify-between items-center whitespace-nowrap" style="font-size:10.5px;letter-spacing:0.10em;color:rgba(255,255,255,0.48)">
-                                <span id="err-model-readout" class="tabular-nums-left">时段 <strong style="color:#ffffff;font-weight:400">${labels[hIdx]}</strong> &mdash; 观测报错 <strong style="color:#ffffff;font-weight:400">${rawCounts[hIdx]}</strong> 次</span>
-                                <span class="font-mono whitespace-nowrap" style="font-size:9.5px;letter-spacing:0.06em;color:rgba(255,255,255,0.40)">Ymax=max(10,&lceil;Emax&rceil;) &middot; Ymid=&lceil;Ymax/2&rceil;</span>
+                                <span id="err-model-readout" class="tabular-nums-left">时段 <strong style="color:#ffffff;font-weight:400">${labels[hIdx]}</strong> &mdash; 观测日志 <strong style="color:#ffffff;font-weight:400">${rawCounts[hIdx]}</strong> 条</span>
+                                <span class="font-mono whitespace-nowrap" style="font-size:9.5px;letter-spacing:0.06em;color:rgba(255,255,255,0.40)">Ymax=max(10,&lceil;Nmax&rceil;) &middot; Ymid=&lceil;Ymax/2&rceil;</span>
                             </div>
                             <div class="relative w-full h-[130px]">
                                 <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" data-plot-left="${padL}" data-plot-right="${plotRight}" data-plot-top="${padT}" data-plot-bottom="${baselineY}" class="w-full h-full overflow-visible">

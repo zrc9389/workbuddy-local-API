@@ -80,6 +80,19 @@ function renderErrorModel(rawCounts = [0, 0, 12, 25, 3, 1, 0], hoverIndex = 2) {
   return dom.$('editorial-stage-body').innerHTML;
 }
 
+function renderStatusModel(okCounts, warnCounts, errCounts, mode, hoverIndex = 0) {
+  seedStatusLogs(okCounts, warnCounts, errCounts);
+  globalThis.WBState.currentChapter = 'logs';
+  globalThis.WBState.logView = 'MODEL';
+  globalThis.WBState.logModelMode = mode;
+  globalThis.WBState.logModelHighlight = null;
+  globalThis.WBState.selectedLogId = null;
+  globalThis.WBState.logModelHoverIdx = hoverIndex;
+  globalThis.localStorage.setItem('wb_log_model_mode', mode);
+  window.renderEditorialStage(false);
+  return dom.$('editorial-stage-body').innerHTML;
+}
+
 function readNumber(value) {
   const parsed = Number(value);
   assert.ok(Number.isFinite(parsed), `expected finite SVG number, got ${value}`);
@@ -123,7 +136,7 @@ test('error model uses dynamic Y axis (default 0/5/10, ceil on peak > 10), movin
     [0, 13, 25]
   );
   assert.match(markup, /id="err-model-warn-line"/);
-  assert.match(markup, /Ymax=max\(10,&lceil;Emax&rceil;\)/);
+  assert.match(markup, /Ymax=max\(10,&lceil;Nmax&rceil;\)/);
 
   assert.doesNotMatch(markup, /err-model-warn-label/);
   assert.doesNotMatch(markup, /告警阈值/);
@@ -161,7 +174,7 @@ test('error model uses dynamic Y axis (default 0/5/10, ceil on peak > 10), movin
 
   assert.equal((markup.match(/data-hover-model="ErrorModel"/g) || []).length, 7);
   assert.doesNotMatch(markup, /警戒/);
-  assert.match(markup, /id="err-model-readout"[^>]*>时段 <strong[^>]*>[^<]+<\/strong> &mdash; 观测报错 <strong[^>]*>12<\/strong> 次<\/span>/);
+  assert.match(markup, /id="err-model-readout"[^>]*>时段 <strong[^>]*>[^<]+<\/strong> &mdash; 观测日志 <strong[^>]*>12<\/strong> 条<\/span>/);
   assertCurveInsidePlot(markup);
 });
 
@@ -171,12 +184,12 @@ test('hoverErrorModelPoint keeps cursor aligned inside plot bounds', () => {
   window.hoverErrorModelPoint(6);
   assert.equal(dom.$('err-model-cursor-line').getAttribute('x1'), '520.0');
   assert.equal(dom.$('err-model-cursor-line').getAttribute('x2'), '520.0');
-  assert.match(dom.$('err-model-readout').innerHTML, /观测报错 <strong[^>]*>0<\/strong> 次/);
+  assert.match(dom.$('err-model-readout').innerHTML, /观测日志 <strong[^>]*>0<\/strong> 条/);
 
   window.hoverErrorModelPoint(3);
   assert.equal(dom.$('err-model-cursor-line').getAttribute('x1'), '273.0');
   assert.equal(dom.$('err-model-cursor-line').getAttribute('x2'), '273.0');
-  assert.match(dom.$('err-model-readout').innerHTML, /观测报错 <strong[^>]*>25<\/strong> 次/);
+  assert.match(dom.$('err-model-readout').innerHTML, /观测日志 <strong[^>]*>25<\/strong> 条/);
 
   globalThis.WBState.errorModelSeries = {
     labels: ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00', '24:00'],
@@ -190,8 +203,48 @@ test('hoverErrorModelPoint keeps cursor aligned inside plot bounds', () => {
   assert.equal(dom.$('err-model-cursor-line').getAttribute('x1'), expectedX2);
   assert.equal(dom.$('err-model-cursor-line').getAttribute('x2'), expectedX2);
   assert.match(dom.$('err-model-readout').innerHTML, /08:00/);
-  assert.match(dom.$('err-model-readout').innerHTML, /观测报错 <strong[^>]*>7<\/strong> 次$/);
+  assert.match(dom.$('err-model-readout').innerHTML, /观测日志 <strong[^>]*>7<\/strong> 条$/);
   assert.doesNotMatch(dom.$('err-model-readout').innerHTML, /警戒/);
+});
+
+test('COMBINED aggregates all logs while SEPARATE keeps independent series and total-log Y scaling', () => {
+  const okCounts = [0, 2, 3, 4, 15, 2, 1];
+  const warnCounts = [0, 1, 0, 2, 3, 0, 1];
+  const errCounts = [0, 0, 2, 0, 4, 1, 0];
+  const totalCounts = [0, 3, 5, 6, 22, 3, 2];
+
+  const combinedMarkup = renderStatusModel(okCounts, warnCounts, errCounts, 'COMBINED', 4);
+  assert.deepEqual(globalThis.WBState.errorModelSeries.rawCounts, totalCounts);
+  assert.deepEqual(
+    [...combinedMarkup.matchAll(/data-axis-value="([^"]+)"/g)].map(match => Number(match[1])),
+    [0, 11, 22]
+  );
+  assert.match(combinedMarkup, /Ymax=max\(10,&lceil;Nmax&rceil;\)/);
+  assert.match(combinedMarkup, /id="err-model-readout"[^>]*>时段 <strong[^>]*>[^<]+<\/strong> &mdash; 观测日志 <strong[^>]*>22<\/strong> 条<\/span>/);
+  assert.match(combinedMarkup, /class="err-model-impulse-bar" data-count="22"/);
+  const combinedWarnLine = combinedMarkup.match(/id="err-model-warn-line" x1="26" y1="([^"]+)"/);
+  assert.ok(combinedWarnLine, 'COMBINED mode must retain the warn line');
+  assert.equal(combinedWarnLine[1], (PLOT_BOTTOM - (5 / 22) * 100).toFixed(1));
+
+  const separateMarkup = renderStatusModel(okCounts, warnCounts, errCounts, 'SEPARATE', 4);
+  assert.deepEqual(globalThis.WBState.errorModelSeries.okCounts, okCounts);
+  assert.deepEqual(globalThis.WBState.errorModelSeries.warnCounts, warnCounts);
+  assert.deepEqual(globalThis.WBState.errorModelSeries.errCounts, errCounts);
+  assert.deepEqual(globalThis.WBState.errorModelSeries.rawCounts, totalCounts);
+  assert.deepEqual(
+    [...separateMarkup.matchAll(/data-axis-value="([^"]+)"/g)].map(match => Number(match[1])),
+    [0, 11, 22]
+  );
+  assert.match(separateMarkup, /id="err-model-ok-line"/);
+  assert.match(separateMarkup, /id="err-model-warn-line-state"/);
+  assert.match(separateMarkup, /id="err-model-error-line"/);
+  assert.doesNotMatch(separateMarkup, /id="err-model-warn-line"/);
+
+  renderStatusModel([0, 0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0], 'COMBINED', 6);
+  assert.ok(
+    globalThis.WBState.errorModelSeries.lambdaVals.some(value => value > 0),
+    'COMBINED lambda events must include ok and warn logs, not only errors'
+  );
 });
 
 test('SEPARATE log model renders static ok/warn/error curves with click spotlight and bucketed readout', () => {
@@ -212,7 +265,7 @@ test('SEPARATE log model renders static ok/warn/error curves with click spotligh
   assert.deepEqual(globalThis.WBState.errorModelSeries.okCounts, okCounts);
   assert.deepEqual(globalThis.WBState.errorModelSeries.warnCounts, warnCounts);
   assert.deepEqual(globalThis.WBState.errorModelSeries.errCounts, errCounts);
-  assert.deepEqual(globalThis.WBState.errorModelSeries.rawCounts, errCounts);
+  assert.deepEqual(globalThis.WBState.errorModelSeries.rawCounts, [0, 3, 5, 6, 7, 2, 2]);
   assert.match(markup, /data-err-model-svg="1"/);
   assert.match(markup, /id="err-model-ok-line"[^>]*stroke="#98dfc2"[^>]*stroke-dasharray="none"/);
   assert.match(markup, /id="err-model-warn-line-state"[^>]*stroke="#f0c987"[^>]*stroke-dasharray="4 3"/);
