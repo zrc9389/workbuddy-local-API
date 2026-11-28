@@ -107,35 +107,27 @@ function loadCommitEngine() {
         const STAGE_TRANSITION_MODES = new Set(['chapter-next', 'chapter-prev', 'drill-in', 'drill-out', 'tab-swap', 'silent']);
         let activeStageTransitionMode = 'silent';
         let stageTransitionSeq = 0;
-        let activeStageExitLayer = null;
-        let activeStageExitTimer = null;
-        let activeStageExitCleanup = null;
-        let stagePeripheralSoftenTimer = null;
+        let stageSwitchQuietUntil = 0;
         let reducedMotion = false;
         function prefersReducedMotion() { return reducedMotion; }
-        function softenChapterStagePeripherals() {}
-        ${slice('        function clearRetiringStageLayer(', '        function stripRetiringLayerIdentifiers(')}
-        ${slice('        function stripRetiringLayerIdentifiers(', '        let stagePeripheralSoftenTimer = null;')}
         ${slice('        function commitStageMarkup(', '        function buildUsageCursorReadoutMarkup(')}
         ;({
             commitStageMarkup,
             setReduced: value => { reducedMotion = value; },
             getSeq: () => stageTransitionSeq,
-            getExit: () => activeStageExitLayer
+            getQuietUntil: () => stageSwitchQuietUntil
         })
     `;
-    const timers = [];
     const context = vm.createContext({
         document: fakeDocument(),
-        setTimeout: (fn, ms) => { timers.push({fn, ms}); return timers.length; },
-        clearTimeout: () => {},
+        performance: { now: () => 1000 },
         Array,
         Object,
         Set,
         console
     });
     const engine = vm.runInContext(code, context);
-    return {engine, timers};
+    return {engine};
 }
 
 test('page transition classifier covers chapter, drill, tab and silent modes', () => {
@@ -159,45 +151,26 @@ test('page transition classifier covers chapter, drill, tab and silent modes', (
     assert.equal(classify(base, {...base}, false), 'silent');
 });
 
-test('stage crossfade wraps and sanitizes the retiring layer, then removes it on animationend', () => {
+test('stage replacement renders a single zero-overlap layer and triggers canvas quiet window', () => {
     const {engine} = loadCommitEngine();
     const doc = fakeDocument();
     const container = doc.createElement('div');
     const old = doc.createElement('div');
-    const duplicate = doc.createElement('div');
-    duplicate.setAttribute('id', 'usage-cursor-line');
-    const label = doc.createElement('label');
-    label.setAttribute('for', 'err-model-warn-line');
-    old.appendChild(duplicate);
-    old.appendChild(label);
+    old.setAttribute('id', 'stale-node');
     container.appendChild(old);
 
-    engine.commitStageMarkup(container, '<div id="usage-cursor-line">new</div>', true, 'drill-in');
-    assert.equal(container.children.length, 2);
-    const exit = engine.getExit();
-    assert.ok(exit);
-    assert.equal(exit.getAttribute('data-page-exit-layer'), 'drill-in');
-    assert.equal(exit.getAttribute('aria-hidden'), 'true');
-    assert.equal(exit.style.position, 'absolute');
-    assert.equal(exit.style.top, '0');
-    assert.equal(exit.style.left, '0');
-    assert.equal(exit.style.right, '0');
-    assert.equal(exit.style.width, '100%');
-    assert.equal(exit.style.pointerEvents, 'none');
-    assert.equal(duplicate.getAttribute('id'), null);
-    assert.equal(label.getAttribute('for'), null);
-    const enter = container.children.find(node => node.getAttribute('data-page-enter') === 'drill-in');
-    assert.ok(enter);
-    assert.equal(enter.getAttribute('id'), null);
-    assert.equal(enter.querySelectorAll('[id]').length, 0);
-
-    exit.listeners.animationend[0]({target: exit});
-    assert.equal(engine.getExit(), null);
+    engine.commitStageMarkup(container, '<div>new</div>', true, 'chapter-next');
     assert.equal(container.children.length, 1);
-    assert.equal(container.children[0], enter);
+    const enter = container.children[0];
+    assert.equal(enter.getAttribute('data-page-enter'), 'chapter-next');
+    assert.equal(enter.className.includes('page-stage-enter'), true);
+    assert.equal(enter.style['--page-enter-duration'], '180ms');
+    assert.equal(enter.style['--page-enter-x'], undefined);
+    assert.equal(container.children.filter(node => node.getAttribute('data-page-exit-layer')).length, 0);
+    assert.equal(engine.getQuietUntil(), 1220);
 });
 
-test('rapid page switches clear the previous exit layer and keep one live transition', () => {
+test('rapid page switches keep a single crisp layer with zero overlap', () => {
     const {engine} = loadCommitEngine();
     const doc = fakeDocument();
     const container = doc.createElement('div');
@@ -211,11 +184,12 @@ test('rapid page switches clear the previous exit layer and keep one live transi
     const seq3 = engine.getSeq();
     assert.equal(seq2, seq1 + 1);
     assert.equal(seq3, seq2 + 1);
-    assert.equal(container.children.filter(node => node.getAttribute('data-page-exit-layer')).length, 1);
-    assert.equal(container.children.filter(node => node.getAttribute('data-page-enter')).length, 1);
+    assert.equal(container.children.length, 1);
+    assert.equal(container.children[0].getAttribute('data-page-enter'), 'tab-swap');
+    assert.equal(container.children[0].style['--page-enter-duration'], '140ms');
 });
 
-test('prefers-reduced-motion skips the retiring layer and renders sharp content immediately', () => {
+test('prefers-reduced-motion skips stage animation and renders sharp content immediately', () => {
     const {engine} = loadCommitEngine();
     const doc = fakeDocument();
     const container = doc.createElement('div');
@@ -225,7 +199,6 @@ test('prefers-reduced-motion skips the retiring layer and renders sharp content 
     assert.equal(container.children.length, 1);
     assert.equal(container.children[0].getAttribute('data-page-enter'), 'instant');
     assert.equal(container.children[0].className.includes('page-stage-enter'), false);
-    assert.equal(engine.getExit(), null);
 });
 
 test('chapter epoch rejects stale async callbacks after leaving the chapter', () => {
@@ -251,7 +224,7 @@ test('chapter epoch rejects stale async callbacks after leaving the chapter', ()
 });
 
 test('chart reveal signatures prevent silent refresh replay and reset per chapter epoch', () => {
-    const fn = slice('        function shouldRevealStageChart(', '        function clearRetiringStageLayer(');
+    const fn = slice('        function shouldRevealStageChart(', '        function commitStageMarkup(');
     const code = `
         let chartRevealEpoch = 0;
         let chartRevealSignatures = Object.create(null);
@@ -280,7 +253,7 @@ test('chart reveal signatures prevent silent refresh replay and reset per chapte
     assert.match(source, /shouldRevealStageChart\('logs'/);
     assert.doesNotMatch(source, /const clipDef = animate \? `<defs><clipPath id="\$\{clipId\}"><rect x="0" y="0" width="540" height="140"/);
     const enterPage = slice('        function triggerEnterNewPage(', '        function triggerReturnToMatrix(');
-    assert.match(enterPage, /requestStageTransition\('silent'\);[\s\S]*?populateProjectPageContent\(projectId, true\)/);
+    assert.match(enterPage, /requestStageTransition\('silent'\);[\s\S]*?populateProjectPageContent\(projectId, false\)/);
     assert.match(enterPage, /requestStageTransition\(enterStageTransitionMode\);[\s\S]*?renderEditorialStage\(true\)/);
 });
 
@@ -310,26 +283,25 @@ test('opening shell timings keep 420ms main reveal, 700ms intro fade and 850ms c
     assert.match(events, /hintStageTransition\('tab-swap'\)/);
 });
 
-test('page transition CSS is synchronized and limited to transform and opacity', () => {
+test('page transition CSS is synchronized, pure opacity, zero offset and non-black-flash', () => {
     for (const sheet of [css, html]) {
-        assert.match(sheet, /--ease-page-enter: cubic-bezier\(0\.16, 1, 0\.3, 1\);/);
-        assert.match(sheet, /--ease-page-exit: cubic-bezier\(0\.4, 0, 1, 1\);/);
-        assert.match(sheet, /@keyframes pageStageEnter[\s\S]*?opacity: 0;[\s\S]*?transform: translate3d/);
-        assert.match(sheet, /@keyframes pageStageExit[\s\S]*?opacity: 0;[\s\S]*?transform: translate3d/);
-        assert.match(sheet, /\.page-stage-enter \{[\s\S]*?260ms[\s\S]*?var\(--ease-page-enter\)/);
-        assert.match(sheet, /\.page-stage-exit \{[\s\S]*?180ms[\s\S]*?var\(--ease-page-exit\)/);
-        assert.match(sheet, /\.page-chapter-soften \{[\s\S]*?180ms/);
-        assert.match(sheet, /prefers-reduced-motion: reduce[\s\S]*?\.page-stage-enter, \.page-stage-exit, \.page-chapter-soften/);
+        assert.match(sheet, /--ease-page-enter: cubic-bezier\(0\.22, 1, 0\.36, 1\);/);
+        assert.match(sheet, /@keyframes pageStageEnter[\s\S]*?opacity: 0\.42;[\s\S]*?opacity: 1;/);
+        assert.match(sheet, /\.page-stage-enter \{[\s\S]*?180ms[\s\S]*?var\(--ease-page-enter\)/);
+        assert.doesNotMatch(sheet, /pageStageExit|page-stage-exit|pageChapterSoften|page-chapter-soften/);
+        assert.doesNotMatch(sheet, /--page-enter-x|--page-exit-x/);
+        assert.match(sheet, /prefers-reduced-motion: reduce[\s\S]*?\.page-stage-enter/);
     }
     assert.doesNotMatch(css, /transition\s*:\s*all\b/i);
     assert.doesNotMatch(html, /transition\s*:\s*all\b/i);
     assert.doesNotMatch(source, /transition\s*:\s*all\b/i);
 });
 
-test('IN_PAGE canvas throttling recovers full frame rate outside the page stage', () => {
+test('IN_PAGE canvas throttling yields during stage switch and recovers outside the page stage', () => {
     const throttle = slice('        function shouldThrottleMainWorldFrame(', '        function renderMainWorld(');
     assert.match(throttle, /pageTransition\.state !== 'IN_PAGE'/);
     assert.match(throttle, /lastMainWorldPaintAt = 0;/);
+    assert.match(throttle, /stageSwitchQuietUntil && now < stageSwitchQuietUntil/);
     assert.match(throttle, /now - lastMainWorldPaintAt >= MAIN_WORLD_PAGE_FRAME_MS/);
     assert.match(source, /const MAIN_WORLD_PAGE_FRAME_MS = 64;/);
     assert.match(source, /if \(shouldThrottleMainWorldFrame\(now\)\) \{[\s\S]*?requestAnimationFrame\(renderMainWorld\)/);

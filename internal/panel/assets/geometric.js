@@ -5212,12 +5212,17 @@ export function accountImportNotice(result, baseMessage) {
         let mainWorldRafId = null;
         let lastMainWorldNow = 0;
         let lastMainWorldPaintAt = 0;
+        let stageSwitchQuietUntil = 0;
         const MAIN_WORLD_PAGE_FRAME_MS = 64;
 
         function shouldThrottleMainWorldFrame(now) {
             if (pageTransition.state !== 'IN_PAGE') {
                 lastMainWorldPaintAt = 0;
+                stageSwitchQuietUntil = 0;
                 return false;
+            }
+            if (stageSwitchQuietUntil && now < stageSwitchQuietUntil) {
+                return true;
             }
             if (!lastMainWorldPaintAt || now - lastMainWorldPaintAt >= MAIN_WORLD_PAGE_FRAME_MS) {
                 lastMainWorldPaintAt = now;
@@ -6470,9 +6475,7 @@ export function accountImportNotice(result, baseMessage) {
         let pendingStageTransitionMode = null;
         let activeStageTransitionMode = 'silent';
         let stageTransitionSeq = 0;
-        let activeStageExitLayer = null;
-        let activeStageExitTimer = null;
-        let activeStageExitCleanup = null;
+        let suppressStageChromeSync = false;
         let chartRevealEpoch = 0;
         let chartRevealSignatures = Object.create(null);
         let lastStageRouteSnapshot = null;
@@ -7360,51 +7363,6 @@ export function accountImportNotice(result, baseMessage) {
             return true;
         }
 
-        function clearRetiringStageLayer() {
-            if (activeStageExitTimer) {
-                clearTimeout(activeStageExitTimer);
-                activeStageExitTimer = null;
-            }
-            if (typeof activeStageExitCleanup === 'function') {
-                activeStageExitCleanup();
-                activeStageExitCleanup = null;
-            }
-            const layer = activeStageExitLayer;
-            activeStageExitLayer = null;
-            if (layer && layer.parentNode) {
-                if (typeof layer.remove === 'function') layer.remove();
-                else if (typeof layer.parentNode.removeChild === 'function') layer.parentNode.removeChild(layer);
-            }
-        }
-
-        function stripRetiringLayerIdentifiers(layer) {
-            if (!layer || typeof layer.querySelectorAll !== 'function') return;
-            Array.from(layer.querySelectorAll('[id]')).forEach(node => node.removeAttribute('id'));
-            Array.from(layer.querySelectorAll('[for]')).forEach(node => node.removeAttribute('for'));
-            layer.setAttribute('aria-hidden', 'true');
-        }
-
-        let stagePeripheralSoftenTimer = null;
-        function softenChapterStagePeripherals() {
-            if (prefersReducedMotion()) return;
-            const stage = document.getElementById('editorial-stage-body');
-            const targets = [
-                document.getElementById('editorial-kpi-strip'),
-                stage && stage.nextElementSibling
-            ].filter(Boolean);
-            if (!targets.length) return;
-            if (stagePeripheralSoftenTimer) clearTimeout(stagePeripheralSoftenTimer);
-            targets.forEach(target => {
-                target.classList.remove('page-chapter-soften');
-                try { void target.offsetWidth; } catch (_) {}
-                target.classList.add('page-chapter-soften');
-            });
-            stagePeripheralSoftenTimer = setTimeout(() => {
-                targets.forEach(target => target.classList.remove('page-chapter-soften'));
-                stagePeripheralSoftenTimer = null;
-            }, 220);
-        }
-
         function commitStageMarkup(container, innerHtml, animate, transitionMode) {
             const mode = STAGE_TRANSITION_MODES.has(transitionMode)
                 ? transitionMode
@@ -7412,11 +7370,11 @@ export function accountImportNotice(result, baseMessage) {
                     ? activeStageTransitionMode
                     : (animate ? 'tab-swap' : 'silent'));
             const reduced = prefersReducedMotion();
-            clearRetiringStageLayer();
 
+            // 纯单层原位替换：绝不叠加退场层、绝不水平错位，杜绝文字重叠与重影
+            while (container.firstChild) container.removeChild(container.firstChild);
+            const enterLayer = document.createElement('div');
             if (mode === 'silent' || reduced || !animate) {
-                while (container.firstChild) container.removeChild(container.firstChild);
-                const enterLayer = document.createElement('div');
                 enterLayer.className = 'w-full';
                 enterLayer.setAttribute('data-page-enter', 'instant');
                 enterLayer.innerHTML = innerHtml;
@@ -7425,75 +7383,17 @@ export function accountImportNotice(result, baseMessage) {
                 return;
             }
 
-            const transitionSeq = ++stageTransitionSeq;
-            let exitX = 0;
-            let enterX = 0;
-            let exitMs = 180;
-            let enterMs = 260;
-            if (mode === 'chapter-next') {
-                exitX = -10; enterX = 10;
-            } else if (mode === 'chapter-prev') {
-                exitX = 10; enterX = -10;
-            } else if (mode === 'drill-in') {
-                exitX = -14; enterX = 14;
-            } else if (mode === 'drill-out') {
-                exitX = 14; enterX = -14;
-            } else {
-                exitX = -4; enterX = 4;
-                exitMs = 120;
-                enterMs = 180;
+            stageTransitionSeq += 1;
+            const enterMs = mode === 'tab-swap' ? 140 : 180;
+            if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+                stageSwitchQuietUntil = performance.now() + enterMs + 40;
             }
-
-            const oldNodes = Array.from(container.childNodes || container.children || []);
-            if (oldNodes.length) {
-                const exitLayer = document.createElement('div');
-                const containerStyle = typeof getComputedStyle === 'function' ? getComputedStyle(container) : null;
-                exitLayer.setAttribute('data-page-exit-layer', mode);
-                exitLayer.style.position = 'absolute';
-                exitLayer.style.top = (containerStyle && containerStyle.paddingTop) ? containerStyle.paddingTop : '0';
-                exitLayer.style.left = '0';
-                exitLayer.style.right = '0';
-                exitLayer.style.width = '100%';
-                exitLayer.style.pointerEvents = 'none';
-                exitLayer.style.zIndex = '0';
-                exitLayer.style.setProperty('--page-exit-x', `${exitX}px`);
-                exitLayer.style.setProperty('--page-exit-duration', `${exitMs}ms`);
-                exitLayer.className = 'w-full page-stage-exit';
-                oldNodes.forEach(node => exitLayer.appendChild(node));
-                stripRetiringLayerIdentifiers(exitLayer);
-                container.appendChild(exitLayer);
-                activeStageExitLayer = exitLayer;
-
-                const finishExit = (event) => {
-                    if (event && event.target !== exitLayer) return;
-                    if (activeStageExitLayer !== exitLayer || transitionSeq !== stageTransitionSeq) return;
-                    clearRetiringStageLayer();
-                };
-                const onAnimationEnd = (event) => finishExit(event);
-                const onTransitionEnd = (event) => finishExit(event);
-                exitLayer.addEventListener('animationend', onAnimationEnd);
-                exitLayer.addEventListener('transitionend', onTransitionEnd);
-                activeStageExitCleanup = () => {
-                    if (typeof exitLayer.removeEventListener === 'function') {
-                        exitLayer.removeEventListener('animationend', onAnimationEnd);
-                        exitLayer.removeEventListener('transitionend', onTransitionEnd);
-                    }
-                };
-                activeStageExitTimer = setTimeout(finishExit, exitMs + 140);
-            }
-
-            const enterLayer = document.createElement('div');
             enterLayer.setAttribute('data-page-enter', mode);
-            enterLayer.style.position = 'relative';
-            enterLayer.style.zIndex = '1';
-            enterLayer.style.setProperty('--page-enter-x', `${enterX}px`);
             enterLayer.style.setProperty('--page-enter-duration', `${enterMs}ms`);
             enterLayer.className = 'w-full page-stage-enter';
             enterLayer.innerHTML = innerHtml;
             container.appendChild(enterLayer);
             if (!container.childNodes) container.innerHTML = innerHtml;
-
-            if (mode === 'chapter-next' || mode === 'chapter-prev') softenChapterStagePeripherals();
         }
 
         function buildUsageCursorReadoutMarkup(momentLabel, outVal, inVal) {
@@ -7653,8 +7553,10 @@ export function accountImportNotice(result, baseMessage) {
             if (!container) return;
             const stageTransitionMode = resolveStageTransitionMode(animate);
             animate = stageTransitionMode !== 'silent';
-            updateEditorialKeyFigures(false);
-            syncDynamicBottomButtons();
+            if (!suppressStageChromeSync) {
+                updateEditorialKeyFigures(false);
+                syncDynamicBottomButtons();
+            }
 
             const ch = WBState.currentChapter;
             // 1. 系统概览 / 网关通道 / 谐振球体（带从左向右由快到慢蔓延曲线动画 ）
@@ -11399,9 +11301,18 @@ export function accountImportNotice(result, baseMessage) {
                 btn.classList.toggle('active', isActive);
             });
 
-            scrambleText(document.getElementById('page-archive-tag'), `${meta.num} // ${meta.navKey.toUpperCase()}`, 320);
-            scrambleText(document.getElementById('page-role'), meta.role, 340);
-            scrambleText(document.getElementById('page-title'), meta.title, 320);
+            if (animateContent) {
+                scrambleText(document.getElementById('page-archive-tag'), `${meta.num} // ${meta.navKey.toUpperCase()}`, 320);
+                scrambleText(document.getElementById('page-role'), meta.role, 340);
+                scrambleText(document.getElementById('page-title'), meta.title, 320);
+            } else {
+                const tagEl = document.getElementById('page-archive-tag');
+                const roleEl = document.getElementById('page-role');
+                const titleEl = document.getElementById('page-title');
+                if (tagEl) tagEl.textContent = `${meta.num} // ${meta.navKey.toUpperCase()}`;
+                if (roleEl) roleEl.textContent = meta.role;
+                if (titleEl) titleEl.textContent = meta.title;
+            }
 
             const cnEl = document.getElementById('page-cn-subtitle');
             const descEl = document.getElementById('page-desc');
@@ -11409,16 +11320,17 @@ export function accountImportNotice(result, baseMessage) {
             if (descEl) descEl.textContent = meta.desc;
 
             syncDynamicBottomButtons();
-            const btn1 = document.getElementById('btn-page-chord');
-            const btn2 = document.getElementById('btn-page-ripple');
-            if (btn1) scrambleActionButton(btn1, btn1.getAttribute('data-scramble') || meta.btn1, 230);
-            if (btn2) scrambleActionButton(btn2, btn2.getAttribute('data-scramble') || meta.btn2, 230);
 
             const proj = PROJECTS.find(p => p.id === resolvedId) || PROJECTS[0];
             pageTransition.activeProject = proj;
 
             updateEditorialKeyFigures(animateContent);
-            renderEditorialStage(animateContent);
+            suppressStageChromeSync = true;
+            try {
+                renderEditorialStage(animateContent);
+            } finally {
+                suppressStageChromeSync = false;
+            }
             triggerInFrameGeometryMorph(meta.geoId);
         }
 
@@ -12324,7 +12236,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 ? 'chapter-next'
                 : 'chapter-prev';
             requestStageTransition('silent');
-            populateProjectPageContent(projectId, true);
+            populateProjectPageContent(projectId, false);
 
             const weatherBar = document.getElementById('weather-switcher');
             if (weatherBar) {

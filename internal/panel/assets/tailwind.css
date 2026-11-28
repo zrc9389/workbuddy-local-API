@@ -5,8 +5,7 @@
             --text-main: #e6eae8;
             --ui-scale: 1;
             --page-scale: 1;
-            --ease-page-enter: cubic-bezier(0.16, 1, 0.3, 1);
-            --ease-page-exit: cubic-bezier(0.4, 0, 1, 1);
+            --ease-page-enter: cubic-bezier(0.22, 1, 0.36, 1);
         }
 
         * {
@@ -404,36 +403,21 @@
             mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent 100%);
         }
 
-        /* 界面平滑渐显：纯透明度过渡，绝对零位移、零字体跳动 */
+        /* 界面平滑渐显：纯透明度过渡，绝对零位移、零重叠、零黑闪 */
         @keyframes editorialSoftSwap {
-            0% { opacity: 0; }
+            0% { opacity: 0.42; }
             100% { opacity: 1; }
         }
         .editorial-soft-swap {
-            animation: editorialSoftSwap 160ms ease-out both;
+            animation: editorialSoftSwap 180ms var(--ease-page-enter) both;
         }
         @keyframes pageStageEnter {
-            0% { opacity: 0; transform: translate3d(var(--page-enter-x, 0px), 0, 0); }
-            100% { opacity: 1; transform: translate3d(0, 0, 0); }
-        }
-        @keyframes pageStageExit {
-            0% { opacity: 1; transform: translate3d(0, 0, 0); }
-            100% { opacity: 0; transform: translate3d(var(--page-exit-x, 0px), 0, 0); }
-        }
-        @keyframes pageChapterSoften {
-            0%, 100% { opacity: 1; }
-            35% { opacity: 0.58; }
+            0% { opacity: 0.42; }
+            100% { opacity: 1; }
         }
         .page-stage-enter {
-            animation: pageStageEnter var(--page-enter-duration, 260ms) var(--ease-page-enter) both;
-            will-change: transform, opacity;
-        }
-        .page-stage-exit {
-            animation: pageStageExit var(--page-exit-duration, 180ms) var(--ease-page-exit) both;
-            will-change: transform, opacity;
-        }
-        .page-chapter-soften {
-            animation: pageChapterSoften 180ms var(--ease-page-enter) both;
+            animation: pageStageEnter var(--page-enter-duration, 180ms) var(--ease-page-enter) both;
+            will-change: opacity;
         }
         @keyframes editorialKpiFade {
             0% { opacity: 0.32; }
@@ -443,7 +427,7 @@
             animation: editorialKpiFade 220ms ease-out both;
         }
         @media (prefers-reduced-motion: reduce) {
-            .editorial-soft-swap, .editorial-kpi-fade, .page-stage-enter, .page-stage-exit, .page-chapter-soften, .svg-clip-spread-rect, .task-bar-grow, .task-skip-pop, .task-fault-pop {
+            .editorial-soft-swap, .editorial-kpi-fade, .page-stage-enter, .svg-clip-spread-rect, .task-bar-grow, .task-skip-pop, .task-fault-pop {
                 animation: none !important;
             }
         }
