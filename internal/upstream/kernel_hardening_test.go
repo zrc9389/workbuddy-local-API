@@ -26,6 +26,8 @@ func TestCloseIdlerContract(t *testing.T) {
 		t.Fatal("accountLeaseTransport must implement closeIdler interface")
 	}
 	roundTripCloseIdle(lease)
+	c := New()
+	c.CloseAllIdleProxyConnections()
 }
 
 // TestNilAuthSafety 验证 ChatHeaders 与 ChatStreamContext 在 a == nil 时的防御性安全

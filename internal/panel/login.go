@@ -11,8 +11,8 @@ package panel
 
 import (
 	"bytes"
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -81,8 +83,24 @@ func getLoginHTTP() *http.Client {
 
 func setLoginHTTP(c *http.Client) {
 	loginHTTPMu.Lock()
+	prev := loginHTTP
 	loginHTTP = c
 	loginHTTPMu.Unlock()
+	if prev != nil && prev != c && prev.Transport != nil {
+		if ci, ok := prev.Transport.(interface{ CloseIdleConnections() }); ok {
+			ci.CloseIdleConnections()
+		}
+	}
+}
+
+// CloseIdleEgressConnections closes idle sockets held by panel OAuth HTTP client.
+func CloseIdleEgressConnections() {
+	c := getLoginHTTP()
+	if c != nil && c.Transport != nil {
+		if ci, ok := c.Transport.(interface{ CloseIdleConnections() }); ok {
+			ci.CloseIdleConnections()
+		}
+	}
 }
 
 func commonHeaders(req *http.Request, origin string) {
@@ -259,6 +277,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(acctRaw, &acct)
 	}
 	if acct.UID == "" {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "OAuth 登录失败: 未返回账号 UID"})
 		writeErr(w, http.StatusBadGateway, "login done but no uid（token 已发但账号信息获取失败，请重试）")
 		return
 	}
@@ -266,6 +285,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	// （filepath.Join("./auths", "workbuddy-../../evil.json") → auths/evil.json）。
 	// UID 是腾讯侧账号标识，实测为 UUID（十六进制与连字符），故只放行 [A-Za-z0-9_-]。
 	if !validUID(acct.UID) {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "OAuth 登录拒绝: UID 含非法字符"})
 		writeErr(w, http.StatusBadGateway, "上游返回的 uid 含非法字符，拒绝落盘（防路径穿越）")
 		return
 	}
@@ -317,7 +337,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		Domain:       tok.Domain,
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
-		Nickname:     acct.Nickname,
+		Nickname:     auth.NormalizeNicknameWithToken(acct.UID, tok.AccessToken, acct.Nickname),
 		FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", acct.UID)),
 	}
 	// global 登录：落盘 auth.realm=global（Realm 按此判域；不写则依赖 domain 后缀回落）。
@@ -392,6 +412,21 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	p.loginMu.Lock()
 	delete(p.logins, state)
 	p.loginMu.Unlock()
+	displayName := strings.TrimSpace(a.Nickname)
+	if displayName == "" {
+		displayName = logfmt.UID8(acct.UID)
+	}
+	p.recordOps(opslog.Event{
+		Time:          time.Now(),
+		Kind:          opslog.KindAccountImport,
+		Status:        opslog.StatusOK,
+		Source:        "manual",
+		Summary:       fmt.Sprintf("OAuth 登录成功: %s", displayName),
+		Detail:        checkinMsg,
+		ImportedCount: 1,
+		Succeeded:     1,
+		AccountNames:  []string{displayName},
+	})
 	log.Printf("panel: 新账号已热加载 uid=%s nickname=%q realm=%s（免重启生效）", acct.UID, acct.Nickname, sess.realm)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"done":            true,

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net"
 	"net/url"
 	"strings"
@@ -77,6 +78,7 @@ type egressSlot struct {
 type EgressGuard struct {
 	mu                   sync.Mutex
 	slots                map[string]*egressSlot
+	exitIPs              map[string]string
 	acquireTimeout       time.Duration
 	minSwitchGap         time.Duration
 	sameAccountMinGap    time.Duration
@@ -117,6 +119,7 @@ func NewEgressGuard(opts EgressGuardOptions) *EgressGuard {
 	}
 	return &EgressGuard{
 		slots:                make(map[string]*egressSlot),
+		exitIPs:              make(map[string]string),
 		acquireTimeout:       timeout,
 		minSwitchGap:         gap,
 		sameAccountMinGap:    sameMin,
@@ -440,17 +443,47 @@ func normalizeProxyKey(raw string) string {
 	return "proxy:" + scheme + "://" + hostPort + path
 }
 
+// observeExitIP records the last exit IP observed for an account/proxy pair and
+// emits a structured WARN when it changes. It never changes routing or gating
+// decisions; fail-closed behavior remains in Acquire.
+func (g *EgressGuard) observeExitIP(uid, proxyKey, exitIP string) {
+	if g == nil || strings.TrimSpace(exitIP) == "" {
+		return
+	}
+	ip := normalizeExitIPKey(exitIP)
+	for strings.HasPrefix(ip, "ip:") {
+		ip = strings.TrimPrefix(ip, "ip:")
+	}
+	if ip == "" {
+		return
+	}
+	uidKey := uid
+	if uidKey == "" {
+		uidKey = "__anonymous__"
+	}
+	proxyLabel := proxyKey
+	if proxyLabel == "" {
+		proxyLabel = "direct"
+	}
+	key := uidKey + "\x00" + proxyLabel
+	g.mu.Lock()
+	if g.exitIPs == nil {
+		g.exitIPs = make(map[string]string)
+	}
+	previous, seen := g.exitIPs[key]
+	g.exitIPs[key] = ip
+	g.mu.Unlock()
+	if seen && previous != "" && previous != ip {
+		log.Printf("WARN: [upstream] egress exit_ip drift uid=%s proxy=%s previous=%s current=%s", uidKey, proxyLabel, previous, ip)
+	}
+}
+
 // egressKeyFor 计算账号的出口并发门禁键：
 // 优先级：已探测缓存 exit_ip（ExitIPResolver） > 账号 ProxyURL > Client.DefaultProxy()。
 // 均为空时返回 ""（单测直连本地场景不施加跨号互斥；公网无代理已由 failClosedDirectTransport 阻断）。
 func (c *Client) egressKeyFor(a *auth.Auth) string {
 	if c == nil {
 		return ""
-	}
-	if c.ExitIPResolver != nil && a != nil {
-		if k := normalizeExitIPKey(c.ExitIPResolver(a)); k != "" {
-			return k
-		}
 	}
 	raw := ""
 	if a != nil {
@@ -459,7 +492,14 @@ func (c *Client) egressKeyFor(a *auth.Auth) string {
 	if raw == "" {
 		raw = strings.TrimSpace(c.DefaultProxy())
 	}
-	return normalizeProxyKey(raw)
+	proxyKey := normalizeProxyKey(raw)
+	if c.ExitIPResolver != nil && a != nil {
+		if k := normalizeExitIPKey(c.ExitIPResolver(a)); k != "" {
+			c.EgressGuard.observeExitIP(a.UID, proxyKey, k)
+			return k
+		}
+	}
+	return proxyKey
 }
 
 // EgressKey 返回账号的出口并发门禁归一化键（供上层调度在共享出口繁忙时跳过同出口账号）。

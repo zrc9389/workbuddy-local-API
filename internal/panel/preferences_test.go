@@ -46,6 +46,16 @@ func TestMinimalPreferencesPersistsThemeAndGuard(t *testing.T) {
 		t.Fatal("theme-only save failed:", w.Code, w.Body.String())
 	}
 	w = httptest.NewRecorder()
+	pn.preferencesSet(w, httptest.NewRequest("POST", "/", strings.NewReader(`{"credit_guard_low":-1}`)))
+	if w.Code != 200 || p.BalanceGuard() != 0 || !strings.Contains(w.Body.String(), `"credit_guard_low":-1`) {
+		t.Fatal("credit_guard_low -1 disable failed:", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	pn.preferencesSet(w, httptest.NewRequest("POST", "/", strings.NewReader(`{"credit_guard_low":-2}`)))
+	if w.Code != 400 {
+		t.Fatal("credit_guard_low -2 must be rejected")
+	}
+	w = httptest.NewRecorder()
 	pn.preferencesSet(w, httptest.NewRequest("POST", "/", strings.NewReader(`{"credit_guard_low":456}`)))
 	if w.Code != 200 || p.BalanceGuard() != 456 || !strings.Contains(w.Body.String(), `"theme":"auto"`) {
 		t.Fatal("threshold-only save failed:", w.Code, w.Body.String())
@@ -142,5 +152,99 @@ func TestPreferencesAnimationStyleDefaultsToNames(t *testing.T) {
 	pn.preferencesGet(w, httptest.NewRequest("GET", "/", nil))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"animation_style":"names"`) {
 		t.Fatalf("default animation style missing: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPreferencesMemorySettings(t *testing.T) {
+	p := pool.New("")
+	p.SetBalanceGuard(100)
+	var savedConfig map[string]any = map[string]any{
+		"panel": map[string]any{"theme": "dark"},
+		"resources": map[string]any{
+			"max_body_mb":       16,
+			"max_concurrent":    4,
+			"min_disk_free_gb":  1.5,
+			"queue_timeout_sec": 60,
+		},
+	}
+	pn := New(Config{
+		Pool: p,
+		LoadConfig: func() (any, error) {
+			return savedConfig, nil
+		},
+		SaveConfig: func(raw []byte) ([]string, error) {
+			var patch map[string]any
+			if err := json.Unmarshal(raw, &patch); err != nil {
+				return nil, err
+			}
+			for sec, val := range patch {
+				m, _ := val.(map[string]any)
+				existing, _ := savedConfig[sec].(map[string]any)
+				if existing == nil {
+					existing = map[string]any{}
+				}
+				for k, v := range m {
+					existing[k] = v
+				}
+				savedConfig[sec] = existing
+			}
+			return nil, nil
+		},
+	})
+
+	// 1. GET preferences returns defaults
+	w := httptest.NewRecorder()
+	pn.preferencesGet(w, httptest.NewRequest("GET", "/", nil))
+	if w.Code != 200 {
+		t.Fatalf("GET preferences returned %d: %s", w.Code, w.Body.String())
+	}
+	var res map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal preferences: %v", err)
+	}
+	if res["max_body_mb"].(float64) != 16 || res["max_concurrent"].(float64) != 4 || res["min_disk_free_gb"].(float64) != 1.5 || res["queue_timeout_sec"].(float64) != 60 {
+		t.Fatalf("unexpected defaults: %v", res)
+	}
+
+	// 2. POST preferences with custom memory settings
+	w = httptest.NewRecorder()
+	pn.preferencesSet(w, httptest.NewRequest("POST", "/", strings.NewReader(`{
+		"max_body_mb": 100,
+		"max_concurrent": 8,
+		"min_disk_free_gb": 2.5,
+		"queue_timeout_sec": 120
+	}`)))
+	if w.Code != 200 {
+		t.Fatalf("POST preferences returned %d: %s", w.Code, w.Body.String())
+	}
+	res = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal saved preferences: %v", err)
+	}
+	if res["max_body_mb"].(float64) != 100 || res["max_concurrent"].(float64) != 8 || res["min_disk_free_gb"].(float64) != 2.5 || res["queue_timeout_sec"].(float64) != 120 {
+		t.Fatalf("unexpected saved preferences: %v", res)
+	}
+
+	// Verify savedConfig["resources"]
+	resources, _ := savedConfig["resources"].(map[string]any)
+	if resources["max_body_mb"].(float64) != 100 || resources["max_concurrent"].(float64) != 8 || resources["min_disk_free_gb"].(float64) != 2.5 || resources["queue_timeout_sec"].(float64) != 120 {
+		t.Fatalf("savedConfig resources not updated correctly: %v", resources)
+	}
+
+	// 3. POST preferences with unlimited values (-1)
+	w = httptest.NewRecorder()
+	pn.preferencesSet(w, httptest.NewRequest("POST", "/", strings.NewReader(`{
+		"max_body_mb": -1,
+		"max_concurrent": -1,
+		"min_disk_free_gb": -1,
+		"queue_timeout_sec": -1
+	}`)))
+	if w.Code != 200 {
+		t.Fatalf("POST unlimited preferences returned %d: %s", w.Code, w.Body.String())
+	}
+	res = nil
+	_ = json.Unmarshal(w.Body.Bytes(), &res)
+	if res["max_body_mb"].(float64) != -1 || res["max_concurrent"].(float64) != -1 || res["min_disk_free_gb"].(float64) != -1 || res["queue_timeout_sec"].(float64) != -1 {
+		t.Fatalf("unexpected unlimited preferences: %v", res)
 	}
 }

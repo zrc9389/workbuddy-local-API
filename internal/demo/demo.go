@@ -63,6 +63,8 @@ func Seed(p *pool.Pool, dir string) error {
 		p.SetCredits(uid, int64(300+i*43), 2000)
 		if i%6 == 0 {
 			p.SetManualDisabled(uid, true)
+		} else if i == 8 {
+			p.Disable(uid, "refresh_failed: session dead (12153)")
 		} else if i%5 == 0 {
 			p.Cooldown(uid, pool.CoolSoft, 20*time.Minute, "演示：模型限流冷却")
 		} else if i%7 == 0 {
@@ -79,6 +81,17 @@ func Configure(up *upstream.Client, url string) {
 	up.BillingBaseGlobal = url
 }
 func Feed(ctx context.Context, p *pool.Pool, u *usage.Recorder, logs telemetry.Sink) {
+	models := []string{"demo-model", "glm-5.3", "claude-sonnet-4-5", "deepseek-v4-pro"}
+	errCases := []struct {
+		status  int
+		outcome string
+	}{
+		{429, telemetry.OutcomeHTTPError},
+		{502, telemetry.OutcomeHTTPError},
+		{401, "token_isolated"},
+		{500, telemetry.OutcomeHTTPError},
+		{403, telemetry.OutcomeHTTPError},
+	}
 	tick := func(i int, when time.Time) {
 		uid := fmt.Sprintf("demo_%02d", 1+i%18)
 		if i >= 72 {
@@ -88,22 +101,24 @@ func Feed(ctx context.Context, p *pool.Pool, u *usage.Recorder, logs telemetry.S
 			}
 			uid = eligible[i%len(eligible)]
 		}
+		model := models[i%len(models)]
 		ok := i%7 != 0
 		in := int64(1500 + (i%11)*397)
 		out := int64(120 + i%500)
-		p.RecordTokenUsage(uid, pool.TokenUsageDelta{Model: "demo-model", HasPromptTokens: true, PromptTokens: in, HasCompletionTokens: true, CompletionTokens: out, HasTotalTokens: true, TotalTokens: in + out})
+		p.RecordTokenUsage(uid, pool.TokenUsageDelta{Model: model, HasPromptTokens: true, PromptTokens: in, HasCompletionTokens: true, CompletionTokens: out, HasTotalTokens: true, TotalTokens: in + out})
 		if ok {
 			p.NoteSuccess(uid)
 		}
-		u.Add(when, "cn", uid, "demo-model", usage.Delta{HasPromptTokens: true, PromptTokens: in, HasCompletion: true, CompletionTokens: out, HasTotal: true, TotalTokens: in + out, HasCredit: true, Credit: .2, HasLatency: true, LatencyMs: 800}, ok)
+		u.Add(when, "cn", uid, model, usage.Delta{HasPromptTokens: true, PromptTokens: in, HasCompletion: true, CompletionTokens: out, HasTotal: true, TotalTokens: in + out, HasCredit: true, Credit: .2, HasLatency: true, LatencyMs: 800}, ok)
 		status := 200
 		outcome := telemetry.OutcomeSuccess
 		if !ok {
-			status = 429
-			outcome = telemetry.OutcomeHTTPError
+			ec := errCases[(i/7)%len(errCases)]
+			status = ec.status
+			outcome = ec.outcome
 		}
 		logs.Begin()
-		logs.Record(telemetry.Event{Time: when, RequestID: fmt.Sprintf("DEMO-%d", i), Path: "/v1/chat/completions", Account: uid, Model: "demo-model", Status: status, OK: ok, Outcome: outcome, DurationMs: 800, PromptTokens: in, CompletionTokens: out, TotalTokens: in + out})
+		logs.Record(telemetry.Event{Time: when, RequestID: fmt.Sprintf("DEMO-%d", i), Path: "/v1/chat/completions", Account: uid, Model: model, Status: status, OK: ok, Outcome: outcome, DurationMs: 800, PromptTokens: in, CompletionTokens: out, TotalTokens: in + out})
 		log.Printf("[DEMO] request=%d account=%s status=%d tokens=%d", i, uid, status, in+out)
 	}
 	if u.Snapshot(0, nil).Totals.Requests == 0 {

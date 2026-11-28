@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/conversation"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/diskguard"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelpolicy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -14,7 +15,9 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
 	"net/http"
+	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,6 +32,8 @@ type Config struct {
 	History            *conversation.Store
 	MaxBodyBytes       int64
 	MaxConcurrent      int
+	MinDiskFreeGB      float64
+	QueueTimeoutSec    int
 	MaxWorkingBytes    int64
 	Pool               *pool.Pool
 	Upstream           *upstream.Client
@@ -47,7 +52,8 @@ type Config struct {
 
 	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 /panel/ 前缀下，
 	// 会话鉴权位于 localauth 边界，面板提供内嵌静态资源。
-	Panel http.Handler
+	Panel         http.Handler
+	OnSystemError func(summary, detail string)
 
 	// Live 运行期可变配置（面板在线改 soft_rate / 脱敏开关时立即生效）。
 	// nil 时回退静态字段（测试与裸用场景）。
@@ -81,12 +87,78 @@ type Config struct {
 // loadLive 返回当前运行期快照；Live 为 nil 时用静态字段合成。
 func (h *Handler) loadLive() livecfg.Snapshot {
 	if h.cfg.Live != nil {
-		return h.cfg.Live.Load()
+		snap := h.cfg.Live.Load()
+		if h.diskGuard != nil {
+			h.diskGuard.SetMinFreeBytes(snap.MinDiskFreeBytes)
+		}
+		if h.queue != nil && snap.MaxConcurrent != 0 {
+			h.queue.SetCapacity(snap.MaxConcurrent)
+		}
+		return snap
+	}
+	var minDiskBytes uint64
+	if h.cfg.MinDiskFreeGB > 0 {
+		minDiskBytes = uint64(h.cfg.MinDiskFreeGB * float64(1<<30))
+	}
+	var qTimeout time.Duration
+	if h.cfg.QueueTimeoutSec > 0 {
+		qTimeout = time.Duration(h.cfg.QueueTimeoutSec) * time.Second
+	} else if h.cfg.QueueTimeoutSec < 0 {
+		qTimeout = -1
 	}
 	return livecfg.Snapshot{
 		SoftCooldown:     h.cfg.SoftCooldown,
 		RecordClientInfo: h.cfg.RecordClientInfo,
+		MaxBodyBytes:     h.cfg.MaxBodyBytes,
+		MaxConcurrent:    h.cfg.MaxConcurrent,
+		MinDiskFreeBytes: minDiskBytes,
+		QueueTimeout:     qTimeout,
 	}
+}
+
+// effectiveMaxBodyBytes 获取当前请求体上限字节数（<=0 为无上限）
+func (h *Handler) effectiveMaxBodyBytes() int64 {
+	snap := h.loadLive()
+	if snap.MaxBodyBytes < 0 {
+		return 0
+	}
+	if snap.MaxBodyBytes > 0 {
+		return snap.MaxBodyBytes
+	}
+	if h.cfg.MaxBodyBytes < 0 {
+		return 0
+	}
+	return h.cfg.MaxBodyBytes
+}
+
+// effectiveMaxConcurrent 获取当前最大流式并发数（<=0 为无上限）
+func (h *Handler) effectiveMaxConcurrent() int {
+	snap := h.loadLive()
+	if snap.MaxConcurrent != 0 {
+		return snap.MaxConcurrent
+	}
+	if h.cfg.MaxConcurrent != 0 {
+		return h.cfg.MaxConcurrent
+	}
+	return 4
+}
+
+// effectiveQueueTimeout 获取当前排队超时时间（<=0 为无上限）
+func (h *Handler) effectiveQueueTimeout() time.Duration {
+	snap := h.loadLive()
+	if snap.QueueTimeout < 0 {
+		return 0
+	}
+	if snap.QueueTimeout > 0 {
+		return snap.QueueTimeout
+	}
+	if h.cfg.QueueTimeoutSec < 0 {
+		return 0
+	}
+	if h.cfg.QueueTimeoutSec > 0 {
+		return time.Duration(h.cfg.QueueTimeoutSec) * time.Second
+	}
+	return 60 * time.Second
 }
 
 // softCooldown 返回当前生效的软冷却基数（热改优先，<=0 回退默认）。
@@ -115,9 +187,24 @@ type Handler struct {
 	wafIP      wafIPGate
 	restrict   restrictGate
 	slots      chan struct{}
-	bodyBudget *resource.Budget
-	workBudget *resource.Budget
-	workLimit  int64
+	queue      *StreamQueue
+	diskGuard          *diskguard.Guard
+	bodyBudget         *resource.Budget
+	workBudget         *resource.Budget
+	workLimit          int64
+	lastDiskAlertUnix  atomic.Int64
+}
+
+func (h *Handler) notifyDiskGuardAlert(err error) {
+	if h == nil || h.cfg.OnSystemError == nil || err == nil {
+		return
+	}
+	now := time.Now().Unix()
+	prev := h.lastDiskAlertUnix.Load()
+	if now-prev < 300 || !h.lastDiskAlertUnix.CompareAndSwap(prev, now) {
+		return
+	}
+	go h.cfg.OnSystemError("磁盘可用空间不足，触发 507 写入保护", err.Error())
 }
 
 // NewHandler 构建 handler。
@@ -140,18 +227,32 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.History == nil {
 		cfg.History, _ = conversation.Open(conversation.Options{})
 	}
-	if cfg.MaxConcurrent <= 0 {
+	if cfg.MaxConcurrent == 0 {
 		cfg.MaxConcurrent = 8
 	}
 	if cfg.RestrictionHold == 0 {
 		cfg.RestrictionHold = 30 * time.Minute
 	}
-	h := &Handler{cfg: cfg, mux: http.NewServeMux(), slots: make(chan struct{}, cfg.MaxConcurrent)}
+	slotCap := cfg.MaxConcurrent
+	if slotCap <= 0 {
+		slotCap = 8
+	}
+	var minDiskBytes uint64
+	if cfg.MinDiskFreeGB > 0 {
+		minDiskBytes = uint64(cfg.MinDiskFreeGB * float64(1<<30))
+	}
+	h := &Handler{
+		cfg:       cfg,
+		mux:       http.NewServeMux(),
+		slots:     make(chan struct{}, slotCap),
+		queue:     NewStreamQueue(cfg.MaxConcurrent),
+		diskGuard: diskguard.New(os.TempDir(), minDiskBytes),
+	}
 	if cfg.MaxWorkingBytes <= 0 {
 		cfg.MaxWorkingBytes = 256 << 20
 	}
 	bodyBudgetLimit := cfg.MaxBodyBytes * 2
-	if bodyBudgetLimit == 0 {
+	if bodyBudgetLimit <= 0 || bodyBudgetLimit < cfg.MaxWorkingBytes {
 		bodyBudgetLimit = cfg.MaxWorkingBytes
 	}
 	h.bodyBudget = resource.NewBudget(bodyBudgetLimit)

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
 func (p *Pool) SetCredits(uid string, credits, total int64) {
@@ -27,7 +29,8 @@ func (p *Pool) SetCredits(uid string, credits, total int64) {
 // 昵称未变化时不写盘；uid 不存在 / 昵称为空返回 false。与 token 刷新共用
 // auth 自身的锁与 SaveAtomic 原子写，无半更新窗口。
 func (p *Pool) SetNickname(uid, nickname string) bool {
-	if uid == "" || nickname == "" {
+	trimmed := strings.TrimSpace(nickname)
+	if uid == "" || trimmed == "" {
 		return false
 	}
 	p.mu.RLock()
@@ -38,9 +41,17 @@ func (p *Pool) SetNickname(uid, nickname string) bool {
 	}
 	a := e.a
 	a.Lock()
-	changed := a.Nickname != nickname
+	next := trimmed
+	if auth.IsPlaceholderNickname(next) {
+		if a.Nickname != "" && !auth.IsPlaceholderNickname(a.Nickname) {
+			a.Unlock()
+			return false
+		}
+		next = auth.FallbackNickname(uid)
+	}
+	changed := next != "" && a.Nickname != next
 	if changed {
-		a.Nickname = nickname
+		a.Nickname = next
 	}
 	a.Unlock()
 	if !changed {

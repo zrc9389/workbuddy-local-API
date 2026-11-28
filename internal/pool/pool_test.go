@@ -1675,10 +1675,18 @@ func TestRestoreNoRedisUsesLocal(t *testing.T) {
 
 func TestStatusExposesRuntimeFields(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	expiresAt := time.Now().Add(2 * time.Hour).Unix()
+	p.Add(&auth.Auth{UID: "u1", ExpiresAt: expiresAt})
 	p.SetMaxInFlight(2)
 	p.Acquire("u1") // in_flight=1
 	st, _ := p.Status("u1")
+	if st.TokenExpiresAt != expiresAt {
+		t.Errorf("token_expires_at=%d want %d", st.TokenExpiresAt, expiresAt)
+	}
+	raw, err := json.Marshal(st)
+	if err != nil || !strings.Contains(string(raw), fmt.Sprintf(`"token_expires_at":%d`, expiresAt)) {
+		t.Errorf("status JSON missing token_expires_at: %s err=%v", raw, err)
+	}
 	if st.InFlight != 1 {
 		t.Errorf("in_flight=%d want 1", st.InFlight)
 	}

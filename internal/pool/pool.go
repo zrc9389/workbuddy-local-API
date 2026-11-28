@@ -56,7 +56,8 @@ type Pool struct {
 	// 由 main 用 upstream.Client.ModelRate 注入——pool 不依赖 upstream 包（避免
 	// 循环依赖与分层破坏），nil 时倍率兜底不生效（退化为仅本地台账判定）。
 	// 仅在持 p.mu 时由 floorBlockedForModel 调用；回调不得反向调用 Pool 方法。
-	modelRateOf func(realm, model string) string
+	modelRateOf   func(realm, model string) string
+	onAutoDisable func(uid, name, reason string)
 	// 加权路由的闲置补偿调优（SetWeights 注入；默认值见 defaultIdle*）。
 	idleWeightPerHour float64
 	idleWeightMax     float64
@@ -246,6 +247,13 @@ func (p *Pool) SetModelRateOf(fn func(realm, model string) string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.modelRateOf = fn
+}
+
+// SetOnAutoDisable 注入账号被自动/强制隔离停用时的回调（释放锁后触发，不得在持锁路径重入）。
+func (p *Pool) SetOnAutoDisable(fn func(uid, name, reason string)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onAutoDisable = fn
 }
 
 // SetMaxInFlight 注入单账号最大在途请求数；0 = 不限。负值保留原值。

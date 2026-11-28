@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -32,6 +33,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logservice"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
@@ -45,17 +47,37 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-var appVersion = "3.0.2"
+var appVersion = "3.1.0-dev"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
 func usagePathFor(stateFile string) string { return stateSibling(stateFile, "usage.json") }
 
 func optionalBodyLimit(megabytes int) int64 {
-	if megabytes <= 0 {
+	if megabytes < 0 {
+		return -1
+	}
+	if megabytes == 0 {
 		return 0
 	}
 	return int64(megabytes) << 20
+}
+
+func diskBytesFromGB(gb float64) uint64 {
+	if gb <= 0 {
+		return 0
+	}
+	return uint64(gb * float64(1<<30))
+}
+
+func queueTimeoutFromSec(sec int) time.Duration {
+	if sec < 0 {
+		return -1
+	}
+	if sec == 0 {
+		return 0
+	}
+	return time.Duration(sec) * time.Second
 }
 
 // stateSibling 返回与 state 文件同目录的指定文件名路径（相对路径场景回落当前目录）。
@@ -117,6 +139,8 @@ func run() error {
 		*cfgPath = "demo-data/config.json"
 	}
 
+	server.CleanOrphanTempFiles()
+
 	cfg, err := Load(*cfgPath)
 	if err != nil {
 		// errors.Is 才能看穿 Load 里 fmt.Errorf("%w") 的包装；os.IsNotExist 不行。
@@ -155,6 +179,30 @@ func run() error {
 	localAuth, err := localauth.New(passwordPath)
 	if err != nil {
 		log.Fatalf("local authentication: %v", err)
+	}
+	opsLog := opslog.New(stateSibling(cfg.StateFile, "ops-logs"))
+	localAuth.SetOnCooldownLock(func(stage int, until time.Time) {
+		opsLog.Record(opslog.Event{
+			Time:    time.Now(),
+			Kind:    opslog.KindSystemError,
+			Status:  opslog.StatusError,
+			Source:  "system",
+			Summary: fmt.Sprintf("管理密码触发防爆破冷却 (阶段 %d)", stage),
+			Detail:  fmt.Sprintf("锁定至 %s", until.Format(time.RFC3339)),
+		})
+	})
+	cooldownStore, cdErr := maintenance.NewCooldownStore(stateSibling(cfg.StateFile, "maintenance-cooldown.json"))
+	if cdErr != nil {
+		log.Printf("maintenance: cooldown restore failed: %v", cdErr)
+		opsLog.Record(opslog.Event{
+			Time:    time.Now(),
+			Kind:    opslog.KindSystemError,
+			Status:  opslog.StatusError,
+			Source:  "system",
+			Summary: "维护冷却状态加载失败，已使用全新内存状态",
+			Detail:  cdErr.Error(),
+		})
+		cooldownStore, _ = maintenance.NewCooldownStore("")
 	}
 
 	if os.Getenv("GOMEMLIMIT") == "" {
@@ -290,6 +338,17 @@ func run() error {
 			log.Fatalf("demo seed: %v", e)
 		}
 	}
+	p.SetOnAutoDisable(func(uid, name, reason string) {
+		label := strings.TrimSpace(name)
+		if label == "" {
+			label = uid
+			if len(label) > 8 {
+				label = label[:8]
+			}
+		}
+		panel.RecordAccountStateOps(opsLog, opslog.StatusError, "system",
+			fmt.Sprintf("账号自动隔离停用: %s", label), "", uid, label, reason)
+	})
 	// model.json 本地缓存接线（context_length/max_output_tokens 四级查找链第 3 级）：
 	// 数据目录与 state.json 同风格（Docker volume 持久化路径）。首次缺失/损坏自动
 	// 回落仓库内嵌种子；models.dev 按需拉取成功后原子写回。
@@ -305,7 +364,7 @@ func run() error {
 		BlackcatHours:  cfg.Schedule.BlackcatHours,
 		GrowthHours: func() []int {
 			if len(cfg.Schedule.GrowthHours) == 0 {
-				return []int{1}
+				return []int{11}
 			}
 			return cfg.Schedule.GrowthHours
 		}(),
@@ -319,6 +378,23 @@ func run() error {
 		GrowthDisabled:     !cfg.Schedule.GrowthEnabled,
 		// 定时保号与余额刷新任务是否覆盖手动禁用账号（缺省 false = 禁用即跳过；401 隔离账号恒跳过）。
 		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
+		Cooldown:               cooldownStore,
+		SkipDisabledInTasks:    true,
+		SignedWakeupOffsetMax:  5 * time.Minute,
+		OnRoundComplete: func(sum maintenance.RoundSummary) {
+			panel.RecordTaskRoundOps(opsLog, sum)
+		},
+		OnScheduleSkipped: func(kind string, slot time.Time, pending int) {
+			cstSlot := slot.In(maintenance.CSTZone)
+			opsLog.Record(opslog.Event{
+				Time:    time.Now(),
+				Kind:    opslog.KindScheduleSkipped,
+				Status:  opslog.StatusWarn,
+				Source:  "auto",
+				Summary: fmt.Sprintf("排程已停用，原定 %s 未执行（涉及 %d 个待执行账号）", taskDisplayName(kind), pending),
+				Detail:  fmt.Sprintf("原定北京时间 %s 的 %s 时点未执行；待执行账号 %d 个。", cstSlot.Format("2006-01-02 15:04"), taskDisplayName(kind), pending),
+			})
+		},
 	})
 	log.Print("维护任务按 schedule 配置定时执行；余额刷新按配置间隔运行")
 
@@ -329,6 +405,10 @@ func run() error {
 		SoftCooldown:         cfg.SoftRateDur,
 		SanitizeFingerprints: cfg.Features.SanitizeBlacklistFingerprints,
 		RecordClientInfo:     cfg.Logging.RequestClientInfo,
+		MaxBodyBytes:         optionalBodyLimit(cfg.Resources.MaxBodyMB),
+		MaxConcurrent:        cfg.Resources.MaxConcurrent,
+		MinDiskFreeBytes:     diskBytesFromGB(cfg.Resources.MinDiskFreeGB),
+		QueueTimeout:         queueTimeoutFromSec(cfg.Resources.QueueTimeoutSec),
 	})
 	// 用量记录器：与 state 文件同目录，随 state_file 配置一起搬移。
 	// datapath 由 state 文件路径推出，避免再加一个配置项。
@@ -365,11 +445,124 @@ func run() error {
 		}
 		return message, err
 	})
-	maint.SetAccountStagger(800*time.Millisecond, 2200*time.Millisecond)
+	maint.SetAccountStagger(1*time.Second, 3*time.Second)
+	maint.SetPolicy(maintenance.Policy{
+		Cooldown:     cooldownStore,
+		SkipDisabled: true,
+		PostRoundRefresh: func(ctx context.Context) {
+			sch.RunBalanceRefreshContext(ctx)
+		},
+		OnRoundComplete: func(sum maintenance.RoundSummary) {
+			panel.RecordTaskRoundOps(opsLog, sum)
+		},
+		ExtraAction: func(ctx context.Context, step, uid string) (string, error) {
+			if step == "blackcat" {
+				return sch.RunBlackcatAccount(ctx, uid)
+			}
+			return maintenanceAction(ctx, step, uid)
+		},
+	})
+	sch.SetOnRoundComplete(func(sum maintenance.RoundSummary) {
+		panel.RecordTaskRoundOps(opsLog, sum)
+		maint.SyncExternalStep(sum)
+	})
 	if err := maint.SetStorage(stateSibling(cfg.StateFile, "maintenance-status.json")); err != nil {
 		log.Printf("maintenance: restore failed: %v", err)
 	}
-	metaManager, err := metacore.New(metacore.Options{Dir: stateSibling(cfg.StateFile, "meta"), Demo: *demoMode, DisableIdleStop: true})
+	accountActive := func(uid string) bool {
+		st, ok := p.Status(uid)
+		return ok && !st.Disabled && !st.ManualDisabled && !st.Paused && !st.DeletionPending
+	}
+	metaManager, err := metacore.New(metacore.Options{
+		Dir:             stateSibling(cfg.StateFile, "meta"),
+		Demo:            *demoMode,
+		DisableIdleStop: true,
+		AccountActive:   accountActive,
+		OnDrainIdle: func() {
+			up.CloseAllIdleProxyConnections()
+			panel.CloseIdleEgressConnections()
+		},
+		OnEgressRefresh: func(rep metacore.EgressRefreshReport) {
+			activeBoundFailed := 0
+			var failedBoundNames []string
+			if len(rep.FailedBoundUIDs) > 0 {
+				for _, uid := range rep.FailedBoundUIDs {
+					if st, ok := p.Status(uid); ok && accountActive(uid) {
+						activeBoundFailed++
+						name := strings.TrimSpace(st.Nickname)
+						if name == "" {
+							name = uid
+							if len(name) > 8 {
+								name = name[:8]
+							}
+						}
+						failedBoundNames = append(failedBoundNames, name)
+					}
+				}
+			} else if rep.BoundNodesFailed > 0 {
+				activeBoundFailed = rep.BoundNodesFailed
+			}
+			if len(failedBoundNames) == 0 && len(rep.FailedBoundUIDs) == 0 && len(rep.FailedAccountBoundNames) > 0 {
+				failedBoundNames = append(failedBoundNames, rep.FailedAccountBoundNames...)
+				activeBoundFailed = len(failedBoundNames)
+			}
+			systemDefaultFailed := rep.SystemDefaultFailed || len(rep.SystemDefaultFailedNames) > 0
+			// 节点与订阅状态三分类：
+			// 1. 订阅链接刷新失败或全部节点不可用 -> 报错 (error)
+			// 2. 订阅链接正常但正在使用账号绑定的节点超时报错 -> 警告 (warn)
+			// 3. 链接全部可用且绑定节点未报错 -> 正常 (ok)
+			evStatus := opslog.StatusOK
+			if rep.SubsFailed > 0 || (rep.NodesFailed > 0 && rep.NodesSucceeded == 0) {
+				evStatus = opslog.StatusError
+			} else if activeBoundFailed > 0 || systemDefaultFailed {
+				evStatus = opslog.StatusWarn
+			}
+			var detailParts []string
+			if len(failedBoundNames) > 0 {
+				detailParts = append(detailParts, "账号绑定节点超时: "+strings.Join(failedBoundNames, "、"))
+			}
+			if systemDefaultFailed {
+				if len(rep.SystemDefaultFailedNames) > 0 {
+					detailParts = append(detailParts, "系统默认出站节点超时: "+strings.Join(rep.SystemDefaultFailedNames, "、"))
+				} else {
+					detailParts = append(detailParts, "系统默认出站节点超时")
+				}
+			}
+			detail := strings.Join(detailParts, "；")
+			failedSubs := make([]opslog.FailedSubItem, 0, len(rep.FailedSubs))
+			for _, fs := range rep.FailedSubs {
+				failedSubs = append(failedSubs, opslog.FailedSubItem{
+					Name:   fs.Name,
+					URL:    fs.URL,
+					Reason: fs.Reason,
+				})
+			}
+			src := rep.Source
+			if src == "" {
+				src = "auto"
+			}
+			srcLabel := "自动"
+			if src == "manual" {
+				srcLabel = "手动"
+			}
+			summary := fmt.Sprintf("%s刷新 · 节点 %d/%d · 订阅 %d/%d",
+				srcLabel, rep.NodesSucceeded, rep.NodesFailed, rep.SubsSucceeded, rep.SubsFailed)
+			opsLog.Record(opslog.Event{
+				Time:                time.Now(),
+				Kind:                opslog.KindEgressRefresh,
+				Status:              evStatus,
+				Source:              src,
+				Summary:             summary,
+				Detail:              detail,
+				NodesSucceeded:      rep.NodesSucceeded,
+				NodesFailed:         rep.NodesFailed,
+				BoundNodesFailed:    activeBoundFailed,
+				SubsSucceeded:       rep.SubsSucceeded,
+				SubsFailed:          rep.SubsFailed,
+				FailedSubscriptions: failedSubs,
+			})
+		},
+	})
 	if err != nil {
 		log.Fatalf("meta: %v", err)
 	}
@@ -418,11 +611,13 @@ func run() error {
 		DeletionJournalPath:     stateSibling(cfg.StateFile, "account-deletions.json"),
 		ModelsCachePath:         stateSibling(cfg.StateFile, "panel-models-cache.json"),
 		RequestLog:              requestLog,
+		OpsLog:                  opsLog,
+		Cooldown:                cooldownStore,
 		Spool:                   diskQueue,
 		Upstream:                up,
 		Scheduler:               sch,
 		AuthDir:                 cfg.AuthDir,
-		CredentialQuarantineDir: filepath.Join(cfg.AuthDir, ".deleted-accounts"),
+		CredentialQuarantineDir: stateSibling(cfg.StateFile, "deleted-accounts"),
 		RedisMode:               redisMode,
 		StickyCount:             sessCount,
 		Version:                 appVersion,
@@ -459,6 +654,7 @@ func run() error {
 	// 成长任务队列每日自动执行（与「执行全部待办」同管线）：Sequential 族零点解锁后
 	// 无需手动扫描；hook 返回即启动（异步执行），已在跑时内部跳过。
 	sch.SetGrowthHook(taskService.RunGrowthQueueOnce)
+	sch.SetOnAutoTaskExecuted(maint.RecordAutoExecution)
 	if cfg.Logging.Enabled && logservice.Available {
 		log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
 		server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
@@ -468,7 +664,18 @@ func run() error {
 	}
 	h := server.NewHandler(server.Config{
 		StrictContext: cfg.Features.StrictContext,
-		Spool:         diskQueue, Pressure: func() bool {
+		Spool:         diskQueue,
+		OnSystemError: func(summary, detail string) {
+			opsLog.Record(opslog.Event{
+				Time:    time.Now(),
+				Kind:    opslog.KindSystemError,
+				Status:  opslog.StatusError,
+				Source:  "system",
+				Summary: summary,
+				Detail:  detail,
+			})
+		},
+		Pressure: func() bool {
 			var m runtime.MemStats
 			runtime.ReadMemStats(&m)
 			limit := uint64(cfg.Resources.MaxHeapMB) * 1024 * 1024 * 7 / 10
@@ -483,6 +690,8 @@ func run() error {
 		History:         history,
 		MaxBodyBytes:    optionalBodyLimit(cfg.Resources.MaxBodyMB),
 		MaxConcurrent:   cfg.Resources.MaxConcurrent,
+		MinDiskFreeGB:   cfg.Resources.MinDiskFreeGB,
+		QueueTimeoutSec: cfg.Resources.QueueTimeoutSec,
 		MaxWorkingBytes: int64(cfg.Resources.MaxHeapMB) << 19,
 		Pool:            p,
 		Upstream:        up,
@@ -510,9 +719,12 @@ func run() error {
 		if err := rec.SaveDirty(); err != nil {
 			return err
 		}
+		opsLog.Prune(now)
 		return maint.Prune(now)
 	})
 	pn.RunCredentialQuarantine(ctx)
+	// 启动检测上次异常中断未执行的任务：立即写入 B2 异常中断日志，等待 15 秒网络/代理就绪后自动续跑剩余项。
+	scheduleCrashRecovery(ctx, cooldownStore, maint, opsLog, 15*time.Second)
 	// Restore persisted proxy listeners and provider nodes after a service restart.
 	// Startup is asynchronous so a broken provider does not prevent the panel from opening.
 	go func() {
@@ -523,12 +735,21 @@ func run() error {
 		defer cancel()
 		if err := metaManager.EnsureStarted(startCtx); err != nil && ctx.Err() == nil {
 			log.Printf("metacore: startup restore failed: %v", err)
+			opsLog.Record(opslog.Event{
+				Time:    time.Now(),
+				Kind:    opslog.KindSystemError,
+				Status:  opslog.StatusError,
+				Source:  "system",
+				Summary: "Meta 代理内核启动恢复失败",
+				Detail:  err.Error(),
+			})
 		}
 	}()
 	// 订阅缓存默认 48 小时刷新一次；Manager 内部按 provider 的
 	// last_refresh_at 判断到期并串行执行下载与 Mihomo 热加载。
 	metaManager.StartSubscriptionRefresh(ctx, time.Duration(cfg.Panel.SubscriptionRefreshHours)*time.Hour)
 	if *demoMode {
+		demo.SeedAudit(opsLog, maint)
 		go demo.Feed(ctx, p, rec, requestLog)
 	}
 	// 后台维护任务由 scheduler 统一按配置时点执行；余额刷新独立按分钟间隔运行。
@@ -588,6 +809,74 @@ func run() error {
 	}
 	log.Printf("bye")
 	return nil
+}
+
+// scheduleCrashRecovery 检测上次异常中断遗留的断点任务：立即记录 B2 异常中断事件，延迟后自动补跑未执行项。
+func scheduleCrashRecovery(ctx context.Context, cd *maintenance.CooldownStore, maint *maintenance.Service, opsLog *opslog.Store, waitDelay time.Duration) {
+	if cd == nil || maint == nil {
+		return
+	}
+	pendingCPs := cd.PendingCheckpoints(24 * time.Hour)
+	if len(pendingCPs) == 0 {
+		return
+	}
+	panel.RecordInterruptedRecoveryNotice(opsLog, pendingCPs)
+	seen := make(map[string]bool)
+	var items []maintenance.PendingItem
+	for _, cp := range pendingCPs {
+		for _, it := range cp.Items {
+			key := maintenance.CanonicalStep(it.Step) + "|" + it.UID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			items = append(items, it)
+		}
+	}
+	if len(items) == 0 {
+		return
+	}
+	go func() {
+		if waitDelay > 0 {
+			timer := time.NewTimer(waitDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		for maint.Status().Running {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+		for _, cp := range pendingCPs {
+			cd.ClearCheckpoint(cp.RunID)
+		}
+		maint.StartRecoveredItems(items)
+	}()
+}
+
+func taskDisplayName(kind string) string {
+	switch maintenance.CanonicalStep(kind) {
+	case "checkin":
+		return "每日定时签到"
+	case "activity":
+		return "每日活跃上报"
+	case "travel":
+		return "猫猫旅行状态"
+	case "blackcat":
+		return "夜猫子对话"
+	case "token":
+		return "访问令牌续期"
+	case "growth":
+		return "成长任务"
+	default:
+		return kind
+	}
 }
 
 // warmModelRates 启动预热各域模型积分倍率表（供积分保底的目录兜底判定）。
@@ -719,6 +1008,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		SoftCooldown:         newCfg.SoftRateDur,
 		SanitizeFingerprints: newCfg.Features.SanitizeBlacklistFingerprints,
 		RecordClientInfo:     newCfg.Logging.RequestClientInfo,
+		MaxBodyBytes:         optionalBodyLimit(newCfg.Resources.MaxBodyMB),
+		MaxConcurrent:        newCfg.Resources.MaxConcurrent,
+		MinDiskFreeBytes:     diskBytesFromGB(newCfg.Resources.MinDiskFreeGB),
+		QueueTimeout:         queueTimeoutFromSec(newCfg.Resources.QueueTimeoutSec),
 	})
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
@@ -767,7 +1060,7 @@ func restartRequiredFields(c *Config) []string {
 	if c.Upstash.URL != "" || c.Upstash.Token != "" {
 		out = append(out, "upstash")
 	}
-	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval", "memory", "resources", "logging.enabled", "logging.request_archive_enabled", "features.strict_context")
+	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval", "memory", "resources.max_heap_mb", "logging.enabled", "logging.request_archive_enabled", "features.strict_context")
 	out = append(out, "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb", "logging.retention_window")
 	out = append(out, "server.read_timeout", "update")
 	return out

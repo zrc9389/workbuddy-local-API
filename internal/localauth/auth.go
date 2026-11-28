@@ -37,14 +37,33 @@ type session struct {
 	CSRF    string
 	Expires time.Time
 }
+type loginAttemptState struct {
+	failures      int
+	cooldownStage int
+	lockedUntil   time.Time
+	lastSeen      time.Time
+}
 type Auth struct {
 	mu                sync.Mutex
 	path              string
 	record            passwordRecord
 	sessions          map[string]session
-	attempts          []time.Time
+	loginAttempts     map[string]*loginAttemptState
+	now               func() time.Time
+	verifyCount       int
 	preload           *PreloadManager
 	telemetryProvider func() map[string]any
+	onCooldownLock    func(stage int, until time.Time)
+}
+
+// SetOnCooldownLock registers an audit callback triggered when wrong-password brute-force cooldown activates.
+func (a *Auth) SetOnCooldownLock(fn func(stage int, until time.Time)) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onCooldownLock = fn
+	a.mu.Unlock()
 }
 
 func ValidateListen(addr string) error {
@@ -74,7 +93,12 @@ func derive(password string, salt []byte) []byte {
 	return b
 }
 func New(path string) (*Auth, error) {
-	a := &Auth{path: path, sessions: map[string]session{}}
+	a := &Auth{
+		path:          path,
+		sessions:      map[string]session{},
+		loginAttempts: map[string]*loginAttemptState{},
+		now:           time.Now,
+	}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		// No bootstrap password is stored. The first non-empty password supplied
@@ -142,6 +166,7 @@ func (a *Auth) setPasswordRecord(p string, isDefault bool) error {
 	return nil
 }
 func (a *Auth) matches(p string) bool {
+	a.verifyCount++
 	salt, _ := hex.DecodeString(a.record.Salt)
 	want, _ := hex.DecodeString(a.record.Hash)
 	return subtle.ConstantTimeCompare(derive(p, salt), want) == 1
@@ -180,7 +205,7 @@ func localBoundary(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}
 	ip := net.ParseIP(host)
-	if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+	if !strings.EqualFold(host, "localhost") && (ip == nil || (!ip.IsLoopback() && !ip.IsPrivate())) {
 		denyRequest(w, r, 403, "invalid local host")
 		return false
 	}
@@ -208,13 +233,48 @@ func localBoundary(w http.ResponseWriter, r *http.Request) bool {
 	}
 	return true
 }
+func (a *Auth) currentTime() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+func loginClientIP(r *http.Request) string {
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	peerIP := net.ParseIP(host)
+	if peerIP != nil && peerIP.IsLoopback() {
+		if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+			if ip := net.ParseIP(strings.Trim(xrip, "[]")); ip != nil {
+				return ip.String()
+			}
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			for _, part := range strings.Split(xff, ",") {
+				if ip := net.ParseIP(strings.Trim(strings.TrimSpace(part), "[]")); ip != nil {
+					return ip.String()
+				}
+			}
+		}
+	}
+	if peerIP != nil {
+		return peerIP.String()
+	}
+	if host != "" {
+		return host
+	}
+	return "unknown"
+}
 func (a *Auth) current(r *http.Request) (session, bool) {
 	c, err := r.Cookie(cookieName)
 	if err != nil {
 		return session{}, false
 	}
 	s, ok := a.sessions[c.Value]
-	if !ok || time.Now().After(s.Expires) {
+	if !ok || a.currentTime().After(s.Expires) {
 		delete(a.sessions, c.Value)
 		return session{}, false
 	}
@@ -304,22 +364,7 @@ func (a *Auth) serve(w http.ResponseWriter, r *http.Request) {
 	defer a.mu.Unlock()
 	s, authenticated := a.current(r)
 	if r.URL.Path == "/auth/login" {
-		now := time.Now()
-		kept := a.attempts[:0]
-		for _, t := range a.attempts {
-			if now.Sub(t) < time.Minute {
-				kept = append(kept, t)
-			}
-		}
-		a.attempts = kept
-		if len(kept) >= 5 {
-			w.Header().Set("Retry-After", "60")
-			deny(w, 429, "too many login attempts; retry in one minute")
-			return
-		}
-		a.attempts = append(a.attempts, now)
-
-		// 参数校验：拒绝空密码并返回 400
+		// 参数校验：拒绝空密码或超长密码并返回 400（不计入失败次数、不触发锁或哈希计算）
 		pwd := input.Password
 		if pwd == "" {
 			deny(w, 400, "password cannot be empty")
@@ -330,6 +375,31 @@ func (a *Auth) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		now := a.currentTime()
+		ip := loginClientIP(r)
+		if a.loginAttempts == nil {
+			a.loginAttempts = map[string]*loginAttemptState{}
+		}
+		if len(a.loginAttempts) > 64 {
+			for k, st := range a.loginAttempts {
+				if !now.Before(st.lockedUntil) && now.Sub(st.lastSeen) > 15*time.Minute {
+					delete(a.loginAttempts, k)
+				}
+			}
+		}
+
+		entry := a.loginAttempts[ip]
+		if entry != nil && now.Before(entry.lockedUntil) {
+			// 冷却期内静默返回 401，跳过 PBKDF2 校验且不延长锁定时间
+			deny(w, 401, "incorrect password")
+			return
+		}
+		if entry != nil && now.Sub(entry.lastSeen) > 15*time.Minute {
+			// 距上次失败超过 15 分钟自动清零重新计数（含阶段重置）
+			delete(a.loginAttempts, ip)
+			entry = nil
+		}
+
 		if a.record.Default {
 			// 第一次登录（处于初始默认密码状态）：允许输入任意密码并自动记住持久化
 			if err := a.setPassword(pwd); err != nil {
@@ -337,11 +407,38 @@ func (a *Auth) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			if !a.matches(input.Password) {
+			if !a.matches(pwd) {
+				if entry == nil {
+					entry = &loginAttemptState{}
+					a.loginAttempts[ip] = entry
+				}
+				entry.failures++
+				entry.lastSeen = now
+				switch {
+				case entry.cooldownStage == 0:
+					if entry.failures >= 5 {
+						entry.cooldownStage = 1
+						entry.lockedUntil = now.Add(15 * time.Second)
+					}
+				case entry.cooldownStage == 1:
+					entry.cooldownStage = 2
+					entry.lockedUntil = now.Add(30 * time.Second)
+				default:
+					entry.cooldownStage = 3
+					entry.lockedUntil = now.Add(60 * time.Second)
+				}
+				if entry.cooldownStage > 0 && a.onCooldownLock != nil {
+					cb := a.onCooldownLock
+					st := entry.cooldownStage
+					until := entry.lockedUntil
+					go cb(st, until)
+				}
 				deny(w, 401, "incorrect password")
 				return
 			}
 		}
+
+		delete(a.loginAttempts, ip)
 
 		for k, v := range a.sessions {
 			if now.After(v.Expires) {
@@ -391,7 +488,7 @@ func (a *Auth) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !authenticated {
-			now := time.Now()
+			now := a.currentTime()
 			token := randomToken()
 			s = session{randomToken(), now.Add(sessionLifetime)}
 			a.sessions[token] = s

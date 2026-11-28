@@ -16,10 +16,21 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
-// InNightWindow 当前是否处于夜猫子计数窗口（23:00–08:00 本地时区）。
+// cstZone 北京时间（UTC+8），用于夜猫子窗口、热力图与每日任务重置对齐。
+var cstZone = time.FixedZone("CST", 8*60*60)
+
+// InNightWindow 当前是否处于夜猫子计数窗口（北京时间 23:00–08:00）。
 func InNightWindow(now time.Time) bool {
-	h := now.Hour()
+	h := now.In(cstZone).Hour()
 	return h >= 23 || h < 8
+}
+
+// InBlackcatHardWindow 逐账号发包前实时硬窗口校验（北京时间 23:00–07:50），
+// 避免接近 08:00 闭窗边界时对话跨越 08:00 造成白耗配额。
+func InBlackcatHardWindow(now time.Time) bool {
+	t := now.In(cstZone)
+	h, m := t.Hour(), t.Minute()
+	return h == 23 || h < 7 || (h == 7 && m <= 50)
 }
 
 // BlackcatNeed 查 black_cat 任务剩余差额（需要再完成几次对话）。
@@ -94,9 +105,9 @@ func (c *Client) ClaimCompensation(a *auth.Auth) (int64, error) {
 	return resp.Credit, nil
 }
 
-// HeatmapYesterdayMissed 检查昨日是否漏签（heatmap cell score==0）。
+// HeatmapYesterdayMissed 检查昨日（北京时间 CST）是否漏签（heatmap cell score==0）。
 func (c *Client) HeatmapYesterdayMissed(a *auth.Auth) (bool, error) {
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := time.Now().In(cstZone).AddDate(0, 0, -1).Format("2006-01-02")
 	data, err := c.growthJSON(a, http.MethodGet, "/activity/growth/heatmap", nil)
 	if err != nil {
 		return false, err
@@ -116,6 +127,30 @@ func (c *Client) HeatmapYesterdayMissed(a *auth.Auth) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// HeatmapTodayScore 读取今日（北京时间 CST）热力图真实活跃分（>0 表示服务端已计分）。
+func (c *Client) HeatmapTodayScore(a *auth.Auth) (int, error) {
+	today := time.Now().In(cstZone).Format("2006-01-02")
+	data, err := c.growthJSON(a, http.MethodGet, "/activity/growth/heatmap", nil)
+	if err != nil {
+		return 0, err
+	}
+	var resp struct {
+		Cells []struct {
+			Date  string `json:"date"`
+			Score int    `json:"score"`
+		} `json:"cells"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return 0, err
+	}
+	for _, cell := range resp.Cells {
+		if len(cell.Date) >= 10 && cell.Date[:10] == today {
+			return cell.Score, nil
+		}
+	}
+	return 0, nil
 }
 
 // UseMakeupCard 对指定日期使用补签卡（保住连登连续天数；无卡返回业务错误）。

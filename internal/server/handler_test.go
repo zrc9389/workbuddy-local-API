@@ -764,21 +764,145 @@ func TestChatAllUnavailableReturns503(t *testing.T) {
 	}
 }
 
-func TestChatSessionDeadDisables(t *testing.T) {
+func TestChatSessionDeadUsesThreeStrikeThreshold(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 401, `{"code":12153,"msg":"Offline user session not found"}`, false
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up})
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+		st, _ := p.Status("u1")
+		if rec.Code != 503 || st.Disabled {
+			t.Fatalf("request %d disabled too early: code=%d status=%+v", i+1, rec.Code, st)
+		}
+	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
 	if rec.Code != 503 {
 		t.Errorf("code=%d", rec.Code)
 	}
 	st, _ := p.Status("u1")
 	if !st.Disabled {
 		t.Errorf("account should be disabled: %+v", st)
+	}
+}
+
+func TestChatStaleATRaceRetriesWithRotatedToken(t *testing.T) {
+	acct := &auth.Auth{UID: "u-race", AccessToken: "old-at", ExpiresAt: 9999999999}
+	p := testPoolWith(acct)
+	var calls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		if calls.Add(1) == 1 {
+			acct.Lock()
+			acct.AccessToken = "new-at"
+			acct.Unlock()
+			return 401, `<html><title>401 Authorization Required</title></html>`, false
+		}
+		if authz == "Bearer new-at" {
+			return 200, sseOK, true
+		}
+		return 401, `unexpected authorization header`, false
+	})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+	if rec.Code != 200 || calls.Load() != 2 {
+		t.Fatalf("code=%d calls=%d body=%s", rec.Code, calls.Load(), rec.Body.String())
+	}
+	st, _ := p.Status("u-race")
+	if st.Disabled || st.Blocked {
+		t.Fatalf("stale-AT replay must not isolate account: %+v", st)
+	}
+}
+
+func TestChatOpenResty401RefreshesAndReplaysOnce(t *testing.T) {
+	acct := &auth.Auth{UID: "u-refresh", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999}
+	p := testPoolWith(acct)
+	var chatCalls, refreshCalls atomic.Int32
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/token/refresh") {
+				refreshCalls.Add(1)
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`)),
+				}, nil
+			}
+			if chatCalls.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: 401,
+					Header:     http.Header{"Content-Type": []string{"text/html"}},
+					Body:       io.NopCloser(strings.NewReader(`<html><title>401 Authorization Required</title></html>`)),
+				}, nil
+			}
+			if r.Header.Get("Authorization") != "Bearer new-at" {
+				return &http.Response{StatusCode: 401, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("stale token"))}, nil
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+	if rec.Code != 200 || chatCalls.Load() != 2 || refreshCalls.Load() != 1 {
+		t.Fatalf("code=%d chatCalls=%d refreshCalls=%d body=%s", rec.Code, chatCalls.Load(), refreshCalls.Load(), rec.Body.String())
+	}
+	st, _ := p.Status("u-refresh")
+	if st.Disabled || st.Blocked {
+		t.Fatalf("post-refresh 401 replay must not isolate immediately: %+v", st)
+	}
+}
+
+func TestChatRepeatedPostRefresh401UsesThreeStrikeThreshold(t *testing.T) {
+	acct := &auth.Auth{UID: "u-persistent-401", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999}
+	p := testPoolWith(acct)
+	var chatCalls, refreshCalls atomic.Int32
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/token/refresh") {
+				refreshCalls.Add(1)
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`)),
+				}, nil
+			}
+			chatCalls.Add(1)
+			return &http.Response{
+				StatusCode: 401,
+				Header:     http.Header{"Content-Type": []string{"text/html"}},
+				Body:       io.NopCloser(strings.NewReader(`<html><title>401 Authorization Required</title></html>`)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+		st, _ := p.Status(acct.UID)
+		if st.Disabled || st.Blocked || rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("request %d isolated too early: code=%d status=%+v", i+1, rec.Code, st)
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+	st, _ := p.Status(acct.UID)
+	if !st.Disabled || !st.Blocked {
+		t.Fatalf("third repeated post-refresh 401 should isolate: code=%d status=%+v", rec.Code, st)
+	}
+	if chatCalls.Load() != 6 || refreshCalls.Load() != 3 {
+		t.Fatalf("chat calls=%d refresh calls=%d want 6/3", chatCalls.Load(), refreshCalls.Load())
 	}
 }
 

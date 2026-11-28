@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 )
 
 // importCockpit preserves the legacy multipart route while delegating all
@@ -19,6 +20,7 @@ import (
 func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxCredentialImportBytes+(1<<20))
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "上传导入账号解析失败"})
 		writeErr(w, http.StatusBadRequest, "invalid or oversized account upload")
 		return
 	}
@@ -27,17 +29,20 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 	}
 	file, _, err := r.FormFile("file")
 	if err != nil {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "上传导入缺少账号文件"})
 		writeErr(w, http.StatusBadRequest, "missing account file")
 		return
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, maxCredentialImportBytes+1))
 	if err != nil || len(raw) > maxCredentialImportBytes {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "上传账号文件大小超限"})
 		writeErr(w, http.StatusRequestEntityTooLarge, "account file exceeds size limit")
 		return
 	}
 	canonical, err := normalizeAccountImport(raw)
 	if err != nil {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "上传账号 JSON 校验失败", Detail: err.Error()})
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -143,7 +148,7 @@ func stringValue(value any) string {
 
 func importExpiry(value any) (int64, error) {
 	if value == nil {
-		return time.Now().Add(365 * 24 * time.Hour).Unix(), nil
+		return 0, nil
 	}
 	var number float64
 	switch typed := value.(type) {

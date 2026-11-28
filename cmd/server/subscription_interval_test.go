@@ -13,7 +13,10 @@ func TestSubscriptionIntervalConfigLoad(t *testing.T) {
 		want    int
 		invalid bool
 	}{
-		{`{}`, 48, false}, {`{"panel":{"subscription_refresh_hours":12}}`, 12, false},
+		{`{}`, 12, false},
+		{`{"panel":{"subscription_refresh_hours":24}}`, 24, false},
+		{`{"panel":{"subscription_refresh_hours":-1}}`, -1, false},
+		{`{"panel":{"subscription_refresh_hours":-2}}`, 0, true},
 		{`{"panel":{"subscription_refresh_hours":8761}}`, 0, true},
 	} {
 		if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {

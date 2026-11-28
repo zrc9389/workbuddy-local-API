@@ -58,6 +58,28 @@ const (
 	maxStoredBytes       = 64 << 20
 )
 
+const SystemDefaultEgressUID = "system_default_egress"
+
+type FailedSubReport struct {
+	Name   string `json:"name,omitempty"`
+	URL    string `json:"url"`
+	Reason string `json:"reason"`
+}
+
+type EgressRefreshReport struct {
+	Source                   string            `json:"source"` // auto | manual
+	NodesSucceeded           int               `json:"nodes_succeeded"`
+	NodesFailed              int               `json:"nodes_failed"`
+	BoundNodesFailed         int               `json:"bound_nodes_failed,omitempty"`
+	FailedBoundUIDs          []string          `json:"failed_bound_uids,omitempty"`
+	FailedAccountBoundNames  []string          `json:"failed_account_bound_names,omitempty"`
+	SystemDefaultFailed      bool              `json:"system_default_failed,omitempty"`
+	SystemDefaultFailedNames []string          `json:"system_default_failed_names,omitempty"`
+	SubsSucceeded            int               `json:"subs_succeeded"`
+	SubsFailed               int               `json:"subs_failed"`
+	FailedSubs               []FailedSubReport `json:"failed_subs,omitempty"`
+}
+
 type Options struct {
 	Demo            bool
 	Dir             string
@@ -65,6 +87,9 @@ type Options struct {
 	IdleTimeout     time.Duration
 	DisableIdleStop bool
 	OnUnbind        func(uid string) error
+	OnEgressRefresh func(EgressRefreshReport)
+	OnDrainIdle     func()
+	AccountActive   func(uid string) bool
 }
 type Binding struct {
 	UID     string `json:"uid"`
@@ -106,17 +131,19 @@ type History struct {
 	Status string    `json:"status,omitempty"`
 }
 type Node struct {
-	ID           string     `json:"id"`
-	Name         string     `json:"name"`
-	DisplayName  string     `json:"display_name"`
-	Type         string     `json:"type"`
-	Provider     string     `json:"provider"`
-	ProviderName string     `json:"provider_name,omitempty"`
-	BindingCount int        `json:"binding_count"`
-	Status       string     `json:"status"`
-	DelayMS      *int       `json:"delay_ms,omitempty"`
-	TestedAt     *time.Time `json:"tested_at,omitempty"`
-	History      []History  `json:"history"`
+	ID                        string     `json:"id"`
+	Name                      string     `json:"name"`
+	DisplayName               string     `json:"display_name"`
+	Type                      string     `json:"type"`
+	Provider                  string     `json:"provider"`
+	ProviderName              string     `json:"provider_name,omitempty"`
+	BindingCount              int        `json:"binding_count"`
+	ActiveAccountBindingCount int        `json:"active_account_binding_count"`
+	SystemDefaultBound        bool       `json:"system_default_bound"`
+	Status                    string     `json:"status"`
+	DelayMS                   *int       `json:"delay_ms,omitempty"`
+	TestedAt                  *time.Time `json:"tested_at,omitempty"`
+	History                   []History  `json:"history"`
 }
 type coreNode struct {
 	Name string `json:"name"`
@@ -193,7 +220,38 @@ type Manager struct {
 	refreshInterval                  time.Duration
 	refreshWake                      chan struct{}
 	fetchURL                         func(context.Context, string) ([]byte, error)
+	pendingAutoRefresh               *EgressRefreshReport
+	pendingAutoRefreshJobID          string
 	persistMu                        sync.Mutex
+	idleCh                           chan struct{}
+}
+
+type applyWaitKey struct{}
+
+// WithApplyWait attaches a bounded drain wait budget for interactive operations
+// (such as panel node binding or subscription reload) when active traffic leases are finishing.
+func WithApplyWait(ctx context.Context, wait time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if wait <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, applyWaitKey{}, wait)
+}
+
+func applyWaitBudget(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	if v, ok := ctx.Value(applyWaitKey{}).(time.Duration); ok && v > 0 {
+		return v
+	}
+	return 0
+}
+
+func speedtestBusyError() error {
+	return fmt.Errorf("node speedtest running: %w", ErrBusy)
 }
 
 func (m *Manager) setFetcher(fetch func(context.Context, string) ([]byte, error)) {
@@ -295,8 +353,18 @@ func (m *Manager) lock() error {
 	return m.lockOperation(false)
 }
 func (m *Manager) lockOperation(allowPending bool) error {
-	select {
-	case m.op <- struct{}{}:
+	return m.lockForContext(context.Background(), allowPending)
+}
+func (m *Manager) lockForContext(ctx context.Context, allowPending bool) error {
+	wait := applyWaitBudget(ctx)
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	if wait > 0 {
+		timer = time.NewTimer(wait)
+		defer timer.Stop()
+		timerC = timer.C
+	}
+	acquire := func() error {
 		m.mu.Lock()
 		closed := m.closed
 		pending := m.state.PendingDelete != ""
@@ -310,7 +378,21 @@ func (m *Manager) lockOperation(allowPending bool) error {
 			return ErrBusy
 		}
 		return nil
+	}
+	select {
+	case m.op <- struct{}{}:
+		return acquire()
 	default:
+		if wait <= 0 {
+			return ErrBusy
+		}
+	}
+	select {
+	case m.op <- struct{}{}:
+		return acquire()
+	case <-timerC:
+		return ErrBusy
+	case <-ctx.Done():
 		return ErrBusy
 	}
 }
@@ -445,8 +527,17 @@ func (m *Manager) Nodes() NodesResponse {
 	r := NodesResponse{Demo: m.opts.Demo, Nodes: []Node{}, Bindings: []Binding{}}
 	providerNames := make(map[string]string, len(m.state.Providers))
 	bindingCounts := make(map[string]int, len(m.state.Bindings))
+	activeBindingCounts := make(map[string]int, len(m.state.Bindings))
+	systemDefaultBound := make(map[string]bool, len(m.state.Bindings))
 	for _, b := range m.state.Bindings {
 		bindingCounts[b.Node]++
+		if b.UID == SystemDefaultEgressUID {
+			systemDefaultBound[b.Node] = true
+			continue
+		}
+		if m.opts.AccountActive == nil || m.opts.AccountActive(b.UID) {
+			activeBindingCounts[b.Node]++
+		}
 	}
 	for _, p := range m.state.Providers {
 		providerNames[p.ID] = p.Name
@@ -454,6 +545,8 @@ func (m *Manager) Nodes() NodesResponse {
 	for _, n := range m.nodes {
 		n.History = append([]History{}, n.History...)
 		n.BindingCount = bindingCounts[n.ID]
+		n.ActiveAccountBindingCount = activeBindingCounts[n.ID]
+		n.SystemDefaultBound = systemDefaultBound[n.ID]
 		n.ProviderName = providerNames[n.Provider]
 		n.DisplayName = nodeDisplayName(n.Name, n.Provider)
 		r.Nodes = append(r.Nodes, n)
@@ -486,8 +579,11 @@ func (m *Manager) EnsureStarted(ctx context.Context) error {
 // uses the same serialized operation gate and Mihomo apply/rollback path as a
 // manual refresh. It stops with ctx and never overlaps another refresh.
 func (m *Manager) SetSubscriptionRefreshInterval(interval time.Duration) {
-	if m == nil || interval <= 0 {
+	if m == nil {
 		return
+	}
+	if interval < 0 {
+		interval = 0
 	}
 	m.mu.Lock()
 	if m.refreshInterval == interval {
@@ -503,8 +599,11 @@ func (m *Manager) SetSubscriptionRefreshInterval(interval time.Duration) {
 }
 
 func (m *Manager) StartSubscriptionRefresh(ctx context.Context, interval time.Duration) {
-	if m == nil || interval <= 0 {
+	if m == nil {
 		return
+	}
+	if interval < 0 {
+		interval = 0
 	}
 	m.mu.Lock()
 	m.refreshInterval = interval
@@ -515,7 +614,12 @@ func (m *Manager) StartSubscriptionRefresh(ctx context.Context, interval time.Du
 			m.mu.Lock()
 			interval := m.refreshInterval
 			m.mu.Unlock()
+			if interval <= 0 {
+				return
+			}
 			refreshedCount := 0
+			subsFailed := 0
+			var failedSubs []FailedSubReport
 			for _, sub := range m.Subscriptions() {
 				if ctx.Err() != nil {
 					return
@@ -531,11 +635,19 @@ func (m *Manager) StartSubscriptionRefresh(ctx context.Context, interval time.Du
 				cancel()
 				if err != nil && !errors.Is(err, context.Canceled) {
 					if errors.Is(err, ErrBusy) {
-						// 锁冲突等临时忙态，设置 15 秒短重试，绝对不记录整周期硬冷却
 						retryAfter[sub.ID] = time.Now().Add(15 * time.Second)
 					} else {
-						// 真实网络失败，使用最多 15 分钟的有界退避，避免被整周期(如 48h)阻断
 						retryAfter[sub.ID] = time.Now().Add(15 * time.Minute)
+						subsFailed++
+						failedURL := sub.URLPreview
+						if failedURL == "" {
+							failedURL = sub.Name
+						}
+						failedSubs = append(failedSubs, FailedSubReport{
+							Name:   sub.Name,
+							URL:    failedURL,
+							Reason: err.Error(),
+						})
 					}
 					log.Printf("metacore: scheduled subscription refresh %s failed: %v", sub.ID, err)
 				} else if err == nil {
@@ -543,11 +655,26 @@ func (m *Manager) StartSubscriptionRefresh(ctx context.Context, interval time.Du
 					refreshedCount++
 				}
 			}
-			// 循环外部统一触发一次测速，避免在循环内部并发触发导致后续订阅遭遇 ErrBusy
+			// 循环外部统一触发一次测速，并在测速完成（或失败退化）时产出单条 B5 订阅/节点刷新审计记录。
 			if refreshedCount > 0 {
-				go func() {
-					_, _ = m.StartTests(context.Background())
-				}()
+				rep := EgressRefreshReport{
+					Source:        "auto",
+					SubsSucceeded: refreshedCount,
+					SubsFailed:    subsFailed,
+					FailedSubs:    failedSubs,
+				}
+				m.mu.Lock()
+				m.pendingAutoRefresh = &rep
+				m.pendingAutoRefreshJobID = ""
+				m.mu.Unlock()
+				m.scheduleAutoRefreshTests(ctx, 15*time.Second)
+			} else if subsFailed > 0 && m.opts.OnEgressRefresh != nil {
+				m.opts.OnEgressRefresh(EgressRefreshReport{
+					Source:        "auto",
+					SubsSucceeded: 0,
+					SubsFailed:    subsFailed,
+					FailedSubs:    failedSubs,
+				})
 			}
 		}
 		// Recover providers that were already stale when the process started.
@@ -632,7 +759,7 @@ func (m *Manager) BindWithForce(ctx context.Context, uid, nodeID string, force b
 	if !safeID(uid) || saveProxy == nil {
 		return Binding{}, ErrInvalid
 	}
-	if err := m.lock(); err != nil {
+	if err := m.lockForContext(ctx, false); err != nil {
 		return Binding{}, err
 	}
 	defer m.unlock()
@@ -651,7 +778,7 @@ func (m *Manager) bindLocked(ctx context.Context, uid, nodeID string, force bool
 		return Binding{}, ErrInvalid
 	}
 	if testing {
-		return Binding{}, ErrBusy
+		return Binding{}, speedtestBusyError()
 	}
 	if n.Status == "timeout" {
 		return Binding{}, ErrNodeTimeout
@@ -724,19 +851,100 @@ func (m *Manager) bindLocked(ctx context.Context, uid, nodeID string, force bool
 	}
 	return b.Binding, nil
 }
-func (m *Manager) apply(ctx context.Context, old, next diskState) error {
-	m.mu.Lock()
-	leased := m.leases > 0 || m.job.Running
-	m.mu.Unlock()
-	if leased {
-		return ErrBusy
+func (m *Manager) waitLeasesIdleLocked(ctx context.Context) error {
+	wait := applyWaitBudget(ctx)
+	var deadline time.Time
+	if wait > 0 {
+		deadline = time.Now().Add(wait)
+	}
+	for {
+		m.mu.Lock()
+		leases := m.leases
+		testing := m.job.Running
+		if testing {
+			m.mu.Unlock()
+			return speedtestBusyError()
+		}
+		if leases == 0 {
+			m.mu.Unlock()
+			return nil
+		}
+		if wait <= 0 {
+			m.mu.Unlock()
+			return ErrBusy
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			m.mu.Unlock()
+			return ErrBusy
+		}
+		ch := m.idleCh
+		if ch == nil {
+			ch = make(chan struct{})
+			m.idleCh = ch
+		}
+		m.mu.Unlock()
+		timer := time.NewTimer(rem)
+		select {
+		case <-ch:
+			timer.Stop()
+		case <-timer.C:
+			return ErrBusy
+		case <-ctx.Done():
+			timer.Stop()
+			return ErrBusy
+		}
+	}
+}
+
+func (m *Manager) ensureIdleForApply(ctx context.Context) error {
+	if err := m.waitLeasesIdleLocked(ctx); err != nil {
+		return err
 	}
 	var active connectionsSnapshot
 	if err := m.core.Request(ctx, "GET", "/connections", nil, &active); err != nil {
 		return ErrApply
 	}
-	if len(active.Connections) > 0 {
+	if len(active.Connections) == 0 {
+		return nil
+	}
+	if m.opts.OnDrainIdle == nil {
 		return ErrBusy
+	}
+	m.opts.OnDrainIdle()
+	drainDeadline := time.Now().Add(600 * time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for len(active.Connections) > 0 {
+		if time.Now().After(drainDeadline) {
+			return ErrBusy
+		}
+		select {
+		case <-ctx.Done():
+			return ErrBusy
+		case <-ticker.C:
+		}
+		m.mu.Lock()
+		leased := m.leases > 0
+		testing := m.job.Running
+		m.mu.Unlock()
+		if testing {
+			return speedtestBusyError()
+		}
+		if leased {
+			return ErrBusy
+		}
+		active = connectionsSnapshot{}
+		if err := m.core.Request(ctx, "GET", "/connections", nil, &active); err != nil {
+			return ErrApply
+		}
+	}
+	return nil
+}
+
+func (m *Manager) apply(ctx context.Context, old, next diskState) error {
+	if err := m.ensureIdleForApply(ctx); err != nil {
+		return err
 	}
 	b, err := renderConfig(next, m.controller, m.secret)
 	if err != nil {

@@ -304,7 +304,7 @@ func TestNextWakeActivityIndependent(t *testing.T) {
 	}
 }
 
-// TestNextWakeTravelDisabled 旅行禁用后排程里不再有旅行时点（签到照常）。
+// TestNextWakeTravelDisabled 旅行禁用后仍保留原定告警时点；Run 只执行未禁用任务。
 func TestNextWakeTravelDisabled(t *testing.T) {
 	s := New(Config{
 		CheckinHours:   []int{9, 21},
@@ -313,32 +313,33 @@ func TestNextWakeTravelDisabled(t *testing.T) {
 		KeepaliveHours: []int{22},
 	})
 	at, kinds := s.nextWake(time.Date(2026, 9, 11, 8, 0, 0, 0, time.Local))
-	// 旅行禁用 → 09:00 旅行时点不应出现，最近的是 09:00 签到（同小时但签到未禁用）。
+	// 旅行禁用 → 09:00 仍作为告警时点返回（同小时签到照常执行）。
 	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v", at, want)
 	}
 	if !hasKind(kinds, taskCheckin) {
 		t.Errorf("kinds=%v want 含 checkin", kinds)
 	}
-	if hasKind(kinds, taskTravel) {
-		t.Errorf("kinds=%v 不应含 travel（已禁用）", kinds)
+	if !hasKind(kinds, taskTravel) {
+		t.Errorf("kinds=%v 应保留 travel 告警时点", kinds)
 	}
 }
 
-// TestNextWakeActivityDisabled 活跃上报禁用后排程里不再有活跃时点。
+// TestNextWakeActivityDisabled 活跃上报禁用后仍返回其原定 CST 整点。
 func TestNextWakeActivityDisabled(t *testing.T) {
 	s := New(Config{
 		CheckinHours:     []int{9, 21},
 		ActivityHours:    []int{10},
 		ActivityDisabled: true,
 		KeepaliveHours:   []int{22},
+		GrowthDisabled:   true,
 	})
 	at, kinds := s.nextWake(time.Date(2026, 9, 11, 9, 30, 0, 0, time.Local))
-	if want := time.Date(2026, 9, 11, 21, 0, 0, 0, time.Local); !at.Equal(want) {
-		t.Errorf("next=%v want %v（活跃禁用 → 跳过 10:00）", at, want)
+	if want := time.Date(2026, 9, 11, 10, 0, 0, 0, time.Local); !at.Equal(want) {
+		t.Errorf("next=%v want %v（禁用任务仍唤醒告警）", at, want)
 	}
-	if hasKind(kinds, taskActivity) {
-		t.Errorf("kinds=%v 不应含 activity（已禁用）", kinds)
+	if !hasKind(kinds, taskActivity) {
+		t.Errorf("kinds=%v 应保留 activity 告警时点", kinds)
 	}
 }
 
@@ -355,15 +356,15 @@ func TestCheckinDisabledTravelStillRuns(t *testing.T) {
 	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v（签到禁用，旅行 09:00 照跑）", at, want)
 	}
-	if hasKind(kinds, taskCheckin) {
-		t.Errorf("kinds=%v 不应含 checkin（已禁用）", kinds)
+	if !hasKind(kinds, taskCheckin) {
+		t.Errorf("kinds=%v 应保留 checkin 告警时点", kinds)
 	}
 	if !hasKind(kinds, taskTravel) {
 		t.Errorf("kinds=%v 应含 travel（签到禁用但旅行独立）", kinds)
 	}
 }
 
-// TestAllFourDisabledNoSpin 四类任务全禁用：Run 不空转。
+// TestAllFourDisabledNoSpin 六类任务全禁用：仍返回配置整点但不执行任务。
 func TestAllFourDisabledNoSpin(t *testing.T) {
 	s := New(Config{
 		CheckinDisabled:   true,
@@ -378,8 +379,8 @@ func TestAllFourDisabledNoSpin(t *testing.T) {
 		KeepaliveHours:    []int{22},
 	})
 	at, kinds := s.nextWake(time.Now())
-	if !at.IsZero() || len(kinds) != 0 {
-		t.Errorf("at=%v kinds=%v want zero/nil（六类全禁用）", at, kinds)
+	if at.IsZero() || len(kinds) == 0 {
+		t.Errorf("at=%v kinds=%v want configured slot + kinds", at, kinds)
 	}
 }
 

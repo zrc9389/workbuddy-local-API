@@ -1,0 +1,373 @@
+package maintenance
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
+)
+
+func cstAt(t time.Time, hour, minute int) time.Time {
+	cst := t.In(CSTZone)
+	return time.Date(cst.Year(), cst.Month(), cst.Day(), hour, minute, 0, 0, CSTZone)
+}
+
+func TestFormatNextAvailableCSTNoSeconds(t *testing.T) {
+	now := time.Date(2026, 11, 28, 18, 0, 0, 0, CSTZone)
+	cases := []struct {
+		name string
+		next time.Time
+		want string
+	}{
+		{name: "today", next: time.Date(2026, 11, 28, 19, 23, 59, 0, CSTZone), want: "今日 19:23"},
+		{name: "tomorrow", next: time.Date(2026, 11, 29, 0, 0, 0, 0, CSTZone), want: "次日 00:00"},
+		{name: "later", next: time.Date(2026, 12, 3, 0, 12, 59, 0, CSTZone), want: "12月3日 00:12"},
+		{name: "zero", next: time.Time{}, want: ""},
+	}
+	for _, tc := range cases {
+		if got := FormatNextAvailableCST(now, tc.next); got != tc.want {
+			t.Fatalf("%s: got %q want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestShouldSkipNextAtCST(t *testing.T) {
+	base := time.Date(2026, 11, 26, 9, 0, 0, 0, CSTZone)
+	cur := base
+	store, err := NewCooldownStoreWithNow("", func() time.Time { return cur })
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDecision := func(name string, d skipDecision, wantNext time.Time, wantText string) {
+		t.Helper()
+		if !d.Skip {
+			t.Fatalf("%s: expected skip, got %+v", name, d)
+		}
+		if !d.NextAt.Equal(wantNext) {
+			t.Fatalf("%s: next=%v want %v", name, d.NextAt, wantNext)
+		}
+		if d.Reason != wantText {
+			t.Fatalf("%s: reason=%q want %q", name, d.Reason, wantText)
+		}
+		if strings.Contains(d.Reason, "北京时间自然日去重") || strings.Contains(d.Reason, "当日已确认产出") {
+			t.Fatalf("%s: legacy message leaked: %q", name, d.Reason)
+		}
+	}
+
+	store.RecordOutputConfirmed("checkin", "u-checkin", "ok", base)
+	cur = base.Add(5 * time.Hour)
+	d := store.shouldSkip("checkin", "u-checkin", nil, false, cur, false)
+	assertDecision("checkin", d, time.Date(2026, 11, 27, 0, 0, 0, 0, CSTZone), "次日 00:00 可用")
+
+	store.RecordOutputConfirmed("activity", "u-activity", "ok", base)
+	d = store.shouldSkip("activity", "u-activity", nil, false, cur, false)
+	assertDecision("activity", d, time.Date(2026, 11, 27, 0, 0, 0, 0, CSTZone), "次日 00:00 可用")
+
+	store.RecordOutputConfirmed("travel", "u-travel-moving", "已派出旅行", base)
+	moving := base.Add(20 * time.Minute)
+	d = store.shouldSkip("travel", "u-travel-moving", nil, false, moving, false)
+	assertDecision("travel in transit", d, base.Add(45*time.Minute), "今日 09:45 可用")
+
+	store.RecordOutputConfirmed("travel", "u-travel-limit", "今日旅行次数已用完", base)
+	d = store.shouldSkip("travel", "u-travel-limit", nil, false, base.Add(time.Hour), false)
+	assertDecision("travel daily limit", d, time.Date(2026, 11, 27, 0, 0, 0, 0, CSTZone), "次日 00:00 可用")
+
+	daytime := time.Date(2026, 11, 26, 14, 0, 0, 0, CSTZone)
+	d = store.shouldSkip("blackcat", "u-blackcat-day", nil, false, daytime, false)
+	assertDecision("blackcat daytime", d, time.Date(2026, 11, 26, 23, 0, 0, 0, CSTZone), "今日 23:00 可用")
+
+	night := time.Date(2026, 11, 26, 23, 15, 0, 0, CSTZone)
+	store.RecordOutputConfirmed("blackcat", "u-blackcat-night", "完成 3 次夜间对话", night)
+	earlyMorning := time.Date(2026, 11, 27, 2, 0, 0, 0, CSTZone)
+	d = store.shouldSkip("blackcat", "u-blackcat-night", nil, false, earlyMorning, false)
+	assertDecision("blackcat same night", d, time.Date(2026, 11, 27, 23, 0, 0, 0, CSTZone), "今日 23:00 可用")
+	lateNight := time.Date(2026, 11, 26, 23, 30, 0, 0, CSTZone)
+	d = store.shouldSkip("blackcat", "u-blackcat-night", nil, false, lateNight, false)
+	assertDecision("blackcat next night", d, time.Date(2026, 11, 27, 23, 0, 0, 0, CSTZone), "次日 23:00 可用")
+
+	exp := base.Add(10 * 24 * time.Hour).Unix()
+	d = store.shouldSkip("token", "u-token-exp", &auth.Auth{UID: "u-token-exp", ExpiresAt: exp}, false, base, false)
+	assertDecision("token expiry", d, time.Unix(exp, 0).Add(-TokenForcedRefreshLead), "Token 有效期充足（剩余 >= 48 小时，无需刷新），12月4日 09:00 可用")
+
+	store.RecordOutputConfirmed("token", "u-token-ttl", "Token已刷新", base)
+	cur = base.Add(24 * time.Hour)
+	d = store.shouldSkip("token", "u-token-ttl", &auth.Auth{UID: "u-token-ttl"}, false, cur, false)
+	assertDecision("token ttl", d, base.Add(TokenCooldownWindow), "Token 10 天内已保活，12月6日 09:00 可用")
+
+	store.mu.Lock()
+	nearExp := base.Add(24 * time.Hour).Unix()
+	store.entries[entryKey("token", "u-token-exhausted")] = CooldownEntry{
+		Step: "token", UID: "u-token-exhausted", ForcedAttemptExp: nearExp, ForcedAttemptCount: 2,
+	}
+	store.mu.Unlock()
+	d = store.shouldSkip("token", "u-token-exhausted", &auth.Auth{UID: "u-token-exhausted", ExpiresAt: nearExp}, false, base, false)
+	if !d.Skip || !d.NextAt.IsZero() {
+		t.Fatalf("token exhausted decision=%+v want skip with zero NextAt", d)
+	}
+}
+
+func TestLastSubstantivePreservedAcrossPureSkipAndReload(t *testing.T) {
+	daysAgo := time.Now().In(CSTZone)
+	now := cstAt(daysAgo, 10, 0)
+	cur := now
+	path := filepath.Join(t.TempDir(), "maintenance-status.json")
+	store, err := NewCooldownStoreWithNow("", func() time.Time { return cur })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", Nickname: "One"})
+	p.Add(&auth.Auth{UID: "u2", Nickname: "Two"})
+	svc := New(p, nil)
+	defer svc.Close()
+	if err := svc.SetStorage(path); err != nil {
+		t.Fatal(err)
+	}
+	svc.SetPolicy(Policy{Cooldown: store, SkipDisabled: true})
+	svc.RecordAutoExecution("checkin", now)
+
+	svc.SyncExternalStep(RoundSummary{
+		Task:       "checkin",
+		StartedAt:  now.Add(-time.Minute),
+		FinishedAt: now,
+		Succeeded:  2,
+		AccountReturns: []AccountReturnSummary{
+			{UID: "u1", Step: "checkin", State: "done", Message: "签到成功"},
+			{UID: "u2", Step: "checkin", State: "done", Message: "签到成功"},
+		},
+	})
+
+	cur = now.Add(5 * time.Minute)
+	nextDay := nextCSTDayStart(now)
+	svc.SyncExternalStep(RoundSummary{
+		Task:       "checkin",
+		StartedAt:  cur,
+		FinishedAt: cur,
+		Skipped:    2,
+		AccountReturns: []AccountReturnSummary{
+			{UID: "u1", Step: "checkin", State: "skipped", SkipReason: "cooldown", Message: "次日 00:00 可用", NextAvailableAt: nextDay, NextAvailableText: "次日 00:00"},
+			{UID: "u2", Step: "checkin", State: "skipped", SkipReason: "cooldown", Message: "次日 00:00 可用", NextAvailableAt: nextDay, NextAvailableText: "次日 00:00"},
+		},
+	})
+
+	step := svc.Status().Steps[1]
+	if step.State != "done" || step.Completed != 2 || step.Skipped != 0 || step.Total != 2 || len(step.Accounts) != 2 {
+		t.Fatalf("substantive snapshot should stay visible, got %+v", step)
+	}
+	if step.LastAttempt == nil || step.LastAttempt.Completed != 0 || step.LastAttempt.Skipped != 2 {
+		t.Fatalf("pure-skip attempt not recorded: %+v", step.LastAttempt)
+	}
+	if step.LastSubstantive == nil || step.LastSubstantive.Completed != 2 {
+		t.Fatalf("substantive snapshot not recorded: %+v", step.LastSubstantive)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"last_attempt", "last_substantive", "next_available_text"} {
+		if !strings.Contains(string(raw), `"`+key+`"`) {
+			t.Fatalf("persisted JSON missing %q: %s", key, raw)
+		}
+	}
+
+	restored := New(p, nil)
+	defer restored.Close()
+	restored.SetPolicy(Policy{Cooldown: store, SkipDisabled: true})
+	if err := restored.SetStorage(path); err != nil {
+		t.Fatal(err)
+	}
+	restoredStep := restored.Status().Steps[1]
+	if restoredStep.Completed != 2 || restoredStep.Skipped != 0 || restoredStep.State != "done" {
+		t.Fatalf("reloaded status lost substantive display: %+v", restoredStep)
+	}
+	if restoredStep.LastAttempt == nil || restoredStep.LastAttempt.Skipped != 2 {
+		t.Fatalf("reloaded status lost attempt snapshot: %+v", restoredStep.LastAttempt)
+	}
+
+	cur = nextCSTDayStart(now)
+	rolled := svc.Status().Steps[1]
+	if rolled.State != "pending" || rolled.Total != 0 || len(rolled.Accounts) != 0 || rolled.LastSubstantive != nil {
+		t.Fatalf("CST day rollover must expire substantive snapshot, got %+v", rolled)
+	}
+	svc.SyncExternalStep(RoundSummary{
+		Task:       "checkin",
+		StartedAt:  cur,
+		FinishedAt: cur.Add(time.Minute),
+		Skipped:    2,
+		AccountReturns: []AccountReturnSummary{
+			{UID: "u1", Step: "checkin", State: "skipped", SkipReason: "cooldown", Message: "次日 00:00 可用"},
+			{UID: "u2", Step: "checkin", State: "skipped", SkipReason: "cooldown", Message: "次日 00:00 可用"},
+		},
+	})
+	fresh := svc.Status().Steps[1]
+	if fresh.Completed != 0 || fresh.Skipped != 2 || fresh.Total != 2 || len(fresh.Accounts) != 2 {
+		t.Fatalf("pure skip after rollover should display fresh attempt, got %+v", fresh)
+	}
+}
+
+func TestLastSubstantiveExpiresAtBlackcatClose(t *testing.T) {
+	now := cstAt(time.Now(), 23, 15)
+	cur := now
+	store, err := NewCooldownStoreWithNow("", func() time.Time { return cur })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", Nickname: "One"})
+	svc := New(p, nil)
+	defer svc.Close()
+	svc.SetPolicy(Policy{Cooldown: store, SkipDisabled: true})
+	svc.SyncExternalStep(RoundSummary{
+		Task:       "blackcat",
+		StartedAt:  now,
+		FinishedAt: now.Add(time.Minute),
+		Succeeded:  1,
+		AccountReturns: []AccountReturnSummary{
+			{UID: "u1", Step: "blackcat", State: "done", Message: "完成 3 次夜间对话"},
+		},
+	})
+	if step := svc.Status().Steps[4]; step.Completed != 1 || step.LastSubstantive == nil {
+		t.Fatalf("blackcat substantive snapshot setup failed: %+v", step)
+	}
+
+	sevenFiftyFive := time.Date(now.Year(), now.Month(), now.Day()+1, 7, 55, 0, 0, CSTZone)
+	cur = sevenFiftyFive
+	if step := svc.Status().Steps[4]; step.Completed != 1 || step.LastSubstantive == nil {
+		t.Fatalf("same night session should still show substantive snapshot at 07:55: %+v", step)
+	}
+
+	eight := time.Date(now.Year(), now.Month(), now.Day()+1, 8, 0, 0, 0, CSTZone)
+	cur = eight
+	step := svc.Status().Steps[4]
+	if step.LastSubstantive != nil || step.State != "dormant" || step.Total != 0 || len(step.Accounts) != 0 {
+		t.Fatalf("blackcat 08:00 close must expire substantive snapshot, got %+v", step)
+	}
+}
+
+func TestStatusHonorsPersistedLastSubstantive(t *testing.T) {
+	now := cstAt(time.Now(), 10, 0)
+	path := filepath.Join(t.TempDir(), "maintenance-status.json")
+	activeSkip := &StepSnapshot{
+		State: "done", FinishedAt: now.Add(time.Minute), Completed: 0, Skipped: 2, Total: 2,
+		Accounts: []AccountResult{
+			{UID: "u1", State: "skipped", SkipReason: "cooldown"},
+			{UID: "u2", State: "skipped", SkipReason: "cooldown"},
+		},
+	}
+	substantive := &StepSnapshot{
+		State: "done", FinishedAt: now, Completed: 2, Total: 2,
+		Accounts: []AccountResult{
+			{UID: "u1", State: "done", Message: "签到成功"},
+			{UID: "u2", State: "done", Message: "签到成功"},
+		},
+	}
+	state := Status{
+		LastAutoRunAt: time.Now().UTC().Format(time.RFC3339),
+		LastAutoTask:  "checkin",
+		Steps: []Step{
+			{Name: "token", State: "pending", Accounts: []AccountResult{}},
+			{Name: "checkin", State: activeSkip.State, FinishedAt: activeSkip.FinishedAt, Completed: 0, Skipped: 2, Total: 2, Accounts: activeSkip.Accounts, LastAttempt: activeSkip, LastSubstantive: substantive},
+			{Name: "activity", State: "pending", Accounts: []AccountResult{}},
+			{Name: "travel", State: "pending", Accounts: []AccountResult{}},
+			{Name: "blackcat", State: "pending", Accounts: []AccountResult{}},
+		},
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(pool.New(""), nil)
+	defer svc.Close()
+	if err := svc.SetStorage(path); err != nil {
+		t.Fatal(err)
+	}
+	step := svc.Status().Steps[1]
+	if step.Completed != 2 || step.Skipped != 0 || step.Total != 2 || len(step.Accounts) != 2 || step.Accounts[0].State != "done" {
+		t.Fatalf("persisted LastSubstantive was not honored: %+v", step)
+	}
+}
+
+func TestInProcessPureSkipPreservesProgressAndSummaryNext(t *testing.T) {
+	now := cstAt(time.Now(), 10, 0)
+	cur := now
+	store, err := NewCooldownStoreWithNow("", func() time.Time { return cur })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", Nickname: "One"})
+	calls := 0
+	var summaries []RoundSummary
+	svc := New(p, func(context.Context, string, string) (string, error) {
+		calls++
+		return "签到成功", nil
+	})
+	defer svc.Close()
+	svc.SetPolicy(Policy{
+		Cooldown: store, SkipDisabled: true,
+		OnRoundComplete: func(sum RoundSummary) { summaries = append(summaries, sum) },
+	})
+
+	if !svc.StartSteps([]string{"checkin"}) {
+		t.Fatal("first checkin start failed")
+	}
+	waitFinished(t, svc)
+	cur = now.Add(5 * time.Minute)
+	if !svc.StartSteps([]string{"checkin"}) {
+		t.Fatal("second checkin start failed")
+	}
+	waitFinished(t, svc)
+	if calls != 1 {
+		t.Fatalf("pure skip should not call upstream, calls=%d", calls)
+	}
+	step := svc.Status().Steps[1]
+	if step.Completed != 1 || step.Skipped != 0 || step.Total != 1 || len(step.Accounts) != 1 {
+		t.Fatalf("in-process pure skip overwrote progress bar: %+v", step)
+	}
+	if step.LastAttempt == nil || step.LastAttempt.Skipped != 1 {
+		t.Fatalf("in-process attempt snapshot missing: %+v", step.LastAttempt)
+	}
+	if len(summaries) != 2 {
+		t.Fatalf("summaries=%d want 2", len(summaries))
+	}
+	ret := summaries[1].AccountReturns[0]
+	if ret.NextAvailableAt.IsZero() || ret.NextAvailableText != "次日 00:00" {
+		t.Fatalf("round summary missing next availability: %+v", ret)
+	}
+}
+
+func TestIsTokenAuthFailureHardening(t *testing.T) {
+	cases := []struct {
+		name string
+		step string
+		err  error
+		want bool
+	}{
+		{name: "deadline", step: "token", err: context.DeadlineExceeded, want: false},
+		{name: "wrapped deadline", step: "token", err: errors.Join(errors.New("refresh failed"), context.DeadlineExceeded), want: false},
+		{name: "timeout text", step: "token", err: errors.New("request timeout while refreshing token"), want: false},
+		{name: "503 server", step: "token", err: &upstream.Error{Kind: upstream.ErrServer, Status: 503, Msg: "service unavailable"}, want: false},
+		{name: "503 text", step: "token", err: errors.New("upstream 503 service unavailable"), want: false},
+		{name: "session dead kind", step: "token", err: &upstream.Error{Kind: upstream.ErrSessionDead, Status: 401, Msg: "Offline user session not found"}, want: true},
+		{name: "12153 text", step: "token", err: errors.New("code 12153 offline session not found"), want: true},
+		{name: "refresh invalid", step: "token", err: errors.New("refresh token is invalid"), want: true},
+		{name: "unauthorized", step: "token", err: errors.New("UNAUTHORIZED: token expired, re-login required"), want: true},
+		{name: "401 envelope", step: "token", err: &upstream.Error{Kind: upstream.ErrClient, Status: 401, Msg: "unauthorized"}, want: true},
+	}
+	for _, tc := range cases {
+		if got := isTokenAuthFailure(tc.step, tc.err); got != tc.want {
+			t.Fatalf("%s: got %v want %v (err=%v)", tc.name, got, tc.want, tc.err)
+		}
+	}
+}

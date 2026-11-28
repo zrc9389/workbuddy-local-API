@@ -38,10 +38,18 @@ func TestSubscriptionRefreshPreferencePersistenceAndFailure(t *testing.T) {
 	if w.Code != 200 || hours != 12 || !strings.Contains(w.Body.String(), `"subscription_refresh_hours":12`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	for _, body := range []string{`{"subscription_refresh_hours":0}`, `{"subscription_refresh_hours":8761}`, `{"subscription_refresh_hours":1.5}`} {
-		if w = call(body); w.Code != 400 || hours != 12 {
+	w = call(`{"subscription_refresh_hours":-1}`)
+	if w.Code != 200 || hours != -1 || !strings.Contains(w.Body.String(), `"subscription_refresh_hours":-1`) {
+		t.Fatal("allow -1 failed:", w.Code, w.Body.String())
+	}
+	for _, body := range []string{`{"subscription_refresh_hours":0}`, `{"subscription_refresh_hours":-2}`, `{"subscription_refresh_hours":8761}`, `{"subscription_refresh_hours":1.5}`} {
+		if w = call(body); w.Code != 400 || hours != -1 {
 			t.Fatal(body, w.Code, hours)
 		}
+	}
+	w = call(`{"subscription_refresh_hours":12}`)
+	if w.Code != 200 || hours != 12 {
+		t.Fatal(w.Code, w.Body.String())
 	}
 	fail = true
 	w = call(`{"subscription_refresh_hours":24}`)

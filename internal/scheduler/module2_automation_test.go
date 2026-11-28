@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -33,8 +34,8 @@ func TestStartBalanceRefreshColdStartHotActivate(t *testing.T) {
 		AccountStaggerMin: -1,
 		AccountStaggerMax: -1,
 	})
-	if len(s.cfg.GrowthHours) != 1 || s.cfg.GrowthHours[0] != 1 {
-		t.Fatalf("expected GrowthHours default [1], got %v", s.cfg.GrowthHours)
+	if len(s.cfg.GrowthHours) != 1 || s.cfg.GrowthHours[0] != 11 {
+		t.Fatalf("expected GrowthHours default [11], got %v", s.cfg.GrowthHours)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -82,13 +83,24 @@ func TestScheduledTasksSkipBlockedAccounts(t *testing.T) {
 	}
 	defer func() { nowForNightWindow = origNow }()
 
+	p.Add(&auth.Auth{UID: "u-manual-1", AccessToken: "tok-m1"})
+	p.SetManualDisabled("u-manual-1", true)
+
+	var summaries []maintenance.RoundSummary
 	s := New(Config{
-		Pool:              p,
-		Upstream:          up,
-		AutoJitterMax:     -1,
-		AccountStaggerMin: -1,
-		AccountStaggerMax: -1,
+		Pool:                p,
+		Upstream:            up,
+		AutoJitterMax:       -1,
+		AccountStaggerMin:   -1,
+		AccountStaggerMax:   -1,
+		SkipDisabledInTasks: true,
+		OnRoundComplete: func(sum maintenance.RoundSummary) {
+			summaries = append(summaries, sum)
+		},
 	})
+	if len(s.cfg.BlackcatHours) != 1 || s.cfg.BlackcatHours[0] != 1 {
+		t.Fatalf("default BlackcatHours=%v want [1]", s.cfg.BlackcatHours)
+	}
 
 	s.RunCheckinNow()
 	s.RunActivityNow()
@@ -97,6 +109,19 @@ func TestScheduledTasksSkipBlockedAccounts(t *testing.T) {
 	s.RunStreakBonusNow()
 
 	if got := hits.Load(); got != 0 {
-		t.Fatalf("expected blocked account to trigger 0 upstream calls across checkin/activity/travel/blackcat/streak, got %d", got)
+		t.Fatalf("expected blocked/manual accounts to trigger 0 upstream calls across checkin/activity/travel/blackcat/streak, got %d", got)
+	}
+	if len(summaries) != 4 {
+		t.Fatalf("expected 4 round summaries (checkin/activity/travel/blackcat), got %d", len(summaries))
+	}
+	for _, sum := range summaries {
+		if sum.Failed != 1 || sum.Skipped != 0 {
+			t.Fatalf("%s summary=%+v want Failed=1 Skipped=0", sum.Task, sum)
+		}
+		for _, ar := range sum.AccountReturns {
+			if ar.UID == "u-manual-1" {
+				t.Fatalf("%s manual-disabled account entered summary: %+v", sum.Task, ar)
+			}
+		}
 	}
 }

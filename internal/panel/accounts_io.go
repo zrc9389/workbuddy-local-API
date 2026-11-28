@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -68,6 +71,9 @@ func (p *Panel) AccountsExport(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 408, "request cancelled")
 			return
 		}
+		if st.DeletionPending || (p.deletedAccounts != nil && p.deletedAccounts.Contains(st.UID)) {
+			continue
+		}
 		a := p.cfg.Pool.AuthByUID(st.UID)
 		if a == nil {
 			continue
@@ -117,6 +123,7 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 	}
 	var raw json.RawMessage
 	if decodeSingleJSON(w, r, maxCredentialImportBytes, &raw) != nil {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "导入账号 JSON 解析或大小超限"})
 		writeErr(w, 400, "invalid or oversized credential JSON")
 		return
 	}
@@ -126,14 +133,17 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 		docs = []json.RawMessage{raw}
 	} else if len(raw) > 0 && raw[0] == '[' {
 		if json.Unmarshal(raw, &docs) != nil {
+			p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "导入账号 JSON 格式无效"})
 			writeErr(w, 400, "invalid credential array")
 			return
 		}
 	} else {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "导入账号 JSON 结构无效"})
 		writeErr(w, 400, "expected credential object or array")
 		return
 	}
 	if len(docs) == 0 || len(docs) > maxCredentialImportAccounts {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "导入账号数量超出 1–1000 限制"})
 		writeErr(w, 400, "import requires 1 to 1000 accounts")
 		return
 	}
@@ -146,9 +156,12 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]item, 0, len(docs))
 	seen := make(map[string]bool)
+	skippedDeleted := []string{}
+	restoreDeleted := restoreDeletedRequested(r)
 	for _, doc := range docs {
 		a, err := auth.Parse(doc)
 		if err != nil || auth.ValidateUID(aUID(a)) != nil {
+			p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindAccountImport, Status: opslog.StatusError, Source: "manual", Summary: "导入 JSON 凭据或 UID 校验失败"})
 			writeErr(w, 400, "invalid account credentials, UID or proxy")
 			return
 		}
@@ -156,6 +169,10 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[a.UID] = true
+		if p.importBlockedByDeletion(a.UID, restoreDeleted) {
+			skippedDeleted = append(skippedDeleted, a.UID)
+			continue
+		}
 		a.FilePath = filepath.Join(p.cfg.AuthDir, "workbuddy-"+a.UID+".json")
 		if old := p.cfg.Pool.AuthByUID(a.UID); old != nil {
 			a.FilePath = old.FilePath
@@ -211,6 +228,11 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 			if _, pending := dc.journal.get(a.UID); pending {
 				unlock()
 				failed = append(failed, a.UID)
+				continue
+			}
+			if p.importBlockedByDeletion(a.UID, restoreDeleted) {
+				unlock()
+				skippedDeleted = append(skippedDeleted, a.UID)
 				continue
 			}
 		}
@@ -311,8 +333,46 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 	if len(failed) > 0 {
 		status = 500
 	}
-	writeJSON(w, status, map[string]any{"ok": len(failed) == 0, "imported": len(imported), "uids": imported, "retained": retained, "failed": failed, "rollback_failed": rollbackFailed})
+	if p.cfg.OpsLog != nil {
+		names := make([]string, 0, len(imported)+len(retained))
+		for _, id := range imported {
+			names = append(names, logfmt.UID8(id))
+		}
+		for _, id := range retained {
+			names = append(names, logfmt.UID8(id))
+		}
+		failedList := make([]opslog.FailedAccountItem, 0, len(failed))
+		for _, id := range failed {
+			failedList = append(failedList, opslog.FailedAccountItem{UID8: logfmt.UID8(id), Name: logfmt.UID8(id), Reason: "写入或路由绑定失败"})
+		}
+		evStatus := opslog.StatusOK
+		if len(failed) > 0 && (len(imported)+len(retained)) > 0 {
+			evStatus = opslog.StatusWarn
+		} else if len(failed) > 0 {
+			evStatus = opslog.StatusError
+		}
+		p.recordOps(opslog.Event{
+			Time:           time.Now(),
+			Kind:           opslog.KindAccountImport,
+			Status:         evStatus,
+			Source:         "manual",
+			Summary:        fmt.Sprintf("导入账号 JSON · 新增 %d / 更新 %d / 失败 %d", len(imported), len(retained), len(failed)),
+			ImportedCount:  len(imported),
+			RetainedCount:  len(retained),
+			Succeeded:      len(imported) + len(retained),
+			Skipped:        len(skippedDeleted),
+			Failed:         len(failed),
+			AccountNames:   names,
+			FailedAccounts: failedList,
+		})
+	}
+	writeJSON(w, status, map[string]any{"ok": len(failed) == 0, "imported": len(imported), "uids": imported, "retained": retained, "skipped_deleted": len(skippedDeleted), "skipped_deleted_uids": skippedDeleted, "failed": failed, "rollback_failed": rollbackFailed})
 }
+
+func (p *Panel) importBlockedByDeletion(uid string, restoreDeleted bool) bool {
+	return !restoreDeleted && p != nil && p.deletedAccounts != nil && p.deletedAccounts.Contains(uid)
+}
+
 func aUID(a *auth.Auth) string {
 	if a == nil {
 		return ""

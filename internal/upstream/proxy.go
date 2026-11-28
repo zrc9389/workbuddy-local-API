@@ -168,6 +168,31 @@ func (c *Client) ForgetTransport(uid string) {
 		}
 	}
 }
+
+// CloseAllIdleProxyConnections closes idle keep-alive sockets across all pooled
+// per-account proxy transports without deleting cache entries or interrupting active streams.
+func (c *Client) CloseAllIdleProxyConnections() {
+	if c == nil {
+		return
+	}
+	proxyTransports.Lock()
+	rts := make([]http.RoundTripper, 0, len(proxyTransports.entries))
+	for k, v := range proxyTransports.entries {
+		if k.client == c && v.rt != nil {
+			rts = append(rts, v.rt)
+		}
+	}
+	proxyTransports.Unlock()
+	for _, rt := range rts {
+		roundTripCloseIdle(rt)
+	}
+	if c.HTTP != nil && c.HTTP.Transport != nil {
+		roundTripCloseIdle(c.HTTP.Transport)
+	}
+	if c.ChatHTTP != nil && c.ChatHTTP.Transport != nil {
+		roundTripCloseIdle(c.ChatHTTP.Transport)
+	}
+}
 func (c *Client) transportFor(a *auth.Auth) http.RoundTripper {
 	if c == nil {
 		return proxyFailure{}

@@ -117,7 +117,7 @@ test("REWORK-03: state machine NOT reset by 1.2s timer, driven by input event", 
     // 2. Verify input event listener handles DENIED and EMPTY_DENIED and removes red border
     const listenerStart = js.indexOf("accessKeyInput.addEventListener('input'");
     assert.ok(listenerStart > 0);
-    const listenerSource = js.slice(listenerStart, listenerStart + 350);
+    const listenerSource = js.slice(listenerStart, listenerStart + 450);
 
     assert.match(listenerSource, /passwordUiMode\s*===\s*['"]DENIED['"]\s*\|\|\s*passwordUiMode\s*===\s*['"]EMPTY_DENIED['"]/);
     assert.match(listenerSource, /accessKeyInput\.classList\.remove\(['"]access-denied-border['"]\)/);

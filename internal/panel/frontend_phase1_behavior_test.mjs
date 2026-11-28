@@ -34,9 +34,9 @@ test("BUG-FE-05: return animation does not supplement center highlight wave", ()
     assert.doesNotMatch(retBody, /spawnGridHighlightWave\s*\(/);
 });
 
-test("BUG-FE-06: egress ring pulses yellow during probe and shakes red only on all timeout", () => {
+test("BUG-FE-06: egress ring pulses yellow during probe and turns red on bound timeout or all timeout", () => {
     assert.match(js, /const\s+allTimeout\s*=\s*status\.total\s*>\s*0\s*&&\s*status\.failed\s*>=\s*status\.total/);
-    assert.match(js, /const\s+isFailed\s*=\s*nodeID\s*\?\s*\(status\.cancelled\s*\|\|\s*nodeFailed\)\s*:\s*\(status\.cancelled\s*\|\|\s*allTimeout\)/);
+    assert.match(js, /activeBoundFailureCount\s*>\s*0/);
 });
 
 test("BUG-FE-07: node failure and timeout unified to timeout, unavailable to end, no breaker text", () => {
@@ -59,7 +59,8 @@ test("BUG-FE-10: package table columns fixed width and aligned", () => {
     assert.match(js, /grid-template-columns:\s*140px\s+68px\s+96px\s+110px\s+50px/);
 });
 
-test("BUG-FE-11: usage chart uses Beijing time and shows interval accumulated totals", () => {
+test("BUG-FE-11: usage chart uses Beijing time and h-suffixed compact readout without interval total", () => {
     assert.match(js, /d\.getTimezoneOffset\(\)\s*\+\s*480/);
-    assert.match(js, /\u533a\u95f4\u7d2f\u8ba1:\s*\u8f93\u51fa/);
+    assert.match(js, /id="usage-cursor-readout"/);
+    assert.doesNotMatch(js, /\u533a\u95f4\u7d2f\u8ba1:\s*\u8f93\u51fa/);
 });

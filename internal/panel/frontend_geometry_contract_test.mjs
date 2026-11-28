@@ -4,6 +4,9 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const html = readFileSync(new URL('./assets/geometric.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const accountImportNoticeSource = (html.match(/export function accountImportNotice\([\s\S]*?\n\}\n/) || [''])[0]
+  .replace(/^export\s+/, '');
+assert.ok(accountImportNoticeSource, 'missing accountImportNotice helper');
 function functionSource(startMarker, endMarker) {
   const start = html.indexOf(startMarker);
   assert.notEqual(start, -1, `missing inline handler: ${startMarker}`);
@@ -13,7 +16,7 @@ function functionSource(startMarker, endMarker) {
 }
 function runFunction(source, name, globals) {
   const context = vm.createContext(globals);
-  return vm.runInContext(`${source}; ${name}`, context);
+  return vm.runInContext(`${accountImportNoticeSource}\n${source}; ${name}`, context);
 }
 
 test('expiry cursor keeps its last selected point on mouseout and redraw', () => {
@@ -250,8 +253,10 @@ test('node batch keeps its large button unchanged and ring reflects actual bound
   });
   await refresh(); assert.deepEqual(frames,['busy','success']); assert.equal(feedback.length,0);
   nodes=[{id:'ok',status:'ok',binding_count:1},{id:'bad',status:'timeout',binding_count:1}];
-  await refresh(); assert.equal(frames.at(-1),'success'); assert.equal(feedback.length,0);
+  await refresh(); assert.equal(frames.at(-1),'error'); assert.equal(feedback.length,0);
   nodes=[{id:'ok',status:'ok',binding_count:0},{id:'bad',status:'error',binding_count:1}];
+  await refresh(); assert.equal(frames.at(-1),'error'); assert.equal(feedback.length,0);
+  nodes=[{id:'ok',status:'ok',binding_count:1},{id:'bad',status:'error',binding_count:0}];
   await refresh(); assert.equal(frames.at(-1),'success'); assert.equal(feedback.length,0);
   const refreshAllFail=runFunction(functionSource('        async function refreshEgressView(', '        function handleViewportScaleSync()'), 'refreshEgressView', {
     WBState:state, setPreviewFrameState:x=>frames.push(x), beginActionFeedback:()=>{feedback.push('paint'); const f=(...v)=>feedback.push(v);f.rebind=()=>{};return f},

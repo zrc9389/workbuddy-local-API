@@ -40,8 +40,8 @@ func TestSixteenAccountsIncludeIsolatedAndManuallyDisabled(t *testing.T) {
 	p.SetManualDisabled("u14", true)
 	close(release)
 	st := waitFinished(t, s)
-	if calls["u07"] != 1 || calls["u14"] != 4 || calls["u15"] != 4 {
-		t.Fatalf("calls = %v (expected u07=1 skipped after token failure, u14=4, u15=4)", calls)
+	if calls["u07"] != 1 || calls["u14"] != 5 || calls["u15"] != 5 {
+		t.Fatalf("calls = %v (expected u07=1 skipped after token failure, u14=5, u15=5)", calls)
 	}
 	for idx, step := range st.Steps {
 		wantFailed := 0
@@ -86,7 +86,7 @@ func TestUnifiedRunReportsRealOutcomesAndRejectsOverlap(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	st := s.Status()
-	if st.Running || len(st.Steps) != 4 || calls != 4 {
+	if st.Running || len(st.Steps) != 5 || calls != 5 {
 		t.Fatal(st, calls)
 	}
 	for _, step := range st.Steps {
@@ -100,12 +100,12 @@ func TestInitialStatusContainsPendingTasks(t *testing.T) {
 	s := New(pool.New(""), nil)
 	defer s.Close()
 	steps := s.Status().Steps
-	want := []string{"token", "checkin", "activity", "travel"}
+	want := []string{"token", "checkin", "activity", "travel", "blackcat"}
 	if len(steps) != len(want) {
 		t.Fatalf("initial tasks = %d, want %d", len(steps), len(want))
 	}
 	for index, name := range want {
-		if steps[index].Name != name || steps[index].State != "pending" {
+		if steps[index].Name != name || (steps[index].State != "pending" && steps[index].State != "dormant") {
 			t.Fatalf("initial task %d = %+v", index, steps[index])
 		}
 	}

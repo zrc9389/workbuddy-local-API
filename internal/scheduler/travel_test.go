@@ -226,9 +226,14 @@ func TestRunTravelStateMachine(t *testing.T) {
 			wantInfo: 1, wantStatus: 1,
 		},
 		{
-			name: "有猫-arrived-领奖", buddy: buddyPresent,
-			state:    `{"state":"arrived","record_id":42,"reward_credit":9}`,
-			wantInfo: 1, wantStatus: 1, wantClaim: 1, wantRecord: 42,
+			name: "有猫-arrived-领奖并派出", buddy: buddyPresent,
+			state:        `{"state":"arrived","record_id":42,"reward_credit":9,"daily_limit_reached":false}`,
+			wantInfo:     1, wantStatus: 1, wantClaim: 1, wantDepart: 1, wantLocation: 4, wantRecord: 42,
+		},
+		{
+			name: "有猫-arrived-今日已派满只领奖", buddy: buddyPresent,
+			state:      `{"state":"arrived","record_id":42,"reward_credit":9,"daily_limit_reached":true}`,
+			wantInfo:   1, wantStatus: 1, wantClaim: 1, wantRecord: 42,
 		},
 		{
 			name: "有猫-arrived-缺record_id-跳过领奖", buddy: buddyPresent,

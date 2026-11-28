@@ -54,7 +54,7 @@ func TestRunRecordsPartialOutcome(t *testing.T) {
 	p.Add(&auth.Auth{UID: "b"})
 	s := New(p, func(_ context.Context, job, uid string) (string, error) {
 		if uid == "b" {
-			return "", errors.New("upstream exploded")
+			return "", errors.New("12153 offline session not found")
 		}
 		return "done", nil
 	})

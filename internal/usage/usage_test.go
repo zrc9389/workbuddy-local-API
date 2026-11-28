@@ -2,6 +2,7 @@ package usage
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -481,5 +482,57 @@ func TestLegacyBucketUpdatedBeforeEndRetainsFullSlice(t *testing.T) {
 	r.Rollup(start.Add(25 * time.Hour))
 	if r.buckets[key] != nil {
 		t.Fatal("bucket should expire at its conservative boundary")
+	}
+}
+
+func TestSnapshotWindowFiltersByModelAndPreservesAggregates(t *testing.T) {
+	r := New("")
+	base := time.Now().Truncate(time.Hour)
+	r.Add(base.Add(10*time.Minute), "cn", "u1", "model-a", Delta{
+		PromptTokens: 100, HasPromptTokens: true,
+		CompletionTokens: 10, HasCompletion: true,
+		TotalTokens: 110, HasTotal: true,
+		HasCacheTokens: true, CacheHitTokens: 80, CacheMissTokens: 20,
+	}, true)
+	r.Add(base.Add(20*time.Minute), "cn", "u1", "model-b", Delta{
+		PromptTokens: 200, HasPromptTokens: true,
+		CompletionTokens: 20, HasCompletion: true,
+		TotalTokens: 220, HasTotal: true,
+		HasCacheTokens: true, CacheHitTokens: 10, CacheMissTokens: 90,
+	}, false)
+	r.Add(base.Add(30*time.Minute), "cn", "u2", "model-a", Delta{
+		PromptTokens: 50, HasPromptTokens: true,
+		CompletionTokens: 5, HasCompletion: true,
+		TotalTokens: 55, HasTotal: true,
+		HasCacheTokens: true, CacheHitTokens: 5, CacheMissTokens: 5,
+	}, true)
+
+	filtered := r.SnapshotWindow(Window{Hours: 24, Model: "  model-a  "}, nil, nil)
+	if filtered.Totals.Requests != 2 || filtered.Totals.Errors != 0 {
+		t.Fatalf("filtered requests/errors=%d/%d, want 2/0", filtered.Totals.Requests, filtered.Totals.Errors)
+	}
+	if filtered.Totals.PromptTokens != 150 || filtered.Totals.CompletionTok != 15 || filtered.Totals.TotalTokens != 165 {
+		t.Fatalf("filtered token totals=%+v", filtered.Totals)
+	}
+	if filtered.Totals.CacheHitTokens != 85 || filtered.Totals.CacheMissTokens != 25 {
+		t.Fatalf("filtered cache totals=%+v", filtered.Totals)
+	}
+	if math.Abs(filtered.Totals.CacheHitRate-(85.0/110.0*100)) > 1e-9 {
+		t.Fatalf("filtered cache hit rate=%v", filtered.Totals.CacheHitRate)
+	}
+	if filtered.Buckets != 2 || len(filtered.Series) != 1 || filtered.Series[0].Requests != 2 {
+		t.Fatalf("filtered buckets/series=%d/%+v", filtered.Buckets, filtered.Series)
+	}
+	if len(filtered.ByModel) != 1 || filtered.ByModel[0].Key != "model-a" {
+		t.Fatalf("filtered by_model=%+v", filtered.ByModel)
+	}
+
+	unfiltered := r.SnapshotWindow(Window{Hours: 24}, nil, nil)
+	if unfiltered.Totals.Requests != 3 || unfiltered.Totals.Errors != 1 || len(unfiltered.ByModel) != 2 {
+		t.Fatalf("unfiltered response changed: totals=%+v models=%+v", unfiltered.Totals, unfiltered.ByModel)
+	}
+	blank := r.SnapshotWindow(Window{Hours: 24, Model: "   "}, nil, nil)
+	if blank.Totals != unfiltered.Totals || len(blank.Series) != len(unfiltered.Series) || len(blank.ByModel) != len(unfiltered.ByModel) {
+		t.Fatalf("blank model filter must preserve legacy response: blank=%+v unfiltered=%+v", blank, unfiltered)
 	}
 }

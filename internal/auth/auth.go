@@ -3,6 +3,7 @@
 package auth
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ type Auth struct {
 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
 	mu      sync.Mutex
 	retired bool // A credential import replaced this object; stale writers must not persist.
+	deleted bool // The account was removed; stale writers must never recreate its file.
 
 	AccessToken  string
 	RefreshToken string
@@ -241,6 +243,25 @@ func (a *Auth) NeedsRefresh(within time.Duration) bool {
 	return time.Now().Add(within).Unix() >= a.ExpiresAt
 }
 
+// ExpiresAtValue 并发安全地读取 token 过期时间戳（Unix 秒）。
+func (a *Auth) ExpiresAtValue() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ExpiresAt
+}
+
+// NeedsRefreshWithinAt 返回在时刻 now 下 token 是否已过期或在 within 内严格到期，及其当前 ExpiresAt。
+// 剩余时间恰好等于 within 时不算临期；若 ExpiresAt <= 0，返回 (false, 0)，
+// 避免无过期字段的凭证在冷却窗口内被误判反复强刷。
+func (a *Auth) NeedsRefreshWithinAt(now time.Time, within time.Duration) (bool, int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ExpiresAt <= 0 {
+		return false, 0
+	}
+	return now.Add(within).Unix() > a.ExpiresAt, a.ExpiresAt
+}
+
 // Parse 兼容两种磁盘形态：
 //
 //	嵌套形 {"auth":{...},"account":{...}}  （插件 OAuth 输出）
@@ -254,6 +275,7 @@ func Parse(raw []byte) (*Auth, error) {
 		return nil, fmt.Errorf("storage_parse_error: %w", err)
 	}
 	var a Auth
+	var acctIdentity, topIdentity nicknameFields
 	if _, nested := probe["auth"]; nested {
 		var n struct {
 			Auth struct {
@@ -266,8 +288,9 @@ func Parse(raw []byte) (*Auth, error) {
 			Account struct {
 				UID          string `json:"uid"`
 				EnterpriseID string `json:"enterpriseId"`
-				Nickname     string `json:"nickname"`
+				nicknameFields
 			} `json:"account"`
+			nicknameFields
 			// DeviceToken 顶层 device_token（嵌套形与扁平形共用；手写时无需嵌进 auth 对象）。
 			DeviceToken string `json:"device_token"`
 		}
@@ -282,20 +305,22 @@ func Parse(raw []byte) (*Auth, error) {
 			realm:        n.Auth.Realm,
 			UID:          n.Account.UID,
 			EnterpriseID: n.Account.EnterpriseID,
-			Nickname:     n.Account.Nickname,
 			DeviceToken:  n.DeviceToken,
 		}
+		acctIdentity = n.Account.nicknameFields
+		topIdentity = n.nicknameFields
 	} else {
 		var f struct {
-			AccessToken  string `json:"accessToken"`
-			RefreshToken string `json:"refreshToken"`
-			ExpiresAt    int64  `json:"expiresAt"`
-			Domain       string `json:"domain"`
-			Realm        string `json:"realm"`
-			UID          string `json:"uid"`
-			EnterpriseID string `json:"enterpriseId"`
-			Nickname     string `json:"nickname"`
-			DeviceToken  string `json:"device_token"`
+			AccessToken  string         `json:"accessToken"`
+			RefreshToken string         `json:"refreshToken"`
+			ExpiresAt    int64          `json:"expiresAt"`
+			Domain       string         `json:"domain"`
+			Realm        string         `json:"realm"`
+			UID          string         `json:"uid"`
+			EnterpriseID string         `json:"enterpriseId"`
+			Account      nicknameFields `json:"account"`
+			nicknameFields
+			DeviceToken string `json:"device_token"`
 		}
 		if err := json.Unmarshal(raw, &f); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
@@ -308,10 +333,12 @@ func Parse(raw []byte) (*Auth, error) {
 			realm:        f.Realm,
 			UID:          f.UID,
 			EnterpriseID: f.EnterpriseID,
-			Nickname:     f.Nickname,
 			DeviceToken:  f.DeviceToken,
 		}
+		acctIdentity = f.Account
+		topIdentity = f.nicknameFields
 	}
+	a.Nickname = resolveNicknameWithToken(a.UID, a.AccessToken, acctIdentity, topIdentity)
 	// Proxy is an optional top-level field for both existing auth shapes.
 	var proxy string
 	if value, ok := probe["proxy"]; ok {
@@ -342,6 +369,172 @@ func Parse(raw []byte) (*Auth, error) {
 	return &a, nil
 }
 
+type nicknameFields struct {
+	Nickname string `json:"nickname"`
+	Phone    string `json:"phone"`
+	Mobile   string `json:"mobile"`
+	Email    string `json:"email"`
+	Username string `json:"username"`
+	Name     string `json:"name"`
+}
+
+// IsPlaceholderNickname 判定账号昵称是否为平台缺失展示名时填入的无效占位词（含“未命名用户”等）。
+func IsPlaceholderNickname(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return true
+	}
+	switch strings.ToLower(t) {
+	case "未命名用户", "未命名", "unnamed", "unnamed user", "anonymous", "null", "undefined", "n/a", "none", "-":
+		return true
+	default:
+		return false
+	}
+}
+
+// FallbackNickname 根据 uid 生成稳定的兜底展示名（"User-<uid前8字符>"）。
+func FallbackNickname(uid string) string {
+	trimmedUID := strings.TrimSpace(uid)
+	if trimmedUID == "" {
+		return ""
+	}
+	runes := []rune(trimmedUID)
+	if len(runes) > 8 {
+		return "User-" + string(runes[:8])
+	}
+	return "User-" + trimmedUID
+}
+
+// NormalizeNickname 在传入昵称为空或“未命名用户”等占位词时回退为 "User-<uid前8字符>"。
+func NormalizeNickname(uid, nickname string) string {
+	return NormalizeNicknameWithToken(uid, "", nickname)
+}
+
+// NormalizeNicknameWithToken 在昵称为空、占位词或历史 User-<uid8> 回退值时，
+// 优先从 accessToken JWT 声明提取脱敏手机号后再回退为 User-<uid8>。
+func NormalizeNicknameWithToken(uid, accessToken, nickname string) string {
+	return resolveNicknameWithToken(uid, accessToken, nicknameFields{Nickname: nickname}, nicknameFields{})
+}
+
+func isPlaceholderOrFallback(uid, s string) bool {
+	if IsPlaceholderNickname(s) {
+		return true
+	}
+	fb := FallbackNickname(uid)
+	return fb != "" && strings.EqualFold(strings.TrimSpace(s), fb)
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func maskPhoneDisplay(raw string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return ""
+	}
+	digitsPart := t
+	if strings.HasPrefix(t, "+") {
+		if idx := strings.IndexAny(t, " \t-"); idx > 1 {
+			cc := strings.TrimSpace(t[:idx])
+			rest := strings.TrimSpace(t[idx+1:])
+			if isDigits(strings.TrimPrefix(cc, "+")) && isDigits(rest) {
+				digitsPart = rest
+			}
+		}
+	}
+	if !isDigits(digitsPart) || len(digitsPart) < 7 {
+		return ""
+	}
+	if len(digitsPart) >= 11 {
+		return digitsPart[:3] + "****" + digitsPart[len(digitsPart)-4:]
+	}
+	return digitsPart[:2] + "****" + digitsPart[len(digitsPart)-2:]
+}
+
+func extractJWTIdentity(accessToken string) (jwtPhone string, jwtOther []string) {
+	parts := strings.Split(strings.TrimSpace(accessToken), ".")
+	if len(parts) < 2 || parts[1] == "" {
+		return "", nil
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return "", nil
+	}
+	var c struct {
+		LoginMethod       string `json:"login_method"`
+		LoginValue        string `json:"login_value"`
+		PhoneNumber       string `json:"phone_number"`
+		Phone             string `json:"phone"`
+		Mobile            string `json:"mobile"`
+		PreferredUsername string `json:"preferred_username"`
+		Email             string `json:"email"`
+		Username          string `json:"username"`
+		Name              string `json:"name"`
+	}
+	if json.Unmarshal(payload, &c) != nil {
+		return "", nil
+	}
+	phoneCandidates := []string{c.PhoneNumber, c.Phone, c.Mobile}
+	if strings.EqualFold(strings.TrimSpace(c.LoginMethod), "phone") || maskPhoneDisplay(c.LoginValue) != "" {
+		phoneCandidates = append(phoneCandidates, c.LoginValue)
+	}
+	if maskPhoneDisplay(c.PreferredUsername) != "" {
+		phoneCandidates = append(phoneCandidates, c.PreferredUsername)
+	}
+	for _, p := range phoneCandidates {
+		if masked := maskPhoneDisplay(p); masked != "" {
+			jwtPhone = masked
+			break
+		}
+	}
+	jwtOther = []string{c.Email, c.PreferredUsername, c.Username, c.Name}
+	return jwtPhone, jwtOther
+}
+
+// resolveNickname resolves the display nickname from account/top-level identity fields
+// in strict priority order, falling back to "User-<uid[:8]>" when all are empty or placeholders.
+func resolveNickname(uid string, account, top nicknameFields) string {
+	return resolveNicknameWithToken(uid, "", account, top)
+}
+
+func resolveNicknameWithToken(uid, accessToken string, account, top nicknameFields) string {
+	for _, c := range []string{account.Nickname, top.Nickname} {
+		if !isPlaceholderOrFallback(uid, c) {
+			return strings.TrimSpace(c)
+		}
+	}
+	for _, c := range []string{account.Phone, top.Phone, account.Mobile, top.Mobile} {
+		if !isPlaceholderOrFallback(uid, c) {
+			return strings.TrimSpace(c)
+		}
+	}
+	jwtPhone, jwtOther := extractJWTIdentity(accessToken)
+	if jwtPhone != "" {
+		return jwtPhone
+	}
+	candidates := []string{
+		account.Email, top.Email,
+		account.Username, top.Username,
+		account.Name, top.Name,
+	}
+	candidates = append(candidates, jwtOther...)
+	for _, c := range candidates {
+		if !isPlaceholderOrFallback(uid, c) {
+			return strings.TrimSpace(c)
+		}
+	}
+	return FallbackNickname(uid)
+}
+
 // SaveAtomic 以嵌套形原子写回 FilePath（tmp + rename），保持嵌套形（插件可读）格式。
 // 全程持 a.mu：防止与 RefreshToken 修改 token 字段并发，杜绝写回半更新。
 // 防御：accessToken 为空时拒绝写回，避免误用空凭证覆盖有效文件。
@@ -355,6 +548,9 @@ func (a *Auth) saveAtomicLocked() error {
 	if a.retired {
 		return errors.New("account credentials were replaced")
 	}
+	if a.deleted {
+		return errors.New("account credentials were deleted")
+	}
 	if err := ValidateProxyURL(a.ProxyURL); err != nil {
 		return err
 	}
@@ -363,6 +559,9 @@ func (a *Auth) saveAtomicLocked() error {
 	}
 	if a.FilePath == "" {
 		return fmt.Errorf("no FilePath set")
+	}
+	if _, statErr := os.Lstat(a.FilePath); os.IsNotExist(statErr) {
+		a.ensureDistinctDeviceProfileLocked()
 	}
 	doc := a.documentLocked()
 	raw, err := json.MarshalIndent(doc, "", "  ")

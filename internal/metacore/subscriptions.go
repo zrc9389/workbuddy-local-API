@@ -215,7 +215,7 @@ func (m *Manager) AddSubscriptionNamed(ctx context.Context, raw, name string) (S
 			name = "订阅 " + shortHash(raw)[:8]
 		}
 	}
-	if err := m.lock(); err != nil {
+	if err := m.lockForContext(ctx, false); err != nil {
 		return SubscriptionResult{}, err
 	}
 	defer m.unlock()
@@ -249,7 +249,7 @@ func (m *Manager) importLocked(ctx context.Context, id string, b []byte, details
 	busy := m.job.Running
 	m.mu.Unlock()
 	if busy {
-		return SubscriptionResult{}, ErrBusy
+		return SubscriptionResult{}, speedtestBusyError()
 	}
 	if err := m.ensure(ctx); err != nil {
 		return SubscriptionResult{}, err
@@ -268,6 +268,7 @@ func (m *Manager) importLocked(ctx context.Context, id string, b []byte, details
 	// A file provider invokes Mihomo's genuine YAML / URI / Base64 parser. Raw
 	// subscriptions are NEVER merged with the application-owned core config.
 	file := "providers/" + id + "-" + shortHash(string(b)) + ".txt"
+	contentChanged := index < 0 || old.Providers[index].File != file
 	path := filepath.Join(m.opts.Dir, filepath.FromSlash(file))
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		entries, e := os.ReadDir(filepath.Join(m.opts.Dir, "providers"))
@@ -321,8 +322,41 @@ func (m *Manager) importLocked(ctx context.Context, id string, b []byte, details
 	} else {
 		next.Providers = append(next.Providers, p)
 	}
+	if index >= 0 {
+		prev := old.Providers[index]
+		if prev.File == file && effectiveProviderEnabled(prev) == p.Enabled && prev.URL == p.URL {
+			m.mu.Lock()
+			hasNodes := false
+			for _, n := range m.nodes {
+				if n.Provider == id {
+					hasNodes = true
+					break
+				}
+			}
+			m.mu.Unlock()
+			if !p.Enabled || hasNodes {
+				if err := m.persist(next); err != nil {
+					return SubscriptionResult{}, ErrApply
+				}
+				m.mu.Lock()
+				m.state = next
+				m.lastUse = time.Now()
+				m.mu.Unlock()
+				count := 0
+				for _, n := range m.Nodes().Nodes {
+					if n.Provider == id {
+						count++
+					}
+				}
+				return SubscriptionResult{OK: true, Provider: id, Nodes: count}, nil
+			}
+		}
+	}
 	if err := m.apply(ctx, old, next); err != nil {
 		return SubscriptionResult{}, err
+	}
+	if contentChanged {
+		m.markProviderNodesUntested(id)
 	}
 	count := 0
 	for _, n := range m.Nodes().Nodes {
@@ -331,6 +365,23 @@ func (m *Manager) importLocked(ctx context.Context, id string, b []byte, details
 		}
 	}
 	return SubscriptionResult{OK: true, Provider: id, Nodes: count}, nil
+}
+
+// markProviderNodesUntested clears live test verdicts after a subscription's
+// content changes. Historical samples stay as trend data, but an old "ok" and
+// its delay must not masquerade as the current content's test result.
+func (m *Manager) markProviderNodesUntested(providerID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, n := range m.nodes {
+		if n.Provider != providerID {
+			continue
+		}
+		n.Status = "untested"
+		n.DelayMS = nil
+		n.TestedAt = nil
+		m.nodes[id] = n
+	}
 }
 
 func validSubscriptionName(name string) bool {
@@ -408,12 +459,12 @@ func (m *Manager) UpdateSubscription(ctx context.Context, id string, name *strin
 		}
 		name = &trimmed
 	}
-	if err := m.lock(); err != nil {
+	if err := m.lockForContext(ctx, false); err != nil {
 		return Subscription{}, err
 	}
 	defer m.unlock()
 	if m.Tests().Running {
-		return Subscription{}, ErrBusy
+		return Subscription{}, speedtestBusyError()
 	}
 	index := m.subscriptionIndexLocked(id)
 	if index < 0 {
@@ -488,12 +539,12 @@ func (m *Manager) RefreshSubscription(ctx context.Context, id string) (Subscript
 	if !safeID(id) {
 		return SubscriptionResult{}, ErrInvalid
 	}
-	if err := m.lock(); err != nil {
+	if err := m.lockForContext(ctx, false); err != nil {
 		return SubscriptionResult{}, err
 	}
 	defer m.unlock()
 	if m.Tests().Running {
-		return SubscriptionResult{}, ErrBusy
+		return SubscriptionResult{}, speedtestBusyError()
 	}
 	index := m.subscriptionIndexLocked(id)
 	if index < 0 {
@@ -563,7 +614,7 @@ func (m *Manager) RemoveSubscriptionAndUnbind(ctx context.Context, id string, se
 	if !safeID(id) {
 		return ErrInvalid
 	}
-	if err := m.lockOperation(true); err != nil {
+	if err := m.lockForContext(ctx, true); err != nil {
 		return err
 	}
 	defer m.unlock()
@@ -601,18 +652,8 @@ func (m *Manager) RemoveSubscriptionAndUnbind(ctx context.Context, id string, se
 	if err := m.ensure(ctx); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	busy := m.leases > 0 || m.job.Running
-	m.mu.Unlock()
-	if busy {
-		return ErrBusy
-	}
-	var active connectionsSnapshot
-	if err := m.core.Request(ctx, "GET", "/connections", nil, &active); err != nil {
-		return ErrApply
-	}
-	if len(active.Connections) > 0 {
-		return ErrBusy
+	if err := m.ensureIdleForApply(ctx); err != nil {
+		return err
 	}
 	expected := func(b bindingRecord) string {
 		u := url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", b.Port), User: url.UserPassword("workbuddy", b.Password)}

@@ -14,12 +14,12 @@ func TestPointTSMsPopulationAndCrossTimezone(t *testing.T) {
 
 	// 添加一条记录
 	r.Add(now, "cn", "test-u1", "glm-5.2", Delta{
-		PromptTokens:      100,
-		HasPromptTokens:   true,
-		CompletionTokens:  50,
-		HasCompletion:     true,
-		TotalTokens:       150,
-		HasTotal:          true,
+		PromptTokens:     100,
+		HasPromptTokens:  true,
+		CompletionTokens: 50,
+		HasCompletion:    true,
+		TotalTokens:      150,
+		HasTotal:         true,
 	}, true)
 
 	snap := r.Snapshot(24, nil)

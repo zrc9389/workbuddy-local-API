@@ -18,6 +18,10 @@ type Snapshot struct {
 	SoftCooldown         time.Duration // 429 软冷却基数（<=0 时调用方回退内置默认）
 	SanitizeFingerprints bool          // 出站请求体指纹脱敏
 	RecordClientInfo     bool          // 请求日志是否记录调用来源（客户端 IP / UA）
+	MaxBodyBytes         int64         // 最大请求体上限字节数（<=0 为无上限）
+	MaxConcurrent        int           // 最大流式并发数（<=0 为无上限）
+	MinDiskFreeBytes     uint64        // 磁盘保底预留字节数（0 为关闭检测）
+	QueueTimeout         time.Duration // 排队等待超时时间（<=0 为无上限）
 }
 
 // Holder 原子持有当前快照。

@@ -41,14 +41,15 @@
             height: 0 !important;
         }
 
-        /* 自适应缩放容器工具 */
+        /* 自适应缩放容器工具（采用原生 zoom 矢量重排，避免 CSS transform scale 导致的 720p 位图拉伸模糊） */
         .scalable-ui {
-            transform: scale(var(--ui-scale));
+            zoom: var(--ui-scale);
         }
 
         /* 顶部中央天气栏独立居中缩放，不受左右两侧宽度变化影响 */
         .scalable-center-top {
-            transform: translateX(-50%) scale(var(--ui-scale));
+            transform: translateX(-50%);
+            zoom: var(--ui-scale);
             transform-origin: top center;
         }
 
@@ -155,47 +156,6 @@
             box-shadow: 0 0 12px rgba(255, 255, 255, 0.15);
         }
     
-        /* 进度条快速滑动的流光特效 (与录屏视频完全一致) */
-        .shimmer-fast-beam {
-            position: absolute;
-            top: 0; bottom: 0;
-            width: 32px;
-            background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.45) 40%, #ffffff 60%, rgba(255, 255, 255, 0.45) 80%, transparent 100%);
-            box-shadow: 0 0 10px rgba(255, 255, 255, 0.9);
-            animation: fastShimmerSlide 0.95s cubic-bezier(0.25, 0.1, 0.25, 1) infinite;
-            pointer-events: none;
-        }
-        @keyframes fastShimmerSlide {
-            0% { transform: translateX(-40px); }
-            100% { transform: translateX(145px); }
-        }
-
-
-        /* 登录失败震动与警示红框特效 */
-        
-
-        @keyframes accessDeniedShake {
-            0%, 100% { transform: translateX(0); }
-            15%, 55%, 85% { transform: translateX(-6px); }
-            35%, 70% { transform: translateX(6px); }
-        }
-        
-        @keyframes canvasFaultJolt {
-            0%, 100% { transform: translate(0, 0); }
-            15% { transform: translate(-5px, 3px); }
-            30% { transform: translate(4px, -4px); }
-            45% { transform: translate(-4px, -2px); }
-            60% { transform: translate(5px, 2px); }
-            75% { transform: translate(-2px, 3px); }
-            90% { transform: translate(3px, -1px); }
-        }
-        .canvas-fault-jolt {
-            animation: canvasFaultJolt 460ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both !important;
-        }
-
-        .access-denied-shake {
-            animation: accessDeniedShake 460ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
-        }
                 /* 密码输入框透明黑与防浏览器高亮发白 */
         /* 密码输入框：无论输入或不输入、聚焦或失焦，恒定维持原样半透明，不发白不变色 */
         #input-access-key,
@@ -249,15 +209,6 @@
             color: #ff5c74 !important;
         }
 
-        /* Comment 12: 迷你折线图由快到慢、由左到右蔓延展开动画 */
-        @keyframes miniSparkSpread {
-            0% { width: 0px; }
-            100% { width: 78px; }
-        }
-        .svg-mini-clip-rect {
-            animation: miniSparkSpread 620ms cubic-bezier(0.12, 0.96, 0.24, 1) both;
-        }
-
         /* 任务状态与进度平滑过渡 */
         .task-state-smooth {
             transition: opacity 350ms ease, color 350ms ease, background-color 350ms ease, width 350ms ease;
@@ -280,9 +231,7 @@
             display: flex;
             flex-direction: column;
             justify-content: space-between;
-            transform: scale(var(--page-scale));
-            transform-origin: center center;
-            will-change: transform;
+            zoom: var(--page-scale);
             flex-shrink: 0;
         }
 
@@ -348,34 +297,6 @@
             font-variant-numeric: tabular-nums;
             display: inline-block;
             padding: 0 2px;
-        }
-
-        /* Comment 12: 线性图表从左向右由快到慢快速蔓延入场动画 */
-        @keyframes svgClipSpread {
-            0% { width: 0px; }
-            100% { width: 540px; }
-        }
-        .svg-clip-spread-rect {
-            animation: svgClipSpread 720ms cubic-bezier(0.12, 0.96, 0.24, 1) both;
-        }
-
-        /* Comment 10: 任务进度条白线推进与 1/9 处突然冒红动画 */
-        @keyframes taskOkGrow {
-            0% { transform: scaleX(0); }
-            100% { transform: scaleX(1); }
-        }
-        @keyframes taskFaultBurst {
-            0%, 42% { opacity: 0; transform: scaleX(0); }
-            56% { opacity: 1; transform: scaleX(1.08); }
-            100% { opacity: 1; transform: scaleX(1); }
-        }
-        .task-bar-grow {
-            transform-origin: left center;
-            animation: taskOkGrow 460ms cubic-bezier(0.16, 1, 0.3, 1) both;
-        }
-        .task-fault-pop {
-            transform-origin: left center;
-            animation: taskFaultBurst 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
         }
 
         .editorial-row {
@@ -486,27 +407,9 @@
         }
 
         /* 界面平滑渐显：纯透明度过渡，绝对零位移、零字体跳动 */
-        @keyframes editorialSoftSwap {
-            0% { opacity: 0; }
-            100% { opacity: 1; }
-        }
-        .editorial-soft-swap {
-            animation: editorialSoftSwap 160ms ease-out both;
-        }
-        @keyframes editorialKpiFade {
-            0% { opacity: 0.32; }
-            100% { opacity: 1; }
-        }
-        .editorial-kpi-fade {
-            animation: editorialKpiFade 220ms ease-out both;
-        }
-        @keyframes taskLineEnter {
-            from { opacity: 0; }
-            to { opacity: 1; }
-        }
         .task-line-enter { animation: taskLineEnter 360ms ease-out both; }
         @media (prefers-reduced-motion: reduce) {
-            .editorial-soft-swap, .editorial-kpi-fade, .svg-clip-spread-rect, .task-bar-grow, .task-fault-pop, .task-line-enter {
+            .editorial-soft-swap, .editorial-kpi-fade, .svg-clip-spread-rect, .task-bar-grow, .task-skip-pop, .task-fault-pop, .task-line-enter {
                 animation: none !important;
             }
         }
@@ -594,53 +497,12 @@
         }
 
     
-        /* Comment 4: OAuth 授权中黄色微光呼吸动画 */
-        @keyframes oauthGlowPulse {
-            0%, 100% {
-                opacity: 1;
-                filter: drop-shadow(0 0 6px rgba(250, 204, 21, 0.75));
-            }
-            50% {
-                opacity: 0.55;
-                filter: drop-shadow(0 0 2px rgba(250, 204, 21, 0.2));
-            }
-        }
-        .oauth-polling-pulse {
-            animation: oauthGlowPulse 1.8s infinite ease-in-out;
-            border-color: rgba(250, 204, 21, 0.45) !important;
-            text-shadow: 0 0 6px rgba(250, 204, 21, 0.5) !important;
-            color: #facc15 !important;
-        }
-
-        /* Comment 2 & 3: 授权与订阅输入验证中黄色轻微晃动动效 (左右位移仅 2px~3px 平滑晃动) */
-        @keyframes verifyingSway {
-            0%, 100% { transform: translateX(0); }
-            25% { transform: translateX(-2.5px); }
-            75% { transform: translateX(2.5px); }
-        }
-        .input-verifying-sway,
-        .editorial-input.input-verifying-sway,
-        .editorial-input.input-verifying-sway:focus {
-            border-bottom-color: #facc15 !important;
-            border-color: #facc15 !important;
-            animation: verifyingSway 240ms ease-in-out infinite;
-        }
-
-        /* Comment 5: 订阅导入错误高亮抖动效果 (下边框变红并颤抖) */
-        .input-error-shake,
-        .editorial-input.input-error-shake,
-        .editorial-input.input-error-shake:focus {
-            border-bottom-color: #ff5c74 !important;
-            border-color: #ff5c74 !important;
-            animation: accessDeniedShake 460ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
-        }
-
         /* Comment 1 & 4: 输入校验成功绿色下划线反馈动效 */
         .input-success-green,
         .editorial-input.input-success-green,
         .editorial-input.input-success-green:focus {
-            border-bottom-color: #4ade80 !important;
-            border-color: #4ade80 !important;
+            border-bottom-color: #98dfc2 !important;
+            border-color: #98dfc2 !important;
         }
 
         #custom-music-name-input::placeholder,
@@ -741,37 +603,23 @@
             border-bottom: 1px solid #ffffff !important;
             border-bottom-color: #ffffff !important;
         }
-        #inp-oauth-callback-url.input-verifying-sway,
-        #inp-oauth-callback-url.input-verifying-sway:focus,
-        #inp-oauth-callback-url.input-verifying-sway:active {
-            border-bottom-color: #facc15 !important;
-            border-color: #facc15 !important;
-            animation: verifyingSway 240ms ease-in-out infinite !important;
-        }
-        #inp-oauth-callback-url.input-error-shake,
-        #inp-oauth-callback-url.input-error-shake:focus,
-        #inp-oauth-callback-url.input-error-shake:active {
-            border-bottom-color: #ff5c74 !important;
-            border-color: #ff5c74 !important;
-            animation: accessDeniedShake 460ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both !important;
-        }
         #inp-oauth-callback-url.input-success-green,
         #inp-oauth-callback-url.input-success-green:focus,
         #inp-oauth-callback-url.input-success-green:active {
-            border-bottom-color: #4ade80 !important;
-            border-color: #4ade80 !important;
+            border-bottom-color: #98dfc2 !important;
+            border-color: #98dfc2 !important;
         }
 
     
         /* 导入/导出 JSON 配置按钮动态交互规范 (Comment 1) */
         .json-btn-busy {
-            color: #facc15 !important;
-            text-shadow: 0 0 8px rgba(250, 204, 21, 0.45) !important;
+            color: #f0c987 !important;
+            text-shadow: 0 0 8px rgba(240, 201, 135, 0.45) !important;
             animation: jsonBtnSlowPulse 1.8s ease-in-out infinite !important;
         }
         .json-btn-success {
-            color: #34d399 !important;
-            text-shadow: 0 0 10px rgba(52, 211, 153, 0.5) !important;
+            color: #98dfc2 !important;
+            text-shadow: 0 0 10px rgba(152, 223, 194, 0.5) !important;
             transition: color 0.25s ease !important;
         }
         .json-btn-error {
@@ -779,27 +627,14 @@
             text-shadow: 0 0 10px rgba(255, 92, 116, 0.5) !important;
             animation: jsonBtnFaultShake 0.45s ease-in-out !important;
         }
-        @keyframes jsonBtnSlowPulse {
-            0%, 100% { opacity: 1; color: #facc15; }
-            50% { opacity: 0.45; color: #facc15; }
-        }
-        @keyframes jsonBtnFaultShake {
-            0% { transform: translateX(0); }
-            20% { transform: translateX(-4px); }
-            40% { transform: translateX(4px); }
-            60% { transform: translateX(-3px); }
-            80% { transform: translateX(2px); }
-            100% { transform: translateX(0); }
-        }
-
         /* Shared action feedback: button and its row line follow the real result. */
-        .action-feedback-busy { color: #facc15 !important; border-color: #facc15 !important; animation: jsonBtnSlowPulse 1.8s ease-in-out infinite; }
+        .action-feedback-busy { color: #f0c987 !important; border-color: #f0c987 !important; animation: jsonBtnSlowPulse 1.8s ease-in-out infinite; }
         .action-feedback-busy, .action-feedback-success, .input-verifying-sway, .input-success-green { transition: color .25s ease, border-color .25s ease, border-bottom-color .25s ease; }
         .editorial-input.action-feedback-busy { color: inherit !important; animation: verifyingSway 800ms ease-in-out infinite; }
-        .action-feedback-success { color: #34d399 !important; border-color: #34d399 !important; }
+        .action-feedback-success { color: #98dfc2 !important; border-color: #98dfc2 !important; }
         .action-feedback-error { color: #ff5c74 !important; border-color: #ff5c74 !important; animation: jsonBtnFaultShake .45s ease-in-out; }
-        #btn-page-chord.border-amber-400 { border-color: #facc15 !important; color: #facc15 !important; background-color: rgba(250, 204, 21, 0.10) !important; animation: jsonBtnSlowPulse 1.8s ease-in-out infinite; }
-        #btn-page-chord.border-emerald-400 { border-color: #34d399 !important; color: #34d399 !important; background-color: rgba(52, 211, 153, 0.10) !important; }
+        #btn-page-chord.border-amber-400 { border-color: #f0c987 !important; color: #f0c987 !important; background-color: rgba(240, 201, 135, 0.10) !important; animation: jsonBtnSlowPulse 1.8s ease-in-out infinite; }
+        #btn-page-chord.border-emerald-400 { border-color: #98dfc2 !important; color: #98dfc2 !important; background-color: rgba(152, 223, 194, 0.10) !important; }
         #btn-page-chord.border-rose-500 { border-color: #ff5c74 !important; color: #ff5c74 !important; background-color: rgba(255, 92, 116, 0.10) !important; }
         @media (prefers-reduced-motion: reduce) {
             .action-feedback-busy, .action-feedback-success, .action-feedback-error, #btn-page-chord.border-amber-400 { animation: none !important; }
@@ -1152,7 +987,7 @@
                 <span id="mute-label" class="inline-block w-[48px] text-left">Mute</span>
             </button>
             <span class="text-neutral-500">—</span>
-            <button id="btn-refresh-all" class="hover:text-white transition-colors py-1 px-2" title="全局数据刷新 [ 账号池 / 积分用量 / 积分构成 / 错误记录 ]">
+            <button id="btn-refresh-all" class="hover:text-white transition-colors py-1 px-2" title="全局数据刷新 [ 账号池 / 积分用量 / 积分构成 / 日志记录 ]">
                 刷新
             </button>
             <span class="text-neutral-500">—</span>
@@ -1273,7 +1108,7 @@
                 <button data-chapter="tasks" class="chapter-link">05 账号任务</button>
                 <button data-chapter="usage" class="chapter-link">06 积分用量</button>
                 <button data-chapter="packages" class="chapter-link">07 积分构成</button>
-                <button data-chapter="logs" class="chapter-link">08 错误记录</button>
+                <button data-chapter="logs" class="chapter-link">08 日志记录</button>
                 <button data-chapter="encryption" class="chapter-link">09 系统设置</button>
                 <button data-chapter="customization" class="chapter-link">10 个性化</button>
             </nav>

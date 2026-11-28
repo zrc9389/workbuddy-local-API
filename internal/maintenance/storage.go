@@ -30,19 +30,49 @@ func (s *Service) SetStorage(path string) error {
 	if err = json.Unmarshal(data, &state); err != nil {
 		return err
 	}
-	started, err := time.Parse(time.RFC3339, state.LastRunAt)
+	anchor := state.LastRunAt
+	if anchor == "" {
+		anchor = state.LastExecutedAt
+	}
+	if anchor == "" {
+		anchor = state.LastAutoRunAt
+	}
+	started, err := time.Parse(time.RFC3339, anchor)
 	if err != nil || !time.Now().Before(started.Add(retention)) {
 		return os.Remove(path)
 	}
-	if state.Running || len(state.Steps) != 4 {
+	if state.Running || (len(state.Steps) != 4 && len(state.Steps) != len(stepOrder)) {
 		return errors.New("invalid maintenance snapshot")
 	}
+	hydrateStepSnapshots(&state)
+	normalizeLastExecuted(&state)
 	s.state = state
 	return nil
 }
 
+// hydrateStepSnapshots 兼容旧版 status 文件：旧文件只有活动字段，没有
+// LastAttempt/LastSubstantive。加载时补出快照，使升级后首次刷新仍遵循新缓存语义。
+func hydrateStepSnapshots(state *Status) {
+	if state == nil {
+		return
+	}
+	for i := range state.Steps {
+		st := &state.Steps[i]
+		hasHistory := !st.FinishedAt.IsZero() || st.Total > 0 || st.Completed > 0 || st.Skipped > 0 || st.Failed > 0 || len(st.Accounts) > 0
+		if !hasHistory {
+			continue
+		}
+		if st.LastAttempt == nil {
+			st.LastAttempt = snapshotFromStep(*st)
+		}
+		if st.LastSubstantive == nil && stepSubstantive(*st) {
+			st.LastSubstantive = snapshotFromStep(*st)
+		}
+	}
+}
+
 func (s *Service) saveLocked() error {
-	if s.storagePath == "" || s.state.Running || s.state.LastFinishedAt == "" {
+	if s.storagePath == "" || s.state.Running || (s.state.LastFinishedAt == "" && s.state.LastAutoRunAt == "") {
 		return nil
 	}
 	data, err := json.Marshal(s.state)
@@ -72,6 +102,24 @@ func (s *Service) saveLocked() error {
 	return os.Rename(tmp.Name(), s.storagePath)
 }
 
+// SeedStatusIfEmpty populates demo/initial snapshot data only when no run history exists yet.
+func (s *Service) SeedStatusIfEmpty(st Status) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Running || s.state.LastExecutedAt != "" || s.state.LastFinishedAt != "" || s.state.LastAutoRunAt != "" {
+		return nil
+	}
+	if len(st.Steps) != 4 && len(st.Steps) != len(stepOrder) {
+		return errors.New("seed status requires 4 or 5 steps")
+	}
+	normalizeLastExecuted(&st)
+	s.state = st
+	return s.saveLocked()
+}
+
 // DeleteAccount removes account details from the current result and prevents
 // an in-flight batch from reintroducing that account after deletion.
 func (s *Service) DeleteAccount(uid string) error {
@@ -92,6 +140,9 @@ func (s *Service) DeleteAccount(uid string) error {
 			if a.State == "done" && step.Completed > 0 {
 				step.Completed--
 			}
+			if a.State == "skipped" && step.Skipped > 0 {
+				step.Skipped--
+			}
 			if a.State == "failed" && step.Failed > 0 {
 				step.Failed--
 			}
@@ -100,6 +151,11 @@ func (s *Service) DeleteAccount(uid string) error {
 			}
 		}
 		step.Accounts = kept
+		removeAccountFromSnapshot(step.LastAttempt, uid)
+		removeAccountFromSnapshot(step.LastSubstantive, uid)
+		if step.LastSubstantive != nil && !snapshotSubstantive(step.LastSubstantive) {
+			step.LastSubstantive = nil
+		}
 	}
 	s.state.LastFailed = 0
 	for _, st := range s.state.Steps {
@@ -132,6 +188,10 @@ func (s *Service) Prune(now time.Time) error {
 			return err
 		}
 	}
-	s.state = Status{Steps: []Step{{Name: "token", State: "pending"}, {Name: "checkin", State: "pending"}, {Name: "activity", State: "pending"}, {Name: "travel", State: "pending"}}}
+	steps := make([]Step, 0, len(stepOrder))
+	for _, name := range stepOrder {
+		steps = append(steps, Step{Name: name, State: "pending", Accounts: []AccountResult{}})
+	}
+	s.state = Status{Steps: steps}
 	return nil
 }

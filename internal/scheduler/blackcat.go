@@ -4,10 +4,13 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -19,9 +22,43 @@ import (
 var nowForNightWindow = time.Now
 
 // RunBlackcatNow 对所有可用账号执行夜猫子对话补足（窗口外跳过）。
-// 由 blackcat_hours 排程（默认 [23]）触发；执行前二次校验 InNightWindow。
+// 由 blackcat_hours 排程（默认 [1]）触发；执行前二次校验 InNightWindow。
 func (s *Scheduler) RunBlackcatNow() {
 	s.runBlackcat(context.Background(), false)
+}
+
+// RunBlackcatAccount 面向断点续跑场景按指定 uid 补跑一次夜猫子对话（绕过随机错峰）。
+func (s *Scheduler) RunBlackcatAccount(ctx context.Context, uid string) (string, error) {
+	now := nowForNightWindow()
+	if !upstream.InNightWindow(now) || !upstream.InBlackcatHardWindow(now) {
+		return "非夜间窗口，" + blackcatNextAvailableText(now), nil
+	}
+	a := s.cfg.Pool.AuthByUID(uid)
+	if a == nil || a.AccessTokenValue() == "" || a.IsGlobal() || a.IsEnterprise() {
+		return "账号不适用夜猫子", nil
+	}
+	need, err := s.cfg.Upstream.BlackcatNeed(a)
+	if err != nil {
+		return "", err
+	}
+	if need <= 0 {
+		return "夜间对话已达标", nil
+	}
+	ok, err := s.cfg.Upstream.RunNightChats(a, int(need))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("完成 %d 次夜间对话", ok), nil
+}
+
+func blackcatNextAvailableText(now time.Time) string {
+	cst := now.In(maintenance.CSTZone)
+	y, m, d := cst.Date()
+	next := time.Date(y, m, d, 23, 0, 0, 0, maintenance.CSTZone)
+	if cst.Hour() >= 23 {
+		next = next.AddDate(0, 0, 1)
+	}
+	return maintenance.FormatNextAvailableCST(now, next) + " 可用"
 }
 
 func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
@@ -29,26 +66,36 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 		log.Printf("blackcat: 当前不在 23:00–08:00 计数窗口，跳过")
 		return
 	}
-	first := true
-	for _, st := range s.cfg.Pool.List() {
-		// 暂停选号（paused）账号跳过：夜猫子是全任务体系中唯一「整任务都是
-		// 真实模型对话」的（RunNightChats 逐条 ChatStream 发 glm-5.2 短对话），
-		// 与「让位防风控」正面冲突。旅行/成长任务都是纯上报或领奖 RPC，照常跑。
-		if st.Blocked || st.Disabled || st.Paused {
+	all := s.cfg.Pool.List()
+	candidates := make([]pool.Status, 0, len(all))
+	for _, st := range all {
+		if st.Paused {
+			continue
+		}
+		if s.cfg.SkipDisabledInTasks && st.ManualDisabled {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
-		if a == nil || a.AccessTokenValue() == "" {
+		if a == nil || a.IsGlobal() || a.IsEnterprise() {
 			continue
 		}
-		if a.IsGlobal() {
-			continue // D4 门控：global 无 CN 任务体系，不发起任何上游调用
+		if !st.Blocked && !st.Disabled && a.AccessTokenValue() == "" {
+			continue
 		}
-		if a.IsEnterprise() {
-			continue // 企业版门控：无成长体系（growth 403 / claim-gift 400「企业账号不支持该操作」）
+		candidates = append(candidates, st)
+	}
+	rt := s.newRoundTracker("blackcat", auto, candidates)
+	ranAny := false
+	for _, st := range candidates {
+		a := s.cfg.Pool.AuthByUID(st.UID)
+		if a == nil {
+			continue
+		}
+		if rt.checkSkip(st, a) || rt.checkBlocked(st) {
+			continue
 		}
 		if auto {
-			if !first {
+			if ranAny {
 				if !s.waitAccountStagger(ctx) {
 					return
 				}
@@ -56,23 +103,34 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 				return
 			}
 		}
-		first = false
+		ranAny = true
+		if !upstream.InBlackcatHardWindow(nowForNightWindow()) {
+			log.Printf("blackcat: 临近北京时间 08:00 闭窗（>07:50），终止剩余批次防白天无效消耗")
+			break
+		}
+		creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 		need, err := s.cfg.Upstream.BlackcatNeed(a)
 		if err != nil {
 			log.Printf("blackcat %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
+			rt.recordFailure(st, err)
 			continue
 		}
 		if need <= 0 {
+			rt.recordSuccess(st, "夜间对话已达标", true)
 			continue
 		}
 		ok, err := s.cfg.Upstream.RunNightChats(a, int(need))
 		if err != nil {
 			log.Printf("blackcat %s: %d/%d 完成，中断: %v", logfmt.Label(a.UID, a.NicknameValue()), ok, need, err)
+			rt.recordFailure(st, err)
 			continue
 		}
+		s.refreshSingleAccountCredits(a)
 		log.Printf("blackcat %s: 完成 %d 次夜间对话", logfmt.Label(a.UID, a.NicknameValue()), ok)
+		rt.recordSuccessCredits(st, fmt.Sprintf("完成 %d 次夜间对话", ok), true, maintenance.PositiveCreditsDelta(creditsBefore, maintenance.AccountCredits(s.cfg.Pool, st.UID)))
 		if !auto && !s.sleep(ctx, activityAccountDelay) {
 			return
 		}
 	}
+	rt.finish(ctx)
 }

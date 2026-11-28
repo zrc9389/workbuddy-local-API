@@ -15,9 +15,9 @@ test('particle removal handles mixed expired and live particles without skipping
 test('pointer disturbance shares the wave throttle and permits the first event', () => {
   const fn=slice('        function disturbGridAtScreenPos(', '        // 绘制旋转');
   const waves=[]; let now=0;
-  const context=vm.createContext({pageTransition:{state:'IDLE'},currentUiScale:1,gridTiles:[{stableScreenX:0,stableScreenY:0,c:1,r:1}],pointer:{vx:0,vy:0},performance:{now:()=>now},lastHighlightWaveTime:-Infinity,POINTER_WAVE_INTERVAL_MS:180,spawnGridHighlightWave:(...args)=>waves.push(args),Math});
+  const context=vm.createContext({pageTransition:{state:'IDLE'},currentUiScale:1,gridTiles:[{stableScreenX:0,stableScreenY:0,c:1,r:1}],pointer:{vx:0,vy:0},performance:{now:()=>now},lastHighlightWaveTime:-Infinity,POINTER_WAVE_INTERVAL_MS:360,spawnGridHighlightWave:(...args)=>waves.push(args),Math});
   const disturb=vm.runInContext(fn+'; disturbGridAtScreenPos',context);
-  disturb(0,0); now=179; disturb(0,0); assert.equal(waves.length,1); now=180; disturb(0,0); assert.equal(waves.length,2);
+  disturb(0,0); now=359; disturb(0,0); assert.equal(waves.length,1); now=360; disturb(0,0); assert.equal(waves.length,2);
   assert.match(source,/if \(now - lastHighlightWaveTime >= POINTER_WAVE_INTERVAL_MS\) \{\s*lastHighlightWaveTime = now;\s*spawnGridHighlightWave\(hoveredTile/);
 });
 

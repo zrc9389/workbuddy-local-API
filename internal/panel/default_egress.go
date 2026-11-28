@@ -116,6 +116,7 @@ func (p *Panel) SetDefaultEgress(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
+	ctx = metacore.WithApplyWait(ctx, 15*time.Second)
 
 	// 3. 复用 Mihomo 管理器，为系统专用标识 system_default_egress 绑定出口端口
 	b, err := m.Bind(ctx, "system_default_egress", v.Node, func(proxy string) error {

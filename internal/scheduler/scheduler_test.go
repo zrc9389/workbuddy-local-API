@@ -47,7 +47,7 @@ func TestNextFireMergesSchedules(t *testing.T) {
 // TestNextWakeKeepaliveOnly 签到已过点时按保活整点唤醒。
 func TestNextWakeKeepaliveOnly(t *testing.T) {
 	s := New(Config{CheckinHours: []int{9}, KeepaliveHours: []int{22},
-		TravelDisabled: true, ActivityDisabled: true})
+		TravelHours: []int{9}, ActivityHours: []int{10}, TravelDisabled: true, ActivityDisabled: true})
 	at, kinds := s.nextWake(time.Date(2026, 9, 11, 20, 0, 0, 0, time.Local))
 	if want := time.Date(2026, 9, 11, 22, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v", at, want)
@@ -64,6 +64,7 @@ func TestNextWakeSameInstantFiresAll(t *testing.T) {
 		TravelHours:      []int{}, // 禁用旅行时点干扰（仅测签到+保活同整点）
 		ActivityHours:    []int{}, // 禁用活跃时点干扰
 		KeepaliveHours:   []int{22},
+		BlackcatHours:    []int{9},
 		TravelDisabled:   true,
 		ActivityDisabled: true,
 		BlackcatDisabled: true,
@@ -77,13 +78,13 @@ func TestNextWakeSameInstantFiresAll(t *testing.T) {
 		t.Errorf("kinds=%v want checkin+keepalive（同一时刻两任务）", kinds)
 	}
 
-	// 22 点过后下一次是次日 09:00，且只含签到（旅行/活跃已禁用）。
+	// 22 点过后下一次是次日 09:00；停用任务仍参与告警时点，但执行过滤只剩签到。
 	at, kinds = s.nextWake(time.Date(2026, 9, 11, 22, 30, 0, 0, time.Local))
 	if want := time.Date(2026, 9, 12, 9, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v", at, want)
 	}
-	if len(kinds) != 1 || kinds[0] != taskCheckin {
-		t.Errorf("kinds=%v want [checkin]", kinds)
+	if enabled := s.enabledTaskKinds(kinds); len(enabled) != 1 || enabled[0] != taskCheckin {
+		t.Errorf("enabled kinds=%v want [checkin]", enabled)
 	}
 }
 
@@ -96,33 +97,33 @@ func TestNextWakeNothingScheduled(t *testing.T) {
 	}
 }
 
-// TestNextWakeCheckinDisabled 显式禁用签到后，排程里不再有签到时点（保活照常）。
+// TestNextWakeCheckinDisabled 显式禁用签到后仍返回原定时点供告警，但不执行签到。
 func TestNextWakeCheckinDisabled(t *testing.T) {
 	s := New(Config{CheckinDisabled: true, CheckinHours: []int{9, 21}, KeepaliveHours: []int{22},
-		TravelDisabled: true, ActivityDisabled: true})
+		TravelHours: []int{9}, ActivityHours: []int{10}, TravelDisabled: true, ActivityDisabled: true})
 	at, kinds := s.nextWake(time.Date(2026, 9, 11, 20, 0, 0, 0, time.Local))
-	if want := time.Date(2026, 9, 11, 22, 0, 0, 0, time.Local); !at.Equal(want) {
-		t.Errorf("next=%v want %v（不应再有 21 点签到）", at, want)
+	if want := time.Date(2026, 9, 11, 21, 0, 0, 0, time.Local); !at.Equal(want) {
+		t.Errorf("next=%v want %v（保留 21 点签到告警时点）", at, want)
 	}
-	if len(kinds) != 1 || kinds[0] != taskKeepalive {
-		t.Errorf("kinds=%v want [keepalive]", kinds)
+	if enabled := s.enabledTaskKinds(kinds); len(enabled) != 0 {
+		t.Errorf("enabled kinds=%v want none", enabled)
 	}
 }
 
-// TestNextWakeKeepaliveDisabled 显式禁用保活后，排程里不再有保活时点（签到照常）。
+// TestNextWakeKeepaliveDisabled 显式禁用保活后保留告警时点，但执行过滤不含保活。
 func TestNextWakeKeepaliveDisabled(t *testing.T) {
 	s := New(Config{KeepaliveDisabled: true, CheckinHours: []int{9, 21}, KeepaliveHours: []int{22},
-		TravelDisabled: true, ActivityDisabled: true})
+		TravelHours: []int{9}, ActivityHours: []int{10}, TravelDisabled: true, ActivityDisabled: true})
 	at, kinds := s.nextWake(time.Date(2026, 9, 11, 20, 0, 0, 0, time.Local))
 	if want := time.Date(2026, 9, 11, 21, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v（不应再有 22 点保活）", at, want)
 	}
-	if len(kinds) != 1 || kinds[0] != taskCheckin {
-		t.Errorf("kinds=%v want [checkin]", kinds)
+	if enabled := s.enabledTaskKinds(kinds); len(enabled) != 1 || enabled[0] != taskCheckin {
+		t.Errorf("enabled kinds=%v want [checkin]", enabled)
 	}
 }
 
-// TestNextWakeBothDisabledNothingScheduled 五类任务都显式禁用 → 无可唤醒时点。
+// TestNextWakeBothDisabledNothingScheduled 六类任务都显式禁用 → 仍保留配置时点但无可执行任务。
 func TestNextWakeBothDisabledNothingScheduled(t *testing.T) {
 	s := New(Config{
 		CheckinDisabled:   true,
@@ -135,8 +136,11 @@ func TestNextWakeBothDisabledNothingScheduled(t *testing.T) {
 		KeepaliveHours:    []int{22},
 	})
 	at, kinds := s.nextWake(time.Now())
-	if !at.IsZero() || len(kinds) != 0 {
-		t.Errorf("at=%v kinds=%v want zero/nil", at, kinds)
+	if at.IsZero() || len(kinds) == 0 {
+		t.Errorf("at=%v kinds=%v want configured slot", at, kinds)
+	}
+	if enabled := s.enabledTaskKinds(kinds); len(enabled) != 0 {
+		t.Errorf("enabled kinds=%v want none", enabled)
 	}
 }
 
@@ -464,7 +468,7 @@ func TestRunBalanceRefreshNowBoundsUpstreamConcurrency(t *testing.T) {
 	}
 }
 
-// TestNextWakeGrowthSlot growth 排程进候选 + 禁用退场（每日自动执行成长任务队列）。
+// TestNextWakeGrowthSlot growth 排程进候选 + 禁用仍保留告警时点。
 func TestNextWakeGrowthSlot(t *testing.T) {
 	s := New(Config{GrowthHours: []int{1}})
 	at, kinds := s.nextWake(time.Date(2026, 9, 27, 0, 10, 0, 0, time.Local))
@@ -477,12 +481,12 @@ func TestNextWakeGrowthSlot(t *testing.T) {
 	if !hasGrowth || at.Hour() != 1 || at.Day() != 27 {
 		t.Fatalf("growth 槽位: at=%v kinds=%v（期望 09-27 01:00 含 taskGrowth）", at, kinds)
 	}
-	// 禁用后不进候选（其余 kind 为空 → nextWake 零值返回）
+	// 禁用后仍保留原定 01:00 告警时点，但执行过滤会剔除。
 	s2 := New(Config{GrowthHours: []int{1}, GrowthDisabled: true})
 	_, kinds2 := s2.nextWake(time.Date(2026, 9, 27, 0, 10, 0, 0, time.Local))
-	for _, k := range kinds2 {
+	for _, k := range s2.enabledTaskKinds(kinds2) {
 		if k == taskGrowth {
-			t.Fatal("禁用后 growth 仍在候选")
+			t.Fatalf("禁用后不应保留可执行 growth：%v", kinds2)
 		}
 	}
 }
@@ -749,7 +753,7 @@ func TestBalanceRefreshNeverUsesTokenIsolatedAccount(t *testing.T) {
 	}
 }
 
-func TestBalanceRefreshClassifiesUnauthorizedAsIsolation(t *testing.T) {
+func TestBalanceRefreshSessionDeadUsesThreeStrikeThreshold(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"code":12153,"msg":"Offline user session not found"}`))
@@ -758,9 +762,114 @@ func TestBalanceRefreshClassifiesUnauthorizedAsIsolation(t *testing.T) {
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "expired", AccessToken: "fake", RefreshToken: "fake", ExpiresAt: 9999999999})
 	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
+	for i := 0; i < 2; i++ {
+		result := s.RunBalanceRefreshNow()
+		st, _ := p.Status("expired")
+		if result.Failed != 1 || result.Isolated != 0 || st.Disabled {
+			t.Fatalf("run %d disabled too early: result=%+v status=%+v", i+1, result, st)
+		}
+	}
 	result := s.RunBalanceRefreshNow()
 	st, _ := p.Status("expired")
 	if result.Total != 1 || result.Isolated != 1 || result.Failed != 0 || !st.Blocked {
 		t.Fatalf("result=%+v status=%+v", result, st)
+	}
+}
+
+func TestBalanceRefreshOpenResty401RefreshesAndReplaysOnce(t *testing.T) {
+	var resourceCalls, refreshCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
+			refreshCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/get-user-resource") {
+			if resourceCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`<html><title>401 Authorization Required</title></html>`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":321,"CycleCapacityUsed":0}]}}}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "transient", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999})
+	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
+
+	result := s.RunBalanceRefreshNow()
+	st, _ := p.Status("transient")
+	if result.Total != 1 || result.Completed != 1 || result.Failed != 0 || result.Isolated != 0 || st.Disabled || st.Blocked {
+		t.Fatalf("result=%+v status=%+v", result, st)
+	}
+	if resourceCalls.Load() != 2 || refreshCalls.Load() != 1 {
+		t.Fatalf("resource calls=%d refresh calls=%d want 2/1", resourceCalls.Load(), refreshCalls.Load())
+	}
+	if st.Credits != 321 {
+		t.Fatalf("credits=%d want 321", st.Credits)
+	}
+}
+
+func TestBalanceRepeatedPostRefresh401UsesThreeStrikeThreshold(t *testing.T) {
+	var resourceCalls, refreshCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
+			refreshCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/get-user-resource") {
+			resourceCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`<html><title>401 Authorization Required</title></html>`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "persistent-401", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999})
+	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
+
+	for i := 0; i < 2; i++ {
+		result := s.RunBalanceRefreshNow()
+		st, _ := p.Status("persistent-401")
+		if st.Disabled || st.Blocked || result.Isolated != 0 {
+			t.Fatalf("run %d isolated too early: result=%+v status=%+v", i+1, result, st)
+		}
+	}
+	result := s.RunBalanceRefreshNow()
+	st, _ := p.Status("persistent-401")
+	if !st.Disabled || !st.Blocked || result.Isolated != 1 {
+		t.Fatalf("third repeated post-refresh 401 should isolate: result=%+v status=%+v", result, st)
+	}
+	if resourceCalls.Load() != 6 || refreshCalls.Load() != 3 {
+		t.Fatalf("resource calls=%d refresh calls=%d want 6/3", resourceCalls.Load(), refreshCalls.Load())
+	}
+}
+
+func TestKeepaliveSessionDeadUsesThreeStrikeThreshold(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":12153,"msg":"Offline user session not found"}`))
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "dead", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
+	for i := 0; i < 2; i++ {
+		s.RunKeepaliveNow()
+		st, _ := p.Status("dead")
+		if st.Disabled {
+			t.Fatalf("keepalive run %d disabled too early: %+v", i+1, st)
+		}
+	}
+	s.RunKeepaliveNow()
+	st, _ := p.Status("dead")
+	if !st.Disabled || !st.Blocked {
+		t.Fatalf("third keepalive should isolate account: %+v", st)
 	}
 }

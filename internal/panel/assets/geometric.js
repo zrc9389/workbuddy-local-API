@@ -29,6 +29,27 @@ export function expiryTone(days) {
     if (days <= 1) return 'tone-fault';
     return days <= 7 ? 'tone-guard' : 'text-white/50';
 }
+
+export function tokenExpiryPresentation(tokenExpiresAt, nowMs = Date.now()) {
+    const expiresAt = Number(tokenExpiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= 0) {
+        return { text: '—', cls: 'text-white/35', days: null };
+    }
+    const days = (expiresAt * 1000 - nowMs) / 86400000;
+    if (days <= 0) return { text: '已过期', cls: 'tone-fault', days };
+    return {
+        text: days < 10 ? `${days.toFixed(1)}d` : `${Math.floor(days)}d`,
+        cls: expiryTone(Math.max(0, days)),
+        days
+    };
+}
+
+export function accountImportNotice(result, baseMessage) {
+    const blocked = Number(result?.skipped_deleted);
+    return Number.isFinite(blocked) && blocked > 0
+        ? `${baseMessage}（已拦截 ${blocked} 个已删除账号未导入）`
+        : baseMessage;
+}
         /* =========================================================================
          * 1. 字符乱码解码工具 (Scramble Text Effect)
          * ========================================================================= */
@@ -385,7 +406,7 @@ export function expiryTone(days) {
 
             initForLogin(skipDefault = false) {
                 if (this.isInitialized && this.ctx) {
-                    if (this.ctx.state ===  suspended) this.ctx.resume().catch(() => {});
+                    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
                     return;
                 }
                 const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -1151,8 +1172,10 @@ export function expiryTone(days) {
         };
 
         window.addEventListener('mousemove', (e) => {
-            pointer.vx = e.clientX - pointer.x;
-            pointer.vy = e.clientY - pointer.y;
+            const rawVx = Math.max(-36, Math.min(36, e.clientX - pointer.x));
+            const rawVy = Math.max(-36, Math.min(36, e.clientY - pointer.y));
+            pointer.vx = pointer.vx * 0.65 + rawVx * 0.35;
+            pointer.vy = pointer.vy * 0.65 + rawVy * 0.35;
             pointer.x = e.clientX;
             pointer.y = e.clientY;
             pointer.normX = (e.clientX / window.innerWidth - 0.5) * 2;
@@ -1276,18 +1299,18 @@ export function expiryTone(days) {
                     cell.revealTime = now;
                 }
 
-                // 动量触发型高光：只有在鼠标移动瞬间激发那一下高光，静止后迅速暗淡，除非继续动
-                if (pointer.active && mouseDecaySpeed > 0.15) {
+                // 平滑跟手高光：低通速度滤波 + 渐进插值，消除高频闪烁与过冲
+                if (pointer.active && mouseDecaySpeed > 0.65) {
                     const md = Math.hypot(cell.x - pointer.x, cell.y - pointer.y);
                     if (md < 88) {
                         const falloff = Math.pow(1 - md / 88, 2);
-                        const moveFactor = Math.min(1.0, 0.25 + mouseDecaySpeed * 0.04);
-                        const boost = falloff * moveFactor * 0.85;
-                        if (boost > cell.hoverEnergy) cell.hoverEnergy = boost;
+                        const moveFactor = Math.min(0.62, 0.16 + mouseDecaySpeed * 0.025);
+                        const boost = falloff * moveFactor;
+                        if (boost > cell.hoverEnergy) cell.hoverEnergy += (boost - cell.hoverEnergy) * 0.32;
                     }
                 }
-                // 每帧平滑暗淡衰减 (约 250ms 内完全消退回无高光状态)
-                cell.hoverEnergy *= 0.88;
+                // 每帧平滑暗淡衰减
+                cell.hoverEnergy *= 0.91;
 
                 if (cell.revealTime < 0 && cell.hoverEnergy < 0.02) continue;
 
@@ -1389,6 +1412,7 @@ export function expiryTone(days) {
         let serverSession = null;
         let backendPreloadFinished = false;
         let backendPreloadSuccess = false;
+        let backendPreloadEpoch = 0;
         let memoryEncryptedBundle = null;
 
         async function decryptBundleWithKey(bundle, base64Key) {
@@ -1431,6 +1455,15 @@ export function expiryTone(days) {
             }
         }
 
+        function resolveAccountDisplayName(rawName, uid, defaultLabel) {
+            const trimmed = String(rawName == null ? '' : rawName).trim();
+            if (trimmed && !/^(未命名用户?|unnamed(\s+user)?|anonymous|null|undefined|n\/a|none|-)$/i.test(trimmed)) {
+                return trimmed;
+            }
+            const trimmedUid = String(uid == null ? '' : uid).trim();
+            if (trimmedUid) return 'User-' + trimmedUid.slice(0, 8);
+            return defaultLabel || '未命名';
+        }
         function syncOverviewData(ov) {
             if (!ov) return;
             if (typeof ov.version === 'string' && ov.version.trim()) {
@@ -1441,14 +1474,17 @@ export function expiryTone(days) {
             if (WBState.cpuAvailable) WBState.cpuPct = ov.service_cpu_percent;
             WBState.serviceMemoryAvailable = ov.service_memory_available === true;
             if (WBState.serviceMemoryAvailable) WBState.memMb = ov.service_memory_bytes / 1048576;
+            if (typeof ov.request_total_24h === 'number') WBState.requestTotal24h = Math.max(0, ov.request_total_24h);
+            if (typeof ov.request_success_rate === 'number') WBState.requestSuccessRate = Math.max(0, Math.min(100, ov.request_success_rate));
             if (Array.isArray(ov.accounts)) {
                 const merged = ov.accounts.map((raw, idx) => {
                     const previous = WBState.accounts.find(account => account.uid === String(raw.uid));
                     const isCooling = Boolean(raw.cooling);
                     const isManualOff = Boolean(raw.manual_disabled);
+                    const uidStr = String(raw.uid || ("acc-" + (idx + 1)));
                     return {
-                        uid: String(raw.uid || ("acc-" + (idx + 1))),
-                        name: String(raw.nickname || raw.uid || ("账号-" + (idx + 1))),
+                        uid: uidStr,
+                        name: resolveAccountDisplayName(raw.nickname, uidStr, "账号-" + (idx + 1)),
                         region: (raw.realm === 'global' ? 'GLOBAL' : 'CN'),
                         balance: typeof raw.credits === 'number' ? raw.credits : 0,
                         quota: typeof raw.credits_total === 'number' ? raw.credits_total : 0,
@@ -1460,6 +1496,7 @@ export function expiryTone(days) {
                         blocked: Boolean(raw.blocked),
                         egress: raw.egress || previous?.egress || '—',
                         egressNodeId: raw.egress_node_id || previous?.egressNodeId || '',
+                        tokenExpiresAt: typeof raw.token_expires_at === 'number' ? raw.token_expires_at : 0,
                         unlimited: false,
                         packages: raw.blocked ? [] : (previous?.packages || [])
                     };
@@ -1484,6 +1521,11 @@ export function expiryTone(days) {
                     status: n.status || 'untested',
                     timeout: n.status === 'timeout',
                     bindingCount: Number.isInteger(n.binding_count) ? n.binding_count : (Array.isArray(eg.bindings) ? eg.bindings.filter(b => b.node === n.id).length : 0),
+                    activeAccountBindingCount: Number.isInteger(n.active_account_binding_count)
+                        ? n.active_account_binding_count
+                        : (WBState.accounts || []).filter(a => a && a.egressNodeId === n.id && a.manualOn && !a.blocked &&
+                            !['BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED'].includes(a.state)).length,
+                    systemDefaultBound: Boolean(n.system_default_bound),
                     trend: Array.isArray(n.history) ? n.history.map(item => item.delay || 0).slice(-7) : []
                 }));
             }
@@ -1557,21 +1599,62 @@ export function expiryTone(days) {
                             timeStr = item.time.includes('T') ? item.time.split('T')[1].slice(0, 8) : item.time;
                         }
                     }
+                    const code = Number(item.status_code || item.status || 0);
+                    const kind = String(item.kind || 'http_error');
+                    const isScheduleSkipped = kind === 'schedule_skipped';
+                    const logStatus = isScheduleSkipped
+                        ? 'warn'
+                        : (item.log_status === 'ok'
+                            ? 'ok'
+                            : (item.log_status === 'warn' || code === 300
+                                ? 'warn'
+                                : (item.log_status === 'error' ? 'error' : (code >= 400 || kind === 'http_error' ? 'error' : 'ok'))));
+                    const kindLabel = String(item.kind_label || (isScheduleSkipped ? '排程跳过' : (kind === 'http_error' ? '模型调用' : '运维事件')));
+                    let summary = String(item.summary || '');
+                    if (!summary) {
+                        summary = item.outcome === 'token_isolated'
+                            ? '令牌续期失败，账号已隔离'
+                            : String(item.message || item.error || item.model || item.outcome || '请求记录');
+                    }
                     return {
                         id: String(item.id || i),
                         time: timeStr,
                         timestamp,
+                        kind,
+                        kindLabel,
+                        logStatus,
+                        source: String(item.source || ''),
                         model: String(item.model || '—'),
-                        code: Number(item.status_code || item.status || 0),
+                        code,
                         uid: String(item.account_uid || ''),
                         egress: '',
-                        summary: item.outcome === 'token_isolated' ? '令牌续期失败，账号已隔离，请重新授权' : String(item.message || item.error || item.outcome || '请求记录'),
+                        summary,
+                        detail: String(item.detail || ''),
+                        creditsGained: Number(item.credits_gained || 0),
+                        succeeded: Number(item.succeeded || 0),
+                        skipped: Number(item.skipped || 0),
+                        failed: Number(item.failed || 0),
+                        failedAccounts: Array.isArray(item.failed_accounts) ? item.failed_accounts : [],
+                        accountReturns: Array.isArray(item.account_returns) ? item.account_returns : [],
+                        nodesSucceeded: Number(item.nodes_succeeded || 0),
+                        nodesFailed: Number(item.nodes_failed || 0),
+                        boundNodesFailed: Number(item.bound_nodes_failed || 0),
+                        subsSucceeded: Number(item.subs_succeeded || 0),
+                        subsFailed: Number(item.subs_failed || 0),
+                        failedSubscriptions: Array.isArray(item.failed_subscriptions) ? item.failed_subscriptions : [],
+                        currentVersion: String(item.current_version || ''),
+                        targetVersion: String(item.target_version || ''),
+                        importedCount: Number(item.imported_count || 0),
+                        retainedCount: Number(item.retained_count || 0),
+                        accountNames: Array.isArray(item.account_names) ? item.account_names : [],
+                        detailLoaded: false,
                         raw: ''
                     };
                 });
                 rebuildErrorModelSeries();
             }
         }
+        window.syncLogsData = syncLogsData;
 
         function getBeijingFloorHourMs(ms = Date.now()) {
             const d = new Date(ms + 8 * 3600000);
@@ -1581,6 +1664,138 @@ export function expiryTone(days) {
         function getBeijingHourKey(ms) {
             const d = new Date(ms + 8 * 3600000);
             return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${String(d.getUTCDate()).padStart(2,'0')}-${String(d.getUTCHours()).padStart(2,'0')}`;
+        }
+
+        function clampErrorModelNumber(value, min, max) {
+            const n = Number(value);
+            return Math.max(min, Math.min(max, Number.isFinite(n) ? n : min));
+        }
+
+        function getErrorModelGeometry(series, includeStatusCounts = false) {
+            const em = series && typeof series === 'object' ? series : {};
+            const pointCount = Math.max(
+                1,
+                Array.isArray(em.labels) ? em.labels.length : 0,
+                Array.isArray(em.lambdaVals) ? em.lambdaVals.length : 0,
+                Array.isArray(em.rawCounts) ? em.rawCounts.length : 0
+            );
+            const labels = Array.from({length: pointCount}, (_, i) => String(em.labels?.[i] ?? '--'));
+            const rawCounts = Array.from({length: pointCount}, (_, i) => {
+                const value = Number(em.rawCounts?.[i]);
+                return Number.isFinite(value) ? Math.max(0, value) : 0;
+            });
+            const lambdaVals = Array.from({length: pointCount}, (_, i) => {
+                const value = Number(em.lambdaVals?.[i]);
+                return Number.isFinite(value) ? Math.max(0, value) : rawCounts[i];
+            });
+            const normalizeCounts = source => Array.from({length: pointCount}, (_, i) => {
+                const value = Number(source?.[i]);
+                return Number.isFinite(value) ? Math.max(0, value) : 0;
+            });
+            const okCounts = normalizeCounts(em.okCounts);
+            const warnCounts = normalizeCounts(em.warnCounts);
+            const errCounts = normalizeCounts(em.errCounts);
+            const statusCounts = includeStatusCounts
+                ? [...okCounts, ...warnCounts, ...errCounts]
+                : [];
+            const peakCount = Math.max(0, ...rawCounts, ...statusCounts);
+            const maxL = Math.max(10, Math.ceil(peakCount));
+            const midL = Math.ceil(maxL / 2);
+            const warnLine = 5;
+            const width = 520;
+            const height = 126;
+            const padL = 26;
+            const padR = 0;
+            const padT = 8;
+            const padB = 18;
+            const plotW = width - padL - padR;
+            const plotH = height - padT - padB;
+            const baselineY = height - padB;
+            const xAt = (index) => {
+                if (pointCount <= 1) return padL;
+                const ratio = clampErrorModelNumber(index, 0, pointCount - 1) / (pointCount - 1);
+                return padL + ratio * plotW;
+            };
+            const yAt = (value) => baselineY - (clampErrorModelNumber(value, 0, maxL) / maxL) * plotH;
+            const barYAt = (count) => yAt(count);
+            return {
+                labels, lambdaVals, rawCounts, okCounts, warnCounts, errCounts, warnLine, midL, maxL,
+                width, height, padL, padR, padT, padB, plotW, plotH, baselineY,
+                xAt, yAt, barYAt, pointCount
+            };
+        }
+
+        function hoverErrorModelIndex(geometry) {
+            const rawIndex = Math.trunc(Number(WBState.logModelHoverIdx));
+            if (!Number.isFinite(rawIndex) || rawIndex < 0) return geometry.pointCount - 1;
+            return Math.min(geometry.pointCount - 1, rawIndex);
+        }
+
+        function buildErrorModelCurvePoints(geometry, samples = 96) {
+            return buildErrorModelValueCurvePoints(geometry, geometry.rawCounts, samples);
+        }
+
+        function buildErrorModelValueCurvePoints(geometry, sourceValues, samples = 96) {
+            const values = Array.from(sourceValues || [], value => {
+                const n = Number(value);
+                return Number.isFinite(n) ? Math.max(0, n) : 0;
+            });
+            const count = values.length;
+            if (count <= 1) {
+                const y = geometry.yAt(values[0] || 0).toFixed(1);
+                return [
+                    {x: geometry.padL, y},
+                    {x: geometry.padL + geometry.plotW, y}
+                ];
+            }
+
+            const delta = new Array(count - 1);
+            for (let i = 0; i < count - 1; i++) delta[i] = values[i + 1] - values[i];
+            const tangents = new Array(count);
+            tangents[0] = delta[0];
+            tangents[count - 1] = delta[count - 2];
+            for (let i = 1; i < count - 1; i++) tangents[i] = (delta[i - 1] + delta[i]) / 2;
+
+            for (let i = 0; i < count - 1; i++) {
+                if (delta[i] === 0) {
+                    tangents[i] = 0;
+                    tangents[i + 1] = 0;
+                    continue;
+                }
+                const left = tangents[i] / delta[i];
+                const right = tangents[i + 1] / delta[i];
+                const magnitude = left * left + right * right;
+                if (magnitude > 9) {
+                    const scale = 3 / Math.sqrt(magnitude);
+                    tangents[i] = scale * left * delta[i];
+                    tangents[i + 1] = scale * right * delta[i];
+                }
+            }
+
+            const points = [];
+            for (let sample = 0; sample <= samples; sample++) {
+                const u = (sample / samples) * (count - 1);
+                const i0 = Math.min(count - 2, Math.floor(u));
+                const t = u - i0;
+                const t2 = t * t;
+                const t3 = t2 * t;
+                const h00 = 2 * t3 - 3 * t2 + 1;
+                const h10 = t3 - 2 * t2 + t;
+                const h01 = -2 * t3 + 3 * t2;
+                const h11 = t3 - t2;
+                const interpolated = h00 * values[i0] + h10 * tangents[i0] + h01 * values[i0 + 1] + h11 * tangents[i0 + 1];
+                points.push({
+                    x: geometry.xAt(u).toFixed(1),
+                    y: geometry.yAt(interpolated).toFixed(1)
+                });
+            }
+            return points;
+        }
+
+        function resolveLogStatusKey(logItem) {
+            if (logItem && logItem.kind === 'schedule_skipped') return 'warn';
+            if (logItem && logItem.kind === 'task_round' && (logItem.failed || 0) === 0 && logItem.logStatus === 'warn') return 'ok';
+            return logItem?.logStatus === 'ok' ? 'ok' : (logItem?.logStatus === 'warn' ? 'warn' : (!logItem?.logStatus && logItem?.code > 0 && logItem?.code < 400 ? 'ok' : 'error'));
         }
 
         function rebuildErrorModelSeries() {
@@ -1595,15 +1810,24 @@ export function expiryTone(days) {
                 const h = (targetH - s * 4 + 48) % 24;
                 labels.push(String(h).padStart(2, '0') + ':00');
             }
-            const counts = Array(7).fill(0);
-            const events = (WBState.logs || [])
-                .map(item => item.timestamp)
-                .filter(ts => Number.isFinite(ts) && ts <= now && windowEndMs - ts <= 24 * 60 * 60 * 1000 && ts <= windowEndMs)
-                .sort((a, b) => a - b);
-            for (const ts of events) {
-                const idx = Math.max(0, Math.min(6, 6 - Math.floor((windowEndMs - ts) / bucketMs)));
-                counts[idx]++;
+            const okCounts = Array(7).fill(0);
+            const warnCounts = Array(7).fill(0);
+            const errCounts = Array(7).fill(0);
+            const logsInWindow = (WBState.logs || [])
+                .filter(item => item && Number.isFinite(item.timestamp) && item.timestamp <= now && windowEndMs - item.timestamp <= 24 * 60 * 60 * 1000 && item.timestamp <= windowEndMs)
+                .map(item => ({
+                    ts: item.timestamp,
+                    status: resolveLogStatusKey(item)
+                }))
+                .sort((a, b) => a.ts - b.ts);
+            for (const entry of logsInWindow) {
+                const idx = Math.max(0, Math.min(6, 6 - Math.floor((windowEndMs - entry.ts) / bucketMs)));
+                if (entry.status === 'ok') okCounts[idx]++;
+                else if (entry.status === 'warn') warnCounts[idx]++;
+                else errCounts[idx]++;
             }
+            const counts = errCounts.slice();
+            const events = logsInWindow.filter(entry => entry.status === 'error').map(entry => entry.ts);
             const mu = 0.18, alpha = 0.92, beta = 0.64;
             const lambdaVals = [];
             if (events.length === 0) {
@@ -1624,7 +1848,10 @@ export function expiryTone(days) {
             em.labels = labels;
             em.rawCounts = counts;
             em.lambdaVals = lambdaVals;
-            em.warnLine = 2.5;
+            em.okCounts = okCounts;
+            em.warnCounts = warnCounts;
+            em.errCounts = errCounts;
+            em.warnLine = 5;
         }
 
         function formatTokenCompact(rawTokens) {
@@ -1636,22 +1863,17 @@ export function expiryTone(days) {
             return `${k.toFixed(1)}K`;
         }
 
-        function syncUsageData(data) {
-            if (!data) return;
-            WBState.usageCacheHitRate = data.totals?.cache_hit_rate ?? null;
-            WBState.usageTotals = {
-                prompt_tokens: data.totals?.prompt_tokens || 0,
-                completion_tokens: data.totals?.completion_tokens || 0,
-                total_tokens: data.totals?.total_tokens || 0
-            };
-            WBState.usageByModel = (data.by_model || []).map(item => ({
-                name: item.key, reqs: String(item.requests || 0), prompt: String(item.prompt_tokens || 0),
-                comp: String(item.completion_tokens || 0), credits: formatCredits(item.credits)
-            }));
+        function usageCacheRate(hitVals, missVals) {
+            const hit = (hitVals || []).reduce((sum, value) => sum + (Number(value) || 0), 0);
+            const miss = (missVals || []).reduce((sum, value) => sum + (Number(value) || 0), 0);
+            const denom = hit + miss;
+            return denom > 0 ? (hit / denom) * 100 : null;
+        }
 
+        function buildUsageWindowSeries(data) {
             const now = Date.now();
             const hourMs = 3600000;
-            const hourPoints = (data.series || []).filter(p => p.scope === 'hour' || (p.t && String(p.t).includes('T')));
+            const hourPoints = (data?.series || []).filter(p => p.scope === 'hour' || (p.t && String(p.t).includes('T')));
             const pointMap = new Map();
 
             for (const p of hourPoints) {
@@ -1663,25 +1885,26 @@ export function expiryTone(days) {
                     if (isNaN(ts) && typeof p.t === 'string') {
                         ts = Date.parse(p.t.length === 13 ? p.t + ':00:00' : p.t);
                     }
-                    if (!isNaN(ts)) {
-                        bucketStartMs = getBeijingFloorHourMs(ts);
-                    }
+                    if (!isNaN(ts)) bucketStartMs = getBeijingFloorHourMs(ts);
                 }
                 if (bucketStartMs !== null) {
                     const key = getBeijingHourKey(bucketStartMs);
-                    const existing = pointMap.get(key) || { in: 0, out: 0 };
-                    existing.in += (p.prompt_tokens || 0);
-                    existing.out += (p.completion_tokens || 0);
+                    const existing = pointMap.get(key) || { in: 0, out: 0, ch: 0, cm: 0 };
+                    existing.in += Number(p.prompt_tokens) || 0;
+                    existing.out += Number(p.completion_tokens) || 0;
+                    existing.ch += Number(p.cache_hit_tokens) || 0;
+                    existing.cm += Number(p.cache_miss_tokens) || 0;
                     pointMap.set(key, existing);
                 }
             }
 
             const curStartMs = getBeijingFloorHourMs(now);
             const targetH = (getBeijingCurrentHour() + 1) % 24;
-
             const labels24 = [];
             const in24 = [];
             const out24 = [];
+            const ch24 = [];
+            const cm24 = [];
             for (let i = 23; i >= 0; i--) {
                 const bStart = curStartMs - i * hourMs;
                 const bEnd = bStart + hourMs;
@@ -1690,51 +1913,389 @@ export function expiryTone(days) {
                 const dEnd = new Date(bEnd + 8 * hourMs);
                 const sh = String(dStart.getUTCHours()).padStart(2, '0');
                 const eh = String(dEnd.getUTCHours()).padStart(2, '0');
-                labels24.push(`${sh}:00–${eh}:00`);
-                const val = pointMap.get(key) || { in: 0, out: 0 };
+                labels24.push(`${sh}h–${eh}h`);
+                const val = pointMap.get(key) || { in: 0, out: 0, ch: 0, cm: 0 };
                 in24.push(val.in);
                 out24.push(val.out);
+                ch24.push(val.ch);
+                cm24.push(val.cm);
             }
 
             const ticks24 = [];
             for (let s = 6; s >= 0; s--) {
                 const h = (targetH - s * 4 + 48) % 24;
-                ticks24.push(String(h).padStart(2, '0') + ':00');
+                ticks24.push(String(h).padStart(2, '0') + 'h');
             }
-
-            const labels6 = labels24.slice(-6);
-            const in6 = in24.slice(-6);
-            const out6 = out24.slice(-6);
             const ticks6 = [];
             for (let s = 6; s >= 0; s--) {
                 const h = (targetH - s + 48) % 24;
-                ticks6.push(String(h).padStart(2, '0') + ':00');
+                ticks6.push(String(h).padStart(2, '0') + 'h');
             }
-
-            WBState.usage24h = {
-                labels: labels24,
-                axisTicks: ticks24,
-                inVals: in24,
-                outVals: out24
-            };
-            WBState.usage6h = {
-                labels: labels6,
-                axisTicks: ticks6,
-                inVals: in6,
-                outVals: out6
+            const makeSeries = (labels, axisTicks, inVals, outVals, hitVals, missVals) => ({
+                labels, axisTicks, inVals, outVals,
+                cacheHitVals: hitVals, cacheMissVals: missVals,
+                cacheHitRate: usageCacheRate(hitVals, missVals)
+            });
+            return {
+                h24: makeSeries(labels24, ticks24, in24, out24, ch24, cm24),
+                h6: makeSeries(labels24.slice(-6), ticks6, in24.slice(-6), out24.slice(-6), ch24.slice(-6), cm24.slice(-6))
             };
         }
 
+        function syncUsageData(data) {
+            if (!data) return;
+            const windows = buildUsageWindowSeries(data);
+            WBState.usageTotals = {
+                prompt_tokens: data.totals?.prompt_tokens || 0,
+                completion_tokens: data.totals?.completion_tokens || 0,
+                total_tokens: data.totals?.total_tokens || 0,
+                cache_hit_rate: data.totals?.cache_hit_rate
+            };
+            WBState.usageCacheHitRate = Number.isFinite(data.totals?.cache_hit_rate)
+                ? data.totals.cache_hit_rate
+                : windows.h24.cacheHitRate;
+            WBState.usageCacheHit6h = windows.h6.cacheHitRate;
+            WBState.usageByModel = (data.by_model || []).map(item => ({
+                name: item.key, reqs: String(item.requests || 0), prompt: String(item.prompt_tokens || 0),
+                comp: String(item.completion_tokens || 0), credits: formatCredits(item.credits)
+            }));
+            WBState.usage24h = windows.h24;
+            WBState.usage6h = windows.h6;
+        }
+
+        function persistUsagePreference(key, value) {
+            try { if (typeof localStorage !== 'undefined') localStorage.setItem(key, value); } catch (_) {}
+        }
+
+        function setUsageRange(nextRange) {
+            const range = nextRange === '6H' ? '6H' : '24H';
+            WBState.usageRange = range;
+            WBState.usageHoverIdx = -1;
+            persistUsagePreference('wb_usage_range', range);
+            if (WBState.currentChapter === 'usage') {
+                updateEditorialKeyFigures(false);
+                renderEditorialStage(true);
+                syncDynamicBottomButtons();
+            }
+            notifyEditorialStatus(`TIME WINDOW -> ${range} (MAX 24H ARCHIVE)`);
+            return range;
+        }
+
+        function applyUsageModelData(data, model) {
+            const windows = buildUsageWindowSeries(data);
+            WBState.usageModelTotals = {
+                prompt_tokens: data?.totals?.prompt_tokens || 0,
+                completion_tokens: data?.totals?.completion_tokens || 0,
+                total_tokens: data?.totals?.total_tokens || 0,
+                cache_hit_rate: data?.totals?.cache_hit_rate
+            };
+            WBState.usageModelCacheHitRate = Number.isFinite(data?.totals?.cache_hit_rate)
+                ? data.totals.cache_hit_rate
+                : windows.h24.cacheHitRate;
+            WBState.usageModel24h = windows.h24;
+            WBState.usageModel6h = windows.h6;
+            WBState.selectedUsageModel = model;
+        }
+
+        function buildUsageModelMock(model) {
+            const base = WBState.usage24h || { inVals: [], outVals: [] };
+            let hash = 0;
+            for (const ch of String(model)) hash = (hash * 31 + ch.charCodeAt(0)) & 0xffffffff;
+            const factor = 0.35 + (Math.abs(hash) % 55) / 100;
+            let hitSum = 0;
+            let missSum = 0;
+            let inSum = 0;
+            let outSum = 0;
+            const series = [];
+            for (let i = 0; i < 24; i++) {
+                const prompt = Math.round((base.inVals[i] || 0) * factor);
+                const completion = Math.round((base.outVals[i] || 0) * factor);
+                const hit = Math.round(prompt * (0.42 + (i % 4) * 0.06));
+                const miss = Math.max(0, prompt - hit);
+                inSum += prompt;
+                outSum += completion;
+                hitSum += hit;
+                missSum += miss;
+                series.push({
+                    scope: 'hour',
+                    ts_ms: Date.now() - (23 - i) * 3600000,
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    cache_hit_tokens: hit,
+                    cache_miss_tokens: miss
+                });
+            }
+            const cacheRate = (hitSum + missSum) > 0 ? (hitSum / (hitSum + missSum)) * 100 : null;
+            return {
+                totals: {
+                    prompt_tokens: inSum,
+                    completion_tokens: outSum,
+                    total_tokens: inSum + outSum,
+                    cache_hit_rate: cacheRate
+                },
+                by_model: [],
+                series
+            };
+        }
+
+        async function openUsageModel(model) {
+            const name = String(model || '').trim();
+            if (!name) return false;
+            notifyEditorialStatus(`USAGE MODEL -> ${name}`);
+            const data = IS_PROD_ENV
+                ? await safeApiFetch(`/panel/api/usage?hours=24&model=${encodeURIComponent(name)}`, {}, 10000)
+                : buildUsageModelMock(name);
+            if (!data) {
+                notifyEditorialStatus('单模型用量读取失败');
+                return false;
+            }
+            applyUsageModelData(data, name);
+            WBState.usageView = 'CURVE';
+            WBState.usageHoverIdx = -1;
+            persistUsagePreference('wb_usage_view', 'CURVE');
+            if (WBState.currentChapter === 'usage') {
+                updateEditorialKeyFigures(false);
+                renderEditorialStage(true);
+                syncDynamicBottomButtons();
+            }
+            return true;
+        }
+
+        function closeUsageModel() {
+            WBState.selectedUsageModel = null;
+            WBState.usageModel24h = null;
+            WBState.usageModel6h = null;
+            WBState.usageModelTotals = null;
+            WBState.usageModelCacheHitRate = null;
+            WBState.usageView = 'RANK';
+            WBState.usageModelPage = 0;
+            WBState.usageHoverIdx = -1;
+            persistUsagePreference('wb_usage_view', 'RANK');
+            if (WBState.currentChapter === 'usage') {
+                updateEditorialKeyFigures(false);
+                renderEditorialStage(true);
+                syncDynamicBottomButtons();
+            }
+            notifyEditorialStatus('USAGE -> BY MODEL BREAKDOWN');
+            return true;
+        }
+
         let maintenanceFingerprint = '';
+        function formatMaintenanceExecutedAt(rawTs) {
+            if (rawTs === null || rawTs === undefined || rawTs === '') return '—';
+            let ms = NaN;
+            if (typeof rawTs === 'number') {
+                ms = rawTs > 0 && rawTs < 1e12 ? rawTs * 1000 : rawTs;
+            } else {
+                const str = String(rawTs).trim();
+                if (!str) return '—';
+                if (/^\d+$/.test(str)) {
+                    const n = Number(str);
+                    ms = n > 0 && n < 1e12 ? n * 1000 : n;
+                } else {
+                    ms = Date.parse(str);
+                }
+            }
+            if (!Number.isFinite(ms) || ms <= 0) return '—';
+            try {
+                const parts = new Intl.DateTimeFormat('en-US', {
+                    timeZone: 'Asia/Shanghai',
+                    month: '2-digit',
+                    day: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                    hourCycle: 'h23'
+                }).formatToParts(new Date(ms));
+                const map = Object.create(null);
+                for (const p of parts) {
+                    if (p.type !== 'literal') map[p.type] = p.value;
+                }
+                if (map.month && map.day && map.hour && map.minute && map.second) {
+                    return `${map.month}-${map.day} ${map.hour}:${map.minute}:${map.second}`;
+                }
+            } catch (_) {}
+            const d = new Date(ms + 8 * 3600000);
+            if (isNaN(d.getTime())) return '—';
+            const pad = n => String(n).padStart(2, '0');
+            return `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+        }
+        function maintenanceCreditsDelta(item) {
+            const rawDelta = item?.credits_delta;
+            if (rawDelta !== undefined && rawDelta !== null && rawDelta !== '') {
+                const explicit = Number(rawDelta);
+                return Number.isFinite(explicit) && explicit > 0 ? explicit : 0;
+            }
+            const matched = String(item?.message || '').match(/\+\s*(\d+)/);
+            return matched ? Number(matched[1]) : 0;
+        }
+
+        function stripDisplayedCreditsSuffix(value) {
+            return String(value ?? '')
+                .replace(/\s*[（(]\s*\+\s*\d+(?:\.\d+)?\s*[）)]/g, '')
+                .replace(/\s{2,}/g, ' ')
+                .trim();
+        }
+
+        function getCSTParts(date) {
+            const d = date instanceof Date ? date : new Date(date);
+            if (!Number.isFinite(d.getTime())) return null;
+            try {
+                const parts = new Intl.DateTimeFormat('en-US', {
+                    timeZone: 'Asia/Shanghai', year: 'numeric', month: 'numeric', day: 'numeric',
+                    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+                }).formatToParts(d);
+                const map = Object.create(null);
+                for (const part of parts) if (part.type !== 'literal') map[part.type] = part.value;
+                const parsed = {
+                    year: Number(map.year), month: Number(map.month), day: Number(map.day),
+                    hour: Number(map.hour), minute: Number(map.minute)
+                };
+                if (Object.values(parsed).every(Number.isFinite)) return parsed;
+            } catch (_) {}
+            const shifted = new Date(d.getTime() + 8 * 3600000);
+            return {
+                year: shifted.getUTCFullYear(), month: shifted.getUTCMonth() + 1, day: shifted.getUTCDate(),
+                hour: shifted.getUTCHours(), minute: shifted.getUTCMinutes()
+            };
+        }
+
+        function cstDayIndex(parts) {
+            return Math.floor(Date.UTC(parts.year, parts.month - 1, parts.day) / 86400000);
+        }
+
+        function nextCSTMidnight(now) {
+            const parts = getCSTParts(now) || getCSTParts(new Date());
+            return new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1, 0, 0, 0) - 8 * 3600000);
+        }
+
+        // 将后端可执行时间统一显示为 CST 的今日/次日/M月D日 HH:MM（不带秒）。
+        function formatNextAvailableCST(item, nowInput = new Date()) {
+            const now = nowInput instanceof Date ? nowInput : new Date(nowInput);
+            const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+            const source = item && typeof item === 'object' ? item : { next_available_at: item };
+            const rawAt = source.next_available_at ?? source.nextAvailableAt;
+            const rawText = String(source.next_available_text ?? source.nextAvailableText ?? '').trim();
+            let target = null;
+
+            const parseTime = value => {
+                if (value === undefined || value === null || value === '') return null;
+                if (typeof value === 'number') {
+                    const ms = value > 0 && value < 1e12 ? value * 1000 : value;
+                    return Number.isFinite(ms) ? new Date(ms) : null;
+                }
+                const parsed = Date.parse(String(value));
+                return Number.isFinite(parsed) ? new Date(parsed) : null;
+            };
+
+            target = parseTime(rawAt);
+            if (!target && rawText) {
+                const normalizedText = rawText
+                    .replace(/(\d{1,2}:\d{2}):\d{2}/g, '$1')
+                    .replace(/^明日/, '次日')
+                    .replace(/\s*(?:可用|后可执行|可执行)\s*$/, '')
+                    .trim();
+                if (!/自然日|当日已确认|去重/.test(normalizedText)) {
+                    target = parseTime(normalizedText);
+                    if (!target && /(?:今日|次日|\d{1,2}月\d{1,2}日).*\d{1,2}:\d{2}/.test(normalizedText)) {
+                        return normalizedText;
+                    }
+                }
+            }
+
+            if (!target) {
+                const message = [source.message, source.reason, source.skip_reason, rawText]
+                    .filter(Boolean).join(' ');
+                const clock = message.match(/(?:^|\D)([01]?\d|2[0-3]):([0-5]\d)/);
+                if (clock) {
+                    const nowParts = getCSTParts(safeNow);
+                    const hour = Number(clock[1]);
+                    const minute = Number(clock[2]);
+                    target = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day, hour, minute) - 8 * 3600000);
+                    if (target.getTime() <= safeNow.getTime()) {
+                        target = new Date(target.getTime() + 86400000);
+                    }
+                }
+            }
+
+            if (!target) target = nextCSTMidnight(safeNow);
+            const targetParts = getCSTParts(target);
+            const nowParts = getCSTParts(safeNow);
+            if (!targetParts || !nowParts) return '';
+            const dayDiff = cstDayIndex(targetParts) - cstDayIndex(nowParts);
+            const hhmm = `${String(targetParts.hour).padStart(2, '0')}:${String(targetParts.minute).padStart(2, '0')}`;
+            if (dayDiff <= 0) return `今日 ${hhmm}`;
+            if (dayDiff === 1) return `次日 ${hhmm}`;
+            return `${targetParts.month}月${targetParts.day}日 ${hhmm}`;
+        }
+
+        function compactTaskDescription(value, state = 'done') {
+            const clean = stripDisplayedCreditsSuffix(value).replace(/[，,。.!！\s]+$/g, '').trim();
+            if (!clean) return state === 'done' ? '已完成' : (state === 'failed' ? '执行失败' : '已跳过');
+            if (state === 'failed') {
+                if (/UNAUTHORIZED|token\s*expired|access\s*token.*(?:expired|invalid)|12153|refresh\s*token\s*is\s*invalid|令牌.*(?:失效|过期)|401/i.test(clean)) return '令牌失效需重登';
+                if (/429|rate\s*limit|too\s*many\s*requests|限流/i.test(clean)) return '触发限流';
+                if (/timeout|deadline\s*exceeded|timed\s*out|超时/i.test(clean)) return '请求超时';
+                if (/connection\s*refused|dial\s*tcp|EOF|network|网络|连接失败/i.test(clean)) return '连接失败';
+                if (/403|forbidden/i.test(clean)) return '无访问权限';
+                if (/50[234]|unavailable|bad\s*gateway/i.test(clean)) return '服务暂不可用';
+                return clean.length > 24 ? `${clean.slice(0, 22)}…` : clean;
+            }
+            if (/已领奖/.test(clean) && /派出|派送|旅行/.test(clean)) return '已领奖并派出';
+            if (/已领取.*旅行奖励|领取.*旅行奖励|旅行奖励.*领取/.test(clean)) return '已领奖';
+            if (/旅行中/.test(clean)) return '旅行中';
+            if (/今日.*次数.*用完|次数已用完/.test(clean)) return '今日已用完';
+            if (/已领奖|已领取/.test(clean)) return '已领奖';
+            if (/成功|完成/.test(clean) && clean.length > 14) return '已完成';
+            return clean.length > 24 ? `${clean.slice(0, 22)}…` : clean;
+        }
+
+        function summarizeSkipDescription(item) {
+            if (item?.skipReason === 'disabled' || item?.skip_reason === 'disabled' || item?.disabled_skipped) return '已停用';
+            const raw = String(item?.reason || item?.message || item?.skip_reason || '');
+            const clean = stripDisplayedCreditsSuffix(raw).replace(/[，,。.!！\s]+$/g, '').trim();
+            const hasNext = Boolean(item?.next_available_at || item?.nextAvailableAt || item?.next_available_text || item?.nextAvailableText);
+            if (hasNext || /自然日|当日已确认|去重|冷却|次数已用完|非夜间窗口|待开窗/.test(clean)) {
+                const next = formatNextAvailableCST(item);
+                return next ? `${next} 可用` : (clean || '已跳过');
+            }
+            if (/停用/.test(clean)) return '已停用';
+            return compactTaskDescription(clean || '已跳过', 'skipped');
+        }
+
         function syncMaintenanceData(maintenance) {
-            if (!maintenance || !Array.isArray(maintenance.steps)) return false;
-            const fingerprint = JSON.stringify(maintenance);
+            if (!maintenance || typeof maintenance !== 'object') return false;
+            const steps = Array.isArray(maintenance.steps) ? maintenance.steps : [];
+            const fingerprint = JSON.stringify({ ...maintenance, steps });
             if (maintenanceFingerprint === fingerprint) return false;
             maintenanceFingerprint = fingerprint;
             const wasRunning = WBState.tasks.running;
             WBState.tasks.running = !!maintenance.running;
+            if (steps.length === 0) {
+                WBState.tasks.steps = [];
+                WBState.tasks.activeStep = -1;
+            }
+            if (typeof maintenance.today_credits_gained === 'number') {
+                WBState.tasks.todayCreditsGained = Math.max(0, maintenance.today_credits_gained);
+            }
+            if (typeof maintenance.night_window_active === 'boolean') {
+                WBState.tasks.nightWindowActive = maintenance.night_window_active;
+            }
+            if (typeof maintenance.server_cst_date === 'string') {
+                WBState.tasks.serverCstDate = maintenance.server_cst_date;
+            }
+            const rawLastExec = maintenance.last_executed_at || maintenance.last_finished_at || maintenance.last_auto_run_at || maintenance.last_run_at || '';
+            const prevLastExec = WBState.tasks.lastExecutedAt || '';
+            if (rawLastExec) {
+                WBState.tasks.lastExecutedAt = String(rawLastExec);
+                WBState.tasks.lastExecutedText = formatMaintenanceExecutedAt(rawLastExec);
+            } else if (!WBState.tasks.lastExecutedAt) {
+                WBState.tasks.lastExecutedText = '—';
+            }
+            const shouldRefreshPostTask = (wasRunning && !WBState.tasks.running)
+                || (prevLastExec !== '' && rawLastExec !== '' && String(rawLastExec) !== prevLastExec);
             if (wasRunning && !WBState.tasks.running) {
-                const hasFailures = maintenance.steps.some(step => step.failed > 0 || step.state === 'failed');
+                const hasFailures = steps.some(step => step.failed > 0 || step.state === 'failed');
                 WBState.tasks.justFinishedState = hasFailures ? 'error' : 'success';
                 if (typeof stopMaintenanceFastPolling === 'function') stopMaintenanceFastPolling();
                 if (typeof setTimeout === 'function') {
@@ -1745,55 +2306,131 @@ export function expiryTone(days) {
                         }
                     }, 4000);
                 }
-                if (typeof safeApiFetch === 'function') {
-                    Promise.all([
-                        safeApiFetch('/panel/api/overview').catch(() => null),
-                        safeApiFetch('/panel/api/packages').catch(() => null)
-                    ]).then(([ov, pkgs]) => {
-                        let changed = false;
-                        if (ov && typeof syncOverviewData === 'function') {
-                            syncOverviewData(ov);
-                            changed = true;
-                        }
-                        if (pkgs && typeof syncPackagesData === 'function') {
-                            syncPackagesData(pkgs);
-                            changed = true;
-                        }
-                        if (changed && typeof renderEditorialStage === 'function') {
-                            renderEditorialStage(false);
-                        }
-                    }).catch(() => {});
-                }
             } else if (WBState.tasks.running) {
                 WBState.tasks.justFinishedState = 'none';
                 if (typeof ensureMaintenanceFastPolling === 'function') ensureMaintenanceFastPolling();
             }
-            if (WBState.currentChapter === 'tasks' || WBState.currentChapter === 'scheduler') {
-                if (WBState.tasks.running) {
-                    if (typeof setPreviewFrameState === 'function' && WBState.ringState !== 'busy') {
-                        setPreviewFrameState('busy', 0);
+            if (shouldRefreshPostTask && typeof safeApiFetch === 'function') {
+                Promise.all([
+                    safeApiFetch('/panel/api/overview', {}, 10000).catch(() => null),
+                    safeApiFetch('/panel/api/packages', {}, 10000).catch(() => null),
+                    safeApiFetch('/panel/api/request_logs?summary=1&limit=50', {}, 10000).catch(() => null),
+                    safeApiFetch('/panel/api/maintenance/status', {}, 10000).catch(() => null)
+                ]).then(([ov, pkgs, logs, latestMaint]) => {
+                    let changed = false;
+                    if (ov && typeof syncOverviewData === 'function') {
+                        syncOverviewData(ov);
+                        changed = true;
                     }
-                } else if (wasRunning) {
-                    const hasFailed = maintenance.steps.some(step => step.failed > 0 || step.state === 'failed');
+                    if (pkgs && typeof syncPackagesData === 'function') {
+                        syncPackagesData(pkgs);
+                        changed = true;
+                    }
+                    if (logs && typeof syncLogsData === 'function') {
+                        syncLogsData(logs);
+                        changed = true;
+                    }
+                    if (latestMaint && typeof latestMaint.today_credits_gained === 'number') {
+                        const latestCreds = Math.max(0, latestMaint.today_credits_gained);
+                        if (WBState.tasks.todayCreditsGained !== latestCreds) {
+                            WBState.tasks.todayCreditsGained = latestCreds;
+                            changed = true;
+                        }
+                    }
+                    if (changed && typeof updateEditorialKeyFigures === 'function') {
+                        updateEditorialKeyFigures(false);
+                    }
+                    if (changed && !['tasks', 'scheduler'].includes(WBState.currentChapter) && typeof renderEditorialStage === 'function') {
+                        renderEditorialStage(false);
+                    }
+                }).catch(() => {});
+            }
+            if (WBState.tasks.running) {
+                if (typeof setPreviewFrameState === 'function' && WBState.ringState !== 'busy') {
+                    setPreviewFrameState('busy', 0);
+                }
+            } else if (wasRunning) {
+                const otherBusy = Boolean(WBState._egressRefreshing || WBState.oauthWaiting || WBState.sphereCheckingUpdate || WBState.sphereUpdating);
+                if (!otherBusy && typeof setPreviewFrameState === 'function') {
+                    const hasFailed = steps.some(step => step.failed > 0 || step.state === 'failed');
                     setPreviewFrameState(hasFailed ? 'error' : 'success', hasFailed ? 800 : 1200);
                 }
             }
             if (typeof syncDynamicBottomButtons === 'function') syncDynamicBottomButtons();
             WBState.tasks.pausedAll = !!maintenance.paused;
-            WBState.tasks.activeStep = maintenance.steps.findIndex(step => step.state === 'running');
-            WBState.tasks.steps = maintenance.steps.map((step, index) => ({
-                code: String(index + 1).padStart(2, '0'), key: step.name,
-                name: ({token: '访问令牌续期', checkin: '每日签到', activity: '每日活跃上报', travel: '猫猫旅行状态'})[step.name] || step.name,
-                backendState: step.state,
-                dur: (() => { const start = Date.parse(step.started_at); const end = Date.parse(step.finished_at); return Number.isFinite(start) && start > 946684800000 ? (() => { const diff = ((Number.isFinite(end) && end > start ? end : Date.now()) - start); return diff < 1000 ? Math.max(0.1, (diff / 1000)).toFixed(1) + 's' : Math.round(diff / 1000) + 's'; })() : '—'; })(), progress: ['done', 'failed'].includes(step.state) ? 100 : (step.total > 0 ? Math.round((step.accounts || []).length * 100 / step.total) : 0),
-                okCount: step.completed || 0, processedCount: (step.accounts || []).length, skippedCount: (step.accounts || []).filter(item => item.state === 'skipped').length, totalCount: step.total || 0,
-                failures: (step.accounts || []).filter(item => item.state === 'failed').map(item => {
+            if (steps.length > 0) {
+                WBState.tasks.activeStep = steps.findIndex(step => step.state === 'running');
+            }
+            WBState.tasks.steps = steps.map((step, index) => {
+                const accounts = Array.isArray(step.accounts) ? step.accounts : [];
+                const doneAccounts = accounts.filter(item => item.state === 'done').map(item => {
+                    const account = WBState.accounts.find(entry => entry.uid === item.uid);
+                    return {
+                        state: 'done',
+                        uid: item.uid,
+                        name: account?.name || item.uid,
+                        region: account?.region || '—',
+                        message: String(item.message || ''),
+                        nextAvailableAt: String(item.next_available_at || ''),
+                        nextAvailableText: String(item.next_available_text || ''),
+                        creditsDelta: maintenanceCreditsDelta(item)
+                    };
+                });
+                const skips = accounts.filter(item => item.state === 'skipped').map(item => {
+                    const account = WBState.accounts.find(entry => entry.uid === item.uid);
+                    const message = String(item.message || '');
+                    return {
+                        state: 'skipped',
+                        uid: item.uid,
+                        name: account?.name || item.uid,
+                        region: account?.region || '—',
+                        skipReason: String(item.skip_reason || ''),
+                        message,
+                        reason: message || String(item.skip_reason || ''),
+                        nextAvailableAt: String(item.next_available_at || ''),
+                        nextAvailableText: String(item.next_available_text || ''),
+                        creditsDelta: maintenanceCreditsDelta(item)
+                    };
+                });
+                const failures = accounts.filter(item => item.state === 'failed').map(item => {
                     const account = WBState.accounts.find(entry => entry.uid === item.uid);
                     const message = String(item.message || '未提供失败原因');
-                    return {uid: item.uid, name: account?.name || item.uid, region: account?.region || '—',
-                        reason: /12153|refresh token is invalid/i.test(message) ? '刷新令牌已失效，需要重新授权' : message, time: '—'};
-                })
-            }));
+                    return {
+                        state: 'failed',
+                        uid: item.uid,
+                        name: account?.name || item.uid,
+                        region: account?.region || '—',
+                        message,
+                        reason: /12153|refresh token is invalid/i.test(message) ? '刷新令牌已失效，需要重新授权' : message,
+                        time: '—',
+                        creditsDelta: maintenanceCreditsDelta(item)
+                    };
+                });
+                const directCredits = Number(step.credits_gained);
+                const creditsGained = Number.isFinite(directCredits) && directCredits > 0
+                    ? directCredits
+                    : accounts.reduce((sum, item) => sum + maintenanceCreditsDelta(item), 0);
+                return {
+                    code: String(index + 1).padStart(2, '0'), key: step.name,
+                    name: ({token: '访问令牌续期', checkin: '每日定时签到', activity: '每日活跃上报', travel: '猫猫旅行状态', blackcat: '夜猫子对话'})[step.name] || step.name,
+                    backendState: step.state,
+                    prevSummary: String(step.prev_summary || ''),
+                    dur: (() => { const start = Date.parse(step.started_at); const end = Date.parse(step.finished_at); return Number.isFinite(start) && start > 946684800000 ? (() => { const diff = ((Number.isFinite(end) && end > start ? end : Date.now()) - start); return diff < 1000 ? Math.max(0.1, (diff / 1000)).toFixed(1) + 's' : Math.round(diff / 1000) + 's'; })() : '—'; })(),
+                    progress: (step.state === 'dormant' && !(step.failed > 0)) ? 0 : ((step.state === 'pending' || step.state === 'dormant') && !(step.total > 0) ? 0 : (['done', 'failed', 'partial'].includes(step.state) ? 100 : (step.total > 0 ? Math.round(Math.max(accounts.length, (step.completed || 0) + (step.skipped || 0) + (step.failed || 0)) * 100 / step.total) : 0))),
+                    okCount: step.completed || 0,
+                    processedCount: Math.max(accounts.length, (step.completed || 0) + (step.skipped || 0) + (step.failed || 0)),
+                    skippedCount: Number(step.skipped || skips.length),
+                    disabledSkippedCount: accounts.filter(item => item.state === 'skipped' && item.skip_reason === 'disabled').length,
+                    doneAccounts,
+                    skips,
+                    totalCount: step.total || 0,
+                    failures,
+                    creditsGained
+                };
+            });
+            if ((WBState.currentChapter === 'tasks' || WBState.currentChapter === 'scheduler') && typeof updateEditorialKeyFigures === 'function') {
+                updateEditorialKeyFigures(false);
+            }
             return true;
         }
 
@@ -1809,38 +2446,66 @@ export function expiryTone(days) {
 
         function updateTaskScheduleVisual(enabled, animate = true) {
             WBState.tasks.scheduleEnabled = !!enabled;
-            const disabled = !WBState.tasks.scheduleEnabled;
-            const gray = disabled || WBState.tasks.pausedAll;
+            const isPaused = WBState.tasks.pausedAll || WBState.tasks.scheduleEnabled === false;
             const rows = document.querySelectorAll('#editorial-stage-body .editorial-row');
             rows.forEach((rowEl, idx) => {
                 const shell = rowEl.querySelector('.task-line-shell');
                 if (!shell) return;
+                const isEmptyTrack = shell.getAttribute('data-empty-track') === '1';
                 const activeTrack = shell.querySelector('.task-active-track');
                 const grayTrack = shell.querySelector('.task-gray-track');
+                const step = WBState.tasks.steps[idx];
+                const metrics = step ? computeTaskTrackMetrics(step) : null;
                 if (activeTrack) {
                     activeTrack.style.transition = animate ? 'width 0.55s cubic-bezier(0, 0, 0.2, 1)' : 'none';
-                    activeTrack.style.width = gray ? '0%' : '100%';
+                    activeTrack.style.width = (isPaused || isEmptyTrack || !metrics || metrics.isEmpty) ? '0%' : '100%';
+                }
+                if (!isPaused && activeTrack) {
+                    const targetWhitePct = (isEmptyTrack || !metrics || metrics.isEmpty) ? 0 : metrics.doneTargetPct;
+                    const targetSkipPct = (!isEmptyTrack && metrics) ? metrics.skipTargetPct : 0;
+                    const targetRedPct = (!isEmptyTrack && metrics) ? metrics.redTargetPct : 0;
+                    const segOk = shell.querySelector('.task-seg-ok');
+                    const segSkip = shell.querySelector('.task-seg-skip');
+                    const segFault = shell.querySelector('.task-seg-fault');
+                    [segOk, segSkip, segFault].forEach(seg => { if (seg) seg.style.transition = 'none'; });
+                    if (segOk) segOk.style.width = `${targetWhitePct}%`;
+                    if (segSkip) {
+                        segSkip.style.left = `${metrics?.doneTargetPct || 0}%`;
+                        segSkip.style.width = `${targetSkipPct}%`;
+                        segSkip.style.opacity = targetSkipPct > 0 ? '1' : '0';
+                    }
+                    if (segFault) {
+                        segFault.style.left = `${(metrics?.doneTargetPct || 0) + (metrics?.skipTargetPct || 0)}%`;
+                        segFault.style.width = `${targetRedPct}%`;
+                        segFault.style.opacity = targetRedPct > 0 ? '1' : '0';
+                    }
                 }
                 if (grayTrack) {
-                    grayTrack.style.transition = animate ? 'width 0.55s cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease' : 'none';
-                    grayTrack.style.width = gray ? '100%' : '0%';
-                    grayTrack.style.boxShadow = gray ? '-2.5px 0 0 0 #050605' : 'none';
+                    grayTrack.style.right = '0';
+                    grayTrack.style.boxShadow = isPaused ? '-2.5px 0 0 0 #050605' : 'none';
+                    if (animate) {
+                        grayTrack.style.transition = 'none';
+                        grayTrack.style.width = isPaused ? '0%' : '100%';
+                        if ('offsetWidth' in grayTrack) void grayTrack.offsetWidth;
+                        grayTrack.style.transition = 'width 0.55s cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease';
+                        grayTrack.style.width = isPaused ? '100%' : '0%';
+                    } else {
+                        grayTrack.style.transition = 'none';
+                        grayTrack.style.width = isPaused ? '100%' : '0%';
+                    }
                 }
                 const stateSpan = rowEl.children?.[5];
-                if (stateSpan && disabled) {
-                    stateSpan.textContent = (WBState.tasks.pausedAll || WBState.tasks.scheduleEnabled === false) ? '排程停用' : (WBState.tasks.running ? '执行中' : '空闲就绪');
-                    stateSpan.className = 'text-[11px] tone-paused text-left transition-colors duration-300';
-                } else if (stateSpan && !disabled) {
-                    const step = WBState.tasks.steps[idx];
-                    const failed = (step?.failures?.length || 0) > 0;
-                    stateSpan.textContent = WBState.tasks.pausedAll ? '已暂停' : (failed ? '报错' : (step?.backendState === 'running' ? '执行中' : (step?.backendState === 'pending' ? '待运行' : '正常')));
-                    stateSpan.className = `text-[11px] ${WBState.tasks.pausedAll ? 'tone-paused' : (failed ? 'tone-fault' : 'tone-normal')} text-left transition-colors duration-300`;
+                if (stateSpan && step) {
+                    const presentation = resolveTaskStatePresentation(step, idx);
+                    stateSpan.textContent = presentation.stateLabel;
+                    stateSpan.className = `text-[11px] ${presentation.stateCls} text-left transition-colors duration-300`;
                 }
             });
             updateEditorialKeyFigures(false);
             syncDynamicBottomButtons();
         }
 
+        const DAILY_TASK_STEPS = ['checkin', 'activity', 'travel', 'blackcat'];
         let taskActionPending = false;
         async function setDailyTasksEnabled(enabled, silent = false) {
             if (!IS_PROD_ENV) {
@@ -1859,7 +2524,10 @@ export function expiryTone(days) {
                 notifyEditorialStatus('每日排程更新失败，任务未启动');
                 return false;
             }
-            updateTaskScheduleVisual(data.enabled);
+            const changed = WBState.tasks.scheduleEnabled !== data.enabled;
+            if (!silent || changed) {
+                updateTaskScheduleVisual(data.enabled, !silent);
+            }
             if (!silent) setPreviewFrameState(data.enabled === !!enabled ? 'success' : 'error', 800);
             if (WBState.tasks.running) if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
             notifyEditorialStatus(data.enabled ? 'ALL DAILY TASKS ENABLED' : 'ALL DAILY TASKS DISABLED');
@@ -1880,7 +2548,7 @@ export function expiryTone(days) {
                     renderEditorialStage(false);
                     return;
                 }
-                await runFourStepPipeline();
+                await runFourStepPipeline(DAILY_TASK_STEPS);
             } finally { taskActionPending = false; }
         }
 
@@ -1896,8 +2564,10 @@ export function expiryTone(days) {
         }
 
         async function triggerBackendPreload() {
+            const reqEpoch = ++backendPreloadEpoch;
             if (!IS_PROD_ENV) {
                 setTimeout(() => {
+                    if (reqEpoch !== backendPreloadEpoch) return;
                     backendPreloadFinished = true;
                     backendPreloadSuccess = true;
                 }, 400);
@@ -1907,6 +2577,7 @@ export function expiryTone(days) {
             try {
                 // 登录前只等待公开 bootstrap。受保护的面板接口必须等登录成功后再请求。
                 const bundle = await safeApiFetch('/api/preload-bundle', {}, 5500);
+                if (reqEpoch !== backendPreloadEpoch) return;
                 if (!bundle || !bundle.ciphertext || !bundle.iv) throw new Error('bootstrap unavailable');
                 memoryEncryptedBundle = bundle;
                 backendPreloadFinished = true;
@@ -1927,6 +2598,7 @@ export function expiryTone(days) {
                     }
                 }).catch(() => {});
             } catch (e) {
+                if (reqEpoch !== backendPreloadEpoch) return;
                 backendPreloadFinished = true;
                 backendPreloadSuccess = false;
             }
@@ -1983,6 +2655,17 @@ export function expiryTone(days) {
                 if (epoch !== authTransitionEpoch) return;
                 if (Number.isInteger(preferences?.credit_guard_low)) WBState.configThreshold = preferences.credit_guard_low;
                 if (Number.isInteger(preferences?.subscription_refresh_hours)) WBState.configCacheHours = preferences.subscription_refresh_hours;
+                if (preferences?.customization && typeof preferences.customization === 'object') {
+                    const c = preferences.customization;
+                    if (Number.isFinite(c.max_body_mb)) WBState.configMemory.maxBodyMb = c.max_body_mb;
+                    if (Number.isFinite(c.max_concurrent)) WBState.configMemory.maxConcurrent = c.max_concurrent;
+                    if (Number.isFinite(c.min_disk_free_gb)) WBState.configMemory.minDiskFreeGb = c.min_disk_free_gb;
+                    if (Number.isFinite(c.queue_timeout_sec)) WBState.configMemory.queueTimeoutSec = c.queue_timeout_sec;
+                }
+                if (Number.isFinite(preferences?.max_body_mb)) WBState.configMemory.maxBodyMb = preferences.max_body_mb;
+                if (Number.isFinite(preferences?.max_concurrent)) WBState.configMemory.maxConcurrent = preferences.max_concurrent;
+                if (Number.isFinite(preferences?.min_disk_free_gb)) WBState.configMemory.minDiskFreeGb = preferences.min_disk_free_gb;
+                if (Number.isFinite(preferences?.queue_timeout_sec)) WBState.configMemory.queueTimeoutSec = preferences.queue_timeout_sec;
                 if (egressRes) syncEgressData(egressRes);
                 if (egressMatrixRes) syncEgressMatrixData(egressMatrixRes);
                 if (pkgRes) syncPackagesData(pkgRes);
@@ -2002,6 +2685,7 @@ export function expiryTone(days) {
                         const refreshed = Date.parse(item.last_refresh_at || '');
                         return {
                             id: item.id, name: item.name, disabled: !item.enabled, hasURL: item.has_url === true,
+                            lastError: String(item.last_error || ''),
                             url: item.url_preview || '', ageHours: Number.isFinite(refreshed) && refreshed > 0 ? Math.max(0, (Date.now() - refreshed) / 3600000) : null
                         };
                     });
@@ -2180,6 +2864,7 @@ export function expiryTone(days) {
 
             const startTime = performance.now();
             let lastDisplayedInt = -1;
+            let maxReachedProgress = 0;
             let currentStatusText = '[ LOADING ASSETS ]';
             let phase = 'FAST_RISE_TO_69';
             let awaitStartTime = 0;
@@ -2199,9 +2884,10 @@ export function expiryTone(days) {
                 if (phase === 'FAST_RISE_TO_69') {
                     const u = Math.min(1, totalElapsed / FAST_RISE_MS);
                     const currentFloat = u * 69;
-                    const intVal = Math.min(69, Math.floor(currentFloat));
+                    const intVal = Math.max(maxReachedProgress, Math.min(69, Math.floor(currentFloat)));
+                    maxReachedProgress = intVal;
                     currentProgressValue = intVal;
-                    progressBarEl.style.width = intVal + '%';
+                    if (progressBarEl) progressBarEl.style.width = intVal + '%';
 
                     if (intVal !== lastDisplayedInt) {
                         lastDisplayedInt = intVal;
@@ -2212,7 +2898,7 @@ export function expiryTone(days) {
                         if (backendPreloadFinished && backendPreloadSuccess) {
                             phase = 'BURST_TO_100';
                             burstStartTime = now;
-                            burstFromVal = 69;
+                            burstFromVal = maxReachedProgress;
                         } else {
                             phase = 'SYNC_WAIT_BACKEND';
                             awaitStartTime = now;
@@ -2222,9 +2908,10 @@ export function expiryTone(days) {
                 } else if (phase === 'SYNC_WAIT_BACKEND') {
                     const waitElapsed = now - awaitStartTime;
                     const waitProgress = 69 + 29 * (1 - Math.exp(-waitElapsed / 2400));
-                    const intVal = Math.min(98, Math.floor(waitProgress));
+                    const intVal = Math.max(maxReachedProgress, Math.min(98, Math.floor(waitProgress)));
+                    maxReachedProgress = intVal;
                     currentProgressValue = intVal;
-                    progressBarEl.style.width = intVal + '%';
+                    if (progressBarEl) progressBarEl.style.width = intVal + '%';
 
                     if (intVal !== lastDisplayedInt) {
                         lastDisplayedInt = intVal;
@@ -2232,26 +2919,32 @@ export function expiryTone(days) {
 
                         if (currentStatusText !== '[ ALMOST THERE... ]') {
                             currentStatusText = '[ ALMOST THERE... ]';
-                            scrambleText(statusEl, currentStatusText, 360);
+                            if (statusEl) scrambleText(statusEl, currentStatusText, 360);
                         }
                     }
 
                     if (backendPreloadFinished && backendPreloadSuccess) {
                         phase = 'BURST_TO_100';
                         burstStartTime = now;
-                        burstFromVal = intVal;
-                    } else if ((backendPreloadFinished && !backendPreloadSuccess) || totalElapsed >= MAX_LOADING_WAIT_MS) {
+                        burstFromVal = maxReachedProgress;
+                    } else if ((backendPreloadFinished && !backendPreloadSuccess) || waitElapsed >= MAX_LOADING_WAIT_MS) {
                         phase = 'BACKEND_RETRY_WAIT';
                         retryStartTime = now;
                         currentStatusText = '[ RETRYING BACKEND ]';
-                        scrambleText(statusEl, currentStatusText, 320);
+                        if (statusEl) scrambleText(statusEl, currentStatusText, 320);
                     }
                     requestAnimationFrame(stepCounter);
                 } else if (phase === 'BACKEND_RETRY_WAIT') {
-                    // 后端 bootstrap 失败时不伪装成 READY；短暂退避后重新请求。
+                    // 后端 bootstrap 失败时不伪装成 READY；短暂退避后重新请求，并保持进度条单调不回退。
                     const retryElapsed = now - retryStartTime;
-                    currentProgressValue = 98;
-                    progressBarEl.style.width = '98%';
+                    const retryVal = Math.max(maxReachedProgress, 98);
+                    maxReachedProgress = retryVal;
+                    currentProgressValue = retryVal;
+                    if (progressBarEl) progressBarEl.style.width = retryVal + '%';
+                    if (retryVal !== lastDisplayedInt) {
+                        lastDisplayedInt = retryVal;
+                        renderCounterValue(retryVal, 160);
+                    }
                     if (retryElapsed >= 1200) {
                         backendPreloadFinished = false;
                         backendPreloadSuccess = false;
@@ -2259,16 +2952,17 @@ export function expiryTone(days) {
                         awaitStartTime = now;
                         phase = 'SYNC_WAIT_BACKEND';
                         currentStatusText = '[ ALMOST THERE... ]';
-                        scrambleText(statusEl, currentStatusText, 260);
+                        if (statusEl) scrambleText(statusEl, currentStatusText, 260);
                     }
                     requestAnimationFrame(stepCounter);
                 } else if (phase === 'BURST_TO_100') {
                     const burstElapsed = now - burstStartTime;
                     const bu = Math.min(1, burstElapsed / BURST_MS);
                     const currentFloat = burstFromVal + (100 - burstFromVal) * (bu * (2 - bu));
-                    const intVal = Math.min(100, Math.floor(currentFloat));
+                    const intVal = Math.max(maxReachedProgress, Math.min(100, Math.floor(currentFloat)));
+                    maxReachedProgress = intVal;
                     currentProgressValue = intVal;
-                    progressBarEl.style.width = intVal + '%';
+                    if (progressBarEl) progressBarEl.style.width = intVal + '%';
 
                     if (intVal !== lastDisplayedInt) {
                         lastDisplayedInt = intVal;
@@ -2276,13 +2970,14 @@ export function expiryTone(days) {
 
                         if (intVal === 100 && currentStatusText !== '[ READY ]') {
                             currentStatusText = '[ READY ]';
-                            scrambleText(statusEl, currentStatusText, 280);
+                            if (statusEl) scrambleText(statusEl, currentStatusText, 280);
                         }
                     }
 
                     if (bu >= 1) {
+                        maxReachedProgress = 100;
                         currentProgressValue = 100;
-                        progressBarEl.style.width = '100%';
+                        if (progressBarEl) progressBarEl.style.width = '100%';
                         renderCounterValue(100, 90);
                         setTimeout(() => {
                             phase = 'REWIND_TO_0';
@@ -2778,14 +3473,14 @@ export function expiryTone(days) {
         // WorkBuddy Local 核心业务模块矩阵 (彻底消除重复，全量高精度模块化命名)
         const PROJECTS = [
             { id: 'overview', title: 'SYSTEM OVERVIEW', col: 6, row: 2, labelPos: 'top', role: 'CORE ENGINE // HEALTH & TOPOLOGY', desc: '全局系统运行健康状况。高耸六角长棱柱，汇总 16 个凭据沙箱可用率、Loopback 端口映射状态与 Token 综合指标。', spec: 'LOCAL MESH / 127.0.0.1', spec2: '16 ACCOUNTS ACTIVE', spec3: 'STATUS: 100% HEALTHY', btn1: '[ REFRESH METRICS ]', btn2: '[ EXPORT TOPOLOGY ]' },
-            { id: 'egress', title: 'NETWORK EGRESS', col: 13, row: 1, labelPos: 'top', role: 'DIAMOND MESH // TUNNEL CORE', desc: '多协议代理出站网络（Hysteria2 / TUIC / Shadowsocks）。经典明亮式多面切割钻石拓扑，25 顶点，实时上下行吞吐监测与 48h 订阅节点热重载。', spec: '25-VERTEX DIAMOND', spec2: '5 NODES CONNECTED', spec3: 'DOWN: 24.8MB/s • UP: 1.2MB/s', btn1: '[ PROBE ALL LATENCIES ]', btn2: '[ PURGE NODE CACHE ]' },
+            { id: 'egress', title: 'NETWORK EGRESS', col: 13, row: 1, labelPos: 'top', role: 'DIAMOND MESH // TUNNEL CORE', desc: '多协议代理出站网络（Hysteria2 / TUIC / Shadowsocks）。经典明亮式多面切割钻石拓扑，25 顶点，实时上下行吞吐监测与 12h 订阅节点热重载。', spec: '25-VERTEX DIAMOND', spec2: '5 NODES CONNECTED', spec3: 'DOWN: 24.8MB/s • UP: 1.2MB/s', btn1: '[ PROBE ALL LATENCIES ]', btn2: '[ PURGE NODE CACHE ]' },
             { id: 'accounts', title: 'IDENTITY VAULT', col: 21, row: 1, labelPos: 'top', role: 'MULTI-ACCOUNT POOL & QUOTA', desc: '多账号凭据安全隔离沙箱。硬朗正方体多维金库，实时监测各账号积分余额、生命周期健康度与凭据自动续约保活状态。', spec: 'HEAVY VAULT CUBE', spec2: '16 CREDENTIAL VAULTS', spec3: 'ROTATION: AUTOMATIC', btn1: '[ SYNC CREDENTIALS ]', btn2: '[ ADD NEW ACCOUNT ]' },
             { id: 'tasks', title: 'AUTOMATION RUNS', col: 19, row: 3, labelPos: 'top', role: 'CRON ENGINE & BACKGROUND ROTATION', desc: '全自动日常维护作业流水线。空间三维十字机械梁架，包含令牌保活巡检、每日自动签到、旅行出勤与失败队列自动重试机制。', spec: '3D CROSS-BEAM FRAME', spec2: '4 ACTIVE PIPELINES', spec3: 'LAST RUN: 3M AGO', btn1: '[ TRIGGER ALL JOBS ]', btn2: '[ VIEW FAILURE LOGS ]' },
             { id: 'usage', title: 'TELEMETRY USAGE', col: 6, row: 5, labelPos: 'bottom', role: 'TOKEN TIMESERIES & THROUGHPUT', desc: '高分辨率 Token 消耗时间线图谱。阶梯式神殿方台，区分 Prompt / Completion 双轨指标，精准追踪各模型端点的调用频次与速率限制。', spec: 'STEPPED ZIGGURAT', spec2: 'HOURLY WINDOWS', spec3: 'RATE LIMITS: OPTIMAL', btn1: '[ ZOOM TIMESERIES ]', btn2: '[ EXPORT CSV ]' },
             { id: 'models', title: 'MODEL REGISTRY', col: 18, row: 5, labelPos: 'top', role: 'INFERENCE CONTEXT & CAPABILITIES', desc: '上游大模型动态目录与能力矩阵。双正交长柱交叉体，覆盖 Minimax、Claude、GPT 等核心端点，自动标定上下文窗口、视觉与函数调用支持。', spec: 'INTERSECTING PRISMS', spec2: '128K-1M CONTEXT', spec3: 'TOOL CALLING: ACTIVE', btn1: '[ RE-PROBE CAPABILITIES ]', btn2: '[ TEST LATENCY ]' },
             { id: 'packages', title: 'BALANCE ALLOCATION', col: 28, row: 6, labelPos: 'right', role: 'CREDIT LIFECYCLE & DECAY', desc: '积分包容量分布与到期衰减预测模型。二十四面高阶平衡星晶，26 顶点对称构造，按 FIFO 优先级智能调度消耗包，杜绝额度过期浪费。', spec: '26-VERTEX BALANCE CORE', spec2: '30-DAY PROJECTION', spec3: 'EXPIRY RISK: 0%', btn1: '[ SIMULATE RUNTIME ]', btn2: '[ REBALANCE ]' },
-            { id: 'logs', title: 'INCIDENT ARCHIVE', col: 6, row: 8, labelPos: 'top', role: 'ANOMALY AUDIT & STACK TRACES', desc: '请求级网关拦截流水与异常堆栈审计。错位滑移断层立方块，结构化追踪网络超时、鉴权阻断与上游熔断记录。', spec: 'SHEARED VOXEL BLOCK', spec2: 'BUFFER: 100 MiB', spec3: 'ERRORS (24H): 0', btn1: '[ TAIL LIVE LOGS ]', btn2: '[ CLEAR ARCHIVE ]' },
-            { id: 'encryption', title: 'ENCRYPTION MATRIX', col: 14, row: 8, labelPos: 'top', role: 'HARDWARE CIPHER // KEY VAULT', desc: '高阶星状大斜方截半立方体加密笼架。32 顶点，64 空间交叉棱线，保护管理会话主密码与端到端凭据令牌。', spec: '32-VERTEX STELLATED CAGE', spec2: '64 EDGES HARDENED', spec3: 'CIPHER: AES-GCM-256', btn1: '[ ROTATE CIPHER KEY ]', btn2: '[ PURGE ACCESS ]' },
+            { id: 'logs', title: 'LOG ARCHIVE', col: 6, row: 8, labelPos: 'top', role: 'RUNTIME AUDIT & EVENT LOGS', desc: '网关全链路运行事件与异常流水审计。错位滑移断层立方块，集中归档任务执行、订阅刷新、账号变更与网关报错日志。', spec: 'SHEARED VOXEL BLOCK', spec2: 'BUFFER: 100 MiB', spec3: 'ERRORS (24H): 0', btn1: '[ TAIL LIVE LOGS ]', btn2: '[ CLEAR ARCHIVE ]' },
+            { id: 'encryption', title: 'ENCRYPTION MATRIX', col: 14, row: 8, labelPos: 'top', role: 'HARDWARE CIPHER // KEY VAULT', desc: '四维超正方体空间投影矩阵。16 顶点、32 条高阶对称正交棱线，内外双层刚性嵌套，保护管理会话主密码与流式内存调优参数。', spec: '16-VERTEX TESSERACT', spec2: '32 HARMONIC EDGES', spec3: 'CIPHER & MEMORY BUS', btn1: '[ ROTATE CIPHER KEY ]', btn2: '[ PURGE ACCESS ]' },
             { id: 'gateway', title: 'SERVICE DISPATCH', col: 6, row: 10, labelPos: 'top', role: 'LOOPBACK GATEWAY COMPATIBILITY', desc: '横向宽幅扁平长方体通道。对外暴露 /v1/chat/completions 与 /v1/responses，实现零修改无缝接入第三方生态客户端。', spec: 'HORIZONTAL CONDUIT SLAB', spec2: 'PORT: 7863', spec3: 'LATENCY: <1ms', btn1: '[ COPY BASE URL ]', btn2: '[ TEST COMPATIBILITY ]' },
             { id: 'customization', title: 'PERSONALIZATION', col: 28, row: 2, labelPos: 'top', role: 'THEME & ACOUSTIC ENVIRONMENT', desc: '定制工作台环境主题、动态壁纸、专属标语与声景系统。', spec: 'PRISM CHORD / 10 PRESETS', spec2: 'ACOUSTIC AMBIENT: ACTIVE', spec3: 'THEME: DYNAMIC', btn1: '[ RANDOM THEME ]', btn2: '[ RANDOM ASSIGN ]' },
             { id: 'sphere', title: 'CLASSIC SPHERE CORE', col: 13, row: 11, labelPos: 'top', role: 'ORIGINAL HARMONIC GEODESIC SPHERE', desc: '原版最开始非常完美的经典立体纯白球形。三层经纬度空间网格环与 20 个交接顶点小方块，展现经典极客声光谐振。', spec: 'ORIGINAL CLASSIC SPHERE', spec2: '60 FPS SYNCHRONIZED', spec3: 'HARMONIC: ACTIVE', btn1: '[ PULSE WAVE ]', btn2: '[ HARMONIC SWEEP ]' },
@@ -3684,7 +4379,7 @@ export function expiryTone(days) {
 
         let gridHighlightWaves = [];
         let lastHighlightWaveTime = -Infinity;
-        const POINTER_WAVE_INTERVAL_MS = 180;
+        const POINTER_WAVE_INTERVAL_MS = 360;
 
         let treeTrunks = [];
         let canopyBranches = [];
@@ -4343,11 +5038,11 @@ export function expiryTone(days) {
             const gridCenterY = waterLineY - (GRID_ROWS * 0.30) * step;
 
             const mouseSpeed = Math.hypot(pointer.vx, pointer.vy);
-            if (pointer.active && mouseSpeed > 0.45 && pageTransition.state === 'IDLE') {
-                disturbGridAtScreenPos(pointer.x, pointer.y, step * 3.6, Math.min(20, mouseSpeed * 0.85));
+            if (pointer.active && mouseSpeed > 1.2 && pageTransition.state === 'IDLE') {
+                disturbGridAtScreenPos(pointer.x, pointer.y, step * 3.4, Math.min(12, mouseSpeed * 0.45));
 
                 const distMoved = Math.hypot(pointer.x - lastMouseRipplePos.x, pointer.y - lastMouseRipplePos.y);
-                if (distMoved > 18 * currentUiScale) {
+                if (distMoved > 28 * currentUiScale) {
                     lastMouseRipplePos.x = pointer.x;
                     lastMouseRipplePos.y = pointer.y;
                     const rippleY = pointer.y >= waterLineY
@@ -4358,7 +5053,7 @@ export function expiryTone(days) {
                             pointer.x,
                             rippleY,
                             pointer.y >= waterLineY ? 58 : 38,
-                            pointer.y >= waterLineY ? 0.62 : 0.35
+                            pointer.y >= waterLineY ? 0.45 : 0.26
                         );
                     }
                 }
@@ -4935,7 +5630,7 @@ export function expiryTone(days) {
                 let out = '';
                 for (let i = 0; i < len; i++) {
                     const ch = core[i];
-                    if (ch === ' ' || ch === '/' || ch === '-' || ch === '+') {
+                    if (ch === ' ' || ch === '/' || ch === '-' || ch === '+' || ch === '\u21BB' || ch === '^') {
                         out += ch;
                     } else if (i < Math.floor(progress * len)) {
                         out += ch;
@@ -4954,17 +5649,17 @@ export function expiryTone(days) {
 
         const CHAPTER_META = {
             overview:   { num: '01', navKey: 'overview',   geoId: 'overview',   geoLabel: 'OBELISK',        title: 'SYSTEM OVERVIEW',    cn: '系统概览', role: 'CORE ENGINE // HEALTH & TOPOLOGY',    desc: '汇总本地网关运行健康度、凭据池可用率与实时资源吞吐状态。', btn1: '[ RESOURCE CURVE ]', btn2: '[ COPY ENDPOINT ]' },
-            accounts:   { num: '02', navKey: 'accounts',   geoId: 'accounts',   geoLabel: 'VAULT CUBE',     title: 'IDENTITY VAULT',     cn: '账号池',   role: 'MULTI-ACCOUNT POOL & SAFEGUARDS',     desc: '整号余额低于阈值自动退池保护，支持单号独占绑定独立出口节点。', btn1: '[ ADD ACCOUNT ]',   btn2: '[ REFRESH POOL ]' },
-            egress:     { num: '03', navKey: 'egress',     geoId: 'egress',     geoLabel: 'DIAMOND',        title: 'NETWORK EGRESS',     cn: '账号出口', role: 'MIHOMO KERNEL // BANDWIDTH & NODES',  desc: '按启用订阅隔离展示出口节点、绑定账号归属与实时测速状态。', btn1: '[ REFRESH ALL ]',   btn2: '[ + IMPORT SUBSCRIPTION ]' },
-            models:     { num: '04', navKey: 'models',     geoId: 'models',     geoLabel: 'CROSS PRISMS',   title: 'MODEL REGISTRY',     cn: '模型查看', role: 'UPSTREAM DIRECTORY & CONTEXT SPEC',   desc: '清爽呈现可用大模型名称、上下文容量、输出上限与实时首字响应延迟。', btn1: '[ FETCH MODELS ]',   btn2: '[ FILTER REALM ]' },
-            tasks:      { num: '05', navKey: 'tasks',      geoId: 'tasks',      geoLabel: 'CROSS FRAME',    title: 'AUTOMATION RUNS',    cn: '账号任务', role: 'SCHEDULED PIPELINE & MUTEX GUARD',    desc: '按序执行每日活跃上报、访问令牌续期、猫猫旅行状态与每日定时签到四道工序。', btn1: '[ RUN PIPELINE ]',   btn2: '[ PAUSE TASKS ]' },
+            accounts:   { num: '02', navKey: 'accounts',   geoId: 'accounts',   geoLabel: 'VAULT CUBE',     title: 'IDENTITY VAULT',     cn: '账号池',   role: 'MULTI-ACCOUNT POOL & SAFEGUARDS',     desc: '整号余额低于阈值自动退池保护，支持单号独占绑定独立出口节点。', btn1: '[ + ADD ACCOUNT ]', btn2: '[ \u21BB REFRESH POOL ]' },
+            egress:     { num: '03', navKey: 'egress',     geoId: 'egress',     geoLabel: 'DIAMOND',        title: 'NETWORK EGRESS',     cn: '账号出口', role: 'MIHOMO KERNEL // BANDWIDTH & NODES',  desc: '按启用订阅隔离展示出口节点、绑定账号归属与实时测速状态。', btn1: '[ \u21BB REFRESH ALL ]', btn2: '[ + IMPORT SUBSCRIPTION ]' },
+            models:     { num: '04', navKey: 'models',     geoId: 'models',     geoLabel: 'CROSS PRISMS',   title: 'MODEL REGISTRY',     cn: '模型查看', role: 'UPSTREAM DIRECTORY & CONTEXT SPEC',   desc: '清爽呈现可用大模型名称、上下文容量、输出上限与实时首字响应延迟。', btn1: '[ \u21BB FETCH MODELS ]', btn2: '[ FILTER REALM ]' },
+            tasks:      { num: '05', navKey: 'tasks',      geoId: 'tasks',      geoLabel: 'CROSS FRAME',    title: 'AUTOMATION RUNS',    cn: '账号任务', role: 'SCHEDULED PIPELINE & MUTEX GUARD',    desc: '按序执行访问令牌续期、每日定时签到、每日活跃上报、猫猫旅行状态与夜猫子对话五道工序。', btn1: '[ RUN PIPELINE ]',   btn2: '[ PAUSE TASKS ]' },
             usage:      { num: '06', navKey: 'usage',      geoId: 'usage',      geoLabel: 'ZIGGURAT',       title: 'TELEMETRY USAGE',    cn: '积分用量', role: 'DUAL-TRACK TOKEN TIMESERIES',         desc: '追踪 24H 周期内分时段 Token 吞吐趋势，支持 6H/24H 时序跨度与按模型排行视图。', btn1: '[ MODEL RANK ]',     btn2: '[ TIME: 6H ]' },
             packages:   { num: '07', navKey: 'packages',   geoId: 'packages',   geoLabel: 'BALANCE STAR',   title: 'BALANCE ALLOCATION', cn: '积分构成', role: 'PER-ACCOUNT PACKAGES & FIFO DECAY',   desc: '按账号独立归档多笔生效积分包，支持逐号翻页检视消耗顺位与全局临期分布。', btn1: '[ EXPIRY MODEL ]',   btn2: '[ SORT: USAGE ]' },
-            logs:       { num: '08', navKey: 'logs',       geoId: 'logs',       geoLabel: 'SHEARED CUBE',   title: 'INCIDENT ARCHIVE',   cn: '错误记录', role: 'ANOMALY TRACE & HAWKES INTENSITY',    desc: '分页归档网关层拦截的限流与上游异常记录，支持切换时间与错误量数学模型。', btn1: '[ ERROR MODEL ]',    btn2: '[ EXPORT LOGS ]' },
-            encryption: { num: '09', navKey: 'encryption', geoId: 'encryption', geoLabel: 'CIPHER CAGE',    title: 'SYSTEM CONFIG',      cn: '系统设置', role: 'ACCESS CIPHER & SAFEGUARD POLICY',    desc: '维护工作台访问密码、低额退池阈值、订阅刷新周期以及全局 JSON 配置备份。', btn1: '[ SAVE CONFIG ]',    btn2: '[ LOG OUT ]' },
+            logs:       { num: '08', navKey: 'logs',       geoId: 'logs',       geoLabel: 'SHEARED CUBE',   title: 'LOG ARCHIVE',        cn: '日志记录', role: 'RUNTIME AUDIT & EVENT LOGS',          desc: '分页归档任务执行、订阅刷新、账号变更与网关报错日志，支持查看详情与报错趋势模型。', btn1: '[ ERROR MODEL ]',    btn2: '[ EXPORT LOGS ]' },
+            encryption: { num: '09', navKey: 'encryption', geoId: 'encryption', geoLabel: 'TESSERACT',    title: 'SYSTEM CONFIG',      cn: '系统设置', role: 'ACCESS CIPHER & MEMORY POLICY',    desc: '维护工作台访问密码、基础设置以及请求体限制、并发数与磁盘保底等流式内存调优参数。', btn1: '[ √ SAVE CONFIG ]',    btn2: '[ LOG OUT ]' },
             gateway:    { num: '01', navKey: 'overview',   geoId: 'gateway',    geoLabel: 'CONDUIT SLAB',   title: 'SERVICE DISPATCH',   cn: '网关通道', role: 'LOOPBACK COMPATIBILITY ENDPOINT',     desc: '对外提供标准兼容接口 /v1/chat/completions 与 /v1/responses，支持客户端直连。', btn1: '[ RESOURCE CURVE ]', btn2: '[ COPY ENDPOINT ]' },
             customization: { num: '10', navKey: 'customization', geoId: 'customization', geoLabel: 'PRISM CHORD', title: 'PERSONALIZATION', cn: '个性化', role: 'THEME & ACOUSTIC ENVIRONMENT', desc: '定制工作台环境主题、动态壁纸、专属标语与声景系统。', btn1: '[ RANDOM THEME ]', btn2: '[ RANDOM ASSIGN ]' },
-            sphere:     { num: '00', navKey: 'sphere',     geoId: 'sphere',     geoLabel: 'CLASSIC SPHERE', title: 'CLASSIC SPHERE',     cn: '谐振核心', role: 'ORIGINAL GEODESIC HARMONIC CORE',     desc: '保留初始三层经纬空间网格环与 20 枚交接锚定节点，同步反映本地网关运行声光状态。', btn1: '[ CHECK UPDATE ]',   btn2: '[ RETURN MATRIX ]' },
+            sphere:     { num: '00', navKey: 'sphere',     geoId: 'sphere',     geoLabel: 'CLASSIC SPHERE', title: 'CLASSIC SPHERE',     cn: '谐振核心', role: 'ORIGINAL GEODESIC HARMONIC CORE',     desc: '保留初始三层经纬空间网格环与 20 枚交接锚定节点，同步反映本地网关运行声光状态。', btn1: '[ ^ CHECK UPDATE ]', btn2: '[ RETURN MATRIX ]' },
             scheduler:  { num: '05', navKey: 'tasks',      geoId: 'scheduler',  geoLabel: 'KEPLER STAR',    title: 'KERNEL SCHEDULER',   cn: '并发调度', role: 'STELLATED DODECAHEDRON BUS',          desc: '十二向并发维护任务调度总线，与四步定时巡检流水线共享并发互斥锁与暂停控制。', btn1: '[ RUN PIPELINE ]',   btn2: '[ PAUSE TASKS ]' }
         };
 
@@ -4995,12 +5690,14 @@ export function expiryTone(days) {
 
             overviewMode: (typeof localStorage !== 'undefined' && localStorage.getItem('wb_overview_mode')) || 'TRAFFIC', // 'TRAFFIC' | 'RESOURCE'
             uptimeSec: 412929,
-            coreVersion: '3.0.2',
+            coreVersion: '3.1.0-dev',
             goroutines: 34,
             memMb: 48.2,
             cpuPct: 14.6,
             cpuHistory: [12.4, 15.1, 13.8, 18.2, 16.5, 14.0, 13.2, 19.4, 17.1, 15.0, 16.8, 14.2, 15.9, 14.6],
             memHistory: [46.0, 46.4, 46.8, 47.5, 48.1, 47.9, 47.6, 48.8, 48.5, 48.0, 48.4, 48.1, 48.3, 48.2],
+            requestTotal24h: 0,
+            requestSuccessRate: 100,
 
             accountFilter: (typeof localStorage !== 'undefined' && localStorage.getItem('wb_account_filter')) || 'ALL',
             accountPage: 0,
@@ -5034,10 +5731,26 @@ export function expiryTone(days) {
             modelRealmFilter: 'ALL', // 'ALL' | 'CN' | 'GLOBAL'
             modelCacheHot: true,
 
-            usageRange: '24H',
-            usageView: 'CURVE', // 'CURVE' | 'RANK'
+            usageRange: (() => {
+                try {
+                    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('wb_usage_range') : null;
+                    return saved === '6H' || saved === '24H' ? saved : '24H';
+                } catch (_) { return '24H'; }
+            })(),
+            usageView: (() => {
+                try {
+                    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('wb_usage_view') : null;
+                    return saved === 'RANK' || saved === 'CURVE' ? saved : 'CURVE';
+                } catch (_) { return 'CURVE'; }
+            })(), // 'CURVE' | 'RANK'
             usageHoverIdx: -1,
             usageModelPage: 0,
+            selectedUsageModel: null,
+            usageModel24h: null,
+            usageModel6h: null,
+            usageModelTotals: null,
+            usageModelCacheHitRate: null,
+            usageCacheHit6h: null,
 
             packageView: 'ACCOUNTS', // 'ACCOUNTS' | 'EXPIRY' | 'MODEL'
             packageExpiringOnly: false,
@@ -5049,14 +5762,43 @@ export function expiryTone(days) {
             egressProbed: false,
 
             logPage: 0,
-            logView: 'LIST', // 'LIST' | 'MODEL'
+            logView: (() => {
+                try {
+                    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('wb_log_view') : null;
+                    return saved === 'MODEL' || saved === 'LIST' ? saved : 'LIST';
+                } catch (_) { return 'LIST'; }
+            })(), // 'LIST' | 'MODEL'
+            logModelMode: (() => {
+                try {
+                    return typeof localStorage !== 'undefined' && localStorage.getItem('wb_log_model_mode') === 'SEPARATE'
+                        ? 'SEPARATE' : 'COMBINED';
+                } catch (_) { return 'COMBINED'; }
+            })(), // 'COMBINED' | 'SEPARATE'
             logModelHoverIdx: -1,
+            logModelHighlight: null, // null | 'ok' | 'warn' | 'error'
             logFilterCode: 'ALL', // 'ALL' | '429' | '401' | '5XX'
             selectedLogId: null,
 
             configThreshold: 100,
-            configCacheHours: 48,
+            configCacheHours: 12,
             configTransition: 'AUTO',
+            systemSettingsTab: (typeof localStorage !== 'undefined' && localStorage.getItem('wb_system_settings_tab')) || 'base',
+            configMemory: (() => {
+                const def = { maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1.5, queueTimeoutSec: 60 };
+                try {
+                    const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('wb_config_memory') : null;
+                    if (stored) {
+                        const p = JSON.parse(stored);
+                        if (p && typeof p === 'object') {
+                            if (Number.isFinite(p.maxBodyMb)) def.maxBodyMb = p.maxBodyMb;
+                            if (Number.isFinite(p.maxConcurrent)) def.maxConcurrent = p.maxConcurrent;
+                            if (Number.isFinite(p.minDiskFreeGb)) def.minDiskFreeGb = p.minDiskFreeGb;
+                            if (Number.isFinite(p.queueTimeoutSec)) def.queueTimeoutSec = p.queueTimeoutSec;
+                        }
+                    }
+                } catch (_) {}
+                return def;
+            })(),
 
             customization: {
                 currentTab: 'music', // 'music' | 'slogan' | 'theme'
@@ -5276,19 +6018,24 @@ export function expiryTone(days) {
                 scheduleEnabled: true,
                 activeStep: -1,
                 selectedStepCode: null,
+                twoStageTokenArmed: false,
+                lastExecutedAt: '',
+                lastExecutedText: '—',
+                todayCreditsGained: 255,
+                nightWindowActive: false,
                 steps: [
-                    { code: '01', key: 'activity', name: '每日活跃上报', dur: '142 ms', progress: 100, okCount: 10, totalCount: 10, failures: [] },
-                    { code: '02', key: 'token',    name: '访问令牌续期', dur: '218 ms', progress: 100, okCount: 10, totalCount: 10, failures: [] },
-                    { code: '03', key: 'travel',   name: '猫猫旅行状态', dur: '306 ms', progress: 100, okCount: 9,  totalCount: 10, failures: [
+                    { code: '01', key: 'token',    name: '访问令牌续期', backendState: 'done',    dur: '218 ms', progress: 100, okCount: 10, totalCount: 10, failures: [] },
+                    { code: '02', key: 'checkin',  name: '每日定时签到', backendState: 'done',    dur: '94 ms',  progress: 100, okCount: 10, totalCount: 10, failures: [] },
+                    { code: '03', key: 'activity', name: '每日活跃上报', backendState: 'done',    dur: '142 ms', progress: 100, okCount: 10, totalCount: 10, failures: [] },
+                    { code: '04', key: 'travel',   name: '猫猫旅行状态', backendState: 'failed',  dur: '306 ms', progress: 100, okCount: 9,  totalCount: 10, failures: [
                         { uid: '#84e510', name: 'Audit-Hold', region: 'GLOBAL', time: '17:15:30', reason: 'HTTP 401 刷新令牌失效，猫猫旅行状态巡检被上游拒绝' }
                     ] },
-                    { code: '04', key: 'checkin',  name: '每日定时签到', dur: '94 ms',  progress: 100, okCount: 10, totalCount: 10, failures: [] }
+                    { code: '05', key: 'blackcat', name: '夜猫子对话',   backendState: 'dormant', prevSummary: '昨夜 10/10', dur: '—', progress: 0, okCount: 0, totalCount: 0, failures: [] }
                 ]
             },
 
-            usageRange: '24H', // '6H' | '24H'（日志上限 24 小时，精准聚焦 6H/24H）
             usage6h: {
-                labels: ['18:00', '19:00', '20:00', '21:00', '22:00', '23:00'],
+                labels: ['18h', '19h', '20h', '21h', '22h', '23h'],
                 outVals: [42, 68, 95, 128, 86, 110],
                 inVals:  [21, 33, 46,  62, 41,  53]
             },
@@ -5299,7 +6046,7 @@ export function expiryTone(days) {
                     const lbs = [];
                     for (let step = 6; step >= 0; step--) {
                         const h = (curH - step * 4 + 48) % 24;
-                        lbs.push(String(h).padStart(2, '0') + ':00');
+                        lbs.push(String(h).padStart(2, '0') + 'h');
                     }
                     return lbs;
                 })(),
@@ -5333,25 +6080,22 @@ export function expiryTone(days) {
                     return lbs;
                 })(),
                 rawCounts: [0, 1, 0, 2, 4, 2, 1],
-                lambdaVals: [0.18, 0.72, 0.34, 1.86, 3.64, 2.15, 1.08],
+                lambdaVals: [0, 1, 0, 2, 4, 2, 1],
                 mu: 0.18,
                 alpha: 0.92,
                 beta: 0.64,
-                warnLine: 2.50
+                warnLine: 5
             },
 
             logs: [
-                { id: 'INC-912', time: '20:18:04', code: 403, uid: '#a6ebea', egress: 'JP-TYO-01', summary: '区域策略风控拦截，已自动转由离岸专用节点复验', raw: '{"error":{"code":"permission_denied","message":"geographic_restriction_enforced"}}' },
-                { id: 'INC-911', time: '20:02:19', code: 422, uid: '#cff721', egress: 'US-SJC-01', summary: 'Prompt 超过上游单次窗口，已触发分段压缩路由', raw: '{"error":{"code":"context_length_exceeded","max_allowed":204800,"received":211420}}' },
-                { id: 'INC-910', time: '19:54:12', code: 429, uid: '#90d14b', egress: 'JP-TYO-01', summary: '上游速率限制，已自动切换备用凭据重试成功', raw: '{"error":{"code":"rate_limit_exceeded","retry_after_ms":38000,"upstream":"jp-tyo-01"}}' },
-                { id: 'INC-909', time: '18:20:11', code: 502, uid: '#a41e88', egress: 'HK-BGP-02', summary: '边缘连接瞬断，网关层 120ms 内无感重连恢复', raw: '{"error":{"code":"bad_gateway","message":"upstream_tls_handshake_eof"}}' },
-                { id: 'INC-908', time: '17:15:30', code: 401, uid: '#84e510', egress: 'US-LAX-01', summary: '刷新令牌失效，该账号已自动隔离等待重新授权', raw: '{"error":{"code":"invalid_grant","message":"refresh_token_revoked"}}' },
-                { id: 'INC-907', time: '16:08:49', code: 400, uid: '#d82b71', egress: 'US-SJC-01', summary: '参数格式不符，上游 JSON 校验失败并已自动回退纠正', raw: '{"error":{"code":"invalid_request_body","field":"tools.function.parameters"}}' },
-                { id: 'INC-906', time: '15:42:03', code: 408, uid: '#6b44e0', egress: 'JP-TYO-02', summary: '首字响应等待超时，网关已无感重路由至备用节点', raw: '{"error":{"code":"request_timeout","ttft_deadline_ms":15000}}' },
-                { id: 'INC-905', time: '14:19:27', code: 429, uid: '#7890ab', egress: 'HK-BGP-01', summary: '短时突发配额触顶，退避 12s 后自动恢复正常选号', raw: '{"error":{"code":"burst_quota_limit","cooldown_sec":12}}' },
-                { id: 'INC-904', time: '12:50:44', code: 404, uid: '#f0632a', egress: 'DE-FRA-01', summary: '目标模型已被上游下线，自动重定向至兼容新版本', raw: '{"error":{"code":"model_not_found","model":"gpt-4o-2024-05-13"}}' },
-                { id: 'INC-903', time: '11:05:18', code: 401, uid: '#55c02e', egress: 'HK-IEPL-03', summary: '设备指纹会话过期，令牌保活工序已自动续签', raw: '{"error":{"code":"session_expired","action":"auto_renewed"}}' },
-                { id: 'INC-902', time: '09:33:51', code: 429, uid: '#c17a39', egress: 'KR-ICN-01', summary: '模型级并发限流，网关队列平滑缓冲 180ms 放行', raw: '{"error":{"code":"model_rate_limited","model":"claude-opus-4-6"}}' }
+                { id: 'INC-912', time: '20:18:04', kind: 'http_error', kindLabel: '模型调用', logStatus: 'error', source: 'api', code: 403, model: 'claude-sonnet-4-5', uid: '#a6ebea', egress: 'JP-TYO-01', summary: 'claude-sonnet-4-5', raw: '{"error":{"code":"permission_denied","message":"geographic_restriction_enforced"}}' },
+                { id: 'OPS-901', time: '20:12:00', kind: 'task_round', kindLabel: '任务执行', logStatus: 'ok', source: 'auto', code: 200, uid: '', egress: '', summary: '签到维护（自动）· 成 8 / 跳 2 / 败 0', creditsGained: 45, succeeded: 8, skipped: 2, failed: 0, accountReturns: [{name: 'Alpha-01', step: 'checkin', status: 'done', message: '余额已回读'}, {name: 'Paused-02', step: 'checkin', status: 'skipped', disabled_skipped: true, message: '停用跳过 (已停用)'}, {name: 'Cool-03', step: 'checkin', status: 'skipped', message: '冷却期跳过（23h 内已确认产出）'}] },
+                { id: 'OPS-900', time: '19:40:15', kind: 'egress_refresh', kindLabel: '订阅刷新', logStatus: 'error', source: 'auto', code: 500, uid: '', egress: '', summary: '自动刷新 · 节点 12/2 · 订阅 1/1', nodesSucceeded: 12, nodesFailed: 2, boundNodesFailed: 0, subsSucceeded: 1, subsFailed: 1, failedSubscriptions: [{name: 'Backup-Sub', url: 'https://sub.example.com/...', reason: 'dial tcp timeout'}] },
+                { id: 'OPS-900B', time: '19:31:00', kind: 'egress_refresh', kindLabel: '订阅刷新', logStatus: 'warn', source: 'manual', code: 300, uid: '', egress: '', summary: '手动刷新 · 节点 15/1 · 订阅 2/0', nodesSucceeded: 15, nodesFailed: 1, boundNodesFailed: 1, subsSucceeded: 2, subsFailed: 0, detail: '账号绑定节点超时: Alpha-01' },
+                { id: 'OPS-898', time: '19:22:08', kind: 'egress_refresh', kindLabel: '订阅刷新', logStatus: 'ok', source: 'manual', code: 200, uid: '', egress: '', summary: '导入订阅 VIP-Line · 节点 16/0 · 订阅 1/0', nodesSucceeded: 16, nodesFailed: 0, boundNodesFailed: 0, subsSucceeded: 1, subsFailed: 0 },
+                { id: 'INC-911', time: '19:15:19', kind: 'http_error', kindLabel: '模型调用', logStatus: 'error', source: 'api', code: 422, model: 'glm-5.3', uid: '#cff721', egress: 'US-SJC-01', summary: 'glm-5.3 · 上下文超限', raw: '{"error":{"code":"context_length_exceeded","max_allowed":204800,"received":211420}}' },
+                { id: 'OPS-899', time: '18:30:10', kind: 'account_import', kindLabel: '账号导入', logStatus: 'ok', source: 'manual', code: 200, uid: '', egress: '', summary: 'OAuth 登录成功: Audit-09', importedCount: 1, succeeded: 1, accountNames: ['Audit-09'] },
+                { id: 'INC-908', time: '17:15:30', kind: 'http_error', kindLabel: '模型调用', logStatus: 'error', source: 'api', code: 401, model: 'deepseek-v4', uid: '#84e510', egress: 'US-LAX-01', summary: 'deepseek-v4 · 令牌失效', raw: '{"error":{"code":"invalid_grant","message":"refresh_token_revoked"}}' }
             ]
         };
         window.WBState = WBState; window.soundscape = soundscape; window.spawnGridHighlightWave = spawnGridHighlightWave; window.gridHighlightWaves = gridHighlightWaves;
@@ -5385,6 +6129,7 @@ export function expiryTone(days) {
 
 
         function isRawLowBalance(acc) {
+            if (WBState.configThreshold < 0) return false;
             return !acc.unlimited && acc.balance < WBState.configThreshold;
         }
 
@@ -5477,39 +6222,62 @@ export function expiryTone(days) {
             return [make(primary), make(secondary)];
         }
 
-        // 任务页进度条：停用时灰线从右向左以快到慢替换白/红线，启用时白/红线从左向右以快到慢替换灰线，中间始终留有一小条缝隙不相贴；快速切换时平滑减速反向
-        function renderTaskStatusLine(step, widthPx = 108, animateBars = false) {
+        function isTaskStepEmptyTrack(step) {
+            if (!step) return true;
+            if (step.backendState === 'dormant') {
+                return !(step.failures && step.failures.length > 0);
+            }
+            if (step.backendState === 'pending') {
+                return (step.totalCount || 0) === 0 && (step.okCount || 0) === 0 && (step.skippedCount || 0) === 0 && !(step.failures && step.failures.length > 0);
+            }
+            return (step.totalCount || 0) === 0 && (step.okCount || 0) === 0 && (step.skippedCount || 0) === 0 && !(step.failures && step.failures.length > 0);
+        }
+
+        function computeTaskTrackMetrics(step) {
+            const isEmpty = isTaskStepEmptyTrack(step);
             const total = Math.max(1, step.totalCount || 1);
-            const failed = step.failures ? step.failures.length : Math.max(0, total - step.okCount);
-            const prog = Math.max(0, Math.min(100, step.progress ?? 100));
+            const failed = step.failures ? step.failures.length : Math.max(0, total - (step.okCount || 0) - (step.skippedCount || 0));
+            const skipped = Math.max(0, Number(step.skippedCount || 0));
+            const prog = isEmpty ? 0 : Math.max(0, Math.min(100, step.progress ?? 100));
             const isPaused = !!WBState.tasks?.pausedAll || WBState.tasks?.scheduleEnabled === false;
 
-            const okCount = Math.max(0, total - failed);
-            const okTargetPct = Math.round((okCount / total) * 100);
-            const currentWhitePct = Math.min(okTargetPct, prog);
-            const redPct = (failed > 0 && prog > okTargetPct) ? Math.min(100 - okTargetPct, prog - okTargetPct) : 0;
-            const popCls = redPct > 0 ? "task-fault-pop" : "";
+            const doneCount = step.okCount !== undefined ? Math.min(total, Math.max(0, Number(step.okCount))) : Math.max(0, total - failed - skipped);
+            const skipTargetPct = skipped > 0 ? Math.max(4, Math.round((skipped / total) * 100)) : 0;
+            const redTargetPct = failed > 0 ? Math.max(4, Math.round((failed / total) * 100)) : 0;
+            const doneTargetPct = Math.max(0, Math.min(Math.round((doneCount / total) * 100), 100 - skipTargetPct - redTargetPct));
 
-            const initActiveWidth = animateBars ? '0%' : (isPaused ? '0%' : '100%');
-            const initGrayWidth   = animateBars ? '100%' : (isPaused ? '100%' : '0%');
+            const currentWhitePct = isEmpty ? 0 : Math.min(doneTargetPct, prog);
+            const skipPct = (!isEmpty && skipped > 0 && prog > doneTargetPct) ? Math.min(skipTargetPct, prog - doneTargetPct) : 0;
+            const redStartPct = doneTargetPct + skipTargetPct;
+            const redPct = (!isEmpty && failed > 0 && prog > redStartPct) ? Math.min(redTargetPct, prog - redStartPct) : 0;
+            return { isEmpty, isPaused, doneTargetPct, skipTargetPct, redTargetPct, currentWhitePct, skipPct, redStartPct, redPct };
+        }
 
-            return `<span class="task-line-shell inline-block relative bg-white/12 align-middle shrink-0 overflow-hidden" style="width:${widthPx}px;height:1.8px;">
-                <span class="task-active-track absolute left-0 top-0 bottom-0 overflow-hidden" style="width:${initActiveWidth};">
-                    <span class="absolute left-0 top-0 bottom-0 bg-white/90" style="width:${currentWhitePct}%;"></span>
-                    ${redPct > 0 ? `<span class="absolute top-0 bottom-0 bg-[#ff5c74] ${popCls}" style="left:${okTargetPct}%;width:${redPct}%;box-shadow:0 0 6px rgba(255,92,116,0.65);"></span>` : ""}
+        // 任务页进度条：保持三段固定子节点（ok/skip/fault）以支持原位宽过渡，避免重渲染重建 DOM 产生频闪
+        function renderTaskStatusLine(step, widthPx = 108, animateBars = false) {
+            const { isEmpty, isPaused, doneTargetPct, currentWhitePct, skipPct, redStartPct, redPct } = computeTaskTrackMetrics(step);
+            const initActiveWidth = (animateBars || isEmpty || isPaused) ? '0%' : '100%';
+            const initGrayWidth   = animateBars ? '0%' : (isPaused ? '100%' : '0%');
+            const trackDuration   = animateBars ? '0.55s' : '0.45s';
+            const skipOpacity = skipPct > 0 ? '1' : '0';
+            const redOpacity = redPct > 0 ? '1' : '0';
+            const skipShadow = skipPct > 0 ? 'box-shadow:0 0 6px rgba(240,201,135,0.52);' : 'box-shadow:none;';
+            const redShadow = redPct > 0 ? 'box-shadow:0 0 6px rgba(255,92,116,0.65);' : 'box-shadow:none;';
+
+            return `<span class="task-line-shell inline-block relative bg-white/12 align-middle shrink-0 overflow-hidden" data-empty-track="${isEmpty ? '1' : '0'}" style="width:${widthPx}px;height:1.8px;">
+                <span class="task-active-track absolute left-0 top-0 bottom-0 overflow-hidden" style="left:0;width:${initActiveWidth};transition:width ${trackDuration} cubic-bezier(0, 0, 0.2, 1);">
+                    <span class="task-seg-ok absolute left-0 top-0 bottom-0 bg-white/90" style="width:${currentWhitePct}%;transition:width 0.45s cubic-bezier(0.16, 1, 0.3, 1);"></span>
+                    <span class="task-seg-skip absolute top-0 bottom-0 task-skip-pop" style="left:${doneTargetPct}%;width:${skipPct}%;opacity:${skipOpacity};background-color:#f0c987;${skipShadow}transition:left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;"></span>
+                    <span class="task-seg-fault absolute top-0 bottom-0 bg-[#ff5c74] task-fault-pop" style="left:${redStartPct}%;width:${redPct}%;opacity:${redOpacity};${redShadow}transition:left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;"></span>
                 </span>
-                <span class="task-gray-track absolute top-0 bottom-0 " style="background-color:#9ca3af;right:0;width:${initGrayWidth};box-shadow:${isPaused ? '-2.5px 0 0 0 #050605' : 'none'};"></span>
+                <span class="task-gray-track absolute top-0 bottom-0" style="background-color:#9ca3af;right:0;width:${initGrayWidth};box-shadow:${isPaused ? '-2.5px 0 0 0 #050605' : 'none'};transition:width ${trackDuration} cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease;"></span>
             </span>`;
         }
 
-        function updateTaskRowInPlace(idx) {
-            const rows = document.querySelectorAll('#editorial-stage-body .editorial-row');
-            const rowEl = rows[idx];
-            if (!rowEl) return;
-            const st = WBState.tasks.steps[idx];
-            if (!st) return;
+        function resolveTaskStatePresentation(st, idx) {
             const isCur = WBState.tasks.running && WBState.tasks.activeStep === idx;
-            const failCnt = st.failures ? st.failures.length : Math.max(0, st.totalCount - st.okCount);
+            const isEmpty = isTaskStepEmptyTrack(st);
+            const failCnt = st.failures ? st.failures.length : Math.max(0, (st.totalCount || 0) - (st.okCount || 0));
             const hasFault = failCnt > 0 && !(WBState.tasks.running && (st.progress ?? 0) < 12);
 
             let stateLabel = '正常';
@@ -5517,25 +6285,135 @@ export function expiryTone(days) {
             if (WBState.tasks.pausedAll || WBState.tasks.scheduleEnabled === false) {
                 stateLabel = WBState.tasks.pausedAll ? '已暂停' : '排程停用';
                 stateCls = 'tone-paused';
-            } else if (isCur && !hasFault) {
-                stateLabel = '执行中';
-                stateCls = 'text-white';
             } else if (hasFault) {
                 stateLabel = '报错';
                 stateCls = 'tone-fault';
+            } else if (st.key === 'token' && isEmpty) {
+                stateLabel = '无权限';
+                stateCls = 'text-white/48';
+            } else if (isCur) {
+                stateLabel = '执行中';
+                stateCls = 'text-white';
+            } else if (st.backendState === 'dormant') {
+                stateLabel = '休眠';
+                stateCls = 'text-white/48';
+            } else if (st.backendState !== 'done' && (isEmpty || st.backendState === 'pending')) {
+                stateLabel = '待执行';
+                stateCls = 'text-white/48';
             }
+            return { stateLabel, stateCls, isEmpty, failCnt };
+        }
 
-            const lineContainer = rowEl.children[1];
-            if (lineContainer) lineContainer.innerHTML = renderTaskStatusLine(st, 108, false);
+        function buildTaskRowRatioHtml(st, isEmpty) {
+            const processed = st.processedCount ?? st.okCount ?? 0;
+            return isEmpty
+                ? `<span style="color:rgba(255,255,255,.35)">—</span>`
+                : `<span style="color:#fff">${processed}</span><span style="color:rgba(255,255,255,.42)">/${st.totalCount}</span>`;
+        }
 
-            const durSpan = rowEl.children[4];
+        function buildTaskRowSkipFailHtml(st, isEmpty, failCnt) {
+            if (isEmpty) return `<span style="color:rgba(255,255,255,.32)">—</span>`;
+            const skipCnt = Number(st.skippedCount || 0);
+            const skipPart = skipCnt > 0
+                ? `<span style="color:#f0c987;font-weight:500;">${skipCnt}</span>`
+                : `<span class="text-white/45">0</span>`;
+            const failPart = failCnt > 0
+                ? `<span class="tone-fault font-medium">${failCnt}</span>`
+                : `<span class="text-white/45">0</span>`;
+            return `${skipPart}<span style="color:rgba(255,255,255,.32);margin:0 2px;">/</span>${failPart}`;
+        }
+
+        function updateTaskRowElementInPlace(rowEl, st, idx, forceZero = false) {
+            if (!rowEl || !st) return;
+            const { stateLabel, stateCls, isEmpty, failCnt } = resolveTaskStatePresentation(st, idx);
+            const processed = st.processedCount ?? st.okCount ?? 0;
+            const skipCnt = Number(st.skippedCount || 0);
+            const shell = rowEl.querySelector('.task-line-shell');
+            if (shell) {
+                const metrics = computeTaskTrackMetrics(st);
+                const zeroed = forceZero || metrics.isEmpty;
+                const staticEmptyToken = st.key === 'token' && metrics.isEmpty;
+                shell.setAttribute('data-empty-track', zeroed ? '1' : '0');
+                const activeTrack = shell.querySelector('.task-active-track');
+                const grayTrack = shell.querySelector('.task-gray-track');
+                const segOk = shell.querySelector('.task-seg-ok');
+                const segSkip = shell.querySelector('.task-seg-skip');
+                const segFault = shell.querySelector('.task-seg-fault');
+                if (activeTrack) {
+                    activeTrack.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'width 0.45s cubic-bezier(0, 0, 0.2, 1)';
+                    activeTrack.style.width = (zeroed || metrics.isPaused) ? '0%' : '100%';
+                }
+                if (segOk) {
+                    segOk.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'width 0.45s cubic-bezier(0.16, 1, 0.3, 1)';
+                    segOk.style.width = zeroed ? '0%' : `${metrics.currentWhitePct}%`;
+                }
+                if (segSkip) {
+                    segSkip.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease';
+                    segSkip.style.left = `${metrics.doneTargetPct}%`;
+                    segSkip.style.width = zeroed ? '0%' : `${metrics.skipPct}%`;
+                    segSkip.style.opacity = (!zeroed && metrics.skipPct > 0) ? '1' : '0';
+                    segSkip.style.boxShadow = (!zeroed && metrics.skipPct > 0) ? '0 0 6px rgba(240,201,135,0.52)' : 'none';
+                }
+                if (segFault) {
+                    segFault.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease';
+                    segFault.style.left = `${metrics.redStartPct}%`;
+                    segFault.style.width = zeroed ? '0%' : `${metrics.redPct}%`;
+                    segFault.style.opacity = (!zeroed && metrics.redPct > 0) ? '1' : '0';
+                    segFault.style.boxShadow = (!zeroed && metrics.redPct > 0) ? '0 0 6px rgba(255,92,116,0.65)' : 'none';
+                }
+                if (grayTrack) {
+                    grayTrack.style.right = '0';
+                    grayTrack.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'width 0.45s cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease';
+                    grayTrack.style.width = metrics.isPaused ? '100%' : '0%';
+                    grayTrack.style.boxShadow = metrics.isPaused ? '-2.5px 0 0 0 #050605' : 'none';
+                }
+            } else if (rowEl.children?.[1]) {
+                rowEl.children[1].innerHTML = renderTaskStatusLine(st, 108, false);
+            }
+            const ratioCell = rowEl.children?.[2];
+            if (ratioCell) {
+                ratioCell.title = isEmpty ? stateLabel : `已处理 ${processed}，成功 ${st.okCount}，跳过 ${skipCnt}，失败 ${failCnt}`;
+                ratioCell.innerHTML = buildTaskRowRatioHtml(st, isEmpty);
+            }
+            const skipFailCell = rowEl.children?.[3];
+            if (skipFailCell) {
+                skipFailCell.title = isEmpty ? stateLabel : `跳过 ${skipCnt} / 报错 ${failCnt}`;
+                skipFailCell.innerHTML = buildTaskRowSkipFailHtml(st, isEmpty, failCnt);
+            }
+            const durSpan = rowEl.children?.[4];
             if (durSpan) durSpan.textContent = st.dur;
-
-            const stateSpan = rowEl.children[5];
+            const stateSpan = rowEl.children?.[5];
             if (stateSpan) {
-                stateSpan.className = `text-[11px] ${stateCls} text-left transition-colors duration-300`;
+                stateSpan.className = `text-[11px] ${stateCls} text-left transition-colors duration-300 truncate`;
                 stateSpan.textContent = stateLabel;
             }
+        }
+
+        function updateTaskRowInPlace(idx) {
+            const rows = document.querySelectorAll('#editorial-stage-body .editorial-row');
+            updateTaskRowElementInPlace(rows[idx], WBState.tasks.steps[idx], idx, false);
+        }
+
+        function resetRenderedTaskTracksToZero(targetSteps = null) {
+            const listEl = document.querySelector('#editorial-stage-body [data-task-list="1"]');
+            if (!listEl) return false;
+            const rows = listEl.querySelectorAll('.editorial-row[data-step-code]');
+            const targetKeys = Array.isArray(targetSteps) && targetSteps.length > 0
+                ? new Set(targetSteps.map(key => String(key)))
+                : null;
+            let resetAny = false;
+            rows.forEach((rowEl, idx) => {
+                const st = WBState.tasks.steps[idx];
+                if (!st || st.backendState === 'dormant') return;
+                if (targetKeys) {
+                    if (!targetKeys.has(String(st.key))) return;
+                } else if (isTaskStepEmptyTrack(st) || (st.key === 'token' && (st.totalCount || 0) === 0)) {
+                    return;
+                }
+                updateTaskRowElementInPlace(rowEl, st, idx, true);
+                resetAny = true;
+            });
+            return resetAny;
         }
 
         function renderPagerControls(curPage, totalPages, onPageFnName, forceShow = false) {
@@ -5702,11 +6580,11 @@ export function expiryTone(days) {
 
             // 重置基础类名：严格仅关于（sphere）页面更新态支持变色，其余页面（含 tasks）始终保持默认白框
             if (ch === 'sphere' && WBState.sphereFaultActive) {
-                btn1.className = 'editorial-action-btn border border-rose-500 text-rose-400 canvas-fault-jolt transition-colors';
+                btn1.className = 'editorial-action-btn border border-rose-500 tone-fault canvas-fault-jolt transition-colors';
             } else if (ch === 'sphere' && (WBState.sphereUpdateApplied || (WBState.sphereUpdateReady && !WBState.sphereUpdating))) {
-                btn1.className = 'editorial-action-btn border border-emerald-400 hover:border-emerald-300 text-emerald-300 bg-emerald-400/10 transition-colors';
+                btn1.className = 'editorial-action-btn border border-emerald-400 hover:border-emerald-300 tone-forced transition-colors';
             } else if (ch === 'sphere' && (WBState.sphereCheckingUpdate || WBState.sphereUpdating)) {
-                btn1.className = 'editorial-action-btn border border-amber-400 hover:border-amber-300 text-amber-300 bg-amber-400/10 animate-pulse transition-colors';
+                btn1.className = 'editorial-action-btn border border-amber-400 hover:border-amber-300 tone-guard animate-pulse transition-colors';
             } else {
                 btn1.className = 'editorial-action-btn border border-white/25 hover:border-white bg-white/[0.04] text-white/80 hover:text-white transition-colors';
             }
@@ -5736,11 +6614,11 @@ export function expiryTone(days) {
                 } else if (WBState.sphereUpdating) {
                     t1 = '[ UPDATING... ]';
                 } else if (WBState.sphereUpdateReady) {
-                    t1 = '[ RESTART & UPDATE ]';
+                    t1 = '[ ^ RESTART & UPDATE ]';
                 } else if (WBState.sphereCheckingUpdate) {
                     t1 = '[ CHECKING... ]';
                 } else {
-                    t1 = '[ CHECK UPDATE ]';
+                    t1 = '[ ^ CHECK UPDATE ]';
                 }
             } else if (ch === 'overview' || ch === 'gateway') {
                 t1 = WBState.overviewMode === 'TRAFFIC' ? '[ RESOURCE CURVE ]' : '[ TRAFFIC CURVE ]';
@@ -5755,27 +6633,33 @@ export function expiryTone(days) {
                     t1 = '[ <- POOL ]';
                     t2 = '[ √ CONFIRM ]';
                 } else {
-                    t1 = '[ ADD ACCOUNT ]';
-                    t2 = '[ REFRESH POOL ]';
+                    t1 = '[ + ADD ACCOUNT ]';
+                    t2 = '[ \u21BB REFRESH POOL ]';
                 }
             } else if (ch === 'egress') {
                 if (WBState.importingSub) {
                     t1 = '[ <- NODES ]';
                     t2 = '[ √ CONFIRM ]';
                 } else {
-                    t1 = '[ REFRESH ALL ]';
+                    t1 = '[ \u21BB REFRESH ALL ]';
                     t2 = '[ + IMPORT SUBSCRIPTION ]';
                 }
+            } else if (ch === 'models') {
+                t1 = '[ \u21BB FETCH MODELS ]';
+                t2 = '[ FILTER REALM ]';
             } else if (ch === 'tasks' || ch === 'scheduler') {
                 const hasSelectedStep = Boolean(
                     WBState.tasks.selectedStepCode &&
                     Array.isArray(WBState.tasks.steps) &&
                     WBState.tasks.steps.some(s => s.code === WBState.tasks.selectedStepCode)
                 );
-                t1 = hasSelectedStep ? '[ <- TASKS ]' : '[ START ALL TASKS ]';
+                if (hasSelectedStep) t1 = '[ <- TASKS ]';
+                else t1 = '[ START ALL TASKS ]';
                 t2 = WBState.tasks.scheduleEnabled === false ? '[ ENABLE ALL TASKS ]' : '[ DISABLE ALL TASKS ]';
             } else if (ch === 'usage') {
-                t1 = WBState.usageView === 'CURVE' ? '[ MODEL RANK ]' : '[ TIME CURVE ]';
+                t1 = WBState.selectedUsageModel
+                    ? '[ <- EXIT ]'
+                    : (WBState.usageView === 'CURVE' ? '[ MODEL RANK ]' : '[ TIME CURVE ]');
                 t2 = WBState.usageRange === '6H' ? '[ TIME: 6H ]' : '[ TIME: 24H ]';
             } else if (ch === "packages") {
                 if (WBState.selectedPackageUid) {
@@ -5796,9 +6680,16 @@ export function expiryTone(days) {
                     WBState.logs.some(x => x.id === WBState.selectedLogId)
                 );
                 t1 = hasSelectedLog ? '[ <- LOGS ]' : (WBState.logView === 'LIST' ? '[ ERROR MODEL ]' : '[ LOG ARCHIVE ]');
+                t2 = WBState.logView === 'MODEL'
+                    ? (WBState.logModelMode === 'SEPARATE' ? '[ COMBINED ]' : '[ SEPARATE ]')
+                    : '[ EXPORT LOGS ]';
             } else if (ch === 'encryption') {
-                t1 = '[ √ SAVE ]';
-                t2 = '[ <- LOG OUT ]';
+                t1 = '[ √ SAVE CONFIG ]';
+                if (WBState.systemSettingsTab === 'memory') {
+                    t2 = '[ RESTORE DEFAULTS ]';
+                } else {
+                    t2 = '[ LOG OUT ]';
+                }
             }
 
             const c1 = stripBtnBrackets(t1);
@@ -5845,7 +6736,7 @@ export function expiryTone(days) {
             } else if (ch === 'sphere') {
                 const col2 = l2 ? (document.getElementById('kpi-col-2') || l2.parentElement) : null;
                 if (col2) col2.style.transform = 'translateX(-16px)';
-                l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.0.2'; v1.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
+                l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.0-dev'; v1.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
                 l2.textContent = '网关端点'; v2.textContent = '127.0.0.1:7863'; v2.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
                 l3.textContent = 'FPS'; v3.textContent = '60'; v3.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
                 return;
@@ -5856,6 +6747,7 @@ export function expiryTone(days) {
                 if (v1.className !== stdKpi) v1.className = stdKpi;
                 if (v2.className !== stdKpi) v2.className = stdKpi;
                 if (v3.className !== stdKpi) v3.className = stdKpi;
+                v1.style.color = ''; v2.style.color = ''; v3.style.color = '';
             }
             const totalAcc = WBState.accounts.length;
             const routableAcc = WBState.accounts.filter(isAccountRoutable).length;
@@ -5866,11 +6758,11 @@ export function expiryTone(days) {
             if (ch === 'accounts') {
                 l1.textContent = '可用选号池'; v1.textContent = `${routableAcc} / ${totalAcc}`;
                 // 不要出现强启，保持展示低额保护总数
-                l2.textContent = `低额保护 (<${WBState.configThreshold})`; v2.textContent = `${lowAcc}`;
+                l2.textContent = WBState.configThreshold < 0 ? '低额保护 (已关闭)' : `低额保护 (<${WBState.configThreshold})`; v2.textContent = `${lowAcc}`;
                 l3.textContent = '限流冷却中'; v3.textContent = `${coolingAcc}`;
             } else if (ch === 'egress') {
                 const activeSub = WBState.subscriptions.find(s => s.id === WBState.activeSubId) || WBState.subscriptions[0];
-                const expiredCnt = WBState.subscriptions.filter(s => s.ageHours > WBState.configCacheHours).length;
+                const expiredCnt = WBState.configCacheHours > 0 ? WBState.subscriptions.filter(s => s.ageHours > WBState.configCacheHours).length : 0;
                 l1.textContent = '下行速率'; v1.textContent = WBState.trafficAvailable ? `${WBState.downMbps.toFixed(1)} MB/s` : '—';
                 l2.textContent = '上行速率'; v2.textContent = WBState.trafficAvailable ? `${WBState.upMbps.toFixed(2)} MB/s` : '—';
                 l3.textContent = '当前启用订阅'; v3.textContent = activeSub ? activeSub.name : (expiredCnt ? `${expiredCnt} 源待刷新` : '全部有效');
@@ -5883,25 +6775,37 @@ export function expiryTone(days) {
                 l2.textContent = '目录缓存'; v2.textContent = (WBState.modelsLastRefreshed && (Date.now() - WBState.modelsLastRefreshed < 86400000)) ? '已同步' : '热命中';
                 l3.textContent = '平均首字延迟'; v3.textContent = avgTtft === null ? '—' : `${avgTtft} ms`;
             } else if (ch === 'tasks' || ch === 'scheduler') {
-                const faultSteps = WBState.tasks.steps.filter(s => (s.failures?.length || 0) > 0).length;
-                // 修改为 4项定时任务
-                l1.textContent = '维护工序'; v1.textContent = '4 项维护任务';
-                l2.textContent = '运行状态'; v2.textContent = (WBState.tasks.scheduleEnabled === false || WBState.tasks.pausedAll) ? '排程停用' : (WBState.tasks.running ? '执行锁定' : '空闲就绪');
-                l3.textContent = '异常工序'; v3.textContent = WBState.tasks.scheduleEnabled === false ? '每日调度已暂停' : (faultSteps > 0 ? `${faultSteps} 项含报错` : '全部正常');
+                const todayCreds = Math.max(0, Number(WBState.tasks.todayCreditsGained || 0));
+                l1.textContent = '运行状态'; v1.textContent = (WBState.tasks.scheduleEnabled === false || WBState.tasks.pausedAll) ? '排程停用' : (WBState.tasks.running ? '执行锁定' : '空闲就绪');
+                l2.textContent = '今日积分'; v2.textContent = String(todayCreds); v2.style.color = '';
+                l3.textContent = '上次执行'; v3.textContent = WBState.tasks.lastExecutedText || '—';
             } else if (ch === 'usage') {
+                const range = WBState.usageRange === '6H' ? '6H' : '24H';
+                const model = WBState.selectedUsageModel;
+                const ds = model
+                    ? (range === '24H' ? WBState.usageModel24h : WBState.usageModel6h)
+                    : (range === '24H' ? WBState.usage24h : WBState.usage6h);
                 let sumOut = 0, sumIn = 0;
-                if (WBState.usageRange === '24H' && WBState.usageTotals) {
-                    sumOut = WBState.usageTotals.completion_tokens || 0;
-                    sumIn  = WBState.usageTotals.prompt_tokens || 0;
+                if (range === '24H' && (model ? WBState.usageModelTotals : WBState.usageTotals)) {
+                    const totals = model ? WBState.usageModelTotals : WBState.usageTotals;
+                    sumOut = totals.completion_tokens || 0;
+                    sumIn  = totals.prompt_tokens || 0;
                 } else {
-                    const ds = WBState.usageRange === '24H' ? WBState.usage24h : WBState.usage6h;
                     sumOut = (ds.outVals || []).reduce((a, b) => a + b, 0);
                     sumIn  = (ds.inVals || []).reduce((a, b) => a + b, 0);
                 }
-                l1.textContent = WBState.usageRange === '24H' ? '24H 输出总量' : '6H 输出总量';
+                const cacheRate = model
+                    ? (range === '24H'
+                        ? (Number.isFinite(WBState.usageModelTotals?.cache_hit_rate) ? WBState.usageModelTotals.cache_hit_rate : (WBState.usageModel24h?.cacheHitRate ?? WBState.usageModelCacheHitRate))
+                        : (WBState.usageModel6h?.cacheHitRate ?? null))
+                    : (range === '24H'
+                        ? (WBState.usageCacheHitRate ?? WBState.usage24h?.cacheHitRate ?? null)
+                        : (WBState.usage6h?.cacheHitRate ?? WBState.usageCacheHit6h ?? null));
+                l1.textContent = range === '24H' ? '24H 输出总量' : '6H 输出总量';
                 v1.textContent = formatTokenCompact(sumOut);
                 l2.textContent = '输入总量'; v2.textContent = formatTokenCompact(sumIn);
-                l3.textContent = '缓存命中率'; v3.textContent = WBState.usageCacheHitRate == null ? '—' : WBState.usageCacheHitRate.toFixed(1) + '%';
+                l3.textContent = '缓存命中率';
+                v3.textContent = Number.isFinite(cacheRate) ? cacheRate.toFixed(1) + '%' : '—';
             } else if (ch === 'packages') {
                 let totalPackCount = 0;
                 let oneDayCredits = 0;
@@ -5916,13 +6820,22 @@ export function expiryTone(days) {
                 l2.textContent = '生效独立包'; v2.textContent = `${totalPackCount}`;
                 l3.textContent = '1天内到期'; v3.textContent = oneDayCredits.toLocaleString();
             } else if (ch === 'logs') {
-                l1.textContent = '归档异常数'; v1.textContent = `${WBState.logs.length} 条`;
-                l2.textContent = '自动故障转移'; v2.textContent = '—';
+                const errRate24h = (WBState.requestTotal24h > 0 && typeof WBState.requestSuccessRate === 'number')
+                    ? Math.max(0, 100 - WBState.requestSuccessRate)
+                    : 0;
+                l1.textContent = '归档记录数'; v1.textContent = `${WBState.logs.length} 条`;
+                l2.textContent = '24H 报错率'; v2.textContent = `${errRate24h.toFixed(1)}%`;
                 l3.textContent = '隔离待授权'; v3.textContent = `${WBState.accounts.filter(a => a.state === 'BLOCKED').length}`;
             } else if (ch === 'encryption') {
-                l1.textContent = '鉴权门禁'; v1.textContent = 'PBKDF2 保护';
-                l2.textContent = '低额退池阈值'; v2.textContent = `< ${WBState.configThreshold}`;
-                l3.textContent = '订阅定时刷新'; v3.textContent = `${WBState.configCacheHours} 小时`;
+                if (WBState.systemSettingsTab === 'memory') {
+                    l1.textContent = '流式请求体'; v1.textContent = WBState.configMemory.maxBodyMb < 0 ? '无上限' : `${WBState.configMemory.maxBodyMb} MB`;
+                    l2.textContent = '并发流式数'; v2.textContent = WBState.configMemory.maxConcurrent < 0 ? '无上限' : `${WBState.configMemory.maxConcurrent} 路`;
+                    l3.textContent = '磁盘保底空间'; v3.textContent = WBState.configMemory.minDiskFreeGb < 0 ? '无上限' : `${WBState.configMemory.minDiskFreeGb} GB`;
+                } else {
+                    l1.textContent = '鉴权门禁'; v1.textContent = 'PBKDF2 保护';
+                    l2.textContent = '低额退池阈值'; v2.textContent = WBState.configThreshold < 0 ? '不保护' : `< ${WBState.configThreshold}`;
+                    l3.textContent = '订阅定时刷新'; v3.textContent = WBState.configCacheHours < 0 ? '永不刷新' : `${WBState.configCacheHours} 小时`;
+                }
             } else {
                 // Comments 13, 14, 15: 上方依次为 可用账号、账号额度、实时下行(或负载)
                 let totalBal = 0;
@@ -5942,9 +6855,22 @@ export function expiryTone(days) {
             }
         }
 
+        function buildUsageCursorReadoutMarkup(momentLabel, outVal, inVal) {
+            const safeMoment = escapeDisplayText(momentLabel || '');
+            const outText = formatTokenCompact(outVal || 0);
+            const inText = formatTokenCompact(inVal || 0);
+            return `时刻 <strong class="tabular-nums-left font-normal whitespace-nowrap" style="display:inline-block;min-width:54px;color:#ffffff">${safeMoment}</strong> &mdash; 输出 <span class="tabular-nums-left whitespace-nowrap" style="display:inline-block;min-width:48px;color:rgba(255,255,255,0.88)">${outText}</span> / 输入 <span class="tabular-nums-left whitespace-nowrap" style="display:inline-block;min-width:48px;color:rgba(255,255,255,0.88)">${inText}</span>`;
+        }
+
         // 无重绘悬停游标更新，防止打断 SVG 曲线从左向右蔓延入场动画
         window.hoverUsagePoint = (idx) => {
-            const ds = WBState.usageRange === '24H' ? WBState.usage24h : WBState.usage6h;
+            const sourceDs = WBState.selectedUsageModel
+                ? (WBState.usageRange === '24H' ? WBState.usageModel24h : WBState.usageModel6h)
+                : (WBState.usageRange === '24H' ? WBState.usage24h : WBState.usage6h);
+            const ds = sourceDs && Array.isArray(sourceDs.labels) && sourceDs.labels.length
+                ? sourceDs
+                : { labels: [], outVals: [], inVals: [] };
+            if (!ds.labels.length) { setVertexHover(-1); return; }
             if (idx >= 0) {
                 WBState.usageHoverIdx = idx;
                 setVertexHover(idx * 3, `${ds.labels[idx]} // OUT ${formatTokenCompact(ds.outVals[idx] || 0)}`);
@@ -5952,8 +6878,8 @@ export function expiryTone(days) {
                 setVertexHover(-1);
                 return; // 移开时不自动跳回默认时间！保持在最后悬停点
             }
-            const hIdx = WBState.usageHoverIdx >= 0 ? WBState.usageHoverIdx : ds.labels.length - 1;
-            const curX = (((hIdx + 0.5) / ds.labels.length) * 520).toFixed(1);
+            const hIdx = WBState.usageHoverIdx >= 0 ? Math.min(ds.labels.length - 1, WBState.usageHoverIdx) : ds.labels.length - 1;
+            const curX = (ds.labels.length <= 1 ? 520 : (hIdx / (ds.labels.length - 1)) * 520).toFixed(1);
             const lineEl = document.getElementById('usage-cursor-line');
             const labelEl = document.getElementById('usage-cursor-readout');
             if (lineEl) {
@@ -5961,29 +6887,123 @@ export function expiryTone(days) {
                 lineEl.setAttribute('x2', curX);
             }
             if (labelEl) {
-                labelEl.innerHTML = `时刻 <strong class="text-white font-normal">${ds.labels[hIdx]}</strong> &mdash; 输出 ${formatTokenCompact(ds.outVals[hIdx] || 0)} / 输入 ${formatTokenCompact(ds.inVals[hIdx] || 0)}`;
+                labelEl.innerHTML = buildUsageCursorReadoutMarkup(ds.labels[hIdx], ds.outVals[hIdx], ds.inVals[hIdx]);
             }
+        };
+
+        const LOG_MODEL_SERIES_META = {
+            ok: {label: '正常', color: '#98dfc2', dash: 'none'},
+            warn: {label: '警告', color: '#f0c987', dash: '4 3'},
+            error: {label: '报错', color: '#ff5c74', dash: '1.5 3'}
+        };
+
+        function isLogModelSeparateMode() {
+            return WBState.logView === 'MODEL' && WBState.logModelMode === 'SEPARATE';
+        }
+
+        function getLogModelFocusSeries() {
+            const focused = WBState.logModelHighlight;
+            return Object.prototype.hasOwnProperty.call(LOG_MODEL_SERIES_META, focused) ? focused : null;
+        }
+
+        function buildLogModelSeriesReadout(geometry, hIdx) {
+            const focus = getLogModelFocusSeries();
+            const values = {
+                ok: Number(geometry.okCounts?.[hIdx] || 0),
+                warn: Number(geometry.warnCounts?.[hIdx] || 0),
+                error: Number(geometry.errCounts?.[hIdx] ?? geometry.rawCounts?.[hIdx] ?? 0)
+            };
+            const countMarkup = Object.entries(LOG_MODEL_SERIES_META).map(([key, meta]) => {
+                const numberColor = focus === key ? meta.color : '#ffffff';
+                return `<span data-log-readout-series="${key}" data-action="toggle-log-series" data-series="${key}" role="button" class="tabular-nums-left" style="display:inline-flex;align-items:baseline;gap:5px;width:76px;color:rgba(255,255,255,0.48);cursor:pointer;"><span style="display:inline-block;width:24px;color:rgba(255,255,255,0.48);">${meta.label}</span><strong class="tabular-nums-left" style="display:inline-block;min-width:22px;color:${numberColor};font-weight:400;transition:color 350ms ease;">${values[key]}</strong></span>`;
+            }).join('<span style="color:rgba(255,255,255,0.30);"> &middot; </span>');
+            return `时段 <strong style="color:#ffffff;font-weight:400">${geometry.labels[hIdx]}</strong> &mdash; ${countMarkup}`;
+        }
+
+        function updateLogModelSeriesReadoutColors() {
+            const labelEl = document.getElementById('err-model-readout');
+            if (!labelEl || typeof labelEl.querySelectorAll !== 'function') return false;
+            const nodes = Array.from(labelEl.querySelectorAll('[data-log-readout-series]') || []);
+            if (!nodes.length) return false;
+            const focus = getLogModelFocusSeries();
+            for (const node of nodes) {
+                const key = node.getAttribute?.('data-log-readout-series') || node.dataset?.logReadoutSeries;
+                if (!Object.prototype.hasOwnProperty.call(LOG_MODEL_SERIES_META, key)) continue;
+                const strong = node.querySelector?.('strong');
+                if (strong?.style) strong.style.color = focus === key ? LOG_MODEL_SERIES_META[key].color : '#ffffff';
+            }
+            return true;
+        }
+
+        function updateLogModelSeriesReadout() {
+            if (!isLogModelSeparateMode()) return;
+            const labelEl = document.getElementById('err-model-readout');
+            if (!labelEl) return;
+            const geometry = getErrorModelGeometry(WBState.errorModelSeries, true);
+            labelEl.innerHTML = buildLogModelSeriesReadout(geometry, hoverErrorModelIndex(geometry));
+        }
+
+        function applyLogModelSeriesStyles() {
+            if (!isLogModelSeparateMode()) return;
+            const focus = getLogModelFocusSeries();
+            const svg = typeof document.querySelector === 'function' ? document.querySelector('svg[data-err-model-svg="1"]') : null;
+            const groups = svg && typeof svg.querySelectorAll === 'function'
+                ? Array.from(svg.querySelectorAll('[data-log-series-group]'))
+                : [];
+            for (const group of groups) {
+                const key = group.getAttribute?.('data-log-series-group');
+                const visible = group.querySelector?.('[data-log-series-line]');
+                if (!visible || !Object.prototype.hasOwnProperty.call(LOG_MODEL_SERIES_META, key)) continue;
+                const isFocused = focus === key;
+                const dimmed = Boolean(focus) && !isFocused;
+                visible.style.opacity = dimmed ? '0.16' : '1';
+                visible.style.strokeWidth = isFocused ? '2.1' : '1.15';
+                visible.style.filter = isFocused ? `drop-shadow(0 0 3px ${LOG_MODEL_SERIES_META[key].color})` : 'none';
+            }
+            if (!updateLogModelSeriesReadoutColors()) updateLogModelSeriesReadout();
+        }
+
+        window.toggleLogModelSeries = (series) => {
+            if (!isLogModelSeparateMode() || !Object.prototype.hasOwnProperty.call(LOG_MODEL_SERIES_META, series)) return null;
+            WBState.logModelHighlight = WBState.logModelHighlight === series ? null : series;
+            applyLogModelSeriesStyles();
+            return WBState.logModelHighlight;
+        };
+
+        window.clearLogModelSeriesHighlight = () => {
+            WBState.logModelHighlight = null;
+            applyLogModelSeriesStyles();
         };
 
         window.hoverErrorModelPoint = (idx) => {
             const em = WBState.errorModelSeries;
-            if (idx >= 0) {
-                WBState.logModelHoverIdx = idx;
-                setVertexHover(idx * 2 + 1, `${em.labels[idx]} // L=${em.lambdaVals[idx].toFixed(2)}`);
-            } else {
+            const rawIndex = Math.trunc(Number(idx));
+            if (!Number.isFinite(rawIndex) || rawIndex < 0) {
                 setVertexHover(-1);
                 return; // 移开时不自动跳回 16点！保持在最后悬停点
             }
-            const hIdx = WBState.logModelHoverIdx >= 0 ? WBState.logModelHoverIdx : (em.labels.length - 1);
-            const curX = ((hIdx / (em.labels.length - 1)) * 520).toFixed(1);
+            const separate = isLogModelSeparateMode();
+            const geometry = getErrorModelGeometry(em, separate);
+            const hIdx = Math.min(geometry.pointCount - 1, rawIndex);
+            WBState.logModelHoverIdx = hIdx;
+            const lambda = geometry.lambdaVals[hIdx];
+            setVertexHover(hIdx * 2 + 1, `${geometry.labels[hIdx]} // L=${lambda.toFixed(2)}`);
+            const curX = geometry.xAt(hIdx).toFixed(1);
             const lineEl = document.getElementById('err-model-cursor-line');
+            const separateLineEl = document.getElementById('err-model-separate-cursor-line');
             const labelEl = document.getElementById('err-model-readout');
-            if (lineEl) {
+            if (lineEl && !separate) {
                 lineEl.setAttribute('x1', curX);
                 lineEl.setAttribute('x2', curX);
             }
+            if (separateLineEl && separate) {
+                separateLineEl.setAttribute('x1', curX);
+                separateLineEl.setAttribute('x2', curX);
+            }
             if (labelEl) {
-                labelEl.innerHTML = `时段 <strong class="text-white font-normal">${em.labels[hIdx]}</strong> &mdash; 强度 &lambda;(t) = <strong class="text-white font-normal">${em.lambdaVals[hIdx].toFixed(2)}</strong> / 观测 ${em.rawCounts[hIdx]} 次`;
+                labelEl.innerHTML = separate
+                    ? buildLogModelSeriesReadout(geometry, hIdx)
+                    : `时段 <strong style="color:#ffffff;font-weight:400">${geometry.labels[hIdx]}</strong> &mdash; 观测报错 <strong style="color:#ffffff;font-weight:400">${geometry.rawCounts[hIdx]}</strong> 次`;
             }
         };
 
@@ -6077,11 +7097,11 @@ export function expiryTone(days) {
                                 ? `<span class="editorial-text-btn w-[32px] text-left shrink-0 tone-forced font-medium cursor-default">启用</span>`
                                 : `<button data-action="select-custom-music" data-music-id="${m.id}" class="editorial-text-btn w-[32px] text-left shrink-0 text-white/60 hover:text-white transition-colors">选择</button>`;
                             const delBtn = (!m.isDefault && m.id !== 'm-default')
-                                ? `<button data-action="delete-custom-music" data-music-id="${m.id}" class="editorial-text-btn w-[32px] text-left shrink-0 ml-2.5 text-white/35 hover:text-red-400 transition-colors" title="删除该音乐">删除</button>`
+                        ? `<button data-action="delete-custom-music" data-music-id="${m.id}" class="editorial-text-btn w-[32px] text-left shrink-0 ml-2.5 text-white/35 tone-fault-hover transition-colors" title="删除该音乐">删除</button>`
                                 : `<span class="w-[32px] shrink-0 ml-2.5 inline-block"></span>`;
                             const tag = (m.isDefault || m.id === 'm-default')
                                 ? `<span class="text-white/40 text-[10.5px] font-['Space_Grotesk'] tracking-wider text-left">内置</span>`
-                                : `<span class="text-emerald-400/80 text-[10.5px] font-['Space_Grotesk'] tracking-wider text-left">本地</span>`;
+                        : `<span class="tone-forced text-[10.5px] font-['Space_Grotesk'] tracking-wider text-left">本地</span>`;
                             return `
                                 <div class="editorial-row py-2.5 flex items-center text-xs text-left w-full">
                                     <div class="grid items-center text-left flex-1 min-w-0" style="grid-template-columns: 116px minmax(0, 1fr); column-gap: 16px;">
@@ -6103,7 +7123,7 @@ export function expiryTone(days) {
                                 ? `<span class="editorial-text-btn w-[32px] text-left shrink-0 tone-forced font-medium cursor-default">启用</span>`
                                 : `<button data-action="select-custom-slogan" data-slogan-id="${escapeDisplayText(s.id)}" class="editorial-text-btn w-[32px] text-left shrink-0 text-white/60 hover:text-white transition-colors">选择</button>`;
                             const delBtn = (s.id !== 's-1')
-                                ? `<button data-action="delete-custom-slogan" data-slogan-id="${escapeDisplayText(s.id)}" class="editorial-text-btn w-[32px] text-left shrink-0 ml-2.5 text-white/35 hover:text-red-400 transition-colors" title="删除该文案">删除</button>`
+                    ? `<button data-action="delete-custom-slogan" data-slogan-id="${escapeDisplayText(s.id)}" class="editorial-text-btn w-[32px] text-left shrink-0 ml-2.5 text-white/35 tone-fault-hover transition-colors" title="删除该文案">删除</button>`
                                 : `<span class="w-[32px] shrink-0 ml-2.5 inline-block"></span>`;
                             const previewText = `${s.name} // ${s.text.replace(/\n+/g, ' // ')}`;
                             const isBuiltin = (s.id === 's-1' || s.id === 's-2' || s.id === 's-3');
@@ -6165,8 +7185,26 @@ export function expiryTone(days) {
                                 <div class="text-xs text-white/85">127.0.0.1:7863 / V1</div>
                             </div>
                             <div>
-                                <div class="text-[11px] tracking-[0.14em] text-white/40 uppercase mb-1">运行健康</div>
-                                <div class="text-xs text-emerald-400">100% HEALTHY / ZERO DOWNTIME</div>
+                                <div class="text-[11px] tracking-[0.14em] text-white/40 uppercase mb-1">网关健康度</div>
+                                ${(() => {
+                                    const totalReq = Number(WBState.requestTotal24h) || 0;
+                                    const reqText = totalReq >= 1e6
+                                        ? `${(totalReq / 1e6).toFixed(1)}M`
+                                        : (totalReq >= 1e3 ? `${(totalReq / 1e3).toFixed(1)}K` : `${totalReq}`);
+                                    const rawRate = Number(WBState.requestSuccessRate);
+                                    const rate = totalReq > 0 && Number.isFinite(rawRate) ? Math.max(0, Math.min(100, rawRate)) : 100;
+                let color = '#98dfc2';
+                                    let label = 'HEALTHY';
+                                    if (rate < 85) {
+                                        color = '#ff5c74';
+                                        label = 'CRITICAL';
+                                    } else if (rate < 93) {
+                                        color = '#f0c987';
+                                        label = 'WARNING';
+                                    }
+                                    const pctText = rate >= 100 ? '100%' : `${rate.toFixed(1)}%`;
+                                    return `<div id="sphere-health-readout" class="text-xs font-mono" style="color:${color}">${pctText} ${label} // ${reqText} REQ</div>`;
+                                })()}
                             </div>
                         </div>
                         <div class="text-[11px] text-white/50 leading-relaxed">
@@ -6354,9 +7392,11 @@ export function expiryTone(days) {
                             rightHtml = `<span class="text-[10.5px] ${latencyClass} tabular-nums-left whitespace-nowrap">${latencyLabel}</span>`;
                         }
 
-                        let clickAttr = disabled ? '' : (isSystemDefault
-                            ? `data-action="select-default-egress" data-node="${escapeDisplayText(n.id)}"`
-                            : `data-action="bind-egress" data-uid="${escapeDisplayText(acc.uid)}" data-node="${escapeDisplayText(IS_PROD_ENV ? n.id : n.name)}"`);
+                        let clickAttr = (disabled || isDead)
+                            ? `data-action="bind-egress-timeout" data-uid="${escapeDisplayText(targetUid)}" data-node="${escapeDisplayText(IS_PROD_ENV ? n.id : n.name)}"`
+                            : (isSystemDefault
+                                ? `data-action="select-default-egress" data-node="${escapeDisplayText(n.id)}"`
+                                : `data-action="bind-egress" data-uid="${escapeDisplayText(acc.uid)}" data-node="${escapeDisplayText(IS_PROD_ENV ? n.id : n.name)}"`);
 
                         return `
                             <div ${clickAttr} style="${borderStyle}" class="flex min-w-0 justify-between items-center gap-2 px-2 py-2 ${borderCls} transition-colors text-left">
@@ -6380,13 +7420,8 @@ export function expiryTone(days) {
                                     ${topActionHtml}
                                 </div>
                             </div>
-                            <div class="flex justify-between items-center text-[10px] tracking-[0.12em] text-white/40">
-                                <span>${isSystemDefault ? '系统默认出口' : '账号绑定出口'}（当前：<strong class="text-white font-normal">${escapeDisplayText(targetEgress)}</strong>）</span>
-                                <span class="space-x-3">
-                                    <span class="tone-forced">&lt;800ms</span>
-                                    <span class="tone-guard">&ge;800ms</span>
-                                    <span class="text-white/28">超时不可选择</span>
-                                </span>
+                            <div class="flex items-center min-w-0 text-[10px] tracking-[0.12em] text-white/40" style="padding:2px 0;">
+                                <span class="min-w-0 block fade-truncate">${isSystemDefault ? '系统默认出口' : '账号绑定出口'}（当前：<strong class="text-white font-normal">${escapeDisplayText(targetEgress)}</strong>）</span>
                             </div>
                             <div class="grid grid-cols-3 gap-x-4 gap-y-1.5 pt-0.5">
                                 ${nodeCellsHtml}
@@ -6413,7 +7448,7 @@ export function expiryTone(days) {
                                     <div class="text-[12.5px] font-mono text-white/90 border-b border-white/15 pb-1 max-w-xl fade-truncate selectable-text">${escapeDisplayText(WBState.loginAuthUrl || '请点击下方按钮获取授权链接')}</div>
                                 </div>
                                 <div class="flex items-center space-x-3 py-0.5 max-w-xl whitespace-nowrap">
-                                    <button id="btn-oauth-action" class="editorial-text-btn shrink-0 ${WBState.oauthWaiting ? 'oauth-polling-pulse animate-pulse text-yellow-400 font-medium' : 'text-white'} text-[11.5px] px-0.5" data-action="open-oauth">${WBState.oauthWaiting ? '[ 授权等待中... ]' : '[ 跳转浏览器授权 &rarr; ]'}</button>
+                                        <button id="btn-oauth-action" class="editorial-text-btn shrink-0 ${WBState.oauthWaiting ? 'oauth-polling-pulse animate-pulse tone-guard font-medium' : 'text-white'} text-[11.5px] px-0.5" data-action="open-oauth">${WBState.oauthWaiting ? '[ 授权等待中... ]' : '[ 跳转浏览器授权 &rarr; ]'}</button>
                                     <button class="editorial-text-btn shrink-0 text-[11.5px] px-0.5 text-white/70 hover:text-white" data-action="reset-oauth">[ 重置 ]</button>
                                     <button id="btn-oauth-status" class="editorial-text-btn shrink-0 text-[11.5px] px-0.5" data-action="copy-oauth">[ 复制授权链接 ]</button>
                                     <span class="text-white/20 shrink-0">|</span>
@@ -6422,7 +7457,7 @@ export function expiryTone(days) {
                                         const btnCls = n ? (n.ping < 800 ? 'tone-forced font-medium' : 'tone-guard font-medium') : 'text-white/60 hover:text-white';
                                         if (!n) {
                                             const label = WBState.systemDefaultNodeName || (WBState.systemDefaultNode ? '已配置出口' : '未指定 (严禁直连)');
-                                            const defaultBtnCls = n ? (n.ping < 800 ? 'tone-forced font-medium' : 'tone-guard font-medium') : 'text-amber-400/80 font-medium';
+                    const defaultBtnCls = n ? (n.ping < 800 ? 'tone-forced font-medium' : 'tone-guard font-medium') : 'tone-guard font-medium';
                                             return `<button class="editorial-text-btn shrink-0 text-[11.5px] px-0.5 ${defaultBtnCls}" data-action="open-default-egress-stage" title="选择默认出网节点">[ 默认出口: ${escapeDisplayText(label)} ▾ ]</button>`;
                                         }
                                         const rawName = String(n.name || '').trim();
@@ -6435,14 +7470,16 @@ export function expiryTone(days) {
                                     <div class="mt-2 p-3 bg-white/[0.03] border border-white/10 rounded-sm space-y-2 max-w-xl">
                                         <div class="flex justify-between items-center text-[10.5px] text-white/50 tracking-wider">
                                             <span>选择系统默认出网节点（仅用于登录授权与未指定账号）</span>
-                                            <button class="editorial-text-btn text-white/40 hover:text-red-400" data-action="select-default-egress" data-node="">[ 恢复本机直连 ]</button>
+                                <button class="editorial-text-btn text-white/40 tone-fault-hover" data-action="select-default-egress" data-node="">[ 恢复本机直连 ]</button>
                                         </div>
                                         <div class="grid grid-cols-3 gap-2 pt-1">
                                             ${WBState.nodes.slice(0, 9).map(n => {
                                                 const isTimeout = Boolean(n.timeout || n.status === 'error' || (typeof n.ping === 'number' && n.ping >= 9999));
                                                 const isSelected = n.id === WBState.systemDefaultNode;
                                                 const borderCls = isSelected ? 'border-white/80 bg-white/[0.08]' : (isTimeout ? 'border-white/[0.05] opacity-35 cursor-not-allowed' : 'border-white/10 hover:border-white/40 cursor-pointer');
-                                                const clickAttr = isTimeout ? '' : `data-action="select-default-egress" data-node="${escapeDisplayText(n.id)}"`;
+                                                const clickAttr = isTimeout
+                                                    ? `data-action="bind-egress-timeout" data-node="${escapeDisplayText(n.id)}"`
+                                                    : `data-action="select-default-egress" data-node="${escapeDisplayText(n.id)}"`;
                                                 return `
                                                     <div ${clickAttr} class="flex justify-between items-center px-2 py-1.5 border ${borderCls} text-[10.5px]">
                                                         <span class="truncate flex-1 text-left ${isSelected ? 'text-white font-medium' : 'text-white/75'}" title="${escapeDisplayText(n.name)}">${escapeDisplayText(n.name)}</span>
@@ -6529,6 +7566,7 @@ export function expiryTone(days) {
                     }
 
                     const vIdx = (WBState.accountPage * pageSize + idx) * 2;
+                    const tokenExpiry = tokenExpiryPresentation(acc.tokenExpiresAt);
                     // 账号池排版重构：取消两端散开的 justify-between，改为一体化紧凑等宽流式对齐
                     // 消除原先“状态”与“出口”之间多达 150px 的超大空隙，间隙收拢为舒适的 32px
                     // 账号名采用 font-mono 与 108px 充足宽度，完全容纳 11 位数字账号，绝不触发边缘渐隐
@@ -6537,18 +7575,19 @@ export function expiryTone(days) {
                              data-hover-vertex="${vIdx}" data-hover-label="ACC // ${escapeDisplayText(String(acc.name || '').toUpperCase())}"
                              >
                             <div class="grid items-center text-left cursor-pointer shrink-0"
-                                 style="grid-template-columns: 108px 46px 74px 62px; column-gap: 10px;"
+                                 style="grid-template-columns: 108px 46px 74px 62px 54px; column-gap: 10px;"
                                  data-action="select-account-egress" data-uid="${escapeDisplayText(acc.uid)}" data-name="${escapeDisplayText(acc.name)}">
                                 <span class="text-white font-mono text-[11.5px] tracking-tight text-left truncate" title="${escapeDisplayText(acc.name)}">${escapeDisplayText(acc.name)}</span>
                                 <span class="${regionCls} text-[10.5px] font-['Space_Grotesk'] text-left tracking-wider" title="地区状态">${escapeDisplayText(acc.region)}</span>
                                 <span class="text-white/90 font-['Space_Grotesk'] tabular-nums text-left">${quotaStr}</span>
                                 <span class="text-[11px] ${statusCls} text-left tracking-tight">${statusText}</span>
+                                <span class="text-[11px] ${tokenExpiry.cls} font-['Space_Grotesk'] tabular-nums-left" title="访问令牌剩余有效期">${tokenExpiry.text}</span>
                             </div>
-                            <div class="flex items-center shrink-0 ml-8">
+                            <div class="flex items-center shrink-0 ml-4">
                                 <button class="editorial-text-btn w-[86px] max-w-[86px] text-left truncate ${egressCls}" title="点击更换绑定出口"
                                         data-action="select-account-egress" data-uid="${escapeDisplayText(acc.uid)}" data-name="${escapeDisplayText(acc.name)}">${escapeDisplayText(acc.egress)}</button>
-                                <button class="editorial-text-btn w-[30px] text-left shrink-0 ml-3.5" data-action="toggle-account-manual" data-uid="${escapeDisplayText(acc.uid)}">${actionLabel}</button>
-                                <button class="editorial-text-btn w-[30px] text-left shrink-0 ml-2.5 text-white/35 hover:text-red-400 transition-colors" title="永久删除该账号" data-action="delete-account" data-uid="${escapeDisplayText(acc.uid)}">删除</button>
+                                <button class="editorial-text-btn w-[30px] text-left shrink-0 ml-5" data-action="toggle-account-manual" data-uid="${escapeDisplayText(acc.uid)}">${actionLabel}</button>
+                                <button class="editorial-text-btn w-[30px] text-left shrink-0 ml-2.5 text-white/35 tone-fault-hover transition-colors" title="永久删除该账号" data-action="delete-account" data-uid="${escapeDisplayText(acc.uid)}">删除</button>
                             </div>
                         </div>
                     `;
@@ -6663,7 +7702,8 @@ export function expiryTone(days) {
 
                     innerListHtml = subSlice.map((s, idx) => {
                         const neverRefreshed = s.ageHours == null || !Number.isFinite(s.ageHours);
-                        const expired = !neverRefreshed && s.ageHours > WBState.configCacheHours;
+                        const expired = !neverRefreshed && WBState.configCacheHours > 0 && s.ageHours > WBState.configCacheHours;
+                        const subFailed = Boolean(s.lastError);
                         const nodeCnt = WBState.nodes.filter(n => n.subId === s.id).length;
                         const isSelectedSub = s.id === WBState.activeSubId;
                         const selectBtnHtml = isSelectedSub
@@ -6674,9 +7714,13 @@ export function expiryTone(days) {
                             ? `<button class="editorial-text-btn text-left text-white/50 hover:text-white" data-action="toggle-sub" data-sub-id="${escapeDisplayText(s.id)}">启用</button>`
                             : `<button class="editorial-text-btn text-left text-white/40 hover:text-white" data-action="toggle-sub" data-sub-id="${escapeDisplayText(s.id)}">停用</button>`;
 
-                        const delBtnHtml = `<button class="editorial-text-btn text-left text-white/35 hover:text-red-400 transition-colors" data-action="delete-sub" data-sub-id="${escapeDisplayText(s.id)}">删除</button>`;
+                const delBtnHtml = `<button class="editorial-text-btn text-left text-white/35 tone-fault-hover transition-colors" data-action="delete-sub" data-sub-id="${escapeDisplayText(s.id)}">删除</button>`;
 
                         const nodeCls = s.disabled ? 'text-white/20' : 'text-white/48';
+                        const statusText = subFailed
+                            ? '刷新失效'
+                            : (s.hasURL === false ? '缺少订阅链接' : neverRefreshed ? '尚未刷新' : WBState.configCacheHours < 0 ? `有效 (${s.ageHours.toFixed(1)}h / 永不刷新)` : expired ? `已缓存 (${s.ageHours.toFixed(1)}h)` : `有效 (${s.ageHours.toFixed(1)}h / ${WBState.configCacheHours}h)`);
+                        const statusCls = subFailed ? 'tone-guard' : 'tone-normal';
 
                         return `
                             <div id="sub-row-${escapeDisplayText(s.id)}" class="editorial-row py-3 grid items-center gap-x-4 text-xs text-left"
@@ -6687,8 +7731,8 @@ export function expiryTone(days) {
                                     <div class="text-[10.5px] text-white/35 mt-0.5 max-w-[168px] fade-truncate selectable-text" title="${escapeDisplayText(s.url)}">${escapeDisplayText(s.url)}</div>
                                 </div>
                                 <span class="${nodeCls} text-[11px] tabular-nums-left">${nodeCnt} 节点</span>
-                                <span class="text-[11px] tabular-nums-left ${expired ? 'tone-guard' : 'tone-normal'}">
-                                    ${s.hasURL === false ? '缺少订阅链接' : neverRefreshed ? '尚未刷新' : expired ? `已缓存 (${s.ageHours.toFixed(1)}h)` : `有效 (${s.ageHours.toFixed(1)}h / ${WBState.configCacheHours}h)`}
+                                <span class="text-[11px] tabular-nums-left ${statusCls}">
+                                    ${statusText}
                                 </span>
                                 <div class="flex items-center space-x-3">
                                     <button class="editorial-text-btn text-left" data-action="refresh-sub" data-sub-id="${escapeDisplayText(s.id)}">刷新</button>
@@ -6709,18 +7753,44 @@ export function expiryTone(days) {
                         if (!w || !w.message) continue;
                         const tone = w.type === 'same_ip' ? 'tone-fault' : 'tone-guard';
                         const uidList = Array.isArray(w.uids) && w.uids.length ? ` (${w.uids.join(', ')})` : '';
-                        egressWarnItems.push(`<div class="${tone} text-[11px] leading-snug">⚠ ${escapeDisplayText(w.message + uidList)}</div>`);
+                        egressWarnItems.push(`<div class="${tone} text-[11px]" style="line-height:1.4;">${escapeDisplayText(w.message + uidList)}</div>`);
                     }
                 }
+                const activeEgressAccounts = (WBState.accounts || []).filter(a =>
+                    a && a.manualOn && !a.blocked && !a.deletionPending &&
+                    !['BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED'].includes(a.state)
+                );
+                const activeAccountsForNode = (n) => activeEgressAccounts.filter(a => IS_PROD_ENV ? a.egressNodeId === n.id : a.egress === n.name);
+                const isNodeBoundActive = (n) => {
+                    const hasCount = Number.isInteger(n.activeAccountBindingCount);
+                    if (hasCount && n.activeAccountBindingCount > 0) return true;
+                    if (activeAccountsForNode(n).length > 0) return true;
+                    if (hasCount) return false;
+                    return !n.systemDefaultBound && (Number(n.bindingCount) || 0) > 0;
+                };
+                const failedNodes = subNodes.filter(n => n.timeout || n.status === 'error');
+                const activeBoundFailed = failedNodes.filter(isNodeBoundActive);
+                if (activeBoundFailed.length > 0) {
+                    const activeNames = [...new Set(activeBoundFailed.flatMap(n => activeAccountsForNode(n).map(a => a.name)).filter(Boolean))];
+                    const nameHint = activeNames.length ? `（账号：${activeNames.join('、')}）` : '';
+                    egressWarnItems.push(`<div class="tone-fault text-[11px]" style="line-height:1.4;">${activeBoundFailed.length} 个活跃账号绑定的节点已超时异常${nameHint}</div>`);
+                }
+                const systemDefaultFailed = failedNodes.filter(n => n.systemDefaultBound);
+                if (systemDefaultFailed.length > 0) {
+                    const names = systemDefaultFailed.map(n => n.name).filter(Boolean).join('、');
+                    egressWarnItems.push(`<div class="tone-fault text-[11px]" style="line-height:1.4;">系统默认出站节点（${names}）已超时异常</div>`);
+                }
                 const sharedNodesCount = subNodes.filter(n => {
-                    const cnt = IS_PROD_ENV ? (n.bindingCount ?? WBState.accounts.filter(a => a.egressNodeId === n.id).length) : WBState.accounts.filter(a => a.egress === n.name).length;
+                    const cnt = Number.isInteger(n.activeAccountBindingCount)
+                        ? n.activeAccountBindingCount
+                        : activeAccountsForNode(n).length;
                     return cnt > 1;
                 }).length;
                 if (sharedNodesCount > 0) {
-                    egressWarnItems.push(`<div class="tone-guard text-[11px] leading-snug">⚠ ${sharedNodesCount} 个节点绑定了多个账号，存在关联风控风险</div>`);
+                    egressWarnItems.push(`<div class="tone-guard text-[11px]" style="line-height:1.4;">${sharedNodesCount} 个节点绑定了多个账号，存在关联风控风险</div>`);
                 }
                 const egressWarnBannerHtml = WBState.egressTab === 'NODES' && egressWarnItems.length > 0
-                    ? `<div data-egress-warnings="true" class="mb-2 py-1.5 px-2.5 border-l-2 border-amber-400/60 bg-white/[0.03] space-y-1 text-left">${egressWarnItems.join('')}</div>`
+                    ? `<div data-egress-warnings="true" style="margin-top:8px;padding:6px 10px;border-left:2px solid ${(activeBoundFailed.length > 0 || systemDefaultFailed.length > 0) ? 'rgba(255,92,116,0.75)' : 'rgba(240,201,135,0.65)'};background:rgba(255,255,255,0.03);display:flex;flex-direction:column;gap:3px;text-align:left;">${egressWarnItems.join('')}</div>`
                     : '';
 
                 commitStageMarkup(container, `
@@ -6729,8 +7799,8 @@ export function expiryTone(days) {
                             <button class="editorial-tab ${WBState.egressTab==='NODES'?'active':''}" data-action="set-egress-tab" data-tab="NODES">节点列表</button>
                             <button class="editorial-tab ${WBState.egressTab==='SUBS'?'active':''}" data-action="set-egress-tab" data-tab="SUBS">订阅来源</button>
                         </div>
-                        ${egressWarnBannerHtml}
                         <div>${innerListHtml}</div>
+                        ${egressWarnBannerHtml}
                     </div>
                 `, animate);
                 return;
@@ -6767,14 +7837,39 @@ export function expiryTone(days) {
                 if (WBState.tasks.selectedStepCode) {
                     const step = WBState.tasks.steps.find(s => s.code === WBState.tasks.selectedStepCode);
                     if (step) {
-                        const failRows = (step.failures || []).map(f => `
-                            <div class="editorial-row py-2.5 grid items-center gap-x-4 text-xs text-left"
-                                 style="grid-template-columns: 124px 58px minmax(0, 1fr);">
-                                <span class="text-white font-medium truncate">${escapeDisplayText(f.name)}</span>
-                                <span class="text-white/42 text-[11px] font-['Space_Grotesk']">${escapeDisplayText(f.region)}</span>
-                                <span class="tone-fault text-[11.5px] truncate">${escapeDisplayText(f.reason)}</span>
+                        const detailGrid = 'grid-template-columns: 112px 52px minmax(0, 1fr) 68px;';
+                        const detailRow = (item, state, description, title) => {
+                            const credits = Number(item.creditsDelta) || 0;
+                            const result = state === 'failed'
+                                ? {text: '报错', cls: 'tone-fault'}
+                                : state === 'skipped'
+                                    ? {text: '跳过', cls: 'tone-guard'}
+                                    : {text: credits > 0 ? `+${credits}` : '—', cls: 'tone-forced'};
+                            return `
+                            <div class="editorial-row py-2 grid items-center gap-x-3 text-xs text-left" style="${detailGrid}">
+                                <span class="text-white/88 font-medium truncate">${escapeDisplayText(item.name || item.uid || '—')}</span>
+                                <span class="text-white/42 text-[11px] font-['Space_Grotesk'] truncate">${escapeDisplayText(item.region || '—')}</span>
+                                <span class="text-white/68 text-[11px] truncate" title="${escapeDisplayText(title)}">${escapeDisplayText(description)}</span>
+                                <span class="${result.cls} font-['Space_Grotesk'] tabular-nums-left text-[11px] text-right whitespace-nowrap">${escapeDisplayText(result.text)}</span>
                             </div>
-                        `).join('');
+                        `;
+                        };
+                        const failRows = (step.failures || []).map(item => {
+                            const fullText = item.reason || item.message || '执行失败';
+                            return detailRow(item, 'failed', compactTaskDescription(fullText, 'failed'), fullText);
+                        }).join('');
+                        const doneRows = (step.doneAccounts || []).map(item => {
+                            const fullText = item.message || '已完成';
+                            return detailRow(item, 'done', compactTaskDescription(fullText, 'done'), fullText);
+                        }).join('');
+                        const skipRows = (step.skips || []).map(item => {
+                            const fullText = item.reason || item.message || '已跳过';
+                            return detailRow(item, 'skipped', summarizeSkipDescription(item), fullText);
+                        }).join('');
+                        const sectionTitle = text => `<div class="pt-2 mt-2 border-t border-white/10 text-[10px] tracking-[0.12em] text-white/40 text-left">${text}</div>`;
+                        const detailBody = (doneRows || failRows || skipRows)
+                            ? `${failRows ? `${sectionTitle('失败账号及原因')}${failRows}` : ''}${doneRows ? `${sectionTitle('已完成账号明细')}${doneRows}` : ''}${skipRows ? `${sectionTitle('跳过账号明细')}${skipRows}` : ''}`
+                            : '<div class="py-3 text-xs text-white/45 text-left">本轮暂无账号明细。</div>';
 
                         commitStageMarkup(container, `
                             <div class="space-y-3">
@@ -6784,9 +7879,12 @@ export function expiryTone(days) {
                                         <span class="text-[11px] ${(step.failures?.length || 0) > 0 ? 'tone-fault' : 'text-white/45'}">
                                             已处理 ${step.processedCount ?? step.okCount}/${step.totalCount}，成功 ${step.okCount}，失败 ${step.failures?.length || 0}，跳过 ${step.skippedCount || 0}
                                         </span>
+                                        ${Number(step.creditsGained) > 0 ? `<span class="font-['Space_Grotesk'] tabular-nums-left text-[11px]" style="color:#98dfc2">+${step.creditsGained} 积分</span>` : ''}
                                     </div>
                                 </div>
-                                <div>${failRows || '<div class="py-4 text-xs text-white/45 text-left">暂无失败记录。</div>'}</div>
+                                <div style="max-height:168px;overflow-y:auto;padding-right:4px;">
+                                    ${detailBody}
+                                </div>
                             </div>
                         `, animate);
                         renderPagerControls(0, 1, '');
@@ -6795,35 +7893,29 @@ export function expiryTone(days) {
                     WBState.tasks.selectedStepCode = null;
                 }
 
+                const existingList = !animate && typeof container.querySelector === 'function'
+                    ? container.querySelector('[data-task-list="1"]')
+                    : null;
+                const existingRows = existingList && typeof existingList.querySelectorAll === 'function'
+                    ? existingList.querySelectorAll('.editorial-row[data-step-code]')
+                    : null;
+                if (existingList && existingRows && existingRows.length === WBState.tasks.steps.length) {
+                    WBState.tasks.steps.forEach((st, idx) => updateTaskRowElementInPlace(existingRows[idx], st, idx, false));
+                    renderPagerControls(0, 1, '');
+                    return;
+                }
+
                 const rowsHtml = WBState.tasks.steps.map((st, idx) => {
-                    const isCur = WBState.tasks.running && WBState.tasks.activeStep === idx;
-                    const failCnt = st.failures ? st.failures.length : Math.max(0, st.totalCount - st.okCount);
-                    const hasFault = failCnt > 0 && !(WBState.tasks.running && (st.progress ?? 0) < 12);
+                    const { stateLabel, stateCls, isEmpty, failCnt } = resolveTaskStatePresentation(st, idx);
 
-                    let stateLabel = st.backendState === 'pending' ? '待运行' : '正常';
-                    let stateCls = 'tone-normal';
-                    if (WBState.tasks.pausedAll || WBState.tasks.scheduleEnabled === false) {
-                        stateLabel = WBState.tasks.pausedAll ? '已暂停' : '排程停用';
-                        stateCls = 'tone-paused';
-                    } else if (isCur && !hasFault) {
-                        stateLabel = '执行中';
-                        stateCls = 'text-white';
-                    } else if (hasFault) {
-                        stateLabel = '报错';
-                        stateCls = 'tone-fault';
-                    }
-
-                    const processed = st.processedCount ?? st.okCount;
-                    // 执行数始终用白色、总数始终用暗白；失败数字独立成列并只在
-                    // 非零时变红，避免把“已处理”误读成失败数。
-                    const ratioHtml = `<span style="color:#fff">${processed}</span><span style="color:rgba(255,255,255,.42)">/${st.totalCount}</span>`;
-                    const failedHtml = failCnt > 0
-                        ? `<span class="tone-fault font-medium">${failCnt}</span>`
-                        : `<span class="text-white/45">0</span>`;
+                    const processed = st.processedCount ?? st.okCount ?? 0;
+                    const skipCnt = Number(st.skippedCount || 0);
+                    const ratioHtml = buildTaskRowRatioHtml(st, isEmpty);
+                    const failedHtml = buildTaskRowSkipFailHtml(st, isEmpty, failCnt);
 
                     return `
-                        <div class="editorial-row py-3 grid items-center gap-x-4 text-xs text-left cursor-pointer"
-                             style="grid-template-columns: minmax(120px, 144px) 108px 64px 48px 56px minmax(130px, 1fr);"
+                        <div class="editorial-row py-2 grid items-center gap-x-4 text-xs text-left cursor-pointer"
+                             style="grid-template-columns: minmax(120px, 144px) 108px 54px 58px 52px minmax(118px, 1fr);"
                              data-action="set-task-step" data-step-code="${st.code}"
                              data-hover-vertex="${idx * 3}" data-hover-label='STEP ${st.code} // ${processed}/${st.totalCount}'>
                             <div class="flex items-center space-x-3 min-w-0">
@@ -6831,29 +7923,31 @@ export function expiryTone(days) {
                                 <span class="text-white font-medium max-w-[124px] whitespace-nowrap overflow-hidden">${st.name}</span>
                             </div>
                             <div class="flex items-center">${renderTaskStatusLine(st, 108, animate)}</div>
-                            <div class="font-['Space_Grotesk'] tabular-nums-left" title="已处理 ${processed}，成功 ${st.okCount}，失败 ${failCnt}，跳过 ${st.skippedCount || 0}">${ratioHtml}</div>
-                            <div class="font-['Space_Grotesk'] tabular-nums-left" title="失败账号数">${failedHtml}</div>
+                            <div class="font-['Space_Grotesk'] tabular-nums-left" title="${isEmpty ? stateLabel : `已处理 ${processed}，成功 ${st.okCount}，跳过 ${skipCnt}，失败 ${failCnt}`}">${ratioHtml}</div>
+                            <div class="font-['Space_Grotesk'] tabular-nums-left" title="${isEmpty ? stateLabel : `跳过 ${skipCnt} / 报错 ${failCnt}`}">${failedHtml}</div>
                             <span class="text-white/52 font-['Space_Grotesk'] tabular-nums-left">${st.dur}</span>
-                            <span class="text-[11px] ${stateCls} text-left">${stateLabel}</span>
+                            <span class="text-[11px] ${stateCls} text-left truncate">${stateLabel}</span>
                         </div>
                     `;
                 }).join('');
 
-                commitStageMarkup(container, `<div>${rowsHtml}</div>`, animate);
+                commitStageMarkup(container, `<div data-task-list="1">${rowsHtml}</div>`, animate);
                 if (animate) {
                     requestAnimationFrame(() => {
                         const rows = container.querySelectorAll('.editorial-row');
                         rows.forEach((rowEl) => {
                             const shell = rowEl.querySelector('.task-line-shell');
                             if (!shell) return;
+                            const isEmptyTrack = shell.getAttribute('data-empty-track') === '1';
                             const activeTrack = shell.querySelector('.task-active-track');
                             const grayTrack = shell.querySelector('.task-gray-track');
                             const isP = !!WBState.tasks?.pausedAll || WBState.tasks?.scheduleEnabled === false;
                             if (activeTrack) {
                                 activeTrack.style.transition = 'width 0.55s cubic-bezier(0, 0, 0.2, 1)';
-                                activeTrack.style.width = isP ? '0%' : '100%';
+                                activeTrack.style.width = (isP || isEmptyTrack) ? '0%' : '100%';
                             }
                             if (grayTrack) {
+                                grayTrack.style.right = '0';
                                 grayTrack.style.transition = 'width 0.55s cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease';
                                 grayTrack.style.width = isP ? '100%' : '0%';
                                 grayTrack.style.boxShadow = isP ? '-2.5px 0 0 0 #050605' : 'none';
@@ -6876,9 +7970,10 @@ export function expiryTone(days) {
                     const pageOffset = WBState.usageModelPage * pageSize;
 
                     const rankRows = slice.map((r, idx) => `
-                        <div class="editorial-row py-2.5 grid items-center gap-x-4 text-xs text-left"
+                        <div class="editorial-row py-2.5 grid items-center gap-x-4 text-xs text-left cursor-pointer"
                              style="grid-template-columns: 168px 86px 136px 84px;"
                              data-hover-vertex="${(pageOffset + idx) * 4 + 2}" data-hover-label="${r.name.toUpperCase()}"
+                             data-action="open-usage-model" data-model="${escapeDisplayText(r.name)}" title="点击查看该模型 24H/6H 用量曲线"
                              >
                             <span class="text-white font-medium truncate">${r.name}</span>
                             <span class="text-white/55 tabular-nums-left">请求 <strong class="text-white/90 font-normal font-['Space_Grotesk']">${r.reqs}</strong></span>
@@ -6899,14 +7994,23 @@ export function expiryTone(days) {
                     return;
                 }
 
-                const ds = WBState.usageRange === '24H' ? WBState.usage24h : WBState.usage6h;
+                const range = WBState.usageRange === '6H' ? '6H' : '24H';
+                const model = WBState.selectedUsageModel;
+                const sourceDs = model
+                    ? (range === '24H' ? WBState.usageModel24h : WBState.usageModel6h)
+                    : (range === '24H' ? WBState.usage24h : WBState.usage6h);
+                const ds = sourceDs && Array.isArray(sourceDs.outVals)
+                    ? sourceDs
+                    : { labels: [], axisTicks: [], inVals: [], outVals: [] };
                 const maxV = Math.max(1, ...ds.outVals, ...ds.inVals) * 1.15;
                 const w = 520, h = 128;
-                const outPts = ds.outVals.map((v, i) => `${(((i + 0.5) / ds.outVals.length) * w).toFixed(1)},${(h - 18 - (v / maxV) * (h - 32)).toFixed(1)}`).join(' ');
-                const inPts  = ds.inVals.map((v, i) => `${(((i + 0.5) / ds.inVals.length) * w).toFixed(1)},${(h - 18 - (v / maxV) * (h - 32)).toFixed(1)}`).join(' ');
+                const outDenom = Math.max(1, ds.outVals.length - 1);
+                const inDenom = Math.max(1, ds.inVals.length - 1);
+                const outPts = ds.outVals.map((v, i) => `${(ds.outVals.length <= 1 ? w : (i / outDenom) * w).toFixed(1)},${(h - 18 - (v / maxV) * (h - 32)).toFixed(1)}`).join(' ');
+                const inPts  = ds.inVals.map((v, i) => `${(ds.inVals.length <= 1 ? w : (i / inDenom) * w).toFixed(1)},${(h - 18 - (v / maxV) * (h - 32)).toFixed(1)}`).join(' ');
 
-                const hIdx = WBState.usageHoverIdx >= 0 ? WBState.usageHoverIdx : ds.labels.length - 1;
-                const curX = (((hIdx + 0.5) / ds.labels.length) * w).toFixed(1);
+                const hIdx = WBState.usageHoverIdx >= 0 ? Math.min(ds.labels.length - 1, WBState.usageHoverIdx) : ds.labels.length - 1;
+                const curX = (ds.labels.length <= 1 ? w : (hIdx / Math.max(1, ds.labels.length - 1)) * w).toFixed(1);
 
                 const hitCols = ds.labels.map((lb, i) => `
                     <div class="flex-1 h-full cursor-crosshair"
@@ -6918,31 +8022,46 @@ export function expiryTone(days) {
                 const clipDef = animate ? `<defs><clipPath id="${clipId}"><rect x="0" y="0" width="540" height="140" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
                 const clipAttr = animate ? `clip-path="url(#${clipId})"` : '';
 
+                const activeTotals = model ? WBState.usageModelTotals : WBState.usageTotals;
+                const totalOut = (range === '24H' && activeTotals)
+                    ? (activeTotals.completion_tokens || 0)
+                    : (ds.outVals || []).reduce((a, b) => a + b, 0);
+                const totalIn = (range === '24H' && activeTotals)
+                    ? (activeTotals.prompt_tokens || 0)
+                    : (ds.inVals || []).reduce((a, b) => a + b, 0);
+
                 commitStageMarkup(container, `
-                    <div class="space-y-3 pt-0.5">
-                        <div class="flex items-center justify-between text-[10.5px] tracking-[0.14em] text-white/45 whitespace-nowrap overflow-hidden text-ellipsis w-full">
-                            <div class="flex items-center space-x-3 tabular-nums-left whitespace-nowrap overflow-hidden text-ellipsis">
-                                <span id="usage-cursor-readout">时刻 <strong class="text-white font-normal">${ds.labels[hIdx] || ''}</strong> &mdash; 输出 ${formatTokenCompact(ds.outVals[hIdx] || 0)} / 输入 ${formatTokenCompact(ds.inVals[hIdx] || 0)}</span>
-                                <span class="text-white/28">|</span>
-                                <span class="text-white/60">${WBState.usageRange}区间累计: 输出 ${formatTokenCompact(ds.outVals.reduce((a,b)=>a+b,0))} / 输入 ${formatTokenCompact(ds.inVals.reduce((a,b)=>a+b,0))}</span>
-                            </div>
+                    <div class="space-y-3 pt-0.5 text-left">
+                        ${model ? `<div class="flex items-center justify-between text-[10.5px] tracking-[0.14em] text-white/45" data-usage-model-view="true">
+                            <span class="text-white/80">MODEL // ${escapeDisplayText(model)}</span>
+                            <span>${range} TOKEN CURVE</span>
+                        </div>` : ''}
+                        <div class="flex items-center w-full whitespace-nowrap overflow-hidden text-ellipsis tabular-nums-left" style="font-size:10.5px;line-height:1.35;letter-spacing:0.06em;color:rgba(255,255,255,0.48)">
+                            <span id="usage-cursor-readout" class="tabular-nums-left whitespace-nowrap">${buildUsageCursorReadoutMarkup(ds.labels[hIdx], ds.outVals[hIdx], ds.inVals[hIdx])}</span>
+                            <span style="margin:0 8px;color:rgba(255,255,255,0.28)">|</span>
+                            <span id="usage-total-readout" class="tabular-nums-left whitespace-nowrap" style="color:rgba(255,255,255,0.62)">总输出 <span class="tabular-nums-left whitespace-nowrap" style="display:inline-block;min-width:52px;color:rgba(255,255,255,0.88)">${formatTokenCompact(totalOut)}</span> / 总输入 <span class="tabular-nums-left whitespace-nowrap" style="display:inline-block;min-width:52px;color:rgba(255,255,255,0.88)">${formatTokenCompact(totalIn)}</span></span>
                         </div>
                         <div class="relative w-full h-[132px]">
-                            <svg viewBox="0 0 ${w} ${h}" class="w-full h-full overflow-visible">
+                            <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" class="w-full h-full overflow-visible">
                                 ${clipDef}
-                                <line x1="0" y1="${h - 18}" x2="${w}" y2="${h - 18}" stroke="rgba(255,255,255,0.1)" stroke-width="1" />
-                                <line id="usage-cursor-line" x1="${curX}" y1="6" x2="${curX}" y2="${h - 18}" stroke="rgba(255,255,255,0.32)" stroke-width="1" stroke-dasharray="2 3" />
+                                <line x1="0" y1="${h - 18}" x2="${w}" y2="${h - 18}" stroke="rgba(255,255,255,0.1)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                                <line id="usage-cursor-line" x1="${curX}" y1="6" x2="${curX}" y2="${h - 18}" stroke="rgba(255,255,255,0.32)" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke" />
                                 <g ${clipAttr}>
-                                    <polyline fill="none" stroke="#ffffff" stroke-width="1.4" points="${outPts}" />
-                                    <polyline fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="1.15" stroke-dasharray="3 4" points="${inPts}" />
+                                    <polyline fill="none" stroke="#ffffff" stroke-width="1.4" vector-effect="non-scaling-stroke" points="${outPts}" />
+                                    <polyline fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="1.15" stroke-dasharray="3 4" vector-effect="non-scaling-stroke" points="${inPts}" />
                                 </g>
                             </svg>
                             <div class="absolute inset-0 flex">${hitCols}</div>
                         </div>
                         <div class="relative w-full h-4 mt-1 text-[9.5px] tracking-[0.14em] text-white/40 font-mono">
-                            ${(ds.axisTicks || ds.labels).map((l, i) => {
-                                const ticks = ds.axisTicks || ds.labels;
-                                const pct = (i / (ticks.length - 1)) * 100;
+                            ${(ds.axisTicks || ds.labels).map((l, i, arr) => {
+                                if (i === 0) {
+                                    return `<span class="absolute whitespace-nowrap" style="left:0; transform:none;">${l}</span>`;
+                                }
+                                if (i === arr.length - 1) {
+                                    return `<span class="absolute whitespace-nowrap" style="right:0; transform:none;">${l}</span>`;
+                                }
+                                const pct = (i / (arr.length - 1)) * 100;
                                 return `<span class="absolute whitespace-nowrap" style="left:${pct.toFixed(2)}%; transform:translateX(-50%);">${l}</span>`;
                             }).join('')}
                         </div>
@@ -7275,44 +8394,93 @@ export function expiryTone(days) {
             // - 点击按钮 1 切入时间-错误量关系数学模型（Hawkes 自激指数衰减曲线 + 左起由快到慢蔓延动画）
             if (ch === 'logs') {
                 if (WBState.logView === 'MODEL') {
-                    const em = WBState.errorModelSeries;
-                    const maxL = 4.2;
-                    const w = 520, h = 126;
+                    const separate = isLogModelSeparateMode();
+                    const geometry = getErrorModelGeometry(WBState.errorModelSeries, separate);
+                    const {
+                        labels, rawCounts, okCounts, warnCounts, errCounts, warnLine, midL, maxL,
+                        width: w, height: h, padL, padR, padT,
+                        baselineY, xAt, yAt, barYAt
+                    } = geometry;
+                    const plotRight = w - padR;
+                    const densePts = buildErrorModelCurvePoints(geometry, 96).map(point => `${point.x},${point.y}`);
+                    const warnY = yAt(warnLine);
+                    const hIdx = hoverErrorModelIndex(geometry);
+                    const curX = xAt(hIdx).toFixed(1);
+                    const axisLabel = (value) => String(Math.round(value));
 
-                    // 生成高密度连续数学模型平滑曲线点集：λ(t) 在采样点间按 Hawkes 指数核连续插值
-                    const densePts = [];
-                    const samples = 48;
-                    for (let s = 0; s <= samples; s++) {
-                        const u = (s / samples) * (em.lambdaVals.length - 1);
-                        const i0 = Math.floor(u);
-                        const i1 = Math.min(em.lambdaVals.length - 1, i0 + 1);
-                        const f = u - i0;
-                        const smoothF = f * f * (3 - 2 * f);
-                        const val = em.lambdaVals[i0] * (1 - smoothF) + em.lambdaVals[i1] * smoothF;
-                        const px = (s / samples) * w;
-                        const py = h - 18 - (Math.min(maxL, val) / maxL) * (h - 30);
-                        densePts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
+                    const tickValues = [];
+                    for (const value of [0, midL, maxL]) {
+                        const key = Math.round(value);
+                        if (!tickValues.includes(key)) tickValues.push(key);
                     }
-
-                    const warnY = (h - 18 - (em.warnLine / maxL) * (h - 30)).toFixed(1);
-                    const hIdx = WBState.logModelHoverIdx >= 0 ? WBState.logModelHoverIdx : (em.labels.length - 1);
-                    const curX = ((hIdx / (em.labels.length - 1)) * w).toFixed(1);
-
-                    // 离散观测脉冲柱
-                    const impulseBars = em.rawCounts.map((cnt, i) => {
-                        if (cnt <= 0) return '';
-                        const bx = ((i / (em.rawCounts.length - 1)) * w).toFixed(1);
-                        const bh = Math.max(2, (cnt / maxL) * (h - 30));
-                        const by = (h - 18 - bh).toFixed(1);
-                        const strokeCol = cnt >= 3 ? '#ff5c74' : 'rgba(255,255,255,0.28)';
-                        return `<line x1="${bx}" y1="${h - 18}" x2="${bx}" y2="${by}" stroke="${strokeCol}" stroke-width="2.2" />`;
+                    const yAxisTicks = tickValues.map(value => {
+                        const y = yAt(value).toFixed(1);
+                        const lbl = axisLabel(value);
+                        return `
+                            <line x1="${padL}" y1="${y}" x2="${plotRight}" y2="${y}" stroke="rgba(255,255,255,0.06)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                            <line x1="${padL - 3}" y1="${y}" x2="${padL}" y2="${y}" stroke="rgba(255,255,255,0.34)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                            <text data-axis-value="${lbl}" x="${padL - 5}" y="${(Number(y) + 3).toFixed(1)}" text-anchor="end" font-size="8.5" style="font-size:8.5px" font-family="ui-monospace, monospace" fill="rgba(255,255,255,0.48)">${lbl}</text>
+                        `;
                     }).join('');
-
-                    const hitCols = em.labels.map((_, i) => `
+                    const hitCols = labels.map((_, i) => `
                         <div class="flex-1 h-full cursor-crosshair"
                              data-hover-model="ErrorModel" data-hover-idx="${i}"
                              ></div>
                     `).join('');
+                    const hitLeftPct = (padL / w * 100).toFixed(3);
+                    const hitRightPct = (padR / w * 100).toFixed(3);
+                    if (separate) {
+                        const focus = getLogModelFocusSeries();
+                        const seriesDefs = Object.entries(LOG_MODEL_SERIES_META).map(([key, meta]) => ({
+                            key,
+                            meta,
+                            values: key === 'ok' ? (okCounts || []) : (key === 'warn' ? (warnCounts || []) : (errCounts || rawCounts))
+                        }));
+                        const orderedSeries = focus
+                            ? [...seriesDefs.filter(item => item.key !== focus), ...seriesDefs.filter(item => item.key === focus)]
+                            : seriesDefs;
+                        const seriesMarkup = orderedSeries.map(item => {
+                            const isFocused = focus === item.key;
+                            const dimmed = Boolean(focus) && !isFocused;
+                            const points = buildErrorModelValueCurvePoints(geometry, item.values, 96)
+                                .map(point => `${point.x},${point.y}`).join(' ');
+                            const lineId = item.key === 'warn' ? 'err-model-warn-line-state' : `err-model-${item.key}-line`;
+                            return `<g data-log-series-group="${item.key}">
+                                <polyline id="${lineId}" data-log-series-line="1" data-log-series="${item.key}" data-action="toggle-log-series" data-series="${item.key}" fill="none" stroke="${item.meta.color}" stroke-width="${isFocused ? '2.1' : '1.15'}" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="${item.meta.dash}" opacity="${dimmed ? '0.16' : '1'}" vector-effect="non-scaling-stroke" points="${points}" style="cursor:pointer;opacity:${dimmed ? '0.16' : '1'};stroke-width:${isFocused ? '2.1' : '1.15'};filter:${isFocused ? `drop-shadow(0 0 3px ${item.meta.color})` : 'none'};transition:opacity 450ms cubic-bezier(0.22, 1, 0.36, 1), stroke-width 450ms cubic-bezier(0.22, 1, 0.36, 1), filter 450ms ease;" />
+                                <polyline data-log-series-hit="1" data-log-series="${item.key}" data-action="toggle-log-series" data-series="${item.key}" fill="none" stroke="transparent" stroke-width="14" points="${points}" pointer-events="stroke" style="cursor:pointer;" />
+                            </g>`;
+                        }).join('');
+                        const readout = buildLogModelSeriesReadout({...geometry, okCounts, warnCounts, errCounts}, hIdx);
+                        commitStageMarkup(container, `
+                            <div class="space-y-2.5 pt-0.5 text-left">
+                                <div class="flex justify-between items-center whitespace-nowrap" style="font-size:10.5px;letter-spacing:0.10em;color:rgba(255,255,255,0.48)">
+                                    <span id="err-model-readout" class="tabular-nums-left">${readout}</span>
+                                    <span class="font-mono whitespace-nowrap" style="font-size:9.5px;letter-spacing:0.06em;color:rgba(255,255,255,0.40)">Ns(t) = &Sigma; 1[status=s] &middot; Ymax=max(10,&lceil;Nmax&rceil;)</span>
+                                </div>
+                                <div class="relative w-full h-[130px]">
+                                    <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" data-err-model-svg="1" data-action="clear-log-series-highlight" data-plot-left="${padL}" data-plot-right="${plotRight}" data-plot-top="${padT}" data-plot-bottom="${baselineY}" class="w-full h-full overflow-visible" style="cursor:default;">
+                                        <line id="err-model-y-axis" x1="${padL}" y1="${padT}" x2="${padL}" y2="${baselineY}" stroke="rgba(255,255,255,0.45)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                                        ${yAxisTicks}
+                                        <line x1="${padL}" y1="${baselineY}" x2="${plotRight}" y2="${baselineY}" stroke="rgba(255,255,255,0.22)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                                        ${seriesMarkup}
+                                        <line id="err-model-separate-cursor-line" x1="${curX}" y1="${padT}" x2="${curX}" y2="${baselineY}" stroke="rgba(255,255,255,0.30)" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke" pointer-events="none" />
+                                    </svg>
+                                    <div class="absolute flex" style="left:${hitLeftPct}%;right:${hitRightPct}%;top:0;bottom:0;pointer-events:none;">${hitCols}</div>
+                                </div>
+                                <div class="flex justify-between" style="padding-left:${hitLeftPct}%;font-size:9.5px;letter-spacing:0.14em;color:rgba(255,255,255,0.42)">
+                                    ${labels.map(l => `<span class="whitespace-nowrap">${l}</span>`).join('')}
+                                </div>
+                            </div>
+                        `, animate);
+                        renderPagerControls(0, 1, '');
+                        return;
+                    }
+                    const impulseBars = rawCounts.map((cnt, i) => {
+                        if (cnt <= 0) return '';
+                        const bx = xAt(i).toFixed(1);
+                        const by = Math.max(padT, Math.min(baselineY, barYAt(cnt))).toFixed(1);
+                        return `<line class="err-model-impulse-bar" data-count="${cnt}" x1="${bx}" y1="${baselineY}" x2="${bx}" y2="${by}" stroke="rgba(255,255,255,0.34)" stroke-width="1.5" vector-effect="non-scaling-stroke" />`;
+                    }).join('');
 
                     const clipId = 'err-clip-' + (++WBState.chartClipSeq);
                     const clipDef = animate ? `<defs><clipPath id="${clipId}"><rect x="0" y="0" width="540" height="140" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
@@ -7320,25 +8488,27 @@ export function expiryTone(days) {
 
                     commitStageMarkup(container, `
                         <div class="space-y-2.5 pt-0.5 text-left">
-                            <div class="flex justify-between items-center text-[10.5px] tracking-[0.12em] text-white/45">
-                                <span id="err-model-readout" class="tabular-nums-left">时段 <strong class="text-white font-normal">${em.labels[hIdx]}</strong> &mdash; 强度 &lambda;(t) = <strong class="text-white font-normal">${em.lambdaVals[hIdx].toFixed(2)}</strong> / 观测 ${em.rawCounts[hIdx]} 次</span>
-                                <span class="font-mono text-[10px] text-white/40">&lambda;(t)=&mu;+&Sigma;&alpha;e<sup>-&beta;&Delta;t</sup> (&beta;=0.64)</span>
+                            <div class="flex justify-between items-center whitespace-nowrap" style="font-size:10.5px;letter-spacing:0.10em;color:rgba(255,255,255,0.48)">
+                                <span id="err-model-readout" class="tabular-nums-left">时段 <strong style="color:#ffffff;font-weight:400">${labels[hIdx]}</strong> &mdash; 观测报错 <strong style="color:#ffffff;font-weight:400">${rawCounts[hIdx]}</strong> 次</span>
+                                <span class="font-mono whitespace-nowrap" style="font-size:9.5px;letter-spacing:0.06em;color:rgba(255,255,255,0.40)">Ymax=max(10,&lceil;Emax&rceil;) &middot; Ymid=&lceil;Ymax/2&rceil;</span>
                             </div>
                             <div class="relative w-full h-[130px]">
-                                <svg viewBox="0 0 ${w} ${h}" class="w-full h-full overflow-visible">
+                                <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" data-plot-left="${padL}" data-plot-right="${plotRight}" data-plot-top="${padT}" data-plot-bottom="${baselineY}" class="w-full h-full overflow-visible">
                                     ${clipDef}
-                                    <line x1="0" y1="${h - 18}" x2="${w}" y2="${h - 18}" stroke="rgba(255,255,255,0.10)" stroke-width="1" />
-                                    <line x1="0" y1="${warnY}" x2="${w}" y2="${warnY}" stroke="rgba(255,92,116,0.38)" stroke-width="1" stroke-dasharray="3 4" />
-                                    <line id="err-model-cursor-line" x1="${curX}" y1="6" x2="${curX}" y2="${h - 18}" stroke="rgba(255,255,255,0.30)" stroke-width="1" stroke-dasharray="2 3" />
+                                    <line id="err-model-y-axis" x1="${padL}" y1="${padT}" x2="${padL}" y2="${baselineY}" stroke="rgba(255,255,255,0.45)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                                    ${yAxisTicks}
+                                    <line x1="${padL}" y1="${baselineY}" x2="${plotRight}" y2="${baselineY}" stroke="rgba(255,255,255,0.22)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                                    <line id="err-model-warn-line" x1="${padL}" y1="${warnY.toFixed(1)}" x2="${plotRight}" y2="${warnY.toFixed(1)}" stroke="rgba(255,92,116,0.45)" stroke-width="1" stroke-dasharray="3 4" vector-effect="non-scaling-stroke" />
                                     <g ${clipAttr}>
                                         ${impulseBars}
-                                        <polyline fill="none" stroke="#ffffff" stroke-width="1.45" points="${densePts.join(' ')}" />
+                                        <polyline id="err-model-lambda-curve" fill="none" stroke="#ffffff" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" points="${densePts.join(' ')}" />
                                     </g>
+                                    <line id="err-model-cursor-line" x1="${curX}" y1="${padT}" x2="${curX}" y2="${baselineY}" stroke="rgba(255,255,255,0.30)" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke" />
                                 </svg>
-                                <div class="absolute inset-0 flex">${hitCols}</div>
+                                <div class="absolute flex" style="left:${hitLeftPct}%;right:${hitRightPct}%;top:0;bottom:0">${hitCols}</div>
                             </div>
-                            <div class="flex justify-between text-[9.5px] tracking-[0.14em] text-white/32">
-                                ${em.labels.map(l => `<span>${l}</span>`).join('')}
+                            <div class="flex justify-between" style="padding-left:${hitLeftPct}%;font-size:9.5px;letter-spacing:0.14em;color:rgba(255,255,255,0.42)">
+                                ${labels.map(l => `<span class="whitespace-nowrap">${l}</span>`).join('')}
                             </div>
                         </div>
                     `, animate);
@@ -7346,20 +8516,132 @@ export function expiryTone(days) {
                     return;
                 }
 
+                const buildLogCalloutCard = (accentColor, innerHtml, compact = false) =>
+                    `<div style="padding:${compact ? '6px 10px' : '7px 10px'};border-left:2px solid ${accentColor};background:rgba(255,255,255,0.03);margin-top:${compact ? '0' : '6px'};">${innerHtml}</div>`;
                 if (WBState.selectedLogId) {
                     const item = WBState.logs.find(x => x.id === WBState.selectedLogId);
                     if (item) {
-                        const accName = getAccountNameByUid(item.uid);
+                        const stKey = resolveLogStatusKey(item);
+                        const statusText = stKey === 'ok' ? '正常' : (stKey === 'warn' ? '警告' : '报错');
+                        const statusColor = stKey === 'ok' ? '#98dfc2' : (stKey === 'warn' ? '#f0c987' : '#ff5c74');
+                        const sourceLabel = ({auto: '自动排程', manual: '手动触发', recovery: '断点续跑', system: '系统运行', api: '模型接口'})[item.source] || item.source || '系统';
+                        let extraDetailHtml = '';
+
+                        if (item.kind === 'task_round') {
+                            // 失败账号直接取自 failedAccounts（或 accountReturns 中 failed 状态）；只展示失败与跳过明细，隐藏冗长正常账号列表
+                            const failItems = (item.failedAccounts && item.failedAccounts.length > 0)
+                                ? item.failedAccounts
+                                : (item.accountReturns || []).filter(r => r.status === 'failed').map(r => ({ name: r.name, uid8: r.uid8, step: r.step, reason: r.message }));
+                            const skipItems = (item.accountReturns || []).filter(r => r.status === 'skipped');
+                            const failList = failItems.map(f => buildLogCalloutCard('#ff5c74', `
+                                <div class="text-[11px] flex justify-between gap-3">
+                                    <span class="text-white/90 shrink-0">${escapeDisplayText(f.name || f.uid8 || '—')}${f.step ? ` · ${escapeDisplayText(f.step)}` : ''}</span>
+                                    <span class="tone-fault text-right break-all">${escapeDisplayText(f.reason || '执行失败')}</span>
+                                </div>
+                            `)).join('');
+                            const skipList = skipItems.map(r => {
+                                const msgText = String(r.message || '');
+                                const rStatus = r.disabled_skipped
+                                    ? '停用跳过'
+                                    : (msgText.includes('非夜间窗口') ? '窗口休眠' : ((msgText.includes('401') || msgText.includes('Token')) && !msgText.includes('有效期') ? '异常跳过' : '冷却跳过'));
+                                const rColor = r.disabled_skipped ? '#f0c987' : 'rgba(255,255,255,0.52)';
+                                const accent = r.disabled_skipped ? '#f0c987' : 'rgba(255,255,255,0.28)';
+                                const nextAvailable = r.disabled_skipped ? '' : formatNextAvailableCST(r);
+                                const displayMessage = nextAvailable
+                                    ? `${nextAvailable} 可用`
+                                    : stripDisplayedCreditsSuffix(msgText || '—');
+                                return buildLogCalloutCard(accent, `
+                                    <div class="grid items-center gap-2 text-[11px]" style="grid-template-columns: 96px 56px 58px minmax(0, 1fr);">
+                                        <span class="text-white/88 truncate">${escapeDisplayText(r.name || r.uid8 || '—')}</span>
+                                        <span class="text-white/45 font-mono truncate">${escapeDisplayText(r.step || '—')}</span>
+                                        <span style="color:${rColor}">${rStatus}</span>
+                                        <span class="text-white/68 truncate" title="${escapeDisplayText(msgText || '—')}">${escapeDisplayText(displayMessage || '—')}</span>
+                                    </div>
+                                `);
+                            }).join('');
+                            const exceptionBody = (failList || skipList)
+                                ? `${failList ? `<div><div class="text-[9.5px] tracking-[0.12em] text-white/40">失败账号及原因</div>${failList}</div>` : ''}${skipList ? `<div style="margin-top:8px;"><div class="text-[9.5px] tracking-[0.12em] text-white/40">跳过账号明细</div>${skipList}</div>` : ''}`
+                                : '<div class="py-3 text-xs text-white/45">本轮全部账号正常完成，无失败或跳过。</div>';
+                            extraDetailHtml = `
+                                <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:6px 0;margin-top:2px;border-bottom:1px solid rgba(255,255,255,0.1);" class="text-xs tabular-nums-left">
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">获得积分</span><div style="color:#98dfc2;font-weight:600;margin-top:2px;">+${escapeDisplayText(item.creditsGained || 0)}</div></div>
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">成功数</span><div class="text-white" style="margin-top:2px;">${escapeDisplayText(item.succeeded || 0)}</div></div>
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">跳过数</span><div style="color:${(item.skipped || 0) > 0 ? '#f0c987' : 'rgba(255,255,255,0.75)'};margin-top:2px;">${escapeDisplayText(item.skipped || 0)}</div></div>
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">失败数</span><div style="color:${(item.failed || 0) > 0 ? '#ff5c74' : '#ffffff'};margin-top:2px;">${escapeDisplayText(item.failed || 0)}</div></div>
+                                </div>
+                                <div style="max-height:106px;overflow-y:auto;padding-top:6px;padding-right:4px;overscroll-behavior:contain;">${exceptionBody}</div>
+                            `;
+                        } else if (item.kind === 'egress_refresh') {
+                            const failSubList = (item.failedSubscriptions || []).map(fs => buildLogCalloutCard('#ff5c74', `
+                                <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;" class="text-[11px]">
+                                    <span class="text-white/90 font-medium shrink-0" style="line-height:1.35;">${escapeDisplayText(fs.name || '订阅')}</span>
+                                    <span class="tone-fault text-right truncate" style="line-height:1.35;">${escapeDisplayText(fs.reason || '刷新失败')}</span>
+                                </div>
+                            `, true)).join('');
+                            const boundTimeoutCnt = item.boundNodesFailed || (stKey === 'warn' && !(item.subsFailed > 0) ? 1 : 0);
+                            const detailSectionHtml = failSubList
+                                ? `<div style="padding-top:6px;"><div style="font-size:9.5px;letter-spacing:0.12em;color:rgba(255,255,255,0.45);margin-bottom:4px;">失败订阅链接</div><div style="max-height:102px;overflow-y:auto;padding-right:4px;overscroll-behavior:contain;display:flex;flex-direction:column;gap:5px;">${failSubList}</div></div>`
+                                : `<div style="max-height:108px;overflow-y:auto;padding-top:6px;padding-right:4px;overscroll-behavior:contain;">${
+                                    boundTimeoutCnt > 0
+                                        ? buildLogCalloutCard('#f0c987', `<div class="text-[11px] tone-guard">${escapeDisplayText(item.detail || (`${boundTimeoutCnt} 个账号绑定节点出现超时`))}</div>`, true)
+                                        : (item.detail
+                                            ? buildLogCalloutCard('rgba(255,255,255,0.28)', `<div style="line-height:1.45;" class="text-[11px] font-mono text-white/75 break-all">${escapeDisplayText(item.detail)}</div>`, true)
+                                            : '<div class="py-3 text-xs text-white/45">订阅与节点刷新正常。</div>')
+                                }</div>`;
+                            extraDetailHtml = `
+                                <div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;padding:6px 0;margin-top:2px;border-bottom:1px solid rgba(255,255,255,0.1);" class="text-xs tabular-nums-left">
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">节点成功</span><div style="color:#98dfc2;margin-top:2px;">${escapeDisplayText(item.nodesSucceeded || 0)}</div></div>
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">节点失败</span><div style="color:${(item.nodesFailed || 0) > 0 ? '#f0c987' : '#ffffff'};margin-top:2px;">${escapeDisplayText(item.nodesFailed || 0)}</div></div>
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">绑定节点超时</span><div style="color:${boundTimeoutCnt > 0 ? '#f0c987' : '#ffffff'};margin-top:2px;">${escapeDisplayText(boundTimeoutCnt)}</div></div>
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">订阅成功</span><div style="color:#98dfc2;margin-top:2px;">${escapeDisplayText(item.subsSucceeded || 0)}</div></div>
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">订阅失败</span><div style="color:${(item.subsFailed || 0) > 0 ? '#ff5c74' : '#ffffff'};margin-top:2px;">${escapeDisplayText(item.subsFailed || 0)}</div></div>
+                                </div>
+                                ${detailSectionHtml}
+                            `;
+                        } else if (item.kind === 'system_update' || item.kind === 'account_import' || item.kind === 'account_state') {
+                            const namesText = (item.accountNames || []).join(', ');
+                            const failList = (item.failedAccounts || []).map(f => buildLogCalloutCard('#ff5c74', `
+                                <div class="text-[11px] flex justify-between gap-2">
+                                    <span class="text-white/90">${escapeDisplayText(f.name || f.uid8 || '—')}</span>
+                                    <span class="tone-fault text-right break-all">${escapeDisplayText(f.reason || '失败')}</span>
+                                </div>
+                            `)).join('');
+                            extraDetailHtml = `
+                                <div style="max-height:118px;overflow-y:auto;padding-top:8px;padding-right:4px;overscroll-behavior:contain;border-top:1px solid rgba(255,255,255,0.1);" class="text-xs text-white/65">
+                                    ${item.currentVersion || item.targetVersion ? `<div style="margin-bottom:4px;">版本变更：${escapeDisplayText(item.currentVersion || '—')} &rarr; ${escapeDisplayText(item.targetVersion || '—')}</div>` : ''}
+                                    ${item.importedCount || item.retainedCount || item.failed ? `<div style="margin-bottom:4px;">新增 ${escapeDisplayText(item.importedCount || 0)} &bull; 保留更新 ${escapeDisplayText(item.retainedCount || 0)} &bull; 失败 ${escapeDisplayText(item.failed || 0)}</div>` : ''}
+                                    ${namesText ? `<div class="text-white/55 break-all" style="margin-bottom:4px;">涉及账号：${escapeDisplayText(namesText)}</div>` : ''}
+                                    ${failList ? `<div style="margin-top:6px;"><div class="text-[9.5px] tracking-[0.12em] text-white/40">失败记录</div>${failList}</div>` : ''}
+                                    ${item.detail ? buildLogCalloutCard('rgba(255,255,255,0.28)', `<div class="text-[11px] font-mono text-white/80 selectable-text break-all">${escapeDisplayText(item.detail)}</div>`) : ''}
+                                </div>
+                            `;
+                        } else if (item.kind === 'schedule_skipped') {
+                            const detailText = item.detail || '排程已停用，本轮未执行账号任务。';
+                            extraDetailHtml = `
+                                <div style="padding-top:4px;" class="text-left">
+                                    <div style="color:rgba(255,255,255,0.42);font-size:9.5px;letter-spacing:0.14em;margin-bottom:4px;">排程跳过详情</div>
+                                    <div style="max-height:110px;overflow-y:auto;padding-right:4px;overscroll-behavior:contain;">${buildLogCalloutCard('#f0c987', `<div class="text-[11px] text-white/85 selectable-text break-all text-left" style="line-height:1.45;">${escapeDisplayText(detailText)}</div>`, true)}</div>
+                                </div>
+                            `;
+                        } else {
+                            const rawText = item.detail || item.raw || (IS_PROD_ENV && !item.detailLoaded ? '正在拉取详细信息...' : '—');
+                            const cardAccent = stKey === 'error' ? '#ff5c74' : (stKey === 'warn' ? '#f0c987' : 'rgba(255,255,255,0.28)');
+                            extraDetailHtml = `
+                                <div style="padding-top:4px;" class="text-left">
+                                    <div style="color:rgba(255,255,255,0.42);font-size:9.5px;letter-spacing:0.14em;margin-bottom:4px;">${item.kind === 'system_error' ? '系统异常详情' : '上游原始响应快照'}</div>
+                                    <div style="max-height:110px;overflow-y:auto;padding-right:4px;overscroll-behavior:contain;">${buildLogCalloutCard(cardAccent, `<div class="text-[11px] font-mono text-white/85 selectable-text break-all text-left" style="line-height:1.45;">${escapeDisplayText(rawText)}</div>`, true)}</div>
+                                </div>
+                            `;
+                        }
+
                         commitStageMarkup(container, `
-                            <div class="space-y-3.5 text-left">
-                                <div class="flex justify-between items-center border-b border-white/10 pb-2.5">
-                                    <span class="text-xs text-white font-medium tabular-nums-left">${escapeDisplayText(item.time)} &bull; HTTP ${escapeDisplayText(item.code)} &bull; ${escapeDisplayText(item.model || '—')} &bull; ${escapeDisplayText(accName)} &rarr; ${escapeDisplayText(item.egress)}</span>
+                            <div style="display:flex;flex-direction:column;gap:6px;" class="text-left">
+                                <div class="flex justify-between items-center border-b border-white/10 pb-2">
+                                    <span class="text-xs text-white font-medium tabular-nums-left">${escapeDisplayText(item.time)} &bull; ${escapeDisplayText(item.kindLabel || '事件')} &bull; <span style="color:${statusColor}">${statusText}</span> &bull; ${escapeDisplayText(sourceLabel)}</span>
+                                    ${item.code && item.kind === 'http_error' ? `<span class="text-[11px] font-mono text-white/45">HTTP ${escapeDisplayText(item.code)}</span>` : ''}
                                 </div>
-                                <div class="text-xs text-white/70 text-left">${escapeDisplayText(item.summary)}</div>
-                                <div class="pt-0.5 text-left">
-                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1.5">上游原始响应快照</div>
-                                    <div class="text-[11px] font-mono text-white/85 border-l border-white/25 pl-3 py-1 selectable-text break-all text-left">${escapeDisplayText(item.raw)}</div>
-                                </div>
+                                <div style="color:rgba(255,255,255,0.84);line-height:1.4;" class="text-xs text-left">${escapeDisplayText(item.summary)}</div>
+                                <div>${extraDetailHtml}</div>
                             </div>
                         `, animate);
                         renderPagerControls(0, 1, '');
@@ -7369,12 +8651,14 @@ export function expiryTone(days) {
                 }
 
                 const filteredLogs = WBState.logs.filter(item => {
+                    const stKey = resolveLogStatusKey(item);
+                    if (WBState.logFilterCode === 'OK') return stKey === 'ok';
+                    if (WBState.logFilterCode === 'WARN') return stKey === 'warn';
+                    if (WBState.logFilterCode === 'ERROR') return stKey === 'error';
                     if (WBState.logFilterCode === '4XX') return item.code >= 400 && item.code < 500;
                     if (WBState.logFilterCode === '5XX') return item.code >= 500;
                     return true;
                 });
-                const count4xx = WBState.logs.filter(x => x.code >= 400 && x.code < 500).length;
-                const count5xx = WBState.logs.filter(x => x.code >= 500).length;
 
                 const pageSize = 4;
                 const totalPages = Math.max(1, Math.ceil(filteredLogs.length / pageSize));
@@ -7382,17 +8666,39 @@ export function expiryTone(days) {
                 const slice = filteredLogs.slice(WBState.logPage * pageSize, (WBState.logPage + 1) * pageSize);
 
                 const rowsHtml = slice.map((item, idx) => {
-                    const accName = getAccountNameByUid(item.uid);
+                    const stKey = resolveLogStatusKey(item);
+                    let badgeText = stKey === 'ok' ? '正常' : (stKey === 'warn' ? '警告' : (item.kind === 'http_error' && item.code ? `HTTP ${item.code}` : '报错'));
+                    if (item.kind === 'task_round') {
+                        const creditSuffix = (item.creditsGained || 0) > 0 ? ` · +${item.creditsGained}分` : '';
+                        if (stKey === 'error') {
+                            badgeText = `失败 ${item.failed || 0}${creditSuffix}`;
+                        } else {
+                            badgeText = `正常${creditSuffix}`;
+                        }
+                    } else if (item.kind === 'egress_refresh') {
+                        if (stKey === 'error') {
+                            badgeText = (item.nodesSucceeded === 0 && item.nodesFailed > 0 && !(item.subsFailed > 0)) ? '节点全部失效' : `订阅失败 ${item.subsFailed || 1}`;
+                        } else if (stKey === 'warn') {
+                            badgeText = `绑定超时 ${item.boundNodesFailed || 1}`;
+                        } else {
+                            badgeText = '正常';
+                        }
+                    } else if (item.kind === 'account_import') {
+                        badgeText = stKey === 'ok' ? '正常' : (stKey === 'warn' ? '部分失败' : '失败');
+                    } else if (item.kind === 'account_state') {
+                        badgeText = stKey === 'ok' ? '正常' : '已隔离';
+                    }
+                        const badgeStyle = stKey === 'ok' ? 'color:#98dfc2;' : (stKey === 'warn' ? 'color:#f0c987;' : 'color:#ff5c74;');
                     return `
                         <div class="editorial-row py-2.5 grid items-center gap-x-3 text-xs cursor-pointer text-left"
-                             style="grid-template-columns: 68px 42px minmax(0, 1fr) 104px;"
+                             style="grid-template-columns: 62px 66px minmax(0, 1fr) 114px;"
                              data-action="select-log" data-id="${escapeDisplayText(item.id)}"
-                             data-hover-vertex="${idx * 3 + 2}" data-hover-label="${escapeDisplayText(item.code)} // ${escapeDisplayText(String(accName || '').toUpperCase())}"
+                             data-hover-vertex="${idx * 3 + 2}" data-hover-label="${escapeDisplayText(item.kindLabel || 'LOG')} // ${escapeDisplayText(badgeText)}"
                              >
                             <span class="text-white/42 font-mono text-[11px] tabular-nums-left">${escapeDisplayText(item.time)}</span>
-                            <span class="${item.code === 401 ? 'tone-fault' : 'tone-guard'} font-medium font-['Space_Grotesk'] tabular-nums-left">${escapeDisplayText(item.code)}</span>
-                            <span class="text-white/78 max-w-[270px] fade-truncate text-left">${escapeDisplayText(item.summary)}</span>
-                            <span class="text-white/40 text-[11px] font-mono max-w-[104px] fade-truncate text-left">${escapeDisplayText(accName)}</span>
+                            <span class="text-white/62 text-[11px] truncate">${escapeDisplayText(item.kindLabel || '事件')}</span>
+                            <span class="text-white/82 fade-truncate text-left">${escapeDisplayText(item.summary)}</span>
+                            <span class="text-[11px] font-['Space_Grotesk'] tabular-nums-left truncate text-right" style="${badgeStyle}">${escapeDisplayText(badgeText)}</span>
                         </div>
                     `;
                 }).join('');
@@ -7401,10 +8707,11 @@ export function expiryTone(days) {
                     <div>
                         <div class="flex items-center space-x-5 mb-2 text-left">
                             <button class="editorial-tab ${(WBState.logFilterCode==='ALL'||!WBState.logFilterCode)?'active':''}" data-action="set-log-filter" data-filter="ALL">全部</button>
-                            <button class="editorial-tab ${WBState.logFilterCode==='4XX'?'active':''}" data-action="set-log-filter" data-filter="4XX">4XX 上游</button>
-                            <button class="editorial-tab ${WBState.logFilterCode==='5XX'?'active':''}" data-action="set-log-filter" data-filter="5XX">5XX 异常</button>
+                            <button class="editorial-tab ${WBState.logFilterCode==='OK'?'active':''}" data-action="set-log-filter" data-filter="OK">正常</button>
+                            <button class="editorial-tab ${WBState.logFilterCode==='WARN'?'active':''}" data-action="set-log-filter" data-filter="WARN">警告</button>
+                            <button class="editorial-tab ${WBState.logFilterCode==='ERROR'?'active':''}" data-action="set-log-filter" data-filter="ERROR">报错</button>
                         </div>
-                        <div>${rowsHtml || '<div class="py-6 text-xs text-white/35 text-left">当前筛选下暂无异常拦截记录</div>'}</div>
+                        <div>${rowsHtml || '<div class="py-6 text-xs text-white/35 text-left">当前筛选下暂无日志记录</div>'}</div>
                     </div>
                 `, animate);
                 renderPagerControls(WBState.logPage, totalPages, 'changeLogPage', true);
@@ -7412,49 +8719,168 @@ export function expiryTone(days) {
             }
 
             // 9. 系统设置 (encryption / config)：
-            // - 在订阅定时刷新时间旁边上下排布“导入 JSON 配置”与“导出 JSON 配置”
+            // - 提供二级菜单栏：基础设置 / 内存设置
             if (ch === 'encryption') {
+                const activeTab = WBState.systemSettingsTab || 'base';
+                const tabHeader = `
+                    <div class="flex items-center space-x-6 mb-5 shrink-0 text-left" style="margin-bottom: 24px;">
+                        <button data-action="switch-system-settings-tab" data-tab="base" class="editorial-tab ${activeTab === 'base' ? 'active' : ''}">基础设置</button>
+                        <button data-action="switch-system-settings-tab" data-tab="memory" class="editorial-tab ${activeTab === 'memory' ? 'active' : ''}">内存设置</button>
+                    </div>
+                `;
+
+                let innerContent = '';
+                if (activeTab === 'memory') {
+                    innerContent = `
+                        <div class="space-y-6 pt-1 text-left">
+                            <div class="grid grid-cols-3 gap-6">
+                                <div>
+                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1.5">请求体限制</div>
+                                    <div class="flex items-baseline space-x-2">
+                                        <input id="cfg-max-body-mb" type="number" inputmode="numeric" class="editorial-input w-full font-['Space_Grotesk'] tabular-nums-left" value="${WBState.configMemory.maxBodyMb}" data-baseline="${WBState.configMemory.maxBodyMb}" placeholder="负数无上限" />
+                                        <span class="text-[10.5px] text-white/38 shrink-0">MB</span>
+                                    </div>
+                                </div>
+                                <div>
+                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1.5">最大并发流式处理数</div>
+                                    <div class="flex items-baseline space-x-2">
+                                        <input id="cfg-max-concurrent" type="number" inputmode="numeric" class="editorial-input w-full font-['Space_Grotesk'] tabular-nums-left" value="${WBState.configMemory.maxConcurrent}" data-baseline="${WBState.configMemory.maxConcurrent}" placeholder="负数无上限" />
+                                        <span class="text-[10.5px] text-white/38 shrink-0">个</span>
+                                    </div>
+                                </div>
+                                <div></div>
+                            </div>
+                            <div class="grid grid-cols-3 gap-6 pt-1 items-start">
+                                <div>
+                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1.5">磁盘保底预留空间</div>
+                                    <div class="flex items-baseline space-x-2">
+                                        <input id="cfg-min-disk-free-gb" type="number" inputmode="decimal" step="0.1" class="editorial-input w-full font-['Space_Grotesk'] tabular-nums-left" value="${WBState.configMemory.minDiskFreeGb}" data-baseline="${WBState.configMemory.minDiskFreeGb}" placeholder="负数无上限" />
+                                        <span class="text-[10.5px] text-white/38 shrink-0">GB</span>
+                                    </div>
+                                </div>
+                                <div>
+                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1.5">排队等待超时时间</div>
+                                    <div class="flex items-baseline space-x-2">
+                                        <input id="cfg-queue-timeout-sec" type="number" inputmode="numeric" class="editorial-input w-full font-['Space_Grotesk'] tabular-nums-left" value="${WBState.configMemory.queueTimeoutSec}" data-baseline="${WBState.configMemory.queueTimeoutSec}" placeholder="负数无上限" />
+                                        <span class="text-[10.5px] text-white/38 shrink-0">秒</span>
+                                    </div>
+                                </div>
+                                <div></div>
+                            </div>
+                        </div>
+                    `;
+                } else {
+                    innerContent = `
+                        <div class="space-y-6 pt-1 text-left">
+                            <div class="grid grid-cols-3 gap-6">
+                                <div>
+                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1">当前访问密码</div>
+                                    <input id="cfg-old-pwd" type="password" class="editorial-input w-full" placeholder="当前密码" />
+                                </div>
+                                <div>
+                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1">新访问密码</div>
+                                    <input id="cfg-new-pwd" type="password" class="editorial-input w-full" placeholder="输入新密码" />
+                                </div>
+                                <div>
+                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1">确认新密码</div>
+                                    <input id="cfg-rep-pwd" type="password" class="editorial-input w-full" placeholder="再次确认" />
+                                </div>
+                            </div>
+                            <div class="grid grid-cols-3 gap-6 pt-1 items-start">
+                                <div>
+                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1.5">整号低额自动退池保护阈值</div>
+                                    <div class="flex items-baseline space-x-2">
+                                        <input id="cfg-threshold" type="number" inputmode="numeric" class="editorial-input w-full font-['Space_Grotesk'] tabular-nums-left" value="${WBState.configThreshold}" />
+                                        <span class="text-[10.5px] text-white/38 shrink-0">积分</span>
+                                    </div>
+                                </div>
+                                <div>
+                                    <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1.5">订阅定时刷新时间</div>
+                                    <div class="flex items-baseline space-x-2">
+                                        <input id="cfg-sub-refresh" type="number" inputmode="numeric" class="editorial-input w-full font-['Space_Grotesk'] tabular-nums-left" value="${WBState.configCacheHours}" />
+                                        <span class="text-[10.5px] text-white/38 shrink-0">小时</span>
+                                    </div>
+                                </div>
+                                <div class="flex flex-col items-start space-y-2 pt-0.5">
+                                    <button id="btn-import-json" class="editorial-text-btn text-white/75 hover:text-white text-left transition-colors" data-action="trigger-import-json">[ 导入 JSON 配置 ]</button>
+                                    <button id="btn-export-json" class="editorial-text-btn text-white/75 hover:text-white text-left transition-colors" data-action="export-json">[ 导出 JSON 配置 ]</button>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                }
+
                 commitStageMarkup(container, `
-                    <div class="space-y-6 pt-1 text-left">
-                        <div class="grid grid-cols-3 gap-6">
-                            <div>
-                                <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1">当前访问密码</div>
-                                <input id="cfg-old-pwd" type="password" class="editorial-input w-full" placeholder="当前密码" />
-                            </div>
-                            <div>
-                                <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1">新访问密码</div>
-                                <input id="cfg-new-pwd" type="password" class="editorial-input w-full" placeholder="输入新密码" />
-                            </div>
-                            <div>
-                                <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1">确认新密码</div>
-                                <input id="cfg-rep-pwd" type="password" class="editorial-input w-full" placeholder="再次确认" />
-                            </div>
-                        </div>
-                        <div class="grid grid-cols-3 gap-6 pt-1 items-start">
-                            <div>
-                                <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1.5">整号低额自动退池保护阈值</div>
-                                <div class="flex items-baseline space-x-2">
-                                    <input id="cfg-threshold" type="number" inputmode="numeric" class="editorial-input w-full font-['Space_Grotesk'] tabular-nums-left" value="${WBState.configThreshold}" />
-                                    <span class="text-[10.5px] text-white/38 shrink-0">积分</span>
-                                </div>
-                            </div>
-                            <div>
-                                <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-1.5">订阅定时刷新时间</div>
-                                <div class="flex items-baseline space-x-2">
-                                    <input id="cfg-sub-refresh" type="number" inputmode="numeric" class="editorial-input w-full font-['Space_Grotesk'] tabular-nums-left" value="${WBState.configCacheHours}" />
-                                    <span class="text-[10.5px] text-white/38 shrink-0">小时</span>
-                                </div>
-                            </div>
-                            <div class="flex flex-col items-start space-y-2 pt-0.5">
-                                <button id="btn-import-json" class="editorial-text-btn text-white/75 hover:text-white text-left transition-colors" data-action="trigger-import-json">[ 导入 JSON 配置 ]</button>
-                                <button id="btn-export-json" class="editorial-text-btn text-white/75 hover:text-white text-left transition-colors" data-action="export-json">[ 导出 JSON 配置 ]</button>
-                            </div>
-                        </div>
+                    <div class="w-full">
+                        ${tabHeader}
+                        ${innerContent}
                     </div>
                 `, animate);
                 renderPagerControls(0, 1, '');
+                return;
             }
         }
+
+        window.switchSystemSettingsTab = function(tab) {
+            if (tab !== 'base' && tab !== 'memory') return;
+            WBState.systemSettingsTab = tab;
+            try {
+                if (typeof localStorage !== 'undefined') localStorage.setItem('wb_system_settings_tab', tab);
+            } catch (_) {}
+            if (typeof soundscape !== 'undefined' && soundscape && typeof soundscape.triggerTileNote === 'function') {
+                soundscape.triggerTileNote(6);
+            }
+            notifyEditorialStatus('SYSTEM CONFIG -> ' + (tab === 'memory' ? 'MEMORY SETTINGS' : 'BASE SETTINGS'));
+            renderEditorialStage(false);
+        };
+
+        window.restoreMemorySettingsDefaults = function() {
+            WBState.configMemory = {
+                maxBodyMb: 16,
+                maxConcurrent: 4,
+                minDiskFreeGb: 1.5,
+                queueTimeoutSec: 60
+            };
+            try {
+                if (typeof localStorage !== 'undefined') {
+                    localStorage.setItem('wb_config_memory', JSON.stringify(WBState.configMemory));
+                }
+            } catch (_) {}
+
+            const elMb = document.getElementById('cfg-max-body-mb');
+            const elConc = document.getElementById('cfg-max-concurrent');
+            const elDisk = document.getElementById('cfg-min-disk-free-gb');
+            const elTimeout = document.getElementById('cfg-queue-timeout-sec');
+
+            if (elMb) { elMb.value = '16'; elMb.dataset.baseline = '16'; }
+            if (elConc) { elConc.value = '4'; elConc.dataset.baseline = '4'; }
+            if (elDisk) { elDisk.value = '1.5'; elDisk.dataset.baseline = '1.5'; }
+            if (elTimeout) { elTimeout.value = '60'; elTimeout.dataset.baseline = '60'; }
+
+            [elMb, elConc, elDisk, elTimeout].forEach(el => {
+                if (el) {
+                    el.classList.add('input-success-green');
+                    el.style.setProperty('border-bottom-color', '#98dfc2', 'important');
+                    setTimeout(() => {
+                        el.classList.remove('input-success-green');
+                        el.style.removeProperty('border-bottom-color');
+                        el.style.borderBottomColor = '';
+                    }, 600);
+                }
+            });
+
+            const btnRipple = document.getElementById('btn-page-ripple');
+            if (btnRipple) {
+                btnRipple.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
+            }
+
+            if (typeof setPreviewFrameState === 'function') setPreviewFrameState('success', 600);
+            if (typeof soundscape !== 'undefined' && soundscape && typeof soundscape.triggerTileNote === 'function') {
+                soundscape.triggerTileNote(4);
+            }
+            notifyEditorialStatus('已恢复内存设置默认值 (16MB / 4路 / 1.5GB / 60s)');
+            updateEditorialKeyFigures(true);
+        };
 
         // ==================== 各业务模块真实动作处理器 ====================
         window.toggleAccountManual = (uid) => {
@@ -7510,10 +8936,10 @@ export function expiryTone(days) {
             const btn = document.getElementById('btn-oauth-status');
             if (btn) {
                 btn.textContent = '[ 授权成功 ]';
-                btn.className = 'editorial-text-btn text-emerald-400';
-                btn.style.color = '#4ade80';
-                btn.style.borderColor = 'rgba(74, 222, 128, 0.5)';
-                btn.style.textShadow = '0 0 8px rgba(74, 222, 128, 0.6)';
+                    btn.className = 'editorial-text-btn tone-forced';
+                    btn.style.color = '#98dfc2';
+                    btn.style.borderColor = 'rgba(152, 223, 194, 0.5)';
+                    btn.style.textShadow = '0 0 8px rgba(152, 223, 194, 0.6)';
             }
 
             try {
@@ -7525,7 +8951,7 @@ export function expiryTone(days) {
 
             // 刷新出新账号并去重
             const uid = (authData && authData.uid) ? authData.uid : `#${Math.floor(0x100000 + Math.random() * 0xdf0000).toString(16).slice(0, 6)}`;
-            const name = (authData && authData.nickname) ? authData.nickname : `OAuth-${uid.replace('#','').slice(0,6).toUpperCase()}`;
+            const name = resolveAccountDisplayName(authData && authData.nickname, uid, `OAuth-${uid.replace('#','').slice(0,6).toUpperCase()}`);
             if (!WBState.accounts.some(a => a.uid === uid)) {
                 WBState.accounts.unshift({
                     uid: uid,
@@ -7692,27 +9118,85 @@ export function expiryTone(days) {
             }, 600);
         };
 
+        window.selectLogDetail = async (id) => {
+            const logId = String(id || '').trim();
+            if (!logId) return;
+            WBState.selectedLogId = logId;
+            notifyEditorialStatus('INSPECTING TRACE // ' + logId);
+            renderEditorialStage(true);
+            const item = (WBState.logs || []).find(x => x.id === logId);
+            if (!IS_PROD_ENV || !item || item.detailLoaded || typeof safeApiFetch !== 'function') return;
+            const res = await safeApiFetch(`/panel/api/request_logs?id=${encodeURIComponent(logId)}`, {}, 5000);
+            if (!res || !res.entry) return;
+            const e = res.entry;
+            item.detailLoaded = true;
+            if (Array.isArray(e.account_returns)) item.accountReturns = e.account_returns;
+            if (Array.isArray(e.failed_accounts)) item.failedAccounts = e.failed_accounts;
+            if (Array.isArray(e.failed_subscriptions)) item.failedSubscriptions = e.failed_subscriptions;
+            if (Array.isArray(e.account_names)) item.accountNames = e.account_names;
+            if (e.detail) item.detail = String(e.detail);
+            if (e.account) item.uid = String(e.account);
+            if (!item.raw && (e.raw_response || e.error || e.request_id || e.outcome)) {
+                item.raw = e.raw_response ? String(e.raw_response) : JSON.stringify(e, null, 2);
+            }
+            if (WBState.currentChapter === 'logs' && WBState.selectedLogId === logId) {
+                renderEditorialStage(false);
+            }
+        };
+
         window.exportIncidentLogsJson = () => {
             const snapshot = {
                 exportedAt: new Date().toISOString(),
                 filter: WBState.logFilterCode,
                 incidents: WBState.logs.map(l => ({ ...l, accountName: getAccountNameByUid(l.uid) }))
             };
-            triggerJsonDownload('workbuddy-incidents-trace.json', snapshot);
+            triggerJsonDownload('workbuddy-logs-archive.json', snapshot);
             soundscape.triggerTileNote(7);
-            notifyEditorialStatus(`EXPORTED ${WBState.logs.length} INCIDENT TRACES JSON`);
+            notifyEditorialStatus(`EXPORTED ${WBState.logs.length} LOGS JSON`);
+        };
+
+        function isEgressNodeUnavailable(node) {
+            return Boolean(node && (node.isTimeout || node.timeout || node.status === 'error' || node.status === 'timeout' || (typeof node.ping === 'number' && node.ping >= 9999)));
+        }
+
+        function formatEgressErrorMessage(errMsg, fallbackMsg = '出口绑定失败') {
+            const raw = String(errMsg || '').trim();
+            const lower = raw.toLowerCase();
+            if (lower.includes('speedtest')) {
+                return '节点测速进行中，请等待测速完成后再试';
+            }
+            if (lower.includes('busy') || lower.includes('already running')) {
+                return '测速或代理切换进行中，请稍候数秒再试';
+            }
+            if (lower.includes('timed out') || lower.includes('timeout')) {
+                return '所选节点超时不可用，请先刷新测速';
+            }
+            if (lower.includes('bound accounts')) {
+                return '订阅下仍有已绑定账号，请先解绑后再删除';
+            }
+            return raw || fallbackMsg;
+        }
+
+        window.handleTimedOutEgressClick = () => {
+            beginActionFeedback()('error');
+            notifyEditorialStatus('节点超时或不可用，请前往账号出口刷新测速');
         };
 
         // 1 账号 1 独立出口互斥绑定（若节点超时或已被其他账号绑定则禁止抢占）
         window.bindAccountEgress = (uid, nodeName) => {
             const acc = WBState.accounts.find(a => a.uid === uid);
-            const node = WBState.nodes.find(n => n.name === nodeName);
-            if (!acc || !node || node.timeout) return;
-            const occupied = WBState.accounts.find(a => a.uid !== uid && a.egress === nodeName);
+            const node = WBState.nodes.find(n => n.name === nodeName || n.id === nodeName);
+            if (!acc || !node) return;
+            if (isEgressNodeUnavailable(node)) {
+                beginActionFeedback()('error');
+                notifyEditorialStatus('节点超时或不可用，请前往账号出口刷新测速');
+                return;
+            }
+            const occupied = WBState.accounts.find(a => a.uid !== uid && a.egress === node.name);
             if (occupied) return;
-            acc.egress = nodeName;
+            acc.egress = node.name;
             soundscape.triggerTileNote(10);
-            notifyEditorialStatus(`${acc.name.toUpperCase()} BOUND TO ${nodeName}`);
+            notifyEditorialStatus(`${acc.name.toUpperCase()} BOUND TO ${node.name}`);
             renderEditorialStage(false);
         };
 
@@ -7819,7 +9303,7 @@ export function expiryTone(days) {
             if (!sub) return;
 
             const rowEl = document.getElementById(`sub-row-${subId}`);
-            const isInvalidOrExpired = (sub.ageHours > WBState.configCacheHours) || (sub.url && sub.url.includes('invalid'));
+            const isInvalidOrExpired = (WBState.configCacheHours > 0 && sub.ageHours > WBState.configCacheHours) || (sub.url && sub.url.includes('invalid'));
 
             if (isInvalidOrExpired) {
                 // 异常提示：该订阅链接横线变红(仅一下)，底下横线颤抖，模型边框变红并颤抖
@@ -7922,8 +9406,8 @@ export function expiryTone(days) {
             WBState._isPullingSub = true;
             if (urlEl) {
                 urlEl.classList.remove('input-error-shake', 'input-success-green');
-                urlEl.style.borderColor = '#facc15';
-                urlEl.style.borderBottomColor = '#facc15';
+                urlEl.style.borderColor = '#f0c987';
+                urlEl.style.borderBottomColor = '#f0c987';
                 void urlEl.offsetWidth;
                 urlEl.classList.add('input-verifying-sway');
             }
@@ -7953,8 +9437,8 @@ export function expiryTone(days) {
                 if (urlEl) {
                     urlEl.classList.remove('input-verifying-sway', 'input-error-shake');
                     urlEl.classList.add('input-success-green');
-                    urlEl.style.borderColor = '#4ade80';
-                    urlEl.style.borderBottomColor = '#4ade80';
+                urlEl.style.borderColor = '#98dfc2';
+                urlEl.style.borderBottomColor = '#98dfc2';
                 }
                 setPreviewFrameState('success', 800);
                 try {
@@ -8062,8 +9546,8 @@ export function expiryTone(days) {
             WBState._isImportingCallback = true;
             if (inpEl) {
                 inpEl.classList.remove('input-error-shake', 'input-success-green');
-                inpEl.style.borderColor = '#facc15';
-                inpEl.style.borderBottomColor = '#facc15';
+                inpEl.style.borderColor = '#f0c987';
+                inpEl.style.borderBottomColor = '#f0c987';
                 void inpEl.offsetWidth;
                 inpEl.classList.add('input-verifying-sway');
             }
@@ -8078,12 +9562,12 @@ export function expiryTone(days) {
                 return;
             }
 
-            // 若验证成功：线条变绿（#4ade80），微动效平复（移除 .input-verifying-sway）
+                // 若验证成功：线条变绿（#98dfc2），微动效平复（移除 .input-verifying-sway）
             if (inpEl) {
                 inpEl.classList.remove('input-verifying-sway', 'input-error-shake');
                 inpEl.classList.add('input-success-green');
-                inpEl.style.borderColor = '#4ade80';
-                inpEl.style.borderBottomColor = '#4ade80';
+                inpEl.style.borderColor = '#98dfc2';
+                inpEl.style.borderBottomColor = '#98dfc2';
                     setPreviewFrameState('success', 800);
             }
             try {
@@ -8368,19 +9852,21 @@ export function expiryTone(days) {
         }
 
         let maintenanceStarting = false;
-        async function startMaintenance() {
+        async function startMaintenance(steps = null) {
             if (maintenanceStarting) return;
             maintenanceStarting = true;
             if (typeof WBState !== 'undefined' && WBState?.tasks) WBState.tasks.justFinishedState = 'none';
             if (typeof syncDynamicBottomButtons === 'function') syncDynamicBottomButtons();
             if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
-            notifyEditorialStatus('正在启动任务…');
+            const hasList = Array.isArray(steps) && steps.length > 0;
+            notifyEditorialStatus('正在启动日常任务…');
             try {
                 const token = csrfToken || window.csrfToken || '';
+                const reqBody = hasList ? JSON.stringify({steps}) : '{}';
                 const response = await fetch('/panel/api/maintenance/run', {
                     method: 'POST', credentials: 'same-origin',
                     headers: {'Content-Type': 'application/json', 'X-CSRF-Token': token},
-                    body: '{}', signal: AbortSignal.timeout(10000)
+                    body: reqBody, signal: AbortSignal.timeout(10000)
                 });
                 if (response.status === 409) {
                     const status = await safeApiFetch('/panel/api/maintenance/status', {}, 10000);
@@ -8394,11 +9880,19 @@ export function expiryTone(days) {
                     if (typeof setPreviewFrameState === 'function') setPreviewFrameState('error', 800);
                     notifyEditorialStatus('任务启动失败，服务返回 HTTP ' + response.status);
                 } else {
+                    if (typeof WBState !== 'undefined' && WBState?.tasks) {
+                        WBState.tasks.twoStageTokenArmed = false;
+                    }
                     const status = await response.json();
+                    const resetFromOld = typeof resetRenderedTaskTracksToZero === 'function' && resetRenderedTaskTracksToZero(steps);
                     syncMaintenanceData(status);
-                    renderEditorialStage(false);
+                    if (resetFromOld && typeof requestAnimationFrame === 'function') {
+                        requestAnimationFrame(() => renderEditorialStage(false));
+                    } else {
+                        renderEditorialStage(false);
+                    }
                     if (typeof ensureMaintenanceFastPolling === 'function') ensureMaintenanceFastPolling();
-                    notifyEditorialStatus('任务已启动');
+                    notifyEditorialStatus('日常任务已启动，令牌续期由系统自动托管');
                 }
             } catch (_) {
                 if (typeof setPreviewFrameState === 'function') setPreviewFrameState('error', 800);
@@ -8410,23 +9904,33 @@ export function expiryTone(days) {
         }
 
         function runFourStepPipeline() {
+            const steps = DAILY_TASK_STEPS;
             if (IS_PROD_ENV) {
-                return startMaintenance();
+                return startMaintenance(steps);
             }
             if (WBState.tasks.running) return;
             clearPipelineTimers();
+            const hasList = true;
+            if (typeof WBState !== 'undefined' && WBState?.tasks) {
+                WBState.tasks.twoStageTokenArmed = false;
+                if (typeof syncDynamicBottomButtons === 'function') syncDynamicBottomButtons();
+            }
             WBState.tasks.pausedAll = false;
             WBState.tasks.selectedStepCode = null;
             WBState.tasks.running = true;
-            WBState.tasks.activeStep = 0;
-            WBState.tasks.steps.forEach((s, idx) => { s.progress = 0; updateTaskRowInPlace(idx); });
+            const targetIndices = WBState.tasks.steps
+                .map((s, idx) => (!hasList || steps.includes(s.key)) ? idx : -1)
+                .filter(idx => idx >= 0);
+            WBState.tasks.activeStep = targetIndices[0] ?? 0;
+            targetIndices.forEach(idx => { WBState.tasks.steps[idx].progress = 0; updateTaskRowInPlace(idx); });
             updateEditorialKeyFigures(false);
-            notifyEditorialStatus('SCHEDULED PIPELINE RUNNING // MUTEX LOCKED');
+            notifyEditorialStatus('日常任务已启动，令牌续期由系统自动托管');
 
             // 流水线执行期间 3D 几何与外圈以 2.0 倍速旋转，直至任务执行结束
             if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
 
-            [0, 1, 2, 3].forEach((stepIdx) => {
+            const demoCount = targetIndices.length;
+            targetIndices.forEach((stepIdx, runPos) => {
                 const tStart = setTimeout(() => {
                     if (WBState.tasks.pausedAll) return;
                     WBState.tasks.activeStep = stepIdx;
@@ -8446,7 +9950,7 @@ export function expiryTone(days) {
 
                     updateTaskRowInPlace(stepIdx);
                     updateEditorialKeyFigures(false);
-                }, stepIdx * 360 + 60);
+                }, runPos * 360 + 60);
                 pipelineTimers.push(tStart);
 
                 const tFinish = setTimeout(() => {
@@ -8456,9 +9960,12 @@ export function expiryTone(days) {
                     updateTaskRowInPlace(stepIdx);
                     updateEditorialKeyFigures(false);
 
-                    if (stepIdx === 3) {
+                    if (runPos === demoCount - 1) {
                         WBState.tasks.running = false;
                         WBState.tasks.activeStep = -1;
+                        const nowIso = new Date().toISOString();
+                        WBState.tasks.lastExecutedAt = nowIso;
+                        WBState.tasks.lastExecutedText = formatMaintenanceExecutedAt(nowIso);
                         // 任务流水线全部结束，平稳恢复为 1.0x 转速
                         const anyStepFailed = WBState.tasks.steps.some(s => (s.failures && s.failures.length > 0) || s.progress < 100);
                         if (!anyStepFailed) {
@@ -8868,27 +10375,20 @@ export function expiryTone(days) {
                 edges.push([0,8],[1,9],[6,14],[7,15]);
 
             } else if (geoId === 'logs') {
-                const s = 30, shift = 14;
-                for (let x of [-s, s]) for (let y of [-s, s]) for (let z of [-s, s]) verts.push([x - shift * 0.5, y + shift * 0.5, z]);
-                for (let x of [-s, s]) for (let y of [-s, s]) for (let z of [-s, s]) verts.push([x + shift * 0.5, y - shift * 0.5, z]);
+                const s = 26, shift = 11;
+                for (let x of [-s, s]) for (let y of [-s, s]) for (let z of [-s, s]) verts.push([x - shift, y + shift, z - shift]);
+                for (let x of [-s, s]) for (let y of [-s, s]) for (let z of [-s, s]) verts.push([x + shift, y - shift, z + shift]);
                 [[0,1],[1,3],[3,2],[2,0],[4,5],[5,7],[7,6],[6,4],[0,4],[1,5],[2,6],[3,7]].forEach(([a, b]) => {
                     edges.push([a, b], [a + 8, b + 8]);
                 });
-                edges.push([2, 8], [3, 9]);
 
             } else if (geoId === 'encryption') {
-                const rInner = 28, rMid = 44, rStar = 62;
-                verts.push([rInner,0,0], [-rInner,0,0], [0,rInner,0], [0,-rInner,0], [0,0,rInner], [0,0,-rInner]);
-                for (let x of [-rMid*0.7, rMid*0.7]) for (let y of [-rMid*0.7, rMid*0.7]) for (let z of [-rMid*0.7, rMid*0.7]) verts.push([x, y, z]);
-                const sVal = rStar * 0.58;
-                [[sVal,sVal,sVal],[-sVal,-sVal,sVal],[-sVal,sVal,-sVal],[sVal,-sVal,-sVal],[-sVal,sVal,sVal],[sVal,-sVal,sVal],[sVal,sVal,-sVal],[-sVal,-sVal,-sVal]].forEach(p => verts.push(p));
-                for (let i = 0; i < 10; i++) {
-                    const ang = (i / 10) * Math.PI * 2;
-                    verts.push([Math.cos(ang) * (rStar * 0.85), Math.sin(ang * 2) * 14, Math.sin(ang) * (rStar * 0.85)]);
-                }
-                [[0,2],[2,1],[1,3],[3,0],[0,4],[2,4],[1,4],[3,4],[0,5],[2,5],[1,5],[3,5]].forEach(([a, b]) => edges.push([a, b]));
-                for (let i = 0; i < 8; i++) edges.push([6 + i, 14 + i], [6 + i, i % 6]);
-                for (let i = 22; i < 32; i++) edges.push([i, i === 31 ? 22 : i + 1], [i, 14 + (i % 8)]);
+                const s = 22, L = 44;
+                for (let x of [-s, s]) for (let y of [-s, s]) for (let z of [-s, s]) verts.push([x, y, z]);
+                for (let x of [-L, L]) for (let y of [-L, L]) for (let z of [-L, L]) verts.push([x, y, z]);
+                [[0,1],[1,3],[3,2],[2,0],[4,5],[5,7],[7,6],[6,4],[0,4],[1,5],[2,6],[3,7]].forEach(([a, b]) => edges.push([a, b]));
+                [[0,1],[1,3],[3,2],[2,0],[4,5],[5,7],[7,6],[6,4],[0,4],[1,5],[2,6],[3,7]].forEach(([a, b]) => edges.push([a + 8, b + 8]));
+                for (let i = 0; i < 8; i++) edges.push([i, i + 8]);
 
             } else if (geoId === 'scheduler') {
                 const phi = (1 + Math.sqrt(5)) * 0.5, invPhi = 1 / phi, rBase = 32, rApex = 64;
@@ -9035,13 +10535,15 @@ export function expiryTone(days) {
                 // 模型外围圆圈那小部分扫描亮弧变色 (黄/红/绿)
                 let rArcColor;
                 if (ringState === "busy") {
-                    // 黄色缓慢呼吸闪烁: 周期 1.8 秒，alpha 在 0.45 ~ 1.0 之间波动，最暗依然清晰可见亮黄色
+                    // 黄色缓慢呼吸闪烁: 周期 1.8 秒，alpha 在 0.45 ~ 1.0 之间波动
                     const pulse = 0.72 + 0.28 * Math.sin(now * 0.0035);
-                    rArcColor = `rgba(250, 204, 21, ${(pulse * 0.98).toFixed(3)})`;
+                    rArcColor = `rgba(240, 201, 135, ${(pulse * 0.98).toFixed(3)})`;
+                } else if (ringState === "warn") {
+                    rArcColor = "#f0c987";
                 } else if (ringState === "error") {
                     rArcColor = "#ff5c74";
                 } else if (ringState === "success") {
-                    rArcColor = "#34d399";
+                        rArcColor = "#98dfc2";
                 } else {
                     rArcColor = "rgba(255, 255, 255, 0.75)"; // 默认白色小段亮弧
                 }
@@ -9199,9 +10701,11 @@ export function expiryTone(days) {
             WBState.accountSubmode = null;
             WBState.importingSub = false;
             WBState.tasks.selectedStepCode = null;
+            if (resolvedId !== 'tasks' && resolvedId !== 'scheduler') {
+                WBState.tasks.twoStageTokenArmed = false;
+            }
             WBState.selectedPackageUid = null;
             WBState.selectedLogId = null;
-            WBState.logView = 'LIST';
             WBState.logModelHoverIdx = -1;
             setVertexHover(-1);
             if (resolvedId !== 'sphere') {
@@ -9210,7 +10714,7 @@ export function expiryTone(days) {
                     WBState.sphereFaultTimer = null;
                 }
                 WBState.sphereFaultActive = false;
-                if (WBState.ringState === 'success' && !WBState.tasks?.running && !WBState.oauthWaiting) {
+                if (WBState.ringState === 'success' && !WBState.tasks?.running && !WBState.oauthWaiting && !WBState._ringTimer) {
                     setPreviewFrameState('idle');
                 }
             } else if (WBState.sphereUpdateReady && !WBState.sphereUpdating && !WBState.sphereUpdateApplied) {
@@ -10033,7 +11537,6 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         }
 
         function switchChapterInPlace(chapterId) {
-            setPreviewFrameState('idle');
             WBState.egressProbed = false;
             if (WBState.currentChapter === chapterId) return;
             soundscape.triggerTileNote(6);
@@ -10147,6 +11650,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         function triggerReturnToMatrix() {
             setPreviewFrameState('idle');
             WBState.egressProbed = false;
+            if (WBState.tasks) WBState.tasks.twoStageTokenArmed = false;
             if (pageTransition.state !== 'IN_PAGE' && pageTransition.state !== 'EXPANDING_TO_PAGE') return;
 
             soundscape.triggerTransitionSweep(false);
@@ -10256,7 +11760,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     const status = await safeApiFetch('/panel/api/maintenance/status', {}, 10000);
                     if (status && syncMaintenanceData(status)) renderEditorialStage(false);
                     const schedule = await safeApiFetch('/panel/api/tasks/schedule', {}, 10000);
-                    if (schedule && syncTaskScheduleData(schedule)) updateTaskScheduleVisual(schedule.enabled, false);
+                    if (schedule && syncTaskScheduleData(schedule)) updateTaskScheduleVisual(schedule.enabled, true);
                 }
             } finally { statusPollRunning = false; }
         }, 10000);
@@ -10470,9 +11974,9 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     if (!btn1) return;
                     btn1.classList.remove(
                         'border-white/50',
-                        'border-amber-400', 'text-amber-300', 'bg-amber-400/10', 'animate-pulse',
-                        'border-emerald-400', 'text-emerald-300', 'bg-emerald-400/10',
-                        'border-rose-500', 'text-rose-400', 'canvas-fault-jolt'
+                        'border-amber-400', 'tone-guard', 'animate-pulse',
+                        'border-emerald-400', 'tone-forced',
+                        'border-rose-500', 'tone-fault', 'canvas-fault-jolt'
                     );
                 };
                 const triggerSphereFault = () => {
@@ -10484,11 +11988,11 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     syncDynamicBottomButtons();
                     if (btn1) {
                         clearBtnUpdateClasses();
-                        btn1.classList.add('border-rose-500', 'text-rose-400', 'canvas-fault-jolt');
+                        btn1.classList.add('border-rose-500', 'tone-fault', 'canvas-fault-jolt');
                         WBState.sphereFaultTimer = setTimeout(() => {
                             WBState.sphereFaultTimer = null;
                             WBState.sphereFaultActive = false;
-                            btn1.classList.remove('border-rose-500', 'text-rose-400', 'canvas-fault-jolt');
+                            btn1.classList.remove('border-rose-500', 'tone-fault', 'canvas-fault-jolt');
                             if (WBState.currentChapter === 'sphere') syncDynamicBottomButtons();
                         }, 1200);
                     }
@@ -10512,7 +12016,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     notifyEditorialStatus('CHECKING UPDATE // /panel/api/update/check');
                     if (btn1) {
                         clearBtnUpdateClasses();
-                        btn1.classList.add('border-amber-400', 'text-amber-300', 'animate-pulse', 'bg-amber-400/10');
+                        btn1.classList.add('border-amber-400', 'tone-guard', 'animate-pulse');
                     }
                     if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
                     syncDynamicBottomButtons();
@@ -10535,7 +12039,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                             WBState.sphereFaultActive = false;
                             if (btn1) {
                                 clearBtnUpdateClasses();
-                                btn1.classList.add('border-emerald-400', 'text-emerald-300', 'bg-emerald-400/10');
+                        btn1.classList.add('border-emerald-400', 'tone-forced');
                             }
                             if (typeof setPreviewFrameState === 'function') setPreviewFrameState('success', Infinity);
                             notifyEditorialStatus(`UPDATE AVAILABLE // V${String(data.current_version || '—').replace(/^v/i, '')} -> V${String(data.latest_version || '—').replace(/^v/i, '')}`);
@@ -10569,7 +12073,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     soundscape.triggerTileNote(11);
                     if (btn1) {
                         clearBtnUpdateClasses();
-                        btn1.classList.add('border-amber-400', 'text-amber-300', 'animate-pulse', 'bg-amber-400/10');
+                        btn1.classList.add('border-amber-400', 'tone-guard', 'animate-pulse');
                     }
                     notifyEditorialStatus('APPLYING UPDATE // /panel/api/update/apply');
                     if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
@@ -10590,7 +12094,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                         WBState.sphereUpdating = false;
                         if (btn1) {
                             clearBtnUpdateClasses();
-                            btn1.classList.add('border-emerald-400', 'text-emerald-300', 'bg-emerald-400/10');
+                        btn1.classList.add('border-emerald-400', 'tone-forced');
                         }
                         if (typeof setPreviewFrameState === 'function') setPreviewFrameState('success', isRestarting ? 1200 : 1000);
                         syncDynamicBottomButtons();
@@ -10767,8 +12271,13 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     void startAllTasks();
                 }
             } else if (ch === 'usage') {
+                if (WBState.selectedUsageModel) {
+                    closeUsageModel();
+                    return;
+                }
                 WBState.usageView = WBState.usageView === 'CURVE' ? 'RANK' : 'CURVE';
                 if (WBState.usageView === 'RANK') WBState.usageModelPage = 0;
+                try { if (typeof localStorage !== 'undefined') localStorage.setItem('wb_usage_view', WBState.usageView); } catch (_) {}
                 notifyEditorialStatus(WBState.usageView === 'RANK' ? 'USAGE -> BY MODEL BREAKDOWN' : 'USAGE -> TIMESERIES CURVE');
                 renderEditorialStage(true);
             } else if (ch === 'packages') {
@@ -10780,16 +12289,160 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 if (WBState.logView !== 'MODEL' && WBState.selectedLogId) {
                     WBState.selectedLogId = null;
                     WBState.logModelHoverIdx = -1;
-                    notifyEditorialStatus('ERROR ARCHIVE -> INCIDENT LIST');
+                    notifyEditorialStatus('LOG ARCHIVE -> LIST');
                     renderEditorialStage(true);
                 } else {
                     WBState.selectedLogId = null;
                     WBState.logView = WBState.logView === 'LIST' ? 'MODEL' : 'LIST';
                     WBState.logModelHoverIdx = -1;
-                    notifyEditorialStatus(WBState.logView === 'MODEL' ? 'ERROR MODEL -> HAWKES INTENSITY CURVE' : 'ERROR ARCHIVE -> INCIDENT LIST');
+                    try { if (typeof localStorage !== 'undefined') localStorage.setItem('wb_log_view', WBState.logView); } catch (_) {}
+                    notifyEditorialStatus(WBState.logView === 'MODEL' ? 'ERROR MODEL -> HAWKES INTENSITY CURVE' : 'LOG ARCHIVE -> LIST');
                     renderEditorialStage(true);
                 }
             } else if (ch === 'encryption') {
+                if (WBState.systemSettingsTab === 'memory') {
+                    const elMb = document.getElementById('cfg-max-body-mb');
+                    const elConc = document.getElementById('cfg-max-concurrent');
+                    const elDisk = document.getElementById('cfg-min-disk-free-gb');
+                    const elTimeout = document.getElementById('cfg-queue-timeout-sec');
+
+                    const rawMb = (elMb?.value || '').trim();
+                    const rawConc = (elConc?.value || '').trim();
+                    const rawDisk = (elDisk?.value || '').trim();
+                    const rawTimeout = (elTimeout?.value || '').trim();
+
+                    let mb = parseInt(rawMb, 10);
+                    let conc = parseInt(rawConc, 10);
+                    let disk = parseFloat(rawDisk);
+                    let timeout = parseInt(rawTimeout, 10);
+
+                    let invalidEl = null;
+                    let errorMsg = '';
+                    if (Number.isNaN(mb) || (mb >= 0 && mb === 0) || mb > 99999) {
+                        invalidEl = elMb;
+                        errorMsg = mb > 99999 ? '请求体限制不能超过 99999 MB' : '请求体限制输入无效（负数表示无上限）';
+                    } else if (Number.isNaN(conc) || (conc >= 0 && conc === 0) || conc > 99999) {
+                        invalidEl = elConc;
+                        errorMsg = conc > 99999 ? '最大并发流式处理数不能超过 99999 个' : '最大并发流式处理数输入无效（负数表示无上限）';
+                    } else if (Number.isNaN(disk) || disk > 99999) {
+                        invalidEl = elDisk;
+                        errorMsg = disk > 99999 ? '磁盘保底预留空间不能超过 99999 GB' : '磁盘保底预留空间输入无效（负数表示无上限）';
+                    } else if (Number.isNaN(timeout) || (timeout >= 0 && timeout === 0) || timeout > 99999) {
+                        invalidEl = elTimeout;
+                        errorMsg = timeout > 99999 ? '排队等待超时时间不能超过 99999 秒' : '排队等待超时时间输入无效（负数表示无上限）';
+                    }
+
+                    if (invalidEl) {
+                        invalidEl.focus?.();
+                        invalidEl.classList.add('input-error-shake');
+                        invalidEl.style.borderBottomColor = '#ff5c74';
+                        setTimeout(() => {
+                            invalidEl.classList.remove('input-error-shake');
+                            invalidEl.style.borderBottomColor = '';
+                        }, 700);
+                        if (typeof setPreviewFrameState === 'function') setPreviewFrameState('error', 800);
+                        notifyEditorialStatus(errorMsg);
+                        return;
+                    }
+
+                    const normalizedMb = mb < 0 ? -1 : mb;
+                    const normalizedConc = conc < 0 ? -1 : conc;
+                    const normalizedDisk = disk < 0 ? -1 : disk;
+                    const normalizedTimeout = timeout < 0 ? -1 : timeout;
+
+                    // 精准判定输入项是否发生变更（兼容 mock DOM 与真实环境 baseline）
+                    const checkInputChanged = (el, raw, num, fallbackNum) => {
+                        if (!el) return false;
+                        const hasBaseline = el.dataset && el.dataset.baseline !== undefined && el.dataset.baseline !== '';
+                        const baseNum = hasBaseline ? Number(el.dataset.baseline) : fallbackNum;
+                        if (Number.isNaN(baseNum)) return true;
+                        if (num !== baseNum) return true;
+                        if (hasBaseline && raw !== el.dataset.baseline) return true;
+                        return false;
+                    };
+
+                    // 仅追踪真正发生变更的输入项（包括正数改负数、负数改其他更小负数如 -2、负数改回正数）
+                    const changedInputs = [];
+                    if (checkInputChanged(elMb, rawMb, mb, WBState.configMemory.maxBodyMb)) changedInputs.push(elMb);
+                    if (checkInputChanged(elConc, rawConc, conc, WBState.configMemory.maxConcurrent)) changedInputs.push(elConc);
+                    if (checkInputChanged(elDisk, rawDisk, disk, WBState.configMemory.minDiskFreeGb)) changedInputs.push(elDisk);
+                    if (checkInputChanged(elTimeout, rawTimeout, timeout, WBState.configMemory.queueTimeoutSec)) changedInputs.push(elTimeout);
+
+                    WBState.configMemory.maxBodyMb = normalizedMb;
+                    WBState.configMemory.maxConcurrent = normalizedConc;
+                    WBState.configMemory.minDiskFreeGb = normalizedDisk;
+                    WBState.configMemory.queueTimeoutSec = normalizedTimeout;
+
+                    try {
+                        if (typeof localStorage !== 'undefined') {
+                            localStorage.setItem('wb_config_memory', JSON.stringify(WBState.configMemory));
+                        }
+                    } catch (_) {}
+
+                    // 保存后将 DOM 中的值与基线值同步归一化（如输入 -2 会平滑更新为 -1 并更新基线）
+                    if (elMb) { elMb.value = String(normalizedMb); elMb.dataset.baseline = String(normalizedMb); }
+                    if (elConc) { elConc.value = String(normalizedConc); elConc.dataset.baseline = String(normalizedConc); }
+                    if (elDisk) { elDisk.value = String(normalizedDisk); elDisk.dataset.baseline = String(normalizedDisk); }
+                    if (elTimeout) { elTimeout.value = String(normalizedTimeout); elTimeout.dataset.baseline = String(normalizedTimeout); }
+
+                    // 保证按钮自身绝对不变绿（传入 null 阻止 beginActionFeedback 捕获当前点击按钮）
+                    const finishFeedback = beginActionFeedback(null);
+                    const btnChord = document.getElementById('btn-page-chord');
+                    if (btnChord) {
+                        btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
+                    }
+
+                    const applyChangedInputsSuccess = () => {
+                        changedInputs.forEach(inputEl => {
+                            if (!inputEl) return;
+                            inputEl.classList.add('input-success-green', 'action-feedback-success');
+                    inputEl.style.setProperty('border-bottom-color', '#98dfc2', 'important');
+                            setTimeout(() => {
+                                inputEl.classList.remove('input-success-green', 'action-feedback-success');
+                                inputEl.style.removeProperty('border-bottom-color');
+                                inputEl.style.borderBottomColor = '';
+                            }, 1200);
+                        });
+                        if (btnChord) {
+                            btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
+                        }
+                    };
+
+                    const descMb = normalizedMb < 0 ? '无上限' : `${normalizedMb}MB`;
+                    const descConc = normalizedConc < 0 ? '无上限' : `${normalizedConc}路`;
+                    const descDisk = normalizedDisk < 0 ? '无上限' : `${normalizedDisk}GB`;
+                    const descTimeout = normalizedTimeout < 0 ? '无上限' : `${normalizedTimeout}秒`;
+
+                    if (IS_PROD_ENV && typeof safeApiFetch === 'function') {
+                        safeApiFetch('/panel/api/preferences', {
+                            method: 'POST',
+                            body: JSON.stringify({
+                                max_body_mb: normalizedMb,
+                                max_concurrent: normalizedConc,
+                                min_disk_free_gb: normalizedDisk,
+                                queue_timeout_sec: normalizedTimeout
+                            })
+                        }, 10000).then(result => {
+                            finishFeedback(result ? 'success' : 'error');
+                            if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
+                            if (result) applyChangedInputsSuccess();
+                            notifyEditorialStatus(result ? `SAVED // MEMORY: ${descMb} / ${descConc} / ${descDisk} / ${descTimeout}` : '内存设置保存失败');
+                            updateEditorialKeyFigures(true);
+                        }).catch(() => {
+                            finishFeedback('error');
+                            if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
+                            notifyEditorialStatus('内存设置保存失败');
+                        });
+                    } else {
+                        finishFeedback('success');
+                        if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
+                        applyChangedInputsSuccess();
+                        notifyEditorialStatus(`SAVED // MEMORY: ${descMb} / ${descConc} / ${descDisk} / ${descTimeout}`);
+                        updateEditorialKeyFigures(true);
+                    }
+                    return;
+                }
+
                 const elOld = document.getElementById('cfg-old-pwd');
                 const elNew = document.getElementById('cfg-new-pwd');
                 const elRep = document.getElementById('cfg-rep-pwd');
@@ -10802,24 +12455,78 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 const isChangingPwd = Boolean(oldVal || newVal || repVal);
 
                 if (IS_PROD_ENV && !isChangingPwd) {
-                    const threshold = Number(elTh?.value);
-                    if (!Number.isInteger(threshold) || threshold < 1 || threshold > 1000000) {
-                        beginActionFeedback()('error');
-                        notifyEditorialStatus('低额保护阈值必须在 1 到 1000000 之间');
+                    const rawThStr = (elTh?.value || '').trim();
+                    const rawSubStr = (elSub?.value || '').trim();
+                    const threshold = rawThStr === '' ? NaN : Number(rawThStr);
+                    const refreshHours = rawSubStr === '' ? NaN : Number(rawSubStr);
+                    const thValid = Number.isInteger(threshold) && (threshold === -1 || (threshold >= 1 && threshold <= 1000000));
+                    const subValid = Number.isInteger(refreshHours) && (refreshHours === -1 || (refreshHours >= 1 && refreshHours <= 8760));
+                    const flashInvalidInputs = (list, msg) => {
+                        list.forEach(inputEl => {
+                            if (!inputEl) return;
+                            inputEl.classList.remove('input-verifying-sway', 'input-success-green', 'action-feedback-success', 'input-error-shake', 'action-feedback-error');
+                            inputEl.style.setProperty('border-bottom-color', '#ff5c74', 'important');
+                            void inputEl.offsetWidth;
+                            inputEl.classList.add('input-error-shake', 'action-feedback-error');
+                            setTimeout(() => {
+                                inputEl.classList.remove('input-error-shake', 'action-feedback-error');
+                                inputEl.style.removeProperty('border-bottom-color');
+                                inputEl.style.borderBottomColor = '';
+                            }, 800);
+                        });
+                        if (typeof setPreviewFrameState === 'function') setPreviewFrameState('error', 800);
+                        notifyEditorialStatus(msg);
+                    };
+                    if (!thValid || !subValid) {
+                        const badInputs = [];
+                        if (!thValid && elTh) badInputs.push(elTh);
+                        if (!subValid && elSub) badInputs.push(elSub);
+                        flashInvalidInputs(
+                            badInputs,
+                            !thValid ? '低额保护阈值须为 -1（不保护）或 1 到 1000000' : '订阅刷新间隔须为 -1（永不刷新）或 1 到 8760 小时'
+                        );
                         return;
                     }
-                    const refreshHours = Number(elSub?.value);
-                    if (!Number.isInteger(refreshHours) || refreshHours < 1 || refreshHours > 8760) {
-                        beginActionFeedback()('error');
-                        notifyEditorialStatus('订阅刷新间隔必须在 1 到 8760 小时之间');
+                    const changedInputs = [];
+                    if (threshold !== WBState.configThreshold && elTh) changedInputs.push(elTh);
+                    if (refreshHours !== WBState.configCacheHours && elSub) changedInputs.push(elSub);
+                    if (changedInputs.length === 0) {
+                        notifyEditorialStatus('配置未变化');
                         return;
                     }
-                    const finishFeedback = beginActionFeedback(elTh, elSub);
+                    changedInputs.forEach(inputEl => {
+                        inputEl.classList.remove('input-error-shake', 'action-feedback-error', 'input-success-green', 'action-feedback-success');
+                        inputEl.classList.add('input-verifying-sway');
+                        inputEl.style.setProperty('border-bottom-color', '#f0c987', 'important');
+                    });
+                    const finishFeedback = beginActionFeedback(null);
+                    const btnChord = document.getElementById('btn-page-chord');
+                    if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
                     safeApiFetch('/panel/api/preferences', {method: 'POST', body: JSON.stringify({credit_guard_low: threshold, subscription_refresh_hours: refreshHours})}, 10000).then(result => {
-                        finishFeedback(result ? 'success' : 'error');
-                        if (!result) { notifyEditorialStatus('设置保存失败'); return; }
+                        changedInputs.forEach(inputEl => {
+                            inputEl.classList.remove('input-verifying-sway');
+                            inputEl.style.removeProperty('border-bottom-color');
+                        });
+                        if (!result) {
+                            finishFeedback('error');
+                            if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
+                            flashInvalidInputs(changedInputs, '设置保存失败');
+                            return;
+                        }
+                        finishFeedback('success');
+                        if (btnChord) btnChord.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
+                        changedInputs.forEach(inputEl => {
+                            inputEl.classList.add('input-success-green', 'action-feedback-success');
+                    inputEl.style.setProperty('border-bottom-color', '#98dfc2', 'important');
+                            setTimeout(() => {
+                                inputEl.classList.remove('input-success-green', 'action-feedback-success');
+                                inputEl.style.removeProperty('border-bottom-color');
+                                inputEl.style.borderBottomColor = '';
+                            }, 1200);
+                        });
                         WBState.configThreshold = result.credit_guard_low;
                         WBState.configCacheHours = result.subscription_refresh_hours;
+                        WBState.accounts.forEach(a => { if (!isRawLowBalance(a)) a.forceOverride = false; });
                         notifyEditorialStatus('设置已保存');
                         updateEditorialKeyFigures(true);
                     });
@@ -10856,7 +12563,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     const pwdInputs = [elOld, elNew, elRep];
                     pwdInputs.forEach(el => {
                         el.classList.add('input-verifying-sway');
-                        el.style.borderBottomColor = '#facc15';
+                        el.style.borderBottomColor = '#f0c987';
                     });
                     if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
                     notifyEditorialStatus('VERIFYING CREDENTIALS // PBKDF2...');
@@ -10934,21 +12641,22 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 // --- 保护阈值和刷新时间独立校验与动效 ---
                 const rawThStr = (elTh?.value || '').trim();
                 const rawSubStr = (elSub?.value || '').trim();
-                const thVal = parseInt(rawThStr, 10);
-                const subVal = parseInt(rawSubStr, 10);
+                const thVal = rawThStr === '' ? NaN : Number(rawThStr);
+                const subVal = rawSubStr === '' ? NaN : Number(rawSubStr);
 
-                const thChanged = (!Number.isNaN(thVal) && thVal !== WBState.configThreshold) || rawThStr === '99999' || thVal < 0;
-                const subChanged = (!Number.isNaN(subVal) && subVal !== WBState.configCacheHours) || rawSubStr === '99999' || subVal < 0;
+                const thValidDemo = Number.isInteger(thVal) && (thVal === -1 || (thVal >= 1 && thVal <= 99998));
+                const subValidDemo = Number.isInteger(subVal) && (subVal === -1 || (subVal >= 1 && subVal <= 8760));
+                const thChanged = rawThStr !== '' && (thVal !== WBState.configThreshold || !thValidDemo);
+                const subChanged = rawSubStr !== '' && (subVal !== WBState.configCacheHours || !subValidDemo);
 
                 const cfgChangedInputs = [];
-                if (thChanged && elTh) cfgChangedInputs.push({ el: elTh, val: thVal, type: 'th' });
-                if (subChanged && elSub) cfgChangedInputs.push({ el: elSub, val: subVal, type: 'sub' });
+                if (thChanged && elTh) cfgChangedInputs.push({ el: elTh, val: thVal, valid: thValidDemo, type: 'th' });
+                if (subChanged && elSub) cfgChangedInputs.push({ el: elSub, val: subVal, valid: subValidDemo, type: 'sub' });
 
                 if (cfgChangedInputs.length > 0) {
-                    // (1) & (2) 只对改动的那一条或两条横线生效黄色轻微晃动
                     cfgChangedInputs.forEach(item => {
                         item.el.classList.add('input-verifying-sway');
-                        item.el.style.borderBottomColor = '#facc15';
+                        item.el.style.setProperty('border-bottom-color', '#f0c987', 'important');
                     });
                     if (!isChangingPwd) if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
 
@@ -10957,39 +12665,41 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 
                         cfgChangedInputs.forEach(item => {
                             item.el.classList.remove('input-verifying-sway');
-                            item.el.style.borderBottomColor = '';
+                            item.el.style.removeProperty('border-bottom-color');
 
-                            // (3) 负数变红报错；(4) 输入 99999 或以上报错，必须在 99999 以下 (0 <= val < 99999)
-                            const isInvalid = Number.isNaN(item.val) || item.val < 0 || item.val >= 99999;
-                            if (isInvalid) {
+                            if (!item.valid) {
                                 hasConfigError = true;
-                                item.el.classList.add('input-error-shake');
-                                item.el.style.borderBottomColor = '#ff5c74';
+                                item.el.classList.add('input-error-shake', 'action-feedback-error');
+                                item.el.style.setProperty('border-bottom-color', '#ff5c74', 'important');
                                 setTimeout(() => {
-                                    item.el.classList.remove('input-error-shake');
+                                    item.el.classList.remove('input-error-shake', 'action-feedback-error');
+                                    item.el.style.removeProperty('border-bottom-color');
                                     item.el.style.borderBottomColor = '';
-                                }, 700);
+                                }, 800);
                             } else {
-                                // 校验成功变绿
                                 if (item.type === 'th') {
                                     WBState.configThreshold = item.val;
                                     WBState.accounts.forEach(a => { if (!isRawLowBalance(a)) a.forceOverride = false; });
                                 } else if (item.type === 'sub') {
                                     WBState.configCacheHours = item.val;
                                 }
-                                item.el.style.borderBottomColor = '#4ade80';
-                                setTimeout(() => { item.el.style.borderBottomColor = ''; }, 800);
+                                item.el.classList.add('input-success-green', 'action-feedback-success');
+                item.el.style.setProperty('border-bottom-color', '#98dfc2', 'important');
+                                setTimeout(() => {
+                                    item.el.classList.remove('input-success-green', 'action-feedback-success');
+                                    item.el.style.removeProperty('border-bottom-color');
+                                    item.el.style.borderBottomColor = '';
+                                }, 1200);
                             }
                         });
 
-                        // (5) 右侧模型圆圈白色线条同理联动
                         if (!isChangingPwd) {
                             if (hasConfigError) {
                                 setPreviewFrameState('error', 800);
-                                notifyEditorialStatus('CONFIG ERROR // MUST BE BETWEEN 0 AND 99998');
+                                notifyEditorialStatus('CONFIG ERROR // MUST BE -1 OR POSITIVE RANGE');
                             } else {
                                 setPreviewFrameState('success', 800);
-                                notifyEditorialStatus(`SAVED // FLOOR <${WBState.configThreshold} & SUB REFRESH ${WBState.configCacheHours}H`);
+                                notifyEditorialStatus(`SAVED // FLOOR ${WBState.configThreshold < 0 ? 'OFF(-1)' : '<' + WBState.configThreshold} & SUB REFRESH ${WBState.configCacheHours < 0 ? 'OFF(-1)' : WBState.configCacheHours + 'H'}`);
                             }
                         }
                         updateEditorialKeyFigures(true);
@@ -11002,14 +12712,16 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         });
 
         // 底部按钮 2：控制动作与便捷工具
-        document.getElementById('btn-page-ripple').addEventListener('click', function() {
+        document.getElementById('btn-page-ripple').addEventListener('click', function(ev) {
             // 点击后白上一下 (140ms)，随后立刻平滑变回半透明并主动失焦
-            const btnEl = this;
-            btnEl.classList.add('btn-flash-white');
-            setTimeout(() => {
-                btnEl.classList.remove('btn-flash-white');
-                btnEl.blur();
-            }, 140);
+            const btnEl = this || ev?.target || document.getElementById('btn-page-ripple');
+            if (btnEl?.classList) {
+                btnEl.classList.add('btn-flash-white');
+                setTimeout(() => {
+                    btnEl.classList.remove('btn-flash-white');
+                    btnEl.blur?.();
+                }, 140);
+            }
 
             const ch = WBState.currentChapter;
             if (ch === 'sphere') {
@@ -11077,15 +12789,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             } else if (ch === 'tasks' || ch === 'scheduler') {
                 void setDailyTasksFromToggle();
             } else if (ch === 'usage') {
-                WBState.usageRange = (WBState.usageRange === '6H') ? '24H' : '6H';
-                if (WBState.usageRange === '6H' && WBState.usage24h.outVals && WBState.usage24h.outVals.length >= 6) {
-                    WBState.usage6h.outVals = WBState.usage24h.outVals.slice(-6);
-                    WBState.usage6h.inVals = WBState.usage24h.inVals.slice(-6);
-                }
-                const nextTargetBtnText = WBState.usageRange === '6H' ? '[ TIME: 6H ]' : '[ TIME: 24H ]';
-                scrambleActionButton(document.getElementById('btn-page-ripple'), nextTargetBtnText, 220);
-                notifyEditorialStatus(`TIME WINDOW -> ${WBState.usageRange} (MAX 24H ARCHIVE)`);
-                renderEditorialStage(true);
+                setUsageRange((WBState.usageRange === '6H') ? '24H' : '6H');
             } else if (ch === 'packages') {
                 WBState.selectedPackageUid = null;
                 if (WBState.packageView === 'MODEL') {
@@ -11100,8 +12804,24 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     renderEditorialStage(true);
                 }
             } else if (ch === 'logs') {
-                exportIncidentLogsJson();
+                if (WBState.logView === 'MODEL') {
+                    WBState.logModelMode = WBState.logModelMode === 'SEPARATE' ? 'COMBINED' : 'SEPARATE';
+                    WBState.logModelHighlight = null;
+                    try { if (typeof localStorage !== 'undefined') localStorage.setItem('wb_log_model_mode', WBState.logModelMode); } catch (_) {}
+                    notifyEditorialStatus(WBState.logModelMode === 'SEPARATE' ? 'ERROR MODEL -> SEPARATE OK / WARN / ERROR' : 'ERROR MODEL -> COMBINED INTENSITY');
+                    renderEditorialStage(true);
+                } else {
+                    exportIncidentLogsJson();
+                }
             } else if (ch === 'encryption') {
+                if (WBState.systemSettingsTab === 'memory') {
+                    if (typeof window.restoreMemorySettingsDefaults === 'function') {
+                        window.restoreMemorySettingsDefaults();
+                    } else if (typeof restoreMemorySettingsDefaults === 'function') {
+                        restoreMemorySettingsDefaults();
+                    }
+                    return;
+                }
                 logoutToStartPage();
             } else {
                 const w = window.innerWidth, h = window.innerHeight, waterLineY = h * (4 / 7);
@@ -11126,7 +12846,12 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 btn?.classList.add(result?.ok ? 'json-btn-success' : 'json-btn-error');
                 setTimeout(() => btn?.classList.remove('json-btn-success', 'json-btn-error'), 1200);
                 setPreviewFrameState(result?.ok ? 'success' : 'error', 1200);
-                notifyEditorialStatus(result?.ok ? ('新增 ' + result.imported + ' 个账号，保留 ' + result.retained.length + ' 个已有账号') : (result?.rollback_failed?.length ? 'Meta 回滚失败，代理内核已停止，请检查状态' : '导入失败或结果未知，请刷新账号列表核对'));
+                const importedNotice = result?.ok
+                    ? accountImportNotice(result, '新增 ' + result.imported + ' 个账号，保留 ' + result.retained.length + ' 个已有账号')
+                    : '';
+                notifyEditorialStatus(result?.ok
+                    ? importedNotice
+                    : (result?.rollback_failed?.length ? 'Meta 回滚失败，代理内核已停止，请检查状态' : '导入失败或结果未知，请刷新账号列表核对'));
                 if (result?.ok) { await loadAuthenticatedPanelData(); renderEditorialStage(false); }
                 ev.target.value = '';
                 return;
@@ -11333,7 +13058,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             if (!IS_PROD_ENV) { finishFeedback('error'); notifyEditorialStatus('REFRESH UNAVAILABLE // DEMO DATA IS READ-ONLY'); return; }
             const result = await safeApiFetch('/panel/api/refresh', { method: 'POST', body: '{}' }, 30000, true);
             if (!result || result.ok !== true) {
-                const failed = Object.entries(result?.components || {}).filter(([, value]) => value?.ok !== true).map(([name]) => ({balance:'账号额度或出口', usage:'用量存储', errors:'错误记录', packages:'积分构成'})[name] || name);
+                const failed = Object.entries(result?.components || {}).filter(([, value]) => value?.ok !== true).map(([name]) => ({balance:'账号额度或出口', usage:'用量存储', errors:'日志记录', packages:'积分构成'})[name] || name);
                 finishFeedback('error');
                 notifyEditorialStatus(failed.length ? '刷新失败 // 请检查 ' + failed.join('、') : '刷新失败 // 服务连接异常');
                 return;
@@ -11466,13 +13191,17 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 if (!nodeID && WBState.egressTab === 'SUBS') {
                     const ids = WBState.subscriptions.map(item => item.id);
                     let failed = 0;
+                    let parsedNodes = 0;
                     for (const id of ids) {
                         const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh', id})}, 65000);
                         if (!result || result.ok !== true) failed++;
+                        else if (Number.isFinite(result.nodes)) parsedNodes += result.nodes;
                     }
                     await loadAuthenticatedPanelData();
-                    notifyEditorialStatus('订阅刷新完成：' + (ids.length - failed) + ' 成功，' + failed + ' 失败');
-                    finishFeedback(failed ? 'error' : 'success');
+                    notifyEditorialStatus(failed
+                        ? `订阅校验完成：${ids.length - failed} 成功，${failed} 失败，已解析 ${parsedNodes} 个节点（未测速）`
+                        : `订阅校验成功，已解析 ${parsedNodes} 个节点（未测速）`);
+                    finishFeedback(failed ? 'warn' : 'success', failed ? 'warn' : 'success');
                 } else {
                     const job = await safeApiFetch('/panel/api/meta/tests', {method: 'POST', body: JSON.stringify(nodeID ? {node: nodeID} : {})}, 10000);
                     if (!job || !job.id) { notifyEditorialStatus('节点测速启动失败'); finishFeedback('error'); return; }
@@ -11494,17 +13223,36 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                         notifyEditorialStatus('节点测速结果读取失败'); finishFeedback('error'); return;
                     }
                     syncEgressData(finalNodes);
-                    notifyEditorialStatus('节点测速完成：' + status.completed + '，失败 ' + status.failed);
+                    const activeAccounts = Array.isArray(WBState.accounts) ? WBState.accounts : [];
+                    const prodMode = (typeof IS_PROD_ENV !== 'undefined') ? IS_PROD_ENV : true;
                     const selected = nodeID ? WBState.nodes.find(n => n.id === nodeID) : null;
-                    const boundFailureCount = WBState.nodes.filter(n => n.bindingCount > 0 && (n.timeout || n.status === 'error')).length;
+                    const isActiveAccount = (a) => a && a.manualOn && !a.blocked && !a.deletionPending &&
+                        !['BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED'].includes(a.state);
+                    const activeAccountsForNode = (n) => activeAccounts.filter(a => isActiveAccount(a) && (prodMode ? a.egressNodeId === n.id : a.egress === n.name));
+                    const isActiveBound = (n) => {
+                        const hasCount = Number.isInteger(n.activeAccountBindingCount);
+                        if (hasCount && n.activeAccountBindingCount > 0) return true;
+                        if (activeAccountsForNode(n).length > 0) return true;
+                        if (hasCount) return false;
+                        return !n.systemDefaultBound && (Number(n.bindingCount) || 0) > 0;
+                    };
+                    const failedNodes = WBState.nodes.filter(n => n.timeout || n.status === 'error');
+                    const activeBoundFailureCount = failedNodes.filter(isActiveBound).length;
+                    const systemDefaultFailureNodes = failedNodes.filter(n => n.systemDefaultBound);
+                    const systemDefaultFailureCount = systemDefaultFailureNodes.length;
                     const allTimeout = status.total > 0 && status.failed >= status.total;
                     const nodeFailed = !!(nodeID && (!selected || selected.timeout || selected.status === 'error'));
-                    const isFailed = nodeID ? (status.cancelled || nodeFailed) : (status.cancelled || allTimeout);
+                    const nodeFailedBoundActive = !!(nodeFailed && selected && isActiveBound(selected));
+                    const nodeFailedSystemDefault = !!(nodeFailed && selected && selected.systemDefaultBound);
+                    const isFailed = nodeID ? (status.cancelled || nodeFailedBoundActive || nodeFailedSystemDefault || (nodeFailed && WBState.nodes.every(n => n.timeout || n.status === 'error'))) : (status.cancelled || allTimeout || activeBoundFailureCount > 0 || systemDefaultFailureCount > 0);
                     const ringFailed = isFailed;
 
                     let statusMsg = '节点测速完成：' + status.completed + '，失败 ' + status.failed;
-                    if (!nodeID && boundFailureCount > 0 && !allTimeout) {
-                        statusMsg += `（含 ${boundFailureCount} 个账号绑定节点失效）`;
+                    if (!nodeID && activeBoundFailureCount > 0 && !allTimeout) {
+                        statusMsg += `（含 ${activeBoundFailureCount} 个活跃账号绑定的节点超时异常）`;
+                    } else if (!nodeID && systemDefaultFailureCount > 0 && !allTimeout) {
+                        const names = systemDefaultFailureNodes.map(n => n.name).filter(Boolean).join('、');
+                        statusMsg += `（系统默认出站节点 ${names} 超时异常）`;
                     }
                     notifyEditorialStatus(statusMsg);
                     finishFeedback(isFailed ? 'error' : 'success', ringFailed ? 'error' : 'success');
@@ -11538,38 +13286,50 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             window.bindAccountEgress = async (uid, nodeName) => {
                 const node = WBState.nodes.find(item => item.id === nodeName);
                 if (!node) return;
-                if (node.timeout) { beginActionFeedback()('error'); notifyEditorialStatus('节点超时，请重新测速'); return; }
+                if (isEgressNodeUnavailable(node)) { beginActionFeedback()('error'); notifyEditorialStatus('节点超时或不可用，请前往账号出口刷新测速'); return; }
+                const finishFeedback = beginActionFeedback();
                 const doBind = (force) => safeApiFetch(
                     '/panel/api/meta/accounts/' + encodeURIComponent(uid) + '/bind',
                     {method: 'POST', body: JSON.stringify(force ? {node: node.id, force: true} : {node: node.id})},
                     40000,
                     true
                 );
-                let result = await doBind(false);
-                if (!result?.ok && result?.code === 'node_already_bound') {
-                    const conflictUids = Array.isArray(result.conflict_uids) ? result.conflict_uids : [];
-                    const conflictLabels = conflictUids.map(cuid => {
-                        const acct = WBState.accounts.find(a => a.uid === cuid);
-                        return acct && acct.name && acct.name !== cuid ? `${acct.name} (${cuid})` : cuid;
-                    });
-                    const conflictText = conflictLabels.length ? conflictLabels.join('、') : '其他账号';
-                    const confirmed = typeof window.confirm === 'function'
-                        ? window.confirm(`节点「${node.name || node.id}」已被账号 ${conflictText} 绑定。\n多账号共享同一出口节点存在关联风控风险，确认仍要强制绑定吗？`)
-                        : false;
-                    if (!confirmed) {
-                        notifyEditorialStatus('已取消强制绑定，保留原出口配置');
+                try {
+                    let result = await doBind(false);
+                    if (!result?.ok && result?.code === 'node_already_bound') {
+                        const conflictUids = Array.isArray(result.conflict_uids) ? result.conflict_uids : [];
+                        const conflictLabels = conflictUids.map(cuid => {
+                            const acct = WBState.accounts.find(a => a.uid === cuid);
+                            return acct && acct.name && acct.name !== cuid ? `${acct.name} (${cuid})` : cuid;
+                        });
+                        const conflictText = conflictLabels.length ? conflictLabels.join('、') : '其他账号';
+                        const confirmed = typeof window.confirm === 'function'
+                            ? window.confirm(`节点「${node.name || node.id}」已被账号 ${conflictText} 绑定。\n多账号共享同一出口节点存在关联风控风险，确认仍要强制绑定吗？`)
+                            : false;
+                        if (!confirmed) {
+                            finishFeedback('idle');
+                            notifyEditorialStatus('已取消强制绑定，保留原出口配置');
+                            return;
+                        }
+                        result = await doBind(true);
+                    }
+                    if (!result?.ok) {
+                        finishFeedback('error');
+                        notifyEditorialStatus(formatEgressErrorMessage(result?.error, '出口绑定失败'));
                         return;
                     }
-                    result = await doBind(true);
+                    finishFeedback('success');
+                    const [nodesRes, matrixRes] = await Promise.all([
+                        safeApiFetch('/panel/api/meta/nodes', {}, 10000),
+                        safeApiFetch('/panel/api/egress', {}, 3500)
+                    ]);
+                    if (nodesRes) syncEgressData(nodesRes);
+                    if (matrixRes) syncEgressMatrixData(matrixRes);
+                    renderEditorialStage(false);
+                } catch (_) {
+                    finishFeedback('error');
+                    notifyEditorialStatus('出口绑定异常');
                 }
-                if (!result?.ok) { notifyEditorialStatus(result?.error || '出口绑定失败'); return; }
-                const [nodesRes, matrixRes] = await Promise.all([
-                    safeApiFetch('/panel/api/meta/nodes', {}, 10000),
-                    safeApiFetch('/panel/api/egress', {}, 3500)
-                ]);
-                if (nodesRes) syncEgressData(nodesRes);
-                if (matrixRes) syncEgressMatrixData(matrixRes);
-                renderEditorialStage(false);
             };
             window.switchLoginRealm = (realm) => {
                 WBState.loginRealm = realm;
@@ -11653,13 +13413,17 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action, id, ...extra})}, 65000, true);
                 if (!result || result.ok === false) {
                     finishFeedback('error');
-                    notifyEditorialStatus(result?.error === 'subscription has no stored URL' ? '缺少订阅链接，请重新导入' : '订阅操作失败');
+                    notifyEditorialStatus(result?.error === 'subscription has no stored URL' ? '缺少订阅链接，请重新导入' : formatEgressErrorMessage(result?.error, '订阅操作失败'));
                     return;
                 }
                 finishFeedback('success');
                 await loadAuthenticatedPanelData();
                 renderEditorialStage(false);
                 finishFeedback.rebind();
+                if (action === 'refresh') {
+                    const parsedNodes = Number.isFinite(result.nodes) ? result.nodes : 0;
+                    notifyEditorialStatus(`订阅校验成功，已解析 ${parsedNodes} 个节点（未测速）`);
+                }
             };
             window.toggleDisableSub = (id) => {
                 const item = WBState.subscriptions.find(sub => sub.id === id);
@@ -11701,7 +13465,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 WBState.accountSubmode = null;
                 await loadAuthenticatedPanelData();
                 renderEditorialStage(true);
-                notifyEditorialStatus('账号凭据已导入');
+                notifyEditorialStatus(accountImportNotice(result, '账号凭据已导入'));
             };
             window.probeSingleNode = (nodeID) => {
                 if (WBState.nodes.some(node => node.id === nodeID)) return refreshEgressView(nodeID);
@@ -11796,6 +13560,18 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             const svgEl = targetEl.closest?.('svg[data-pkg-chart]');
             if (svgEl) return updatePkgChartHoverFromClientX(svgEl, clientX);
 
+            const errModelSvg = targetEl.closest?.('svg[data-err-model-svg="1"]');
+            if (errModelSvg) {
+                const rect = errModelSvg.getBoundingClientRect?.();
+                const geometry = getErrorModelGeometry(WBState.errorModelSeries, isLogModelSeparateMode());
+                if (rect && rect.width > 0 && typeof window.hoverErrorModelPoint === 'function') {
+                    const svgX = ((clientX - rect.left) / rect.width) * geometry.width;
+                    const ratio = Math.max(0, Math.min(1, (svgX - geometry.padL) / geometry.plotW));
+                    window.hoverErrorModelPoint(geometry.pointCount === 1 ? 0 : Math.round(ratio * (geometry.pointCount - 1)));
+                    return true;
+                }
+            }
+
             const hoverHit = targetEl.closest?.('[data-hover-model]');
             if (hoverHit) {
                 const modelType = String(hoverHit.dataset?.hoverModel || '').toLowerCase().replace(/model$/, '');
@@ -11848,10 +13624,11 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                         return true;
                     }
                 } else if (anySvg.querySelector?.('#err-model-cursor-line')) {
-                    const len = WBState.errorModelSeries?.labels?.length || 0;
-                    if (len > 0 && typeof window.hoverErrorModelPoint === 'function') {
-                        const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-                        window.hoverErrorModelPoint(len === 1 ? 0 : Math.min(len - 1, Math.max(0, Math.round(ratio * (len - 1)))));
+                    const geometry = getErrorModelGeometry(WBState.errorModelSeries);
+                    if (typeof window.hoverErrorModelPoint === 'function') {
+                        const svgX = ((clientX - rect.left) / rect.width) * geometry.width;
+                        const ratio = Math.max(0, Math.min(1, (svgX - geometry.padL) / geometry.plotW));
+                        window.hoverErrorModelPoint(geometry.pointCount === 1 ? 0 : Math.round(ratio * (geometry.pointCount - 1)));
                         return true;
                     }
                 }
@@ -11901,6 +13678,11 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 dispatchChartHoverOnce('pointer', e.target, e.clientX);
             }, { passive: true });
         });
+
+        document.addEventListener('mousemove', (e) => {
+            const svg = e.target?.closest?.('svg[data-err-model-svg="1"]');
+            if (svg) updateChartHoverFromClientX(svg, e.clientX);
+        }, { passive: true });
 
         document.addEventListener('wheel', (e) => {
             const el = e.target?.closest?.('#packages-chart-stage');
@@ -12030,7 +13812,13 @@ function bootGeometricRuntime() {
         syncDynamicBottomButtons, switchCustomizationTab, selectCustomMusic,
         deleteCustomMusic, selectCustomSlogan, deleteCustomSlogan, selectCustomTheme,
         handleCustomMusicFileSelected, openCustomMusicPicker, setPreviewFrameState, switchChapterInPlace, probeAllAccountEgress, triggerReturnToMatrix,
-        updateResponsiveScale, updateChartHoverFromClientX });
+        updateResponsiveScale, updateChartHoverFromClientX, switchSystemSettingsTab, restoreMemorySettingsDefaults,
+        probeAccountPickerNodes, refreshAccountPickerSubs, handleTimedOutEgressClick, syncMaintenanceData, syncUsageData, syncOverviewData,
+        formatNextAvailableCST, compactTaskDescription });
+    Object.assign(window, {
+        setUsageRange, openUsageModel, closeUsageModel, resetRenderedTaskTracksToZero, updateTaskScheduleVisual,
+        tokenExpiryPresentation, accountImportNotice, syncEgressData
+    });
     initEditorialEventDelegation(document);
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (typeof window !== 'undefined' && window.requestAnimationFrame ? window.requestAnimationFrame : (cb => setTimeout(cb, 16)));
     if (typeof updateResponsiveScale === 'function') updateResponsiveScale();
@@ -12058,7 +13846,7 @@ if (typeof document !== 'undefined') {
         window.addEventListener('load', bootGeometricRuntime, { once: true });
     }
 }
-export { initEditorialEventDelegation, handleDataAction, bootGeometricRuntime, getWeibullModelPoints };
+export { initEditorialEventDelegation, handleDataAction, bootGeometricRuntime, getWeibullModelPoints, buildOriginalGeometry };
 
 window.resetOAuthLoginLink = () => {
     if (WBState.oauthPollTimer) {
@@ -12076,16 +13864,120 @@ window.resetOAuthLoginLink = () => {
     renderEditorialStage(false);
 };
 
+        async function probeAccountPickerNodes() {
+            if (WBState._egressRefreshing) {
+                beginActionFeedback()('error');
+                notifyEditorialStatus('测速或订阅刷新进行中，请稍候');
+                return;
+            }
+            if (IS_PROD_ENV) {
+                const prevTab = WBState.egressTab;
+                WBState.egressTab = 'NODES';
+                try {
+                    await refreshEgressView();
+                } finally {
+                    WBState.egressTab = prevTab;
+                    WBState.frozenAccountNodeIds = null;
+                }
+                renderEditorialStage(false);
+                return;
+            }
+            const finishFeedback = beginActionFeedback();
+            WBState.nodes.forEach(n => {
+                if (!n.timeout) {
+                    n.ping = Math.max(16, (n.ping || 120) + Math.floor((Math.random() - 0.5) * 12));
+                }
+            });
+            WBState.frozenAccountNodeIds = null;
+            finishFeedback('success');
+            notifyEditorialStatus('节点延迟测速已刷新');
+            renderEditorialStage(false);
+        }
+        window.probeAccountPickerNodes = probeAccountPickerNodes;
+
+        async function refreshAccountPickerSubs() {
+            if (WBState._egressRefreshing) {
+                beginActionFeedback()('error');
+                notifyEditorialStatus('测速或订阅刷新进行中，请稍候');
+                return;
+            }
+            const finishFeedback = beginActionFeedback();
+            if (!IS_PROD_ENV) {
+                WBState.subscriptions.forEach(sub => { sub.ageHours = 0.1; });
+                WBState.frozenAccountNodeIds = null;
+                finishFeedback('success');
+                notifyEditorialStatus('订阅节点列表已刷新');
+                renderEditorialStage(false);
+                return;
+            }
+            WBState._egressRefreshing = true;
+            try {
+                let ids = (WBState.subscriptions || []).map(item => item.id).filter(Boolean);
+                if (ids.length === 0) {
+                    const subsRes = await safeApiFetch('/panel/api/meta/subscriptions', {}, 10000);
+                    if (Array.isArray(subsRes?.subscriptions)) {
+                        WBState.subscriptions = subsRes.subscriptions.map(item => {
+                            const refreshed = Date.parse(item.last_refresh_at || '');
+                            return {
+                                id: item.id, name: item.name, disabled: !item.enabled, hasURL: item.has_url === true,
+                                url: item.url_preview || '', ageHours: Number.isFinite(refreshed) && refreshed > 0 ? Math.max(0, (Date.now() - refreshed) / 3600000) : null
+                            };
+                        });
+                        ids = WBState.subscriptions.map(item => item.id).filter(Boolean);
+                    }
+                }
+                if (ids.length === 0) {
+                    finishFeedback('error');
+                    notifyEditorialStatus('暂无可刷新的订阅来源');
+                    return;
+                }
+                let failed = 0;
+                let parsedNodes = 0;
+                let firstErr = '';
+                for (const id of ids) {
+                    const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh', id})}, 65000, true);
+                    if (!result || result.ok !== true) {
+                        failed++;
+                        if (!firstErr && result?.error) firstErr = result.error;
+                    } else if (Number.isFinite(result.nodes)) {
+                        parsedNodes += result.nodes;
+                    }
+                }
+                await loadAuthenticatedPanelData();
+                WBState.frozenAccountNodeIds = null;
+                if (failed > 0 && failed === ids.length && firstErr) {
+                    notifyEditorialStatus(formatEgressErrorMessage(firstErr, '订阅刷新失败'));
+                } else {
+                    notifyEditorialStatus(failed
+                        ? `订阅校验完成：${ids.length - failed} 成功，${failed} 失败，已解析 ${parsedNodes} 个节点（未测速）`
+                        : `订阅校验成功，已解析 ${parsedNodes} 个节点（未测速）`);
+                }
+                finishFeedback(failed ? 'error' : 'success');
+                renderEditorialStage(false);
+            } finally {
+                WBState._egressRefreshing = false;
+            }
+        }
+        window.refreshAccountPickerSubs = refreshAccountPickerSubs;
+
         window.selectSystemDefaultEgress = async (nodeID) => {
+            if (nodeID) {
+                const node = WBState.nodes.find(item => item.id === nodeID);
+                if (isEgressNodeUnavailable(node)) {
+                    beginActionFeedback()('error');
+                    notifyEditorialStatus('节点超时或不可用，请前往账号出口刷新测速');
+                    return;
+                }
+            }
             const finishFeedback = beginActionFeedback();
             try {
                 const res = await safeApiFetch('/panel/api/egress/default', {
                     method: 'POST',
                     body: JSON.stringify({ node: nodeID || '' })
-                }, 35000);
+                }, 35000, true);
                 if (!res?.ok) {
                     finishFeedback('error');
-                    notifyEditorialStatus('设置默认出口失败 // ' + (res?.error || '网络超时'));
+                    notifyEditorialStatus('设置默认出口失败 // ' + formatEgressErrorMessage(res?.error, '网络超时'));
                     return;
                 }
                 WBState.systemDefaultNode = nodeID || '';

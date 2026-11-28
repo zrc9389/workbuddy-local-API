@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/base64"
 	"io"
 	"log"
 	"os"
@@ -262,5 +263,220 @@ func TestLoadDirDuplicateUIDWarning(t *testing.T) {
 		!strings.Contains(string(raw), "workbuddy-a-cn.json") ||
 		!strings.Contains(string(raw), "workbuddy-z-global.json") {
 		t.Errorf("expected WARN with both paths, got output: %s", string(raw))
+	}
+}
+
+func TestParseNicknameFallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "nested_explicit_nickname_trimmed_takes_precedence",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"1234567890","nickname":"  Alice  ","phone":"13800000001","mobile":"13900000001","email":"a@example.com","username":"alice_u","name":"Alice Name"}}`,
+			want: "Alice",
+		},
+		{
+			name: "flat_explicit_nickname_trimmed_takes_precedence",
+			raw:  `{"accessToken":"at","uid":"1234567890","nickname":"  Bob  ","phone":"13800000001","mobile":"13900000001","email":"b@example.com","username":"bob_u","name":"Bob Name"}`,
+			want: "Bob",
+		},
+		{
+			name: "nested_whitespace_nickname_triggers_phone_fallback",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"1234567890","nickname":"   \t\n ","phone":" 13800000001 ","mobile":"13900000001","email":"a@example.com","username":"u","name":"N"}}`,
+			want: "13800000001",
+		},
+		{
+			name: "flat_whitespace_nickname_triggers_phone_fallback",
+			raw:  `{"accessToken":"at","uid":"1234567890","nickname":"   ","phone":" 13800000002 ","mobile":"13900000002","email":"b@example.com","username":"u","name":"N"}`,
+			want: "13800000002",
+		},
+		{
+			name: "nested_priority_mobile",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"1234567890","phone":"  ","mobile":"13900000001","email":"a@example.com","username":"u","name":"N"}}`,
+			want: "13900000001",
+		},
+		{
+			name: "flat_priority_mobile",
+			raw:  `{"accessToken":"at","uid":"1234567890","mobile":"13900000002","email":"b@example.com","username":"u","name":"N"}`,
+			want: "13900000002",
+		},
+		{
+			name: "nested_priority_email",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"1234567890","email":" user@example.com ","username":"u","name":"N"}}`,
+			want: "user@example.com",
+		},
+		{
+			name: "flat_priority_email",
+			raw:  `{"accessToken":"at","uid":"1234567890","email":" flat@example.com ","username":"u","name":"N"}`,
+			want: "flat@example.com",
+		},
+		{
+			name: "nested_priority_username",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"1234567890","username":" dev_user ","name":"Dev Name"}}`,
+			want: "dev_user",
+		},
+		{
+			name: "flat_priority_username",
+			raw:  `{"accessToken":"at","uid":"1234567890","username":" flat_user ","name":"Flat Name"}`,
+			want: "flat_user",
+		},
+		{
+			name: "nested_priority_name",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"1234567890","name":" Display Name "}}`,
+			want: "Display Name",
+		},
+		{
+			name: "flat_priority_name",
+			raw:  `{"accessToken":"at","uid":"1234567890","name":" Flat Display "}`,
+			want: "Flat Display",
+		},
+		{
+			name: "hybrid_account_preferred_over_top_level_for_same_key",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"1234567890","phone":"13800001111"},"phone":"13800002222"}`,
+			want: "13800001111",
+		},
+		{
+			name: "hybrid_top_level_nickname_beats_account_phone",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"1234567890","nickname":"  ","phone":"13800001111"},"nickname":"TopNick"}`,
+			want: "TopNick",
+		},
+		{
+			name: "hybrid_top_level_email_fills_when_account_lacks_identity",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"1234567890"},"email":"top@example.com"}`,
+			want: "top@example.com",
+		},
+		{
+			name: "nested_uid_fallback_long_uid",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"9f8e7d6c-5b4a-3210-fedc-ba9876543210","nickname":"  "}}`,
+			want: "User-9f8e7d6c",
+		},
+		{
+			name: "flat_uid_fallback_long_uid",
+			raw:  `{"accessToken":"at","uid":"abcdef1234567890"}`,
+			want: "User-abcdef12",
+		},
+		{
+			name: "nested_uid_fallback_short_uid",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"abc"}}`,
+			want: "User-abc",
+		},
+		{
+			name: "flat_uid_fallback_short_uid_trimmed",
+			raw:  `{"accessToken":"at","uid":"  xy  "}`,
+			want: "User-xy",
+		},
+		{
+			name: "placeholder_unnamed_zh_falls_back_to_phone",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"aac7d3a0-a894-4124-aff2-e17a379dbbe8","nickname":"未命名用户","phone":"13800001234"}}`,
+			want: "13800001234",
+		},
+		{
+			name: "placeholder_unnamed_zh_falls_back_to_uid",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"aac7d3a0-a894-4124-aff2-e17a379dbbe8","nickname":"未命名用户"}}`,
+			want: "User-aac7d3a0",
+		},
+		{
+			name: "placeholder_unnamed_en_falls_back_to_uid",
+			raw:  `{"accessToken":"at","uid":"abcdef1234567890","nickname":" Unnamed User "}`,
+			want: "User-abcdef12",
+		},
+		{
+			name: "empty_uid_and_no_identity_remains_empty",
+			raw:  `{"accessToken":"at","uid":"   "}`,
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := Parse([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+			if a.Nickname != tc.want {
+				t.Errorf("Nickname = %q, want %q", a.Nickname, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseNicknameExtractsJWTPhoneOverFallback(t *testing.T) {
+	t.Parallel()
+	makeJWT := func(payload string) string {
+		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
+		body := base64.RawURLEncoding.EncodeToString([]byte(payload))
+		return hdr + "." + body + ".sig"
+	}
+
+	hkJWT := makeJWT(`{"login_method":"phone","login_value":"+852 67595864","preferred_username":"67595864"}`)
+	rawHK := `{"auth":{"accessToken":"` + hkJWT + `"},"account":{"uid":"aac7d3a0-a894-4124-aff2-e17a379dbbe8","nickname":"User-aac7d3a0"}}`
+	aHK, err := Parse([]byte(rawHK))
+	if err != nil {
+		t.Fatalf("Parse hk failed: %v", err)
+	}
+	if aHK.Nickname != "67****64" {
+		t.Fatalf("HK JWT fallback nickname = %q, want %q", aHK.Nickname, "67****64")
+	}
+
+	cnJWT := makeJWT(`{"preferred_username":"19298278608"}`)
+	rawCN := `{"auth":{"accessToken":"` + cnJWT + `"},"account":{"uid":"5421671a-cbd2-4d7f-a50a-9b948c8b1eaf","nickname":"未命名用户"}}`
+	aCN, err := Parse([]byte(rawCN))
+	if err != nil {
+		t.Fatalf("Parse cn failed: %v", err)
+	}
+	if aCN.Nickname != "192****8608" {
+		t.Fatalf("CN JWT fallback nickname = %q, want %q", aCN.Nickname, "192****8608")
+	}
+
+	rawCustom := `{"auth":{"accessToken":"` + hkJWT + `"},"account":{"uid":"aac7d3a0-a894-4124-aff2-e17a379dbbe8","nickname":"Alice"}}`
+	aCustom, err := Parse([]byte(rawCustom))
+	if err != nil {
+		t.Fatalf("Parse custom failed: %v", err)
+	}
+	if aCustom.Nickname != "Alice" {
+		t.Fatalf("Custom nickname overridden: got %q, want %q", aCustom.Nickname, "Alice")
+	}
+}
+
+func TestDeletedAccountRefusesPersistenceAndReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workbuddy-deleted.json")
+	a := &Auth{UID: "deleted-uid", AccessToken: "old-access", FilePath: path}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.MarkDeleted()
+	a.MarkDeleted()
+	if !a.IsDeleted() {
+		t.Fatal("MarkDeleted did not set deleted state")
+	}
+	a.AccessToken = "stale-write"
+	if err := a.SaveAtomic(); err == nil || !strings.Contains(err.Error(), "deleted") {
+		t.Fatalf("SaveAtomic error=%v, want deleted credential refusal", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("deleted account rewrote credential file")
+	}
+	next := &Auth{UID: "deleted-uid", AccessToken: "replacement", FilePath: path}
+	if err := a.ImportCredentialsAndSave(next, false); err == nil || !strings.Contains(err.Error(), "deleted") {
+		t.Fatalf("ImportCredentialsAndSave error=%v, want deleted credential refusal", err)
+	}
+	afterImport, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterImport) != string(before) {
+		t.Fatal("deleted account replacement rewrote credential file")
 	}
 }

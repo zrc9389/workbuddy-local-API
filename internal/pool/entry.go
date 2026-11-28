@@ -73,6 +73,7 @@ type Status struct {
 	SystemBlocked   bool   `json:"system_blocked"`
 	UID             string `json:"uid"`
 	Nickname        string `json:"nickname,omitempty"`
+	TokenExpiresAt  int64  `json:"token_expires_at"`
 	Credits         int64  `json:"credits"`
 	CreditsTotal    int64  `json:"credits_total,omitempty"` // 积分总额度（各套餐聚合）；0 = 未知（旧 state/查询失败）
 	// CreditsExpiring / CreditsEarliestExpiry / CreditsEarliestRemaining 描述当前积分中
@@ -197,7 +198,7 @@ type entry struct {
 	guardLow        int64
 	a               *auth.Auth
 	credits         int64
-	creditsTotal    int64 // 积分总额度（UserResource 聚合；0 = 未知）
+	creditsTotal    int64   // 积分总额度（UserResource 聚合；0 = 未知）
 	creditFrac      float64 // 小数积分累加器（0.0 ~ 1.0，防止 <0.5 积分扣费归零）
 	currentWeight   float64 // Nginx SWRR 平滑加权轮询当前运行态权重
 	// creditsExpiring 配置窗口内即将过期的可用积分子集，是 credits 的一部分。

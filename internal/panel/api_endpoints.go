@@ -14,6 +14,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/egress"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 )
 
 // 全局任务流水线启用状态（支持通过 /tasks/toggle 进行动态启停控制）
@@ -436,8 +437,38 @@ func (p *Panel) updateCheck(w http.ResponseWriter, r *http.Request) {
 				status = http.StatusGatewayTimeout
 			}
 		}
+		p.recordOps(opslog.Event{
+			Time:           time.Now(),
+			Kind:           opslog.KindSystemUpdate,
+			Status:         opslog.StatusError,
+			Source:         "manual",
+			CurrentVersion: result.CurrentVersion,
+			Summary:        "检查更新失败: " + message,
+			Detail:         err.Error(),
+		})
 		writeJSON(w, status, map[string]any{"ok": false, "code": code, "error": message, "current_version": result.CurrentVersion})
 		return
+	}
+	if result.HasUpdate {
+		p.recordOps(opslog.Event{
+			Time:           time.Now(),
+			Kind:           opslog.KindSystemUpdate,
+			Status:         opslog.StatusOK,
+			Source:         "manual",
+			CurrentVersion: result.CurrentVersion,
+			TargetVersion:  result.LatestVersion,
+			Summary:        fmt.Sprintf("发现新版本 %s -> %s", result.CurrentVersion, result.LatestVersion),
+		})
+	} else {
+		p.recordOps(opslog.Event{
+			Time:           time.Now(),
+			Kind:           opslog.KindSystemUpdate,
+			Status:         opslog.StatusOK,
+			Source:         "manual",
+			CurrentVersion: result.CurrentVersion,
+			TargetVersion:  result.CurrentVersion,
+			Summary:        fmt.Sprintf("检查更新: 已是最新 (%s)", result.CurrentVersion),
+		})
 	}
 	if result.Artifact != nil && result.Artifact.Verified {
 		a := *result.Artifact
@@ -481,17 +512,46 @@ func (p *Panel) updateApply(w http.ResponseWriter, r *http.Request) {
 				status = http.StatusBadRequest
 			}
 		}
+		p.recordOps(opslog.Event{
+			Time:           time.Now(),
+			Kind:           opslog.KindSystemUpdate,
+			Status:         opslog.StatusError,
+			Source:         "manual",
+			CurrentVersion: p.cfg.Version,
+			TargetVersion:  a.Version,
+			Summary:        "安装系统更新失败",
+			Detail:         err.Error(),
+		})
 		writeJSON(w, status, map[string]any{"ok": false, "code": code, "error": err.Error()})
 		return
 	}
 	status := "restart_required"
 	if p.cfg.RestartService != nil {
 		if err := p.cfg.RestartService(); err != nil {
+			p.recordOps(opslog.Event{
+				Time:           time.Now(),
+				Kind:           opslog.KindSystemUpdate,
+				Status:         opslog.StatusError,
+				Source:         "manual",
+				CurrentVersion: p.cfg.Version,
+				TargetVersion:  a.Version,
+				Summary:        "更新包已写入但服务重启失败",
+				Detail:         err.Error(),
+			})
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "code": "restart_failed", "error": "update installed but service restart failed"})
 			return
 		}
 		status = "restarting"
 	}
+	p.recordOps(opslog.Event{
+		Time:           time.Now(),
+		Kind:           opslog.KindSystemUpdate,
+		Status:         opslog.StatusOK,
+		Source:         "manual",
+		CurrentVersion: p.cfg.Version,
+		TargetVersion:  a.Version,
+		Summary:        fmt.Sprintf("系统更新已应用 (%s -> %s，%s)", p.cfg.Version, a.Version, status),
+	})
 	p.updateArtifact = nil
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "status": status})
 }

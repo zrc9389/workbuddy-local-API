@@ -44,6 +44,14 @@ func (m *Manager) StartNodeTest(ctx context.Context, nodeID string) (TestJob, er
 }
 
 func (m *Manager) startTests(ctx context.Context, nodeID string) (TestJob, error) {
+	return m.startTestsOwned(ctx, nodeID, false)
+}
+
+func (m *Manager) startAutoRefreshTests(ctx context.Context) (TestJob, error) {
+	return m.startTestsOwned(ctx, "", true)
+}
+
+func (m *Manager) startTestsOwned(ctx context.Context, nodeID string, autoRefresh bool) (TestJob, error) {
 	if err := m.lock(); err != nil {
 		return TestJob{}, err
 	}
@@ -80,13 +88,53 @@ func (m *Manager) startTests(ctx context.Context, nodeID string) (TestJob, error
 	m.mu.Lock()
 	m.job = j
 	m.testCancel = cancel
+	if autoRefresh && m.pendingAutoRefresh != nil {
+		m.pendingAutoRefreshJobID = j.ID
+	}
 	m.lastUse = time.Now()
 	m.mu.Unlock()
 	m.wg.Add(1)
-	go m.runTests(jobCtx, cancel, nodes)
+	go m.runTests(jobCtx, cancel, nodes, nodeID == "", j.ID)
 	return j, nil
 }
-func (m *Manager) runTests(ctx context.Context, cancel context.CancelFunc, nodes []Node) {
+
+func (m *Manager) flushPendingAutoRefresh() {
+	m.mu.Lock()
+	pending := m.pendingAutoRefresh
+	m.pendingAutoRefresh = nil
+	cb := m.opts.OnEgressRefresh
+	m.mu.Unlock()
+	if pending != nil && cb != nil {
+		go cb(*pending)
+	}
+}
+
+func (m *Manager) scheduleAutoRefreshTests(ctx context.Context, retry time.Duration) {
+	if retry <= 0 {
+		retry = 15 * time.Second
+	}
+	go func() {
+		for {
+			if _, err := m.startAutoRefreshTests(ctx); err == nil {
+				return
+			} else if ctx.Err() != nil {
+				return
+			} else if !errors.Is(err, ErrBusy) {
+				log.Printf("metacore: auto-refresh speedtest start failed: %v", err)
+				return
+			}
+			timer := time.NewTimer(retry)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+}
+
+func (m *Manager) runTests(ctx context.Context, cancel context.CancelFunc, nodes []Node, isBatch bool, jobID string) {
 	defer m.wg.Done()
 	defer cancel()
 	queue := make(chan Node)
@@ -126,8 +174,69 @@ send:
 	if ctx.Err() != nil {
 		m.job.Cancelled = true
 	}
+	completed := m.job.Completed
+	failed := m.job.Failed
+	cancelled := m.job.Cancelled
+	pending := m.pendingAutoRefresh
+	if m.pendingAutoRefreshJobID != jobID {
+		pending = nil
+	} else {
+		m.pendingAutoRefresh = nil
+		m.pendingAutoRefreshJobID = ""
+	}
+	cb := m.opts.OnEgressRefresh
 	m.testCancel = nil
+	var failedBoundUIDs []string
+	var failedAccountBoundNames []string
+	var systemDefaultFailedNames []string
+	systemDefaultFailed := false
+	seenAccountNames := make(map[string]bool)
+	seenSystemNames := make(map[string]bool)
+	for _, b := range m.state.Bindings {
+		if n, exists := m.nodes[b.Node]; exists && (n.Status == "timeout" || n.Status == "error") {
+			failedBoundUIDs = append(failedBoundUIDs, b.UID)
+			name := nodeDisplayName(n.Name, n.Provider)
+			if b.UID == SystemDefaultEgressUID {
+				systemDefaultFailed = true
+				if !seenSystemNames[name] {
+					seenSystemNames[name] = true
+					systemDefaultFailedNames = append(systemDefaultFailedNames, name)
+				}
+			} else if (m.opts.AccountActive == nil || m.opts.AccountActive(b.UID)) && !seenAccountNames[name] {
+				seenAccountNames[name] = true
+				failedAccountBoundNames = append(failedAccountBoundNames, name)
+			}
+		}
+	}
+	boundFailed := len(failedBoundUIDs)
 	m.mu.Unlock()
+	if cb != nil && !cancelled {
+		nodesOK := completed - failed
+		if nodesOK < 0 {
+			nodesOK = 0
+		}
+		if pending != nil {
+			pending.NodesSucceeded = nodesOK
+			pending.NodesFailed = failed
+			pending.BoundNodesFailed = boundFailed
+			pending.FailedBoundUIDs = failedBoundUIDs
+			pending.FailedAccountBoundNames = failedAccountBoundNames
+			pending.SystemDefaultFailed = systemDefaultFailed
+			pending.SystemDefaultFailedNames = systemDefaultFailedNames
+			go cb(*pending)
+		} else if isBatch {
+			go cb(EgressRefreshReport{
+				Source:                   "manual",
+				NodesSucceeded:           nodesOK,
+				NodesFailed:              failed,
+				BoundNodesFailed:         boundFailed,
+				FailedBoundUIDs:          failedBoundUIDs,
+				FailedAccountBoundNames:  failedAccountBoundNames,
+				SystemDefaultFailed:      systemDefaultFailed,
+				SystemDefaultFailedNames: systemDefaultFailedNames,
+			})
+		}
+	}
 }
 func (m *Manager) testNode(ctx context.Context, n Node) {
 	m.mu.Lock()
@@ -140,12 +249,12 @@ func (m *Manager) testNode(ctx context.Context, n Node) {
 	current.Status = "testing"
 	m.nodes[n.ID] = current
 	m.mu.Unlock()
-	one, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	one, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var result struct {
 		Delay int `json:"delay"`
 	}
-	path := "/providers/proxies/" + url.PathEscape(n.Provider) + "/" + url.PathEscape(n.Name) + "/healthcheck?url=" + url.QueryEscape(delayTestURL) + "&timeout=2000"
+	path := "/providers/proxies/" + url.PathEscape(n.Provider) + "/" + url.PathEscape(n.Name) + "/healthcheck?url=" + url.QueryEscape(delayTestURL) + "&timeout=4500"
 	err := m.core.Request(one, "GET", path, nil, &result)
 	now := time.Now().UTC()
 	m.mu.Lock()

@@ -13,10 +13,23 @@ import (
 )
 
 func (p *Pool) Disable(uid, reason string) {
+	var (
+		cb         func(uid, name, reason string)
+		name       string
+		shouldEmit bool
+	)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		shouldEmit = !e.disabled
+		if e.a != nil {
+			name = e.a.NicknameValue()
+		}
+		cb = p.onAutoDisable
 		p.disableLocked(e, reason)
+	}
+	p.mu.Unlock()
+	if shouldEmit && cb != nil {
+		cb(uid, name, reason)
 	}
 }
 
@@ -30,18 +43,47 @@ func (p *Pool) Disable(uid, reason string) {
 // 即使账号已 disabled，计数仍累计并返回 false 前 N-1 次——但 keepalive 会跳过
 // disabled 号，实际只有「已 disabled 后复活且计数未清」这类场景才会走到这里。
 func (p *Pool) NoteSessionDead(uid string) bool {
+	return p.noteAuthFailure(uid, sessionDeadReason)
+}
+
+// NoteAuthFailure records one post-refresh HTTP 401 that is not a confirmed
+// session-dead response. It shares the same consecutive confirmation counter as
+// NoteSessionDead so transient raw 401s can never trigger a one-shot disable.
+func (p *Pool) NoteAuthFailure(uid, reason string) bool {
+	if strings.TrimSpace(reason) == "" {
+		reason = "UNAUTHORIZED: repeated post-refresh HTTP 401"
+	}
+	return p.noteAuthFailure(uid, reason)
+}
+
+func (p *Pool) noteAuthFailure(uid, reason string) bool {
+	var (
+		cb         func(uid, name, reason string)
+		name       string
+		shouldEmit bool
+	)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
+		p.mu.Unlock()
 		return false
 	}
 	e.sessionDeadFails++
 	if e.sessionDeadFails < sessionDeadThreshold {
+		p.mu.Unlock()
 		return false
 	}
 	e.sessionDeadFails = 0
-	p.disableLocked(e, sessionDeadReason)
+	shouldEmit = !e.disabled
+	if e.a != nil {
+		name = e.a.NicknameValue()
+	}
+	cb = p.onAutoDisable
+	p.disableLocked(e, reason)
+	p.mu.Unlock()
+	if shouldEmit && cb != nil {
+		cb(uid, name, reason)
+	}
 	return true
 }
 
@@ -605,6 +647,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		InFlight:         int(e.inFlight.Load()),
 		BreakerFails:     e.fails,
 		BreakerUntil:     e.breakerUntil,
+	}
+	if e.a != nil {
+		st.TokenExpiresAt = e.a.ExpiresAtValue()
 	}
 	if st.Disabled {
 		// 禁用账号透出禁用原因（运维看不到为什么死）。

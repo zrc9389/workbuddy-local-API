@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 	metaassets "github.com/linguo2625469/workbuddy2api-panel/third_party/meta"
 )
 
@@ -69,6 +71,7 @@ func (p *Panel) MetaNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := m.Nodes()
+	p.populateNodeBindingStats(&result)
 	if subscriptionID := strings.TrimSpace(r.URL.Query().Get("subscription_id")); subscriptionID != "" {
 		allowed := make(map[string]struct{})
 		filtered := result.Nodes[:0]
@@ -101,6 +104,55 @@ func (p *Panel) MetaNodes(w http.ResponseWriter, r *http.Request) {
 	})
 	writeJSON(w, 200, result)
 }
+
+func (p *Panel) populateNodeBindingStats(result *metacore.NodesResponse) {
+	if result == nil {
+		return
+	}
+	allCounts := make(map[string]int, len(result.Bindings))
+	activeCounts := make(map[string]int, len(result.Bindings))
+	systemDefault := make(map[string]bool, len(result.Bindings))
+	for _, binding := range result.Bindings {
+		allCounts[binding.Node]++
+		if binding.UID == metacore.SystemDefaultEgressUID {
+			systemDefault[binding.Node] = true
+			continue
+		}
+		active := true
+		if p.cfg.Pool != nil {
+			st, ok := p.cfg.Pool.Status(binding.UID)
+			active = ok && !st.Disabled && !st.ManualDisabled && !st.Paused && !st.DeletionPending
+		}
+		if active {
+			activeCounts[binding.Node]++
+		}
+	}
+	for i := range result.Nodes {
+		node := &result.Nodes[i]
+		node.BindingCount = allCounts[node.ID]
+		node.ActiveAccountBindingCount = activeCounts[node.ID]
+		node.SystemDefaultBound = systemDefault[node.ID]
+	}
+}
+
+func subscriptionCheckEvent(name, detail string, nodes int) opslog.Event {
+	status := opslog.StatusOK
+	if nodes <= 0 {
+		status = opslog.StatusError
+	}
+	return opslog.Event{
+		Time:           time.Now(),
+		Kind:           opslog.KindEgressRefresh,
+		Status:         status,
+		Source:         "manual",
+		SubsSucceeded:  1,
+		NodesSucceeded: 0,
+		NodesFailed:    0,
+		Summary:        fmt.Sprintf("校验订阅: %s · 解析 %d 节点（未测速）", name, nodes),
+		Detail:         detail,
+	}
+}
+
 func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 	m := p.metaManager(w)
 	if m == nil {
@@ -136,6 +188,7 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 		Enabled *bool   `json:"enabled"`
 	}
 	if decodeSingleJSON(w, r, 8192, &v) != nil {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindEgressRefresh, Status: opslog.StatusError, Source: "manual", SubsFailed: 1, Summary: "导入订阅失败: 请求 JSON 无效"})
 		writeErr(w, 400, "invalid subscription payload")
 		return
 	}
@@ -143,17 +196,37 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 	v.ID = strings.TrimSpace(v.ID)
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
+	ctx = metacore.WithApplyWait(ctx, 15*time.Second)
 	switch v.Action {
-	case "":
+	case "", "add":
 		if v.URL == "" {
+			p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindEgressRefresh, Status: opslog.StatusError, Source: "manual", SubsFailed: 1, Summary: "导入订阅失败: 订阅链接为空"})
 			writeErr(w, 400, "expected subscription URL")
 			return
 		}
+		subLabel := strings.TrimSpace(subscriptionName(v.Name))
+		if subLabel == "" {
+			subLabel = "新订阅"
+		}
+		redactedURL := opslog.RedactURL(v.URL)
 		result, err := m.AddSubscriptionNamed(ctx, v.URL, subscriptionName(v.Name))
 		if err != nil {
+			p.recordOps(opslog.Event{
+				Time:       time.Now(),
+				Kind:       opslog.KindEgressRefresh,
+				Status:     opslog.StatusError,
+				Source:     "manual",
+				SubsFailed: 1,
+				Summary:    fmt.Sprintf("导入订阅失败: %s", subLabel),
+				Detail:     err.Error(),
+				FailedSubscriptions: []opslog.FailedSubItem{
+					{Name: subLabel, URL: redactedURL, Reason: err.Error()},
+				},
+			})
 			metaError(w, err)
 			return
 		}
+		p.recordOps(subscriptionCheckEvent(subLabel, redactedURL, result.Nodes))
 		writeJSON(w, http.StatusOK, result)
 		return
 	case "toggle":
@@ -185,11 +258,36 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "expected subscription id")
 			return
 		}
+		subName := v.ID
+		subURL := ""
+		if sub, subErr := m.Subscription(v.ID); subErr == nil {
+			if strings.TrimSpace(sub.Name) != "" {
+				subName = sub.Name
+			}
+			subURL = sub.URLPreview
+		}
 		result, err := m.RefreshSubscription(ctx, v.ID)
 		if err != nil {
+			failURL := subURL
+			if failURL == "" {
+				failURL = subName
+			}
+			p.recordOps(opslog.Event{
+				Time:       time.Now(),
+				Kind:       opslog.KindEgressRefresh,
+				Status:     opslog.StatusError,
+				Source:     "manual",
+				SubsFailed: 1,
+				Summary:    fmt.Sprintf("刷新订阅失败: %s", subName),
+				Detail:     err.Error(),
+				FailedSubscriptions: []opslog.FailedSubItem{
+					{Name: subName, URL: failURL, Reason: err.Error()},
+				},
+			})
 			metaError(w, err)
 			return
 		}
+		p.recordOps(subscriptionCheckEvent(subName, "", result.Nodes))
 		writeJSON(w, http.StatusOK, result)
 		return
 	case "delete":
@@ -340,6 +438,7 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
+	ctx = metacore.WithApplyWait(ctx, 15*time.Second)
 	b, err := m.BindWithForce(ctx, a.UID, v.Node, v.Force, func(proxy string) error {
 		if m.Status().Demo {
 			return nil

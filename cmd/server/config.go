@@ -29,9 +29,11 @@ type Config struct {
 		TTLHours   int  `json:"ttl_hours"`
 	} `json:"memory"`
 	Resources struct {
-		MaxConcurrent int `json:"max_concurrent"`
-		MaxBodyMB     int `json:"max_body_mb"`
-		MaxHeapMB     int `json:"max_heap_mb"`
+		MaxConcurrent   int     `json:"max_concurrent"`
+		MaxBodyMB       int     `json:"max_body_mb"`
+		MaxHeapMB       int     `json:"max_heap_mb"`
+		MinDiskFreeGB   float64 `json:"min_disk_free_gb"`
+		QueueTimeoutSec int     `json:"queue_timeout_sec"`
 	} `json:"resources"`
 
 	Listen string `json:"listen"` // ":7863"
@@ -89,8 +91,8 @@ type Config struct {
 		TravelHours    []int `json:"travel_hours"`    // [9,21]
 		ActivityHours  []int `json:"activity_hours"`  // [10]
 		KeepaliveHours []int `json:"keepalive_hours"` // [22]
-		BlackcatHours  []int `json:"blackcat_hours"`  // [23] 夜猫子窗口（23:00–08:00 计数）
-		GrowthHours    []int `json:"growth_hours"`    // [1] 成长任务队列（Sequential 族每日零点解锁，01:00 自动扫描执行）
+		BlackcatHours  []int `json:"blackcat_hours"`  // [1] 夜猫子排程（北京时间 01:00 执行，处于 23:00–08:00 计数窗口内）
+		GrowthHours    []int `json:"growth_hours"`    // [11] 成长任务队列（置于每日活跃上报 10:00 之后，CST 11:00 扫描执行）
 		// CheckinEnabled/TravelEnabled/ActivityEnabled/KeepaliveEnabled/BlackcatEnabled 显式禁用开关（缺省 true）。
 		//
 		// 为什么用独立 bool 而不是空数组/哨兵值表意"禁用"：
@@ -284,8 +286,8 @@ func Default() *Config {
 	c.Schedule.TravelHours = []int{9, 21}
 	c.Schedule.ActivityHours = []int{10}
 	c.Schedule.KeepaliveHours = []int{22}
-	c.Schedule.BlackcatHours = []int{23}
-	c.Schedule.GrowthHours = []int{1}
+	c.Schedule.BlackcatHours = []int{1}
+	c.Schedule.GrowthHours = []int{11}
 	// 开关「缺省 true」靠这几行实现：Load 先取 Default 再 json.Unmarshal 覆盖，
 	// 键缺席（或为 null）时字段原样保留 true，只有显式 false 才关。
 	c.Schedule.CheckinEnabled = true
@@ -296,7 +298,7 @@ func Default() *Config {
 	c.Schedule.BlackcatEnabled = true
 	c.Schedule.BalanceRefreshEnabled = true
 	c.Schedule.BalanceRefreshMinutes = 5
-	c.Panel.SubscriptionRefreshHours = 48
+	c.Panel.SubscriptionRefreshHours = 12
 	c.Upstream.TimeoutSeconds = 120
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize。
 	c.Upstream.HeaderTimeoutSeconds = 0
@@ -312,8 +314,10 @@ func Default() *Config {
 	c.Memory.MaxMB = 32
 	c.Memory.TTLHours = 24
 	c.Resources.MaxConcurrent = 4
-	c.Resources.MaxBodyMB = 0 // disabled unless an operator opts into the request-body guard
+	c.Resources.MaxBodyMB = 16
 	c.Resources.MaxHeapMB = 384
+	c.Resources.MinDiskFreeGB = 1.5
+	c.Resources.QueueTimeoutSec = 60
 	c.Prompt.Mode = "passthrough" // 缺省 passthrough：透传客户端原始 system（对齐上游；custom 由用户显式选择）
 	c.Pool.CreditFloor = 100
 	c.Pool.MaxInFlight = 3
@@ -496,14 +500,34 @@ func applyEnv(c *Config) {
 			c.Pool.PreferExpiring = b
 		}
 	}
+	if v := os.Getenv("WB2A_MAX_BODY_MB"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Resources.MaxBodyMB = n
+		}
+	}
+	if v := os.Getenv("WB2A_MAX_CONCURRENT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Resources.MaxConcurrent = n
+		}
+	}
+	if v := os.Getenv("WB2A_MIN_DISK_FREE_GB"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			c.Resources.MinDiskFreeGB = f
+		}
+	}
+	if v := os.Getenv("WB2A_QUEUE_TIMEOUT_SEC"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Resources.QueueTimeoutSec = n
+		}
+	}
 }
 
 func (c *Config) normalize() error {
 	if c.Panel.SubscriptionRefreshHours == 0 {
-		c.Panel.SubscriptionRefreshHours = 48
+		c.Panel.SubscriptionRefreshHours = 12
 	}
-	if c.Panel.SubscriptionRefreshHours < 1 || c.Panel.SubscriptionRefreshHours > 8760 {
-		return fmt.Errorf("subscription_refresh_hours must be between 1 and 8760")
+	if c.Panel.SubscriptionRefreshHours != -1 && (c.Panel.SubscriptionRefreshHours < 1 || c.Panel.SubscriptionRefreshHours > 8760) {
+		return fmt.Errorf("subscription_refresh_hours must be -1 or between 1 and 8760")
 	}
 	if c.Panel.Theme == "" {
 		c.Panel.Theme = "dark"
@@ -514,7 +538,10 @@ func (c *Config) normalize() error {
 	if c.Memory.MaxEntries < 1 || c.Memory.MaxEntries > 4096 || c.Memory.MaxMB < 1 || c.Memory.MaxMB > 256 || c.Memory.TTLHours < 1 || c.Memory.TTLHours > 720 {
 		return fmt.Errorf("memory limits: entries 1–4096, MB 1–256, TTL hours 1–720")
 	}
-	if c.Resources.MaxConcurrent < 1 || c.Resources.MaxConcurrent > 64 || c.Resources.MaxBodyMB < 0 || c.Resources.MaxBodyMB > 128 || c.Resources.MaxHeapMB < 64 {
+	if c.Resources.MaxConcurrent == 0 {
+		c.Resources.MaxConcurrent = 4
+	}
+	if c.Resources.MaxConcurrent < -1 || c.Resources.MaxConcurrent > 4096 || c.Resources.MaxBodyMB < -1 || c.Resources.MinDiskFreeGB < -1 || c.Resources.QueueTimeoutSec < -1 || c.Resources.MaxHeapMB < 64 {
 		return fmt.Errorf("invalid resource limits")
 	}
 
@@ -663,10 +690,10 @@ func (c *Config) normalize() error {
 		c.Schedule.KeepaliveHours = []int{22}
 	}
 	if len(c.Schedule.BlackcatHours) == 0 {
-		c.Schedule.BlackcatHours = []int{23}
+		c.Schedule.BlackcatHours = []int{1}
 	}
 	if len(c.Schedule.GrowthHours) == 0 {
-		c.Schedule.GrowthHours = []int{1}
+		c.Schedule.GrowthHours = []int{11}
 	}
 	// 余额后台刷新：启用时 minutes<=0 回落默认 5；关闭时 interval 保持 0（不启动）。
 	if c.Schedule.BalanceRefreshEnabled {

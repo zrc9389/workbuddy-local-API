@@ -94,7 +94,7 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	}
 	var history []map[string]any
 	if previousID != "" {
-		if e := h.cfg.History.CheckWorkingBudget(previousID, h.cfg.MaxBodyBytes); e != nil {
+		if e := h.cfg.History.CheckWorkingBudget(previousID, h.effectiveMaxBodyBytes()); e != nil {
 			writeOpenAIError(w, 413, "history_working_budget", e.Error()+"; stored history retained")
 			return
 		}
@@ -233,7 +233,7 @@ func (h *Handler) responsesLargePayload(w http.ResponseWriter, r *http.Request, 
 	var previousID string
 	_ = json.Unmarshal(previousRaw, &previousID)
 	if previousID != "" {
-		if e := h.cfg.History.CheckWorkingBudget(previousID, h.cfg.MaxBodyBytes); e != nil {
+		if e := h.cfg.History.CheckWorkingBudget(previousID, h.effectiveMaxBodyBytes()); e != nil {
 			writeOpenAIError(w, 413, "history_working_budget", e.Error()+"; stored history retained")
 			return true
 		}
@@ -868,8 +868,9 @@ var errRequestBodyTooLarge = fmt.Errorf("request body too large")
 func (h *Handler) decodeResponsesRequest(r *http.Request, dst *map[string]any) error {
 	var src io.Reader = r.Body
 	var limited *io.LimitedReader
-	if h.cfg.MaxBodyBytes > 0 {
-		limited = &io.LimitedReader{R: r.Body, N: h.cfg.MaxBodyBytes + 1}
+	limit := h.effectiveMaxBodyBytes()
+	if limit > 0 {
+		limited = &io.LimitedReader{R: r.Body, N: limit + 1}
 		src = limited
 	}
 	dec := json.NewDecoder(src)
@@ -893,7 +894,7 @@ func (h *Handler) decodeResponsesRequest(r *http.Request, dst *map[string]any) e
 }
 
 func (h *Handler) readBody(r *http.Request) ([]byte, error) {
-	limit := h.cfg.MaxBodyBytes
+	limit := h.effectiveMaxBodyBytes()
 	var reader io.Reader = r.Body
 	if limit > 0 {
 		reader = io.LimitReader(r.Body, limit+1)
@@ -913,10 +914,11 @@ func (h *Handler) readBody(r *http.Request) ([]byte, error) {
 }
 
 func (h *Handler) bodyLimitMessage() string {
-	if h.cfg.MaxBodyBytes <= 0 {
+	limit := h.effectiveMaxBodyBytes()
+	if limit <= 0 {
 		return "request body exceeds the configured limit"
 	}
-	return fmt.Sprintf("请求体超过 %d MB 上限：请压缩内容或调大 server.max_body_mb 配置后重试", h.cfg.MaxBodyBytes>>20)
+	return fmt.Sprintf("请求体超过 %d MB 上限：请压缩内容或调大 server.max_body_mb 配置后重试", limit>>20)
 }
 
 type chatCapture struct {
@@ -2378,7 +2380,7 @@ func (h *Handler) readPayload(r *http.Request) (*RequestPayload, error) {
 		}
 		return &RequestPayload{Memory: prefix[:n], Size: job.Size(), IsSpool: true, openStaged: job.Open}, nil
 	}
-	limit := h.cfg.MaxBodyBytes
+	limit := h.effectiveMaxBodyBytes()
 	if r.Context().Value(internalResponsesKey{}) != nil {
 		limit = 520 << 20
 	}

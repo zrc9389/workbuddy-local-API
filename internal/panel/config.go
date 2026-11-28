@@ -12,6 +12,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 )
 
 // maxConfigBodyBytes 限制配置保存请求体；超限必须显式拒绝，不能截断后再解析。
@@ -67,6 +70,14 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 
 	restartRequired, err := p.cfg.SaveConfig(raw)
 	if err != nil {
+		p.recordOps(opslog.Event{
+			Time:    time.Now(),
+			Kind:    opslog.KindSystemError,
+			Status:  opslog.StatusError,
+			Source:  "manual",
+			Summary: "配置保存校验失败",
+			Detail:  err.Error(),
+		})
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

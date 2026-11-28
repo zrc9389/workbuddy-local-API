@@ -11,6 +11,9 @@ export function handleDataAction(el, ev) {
     const wb = globalObj.WBState;
 
     switch (action) {
+        case 'switch-system-settings-tab':
+            if (typeof globalObj.switchSystemSettingsTab === 'function') globalObj.switchSystemSettingsTab(el.dataset.tab);
+            return true;
         case 'switch-customization-tab':
             if (typeof globalObj.switchCustomizationTab === 'function') globalObj.switchCustomizationTab(el.dataset.tab);
             return true;
@@ -58,6 +61,15 @@ export function handleDataAction(el, ev) {
             return true;
         case 'bind-egress':
             if (typeof globalObj.bindAccountEgress === 'function') globalObj.bindAccountEgress(el.dataset.uid, el.dataset.node);
+            return true;
+        case 'bind-egress-timeout':
+            if (typeof globalObj.handleTimedOutEgressClick === 'function') globalObj.handleTimedOutEgressClick(el.dataset.uid, el.dataset.node);
+            return true;
+        case 'probe-account-nodes':
+            if (typeof globalObj.probeAccountPickerNodes === 'function') globalObj.probeAccountPickerNodes();
+            return true;
+        case 'refresh-account-subs':
+            if (typeof globalObj.refreshAccountPickerSubs === 'function') globalObj.refreshAccountPickerSubs();
             return true;
         case 'toggle-account-manual':
             if (typeof globalObj.toggleAccountManual === 'function') globalObj.toggleAccountManual(el.dataset.uid);
@@ -117,10 +129,19 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'set-usage-range':
-            if (wb) wb.usageRange = el.dataset.range;
-            if (typeof globalObj.syncDynamicBottomButtons === 'function') globalObj.syncDynamicBottomButtons();
-            if (typeof globalObj.notifyEditorialStatus === 'function') globalObj.notifyEditorialStatus('TIME WINDOW -> ' + el.dataset.range);
-            if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
+            if (typeof globalObj.setUsageRange === 'function') {
+                globalObj.setUsageRange(el.dataset.range);
+            } else if (wb) {
+                wb.usageRange = el.dataset.range;
+                if (typeof globalObj.syncDynamicBottomButtons === 'function') globalObj.syncDynamicBottomButtons();
+                if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
+            }
+            return true;
+        case 'open-usage-model':
+            if (typeof globalObj.openUsageModel === 'function') globalObj.openUsageModel(el.dataset.model);
+            return true;
+        case 'close-usage-model':
+            if (typeof globalObj.closeUsageModel === 'function') globalObj.closeUsageModel();
             return true;
         case 'set-package-view':
             if (wb) {
@@ -148,6 +169,10 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
         case 'select-log':
+            if (typeof globalObj.selectLogDetail === 'function') {
+                globalObj.selectLogDetail(el.dataset.id);
+                return true;
+            }
             if (wb) wb.selectedLogId = el.dataset.id;
             if (typeof globalObj.notifyEditorialStatus === 'function') globalObj.notifyEditorialStatus('INSPECTING TRACE // ' + el.dataset.id);
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
@@ -155,6 +180,12 @@ export function handleDataAction(el, ev) {
         case 'clear-selected-log':
             if (wb) wb.selectedLogId = null;
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
+            return true;
+        case 'toggle-log-series':
+            if (typeof globalObj.toggleLogModelSeries === 'function') globalObj.toggleLogModelSeries(el.dataset.series);
+            return true;
+        case 'clear-log-series-highlight':
+            if (typeof globalObj.clearLogModelSeriesHighlight === 'function') globalObj.clearLogModelSeriesHighlight();
             return true;
         case 'trigger-music-input':
             const doc = el?.ownerDocument || (typeof document !== 'undefined' ? document : globalObj.document);

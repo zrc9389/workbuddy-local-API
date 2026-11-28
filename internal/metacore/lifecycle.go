@@ -93,5 +93,16 @@ func (m *Manager) AcquireAccount(ctx context.Context, uid string) (func(), error
 	m.lastUse = time.Now()
 	m.mu.Unlock()
 	var once sync.Once
-	return func() { once.Do(func() { m.mu.Lock(); m.leases--; m.lastUse = time.Now(); m.mu.Unlock() }) }, nil
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			m.leases--
+			m.lastUse = time.Now()
+			if m.leases == 0 && m.idleCh != nil {
+				close(m.idleCh)
+				m.idleCh = nil
+			}
+			m.mu.Unlock()
+		})
+	}, nil
 }

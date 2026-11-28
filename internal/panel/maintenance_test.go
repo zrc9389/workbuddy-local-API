@@ -19,7 +19,7 @@ import (
 func TestAuthenticatedMaintenanceFlow(t *testing.T) {
 	accounts := pool.New("")
 	accounts.Add(&auth.Auth{UID: "test-account"})
-	calls := make(chan string, 4)
+	calls := make(chan string, 5)
 	svc := maintenance.New(accounts, func(_ context.Context, step, _ string) (string, error) {
 		calls <- step
 		return "ok", nil
@@ -69,11 +69,23 @@ func TestAuthenticatedMaintenanceFlow(t *testing.T) {
 		t.Fatalf("unauthorized request triggered %s", step)
 	default:
 	}
+	tokenDenied := request("POST", "/panel/api/maintenance/run", `{"steps":["token"]}`, cookies[0], session.CSRF)
+	if tokenDenied.Code != http.StatusForbidden {
+		t.Fatalf("manual token renewal: %d %s", tokenDenied.Code, tokenDenied.Body.String())
+	}
+	if !strings.Contains(tokenDenied.Body.String(), "访问令牌续期仅允许系统自动执行，无手动执行权限") {
+		t.Fatalf("manual token renewal error body=%s", tokenDenied.Body.String())
+	}
+	select {
+	case step := <-calls:
+		t.Fatalf("manual token request triggered %s", step)
+	default:
+	}
 	response := request("POST", "/panel/api/maintenance/run", "{}", cookies[0], session.CSRF)
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("start: %d %s", response.Code, response.Body.String())
 	}
-	for _, expected := range []string{"token", "checkin", "activity", "travel"} {
+	for _, expected := range []string{"checkin", "activity", "travel", "blackcat"} {
 		select {
 		case step := <-calls:
 			if step != expected {
@@ -82,6 +94,18 @@ func TestAuthenticatedMaintenanceFlow(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("step %s not called", expected)
 		}
+	}
+}
+
+func TestManualKeepaliveEndpointForbidden(t *testing.T) {
+	panel := New(Config{Pool: pool.New("")})
+	rec := httptest.NewRecorder()
+	panel.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/keepalive_all", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("keepalive_all status=%d want 403 body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "访问令牌续期仅允许系统自动执行，无手动执行权限") {
+		t.Fatalf("keepalive_all error body=%s", rec.Body.String())
 	}
 }
 
@@ -171,5 +195,44 @@ func TestOverviewReportsServiceMemoryAvailability(t *testing.T) {
 	bytes, ok := body["service_memory_bytes"].(float64)
 	if !ok || (available && bytes <= 0) {
 		t.Fatalf("invalid service memory value: %v", body["service_memory_bytes"])
+	}
+}
+
+func TestMaintenanceRunTargetedStepsAndValidation(t *testing.T) {
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u-step", Nickname: "StepUser"})
+	calls := make(chan string, 16)
+	svc := maintenance.New(p, func(_ context.Context, step, uid string) (string, error) {
+		calls <- step
+		return "ok", nil
+	})
+	defer svc.Close()
+
+	panel := New(Config{Pool: p, Maintenance: svc})
+	badRec := httptest.NewRecorder()
+	panel.ServeHTTP(badRec, httptest.NewRequest(http.MethodPost, "/panel/api/maintenance/run", strings.NewReader(`{"steps":["bogus"]}`)))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid step status = %d want 400", badRec.Code)
+	}
+
+	okRec := httptest.NewRecorder()
+	panel.ServeHTTP(okRec, httptest.NewRequest(http.MethodPost, "/panel/api/maintenance/run", strings.NewReader(`{"steps":["checkin","activity"]}`)))
+	if okRec.Code != http.StatusAccepted {
+		t.Fatalf("targeted steps status = %d body=%s", okRec.Code, okRec.Body.String())
+	}
+	for _, want := range []string{"checkin", "activity"} {
+		select {
+		case got := <-calls:
+			if got != want {
+				t.Fatalf("step = %q want %q", got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("step %s not executed", want)
+		}
+	}
+	select {
+	case extra := <-calls:
+		t.Fatalf("unexpected step executed: %s", extra)
+	case <-time.After(30 * time.Millisecond):
 	}
 }

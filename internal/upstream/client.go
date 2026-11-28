@@ -798,6 +798,11 @@ type Client struct {
 	// 1h TTL + 5min 负缓存），见 global_models.go。按实例持有，测试新建 Client 即隔离。
 	globalModels fetchGlobalModelsCache
 
+	// refreshMu / refreshInFlight 对同账号 UID 的 RefreshTokenContext 做单飞合并，
+	// 防止聊天转发 401 与后台保活/维护并发刷新同一 refreshToken 引发 12153 反重放吊销。
+	refreshMu       sync.Mutex
+	refreshInFlight map[string]*refreshFlight
+
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	// 面板保存配置热改 + chat 热路径并发读写，用 atomic.Bool 消除数据竞争。
 	SanitizeFingerprints atomic.Bool
@@ -1123,10 +1128,49 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 
 // RefreshTokenContext 支持外部 Context（如客户端 HTTP 请求上下文）级联取消，
 // 避免客户端已断连退出时后端仍脱缰发起无意义的上游刷新。
+type refreshFlight struct {
+	done chan struct{}
+	err  error
+}
+
 func (c *Client) RefreshTokenContext(parentCtx context.Context, a *auth.Auth) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	if a == nil {
+		return fmt.Errorf("nil auth")
+	}
+	flightKey := strings.TrimSpace(a.UID)
+	if flightKey != "" {
+		c.refreshMu.Lock()
+		if c.refreshInFlight == nil {
+			c.refreshInFlight = make(map[string]*refreshFlight)
+		}
+		if existing, ok := c.refreshInFlight[flightKey]; ok {
+			c.refreshMu.Unlock()
+			select {
+			case <-existing.done:
+				return existing.err
+			case <-parentCtx.Done():
+				return parentCtx.Err()
+			}
+		}
+		flight := &refreshFlight{done: make(chan struct{})}
+		c.refreshInFlight[flightKey] = flight
+		c.refreshMu.Unlock()
+
+		err := c.doRefreshTokenContext(parentCtx, a)
+		flight.err = err
+		close(flight.done)
+		c.refreshMu.Lock()
+		delete(c.refreshInFlight, flightKey)
+		c.refreshMu.Unlock()
+		return err
+	}
+	return c.doRefreshTokenContext(parentCtx, a)
+}
+
+func (c *Client) doRefreshTokenContext(parentCtx context.Context, a *auth.Auth) error {
 	// 第 1 段（锁内）：读快照。
 	a.Lock()
 	rtSnapshot := a.RefreshToken
@@ -1145,18 +1189,22 @@ func (c *Client) RefreshTokenContext(parentCtx context.Context, a *auth.Auth) er
 	}
 	// RefreshHeaders 读取 a 的字段（domain/uid 等）注入请求头——需在锁内取快照值，
 	// 用一个显式逐字段拷贝的临时 auth 构造头（不拷贝 sync.Mutex，避免 vet copies-lock）。
+	deviceProfile := a.DeviceProfileValue()
+	realmSnapshot := a.Realm()
 	a.Lock()
 	hdrSnapshot := auth.Auth{
-		AccessToken:  a.AccessToken,
-		RefreshToken: rtSnapshot,
-		ExpiresAt:    a.ExpiresAt,
-		Domain:       a.Domain,
-		UID:          a.UID,
-		EnterpriseID: a.EnterpriseID,
-		Nickname:     a.Nickname,
-		DeviceToken:  a.DeviceToken,
+		AccessToken:   a.AccessToken,
+		RefreshToken:  rtSnapshot,
+		ExpiresAt:     a.ExpiresAt,
+		Domain:        a.Domain,
+		UID:           a.UID,
+		EnterpriseID:  a.EnterpriseID,
+		Nickname:      a.Nickname,
+		DeviceToken:   a.DeviceToken,
+		DeviceProfile: &deviceProfile,
 	}
 	a.Unlock()
+	_, _ = auth.BackfillRealmFor(&hdrSnapshot, realmSnapshot)
 	c.RefreshHeaders(req, &hdrSnapshot)
 
 	// 网络 I/O（锁外，30s 上限）。

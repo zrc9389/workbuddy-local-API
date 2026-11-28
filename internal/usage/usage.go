@@ -587,6 +587,7 @@ type Window struct {
 	Hours int
 	From  time.Time
 	To    time.Time
+	Model string
 }
 
 // bounds 解析出实际生效的 [from, to]；零值表示该侧不设界。
@@ -675,6 +676,7 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 	from, to := w.bounds()
 	explicit := !w.From.IsZero() || !w.To.IsZero()
 	windowed := !from.IsZero() || !to.IsZero()
+	model := strings.TrimSpace(w.Model)
 
 	r.mu.Lock()
 	bs := make([]bucket, 0, len(r.buckets))
@@ -719,6 +721,9 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 			if !to.IsZero() && ts.After(to) {
 				continue
 			}
+		}
+		if model != "" && b.Model != model {
+			continue
 		}
 		matched++
 		total.add(b)

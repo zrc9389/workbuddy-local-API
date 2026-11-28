@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type maintenanceTransport func(*http.Request) (*http.Response, error)
@@ -69,6 +70,17 @@ func TestRealUpstreamActionsCoverAllAccounts(t *testing.T) {
 	}
 	st := waitFinished(t, svc)
 	for idx, step := range st.Steps {
+		if idx == 4 {
+			if step.Name != "blackcat" {
+				t.Fatalf("step[4]=%+v want blackcat", step)
+			}
+			if !InNightWindowCST(time.Now()) {
+				if step.State != "dormant" || step.PrevSummary != "" || step.Total != 0 || len(step.Accounts) != 0 {
+					t.Fatalf("daytime blackcat step=%+v want dormant empty track", step)
+				}
+				continue
+			}
+		}
 		wantFailed := 0
 		wantIsolatedState := "skipped"
 		if idx == 0 {

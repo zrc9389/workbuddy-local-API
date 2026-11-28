@@ -25,26 +25,34 @@ import (
 	"time"
 )
 
+type preloadedPayloadKey struct{}
+
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
 	clientIP := upstream.ExtractClientIP(r)
 
 	// 有界固定缓冲接收请求体：<=256KB 驻留内存，>256KB 溢出至私有临时文件；并在函数出口安全清理
-	payload, err := h.readPayload(r)
-	if err != nil {
-		if errors.Is(err, errRequestBodyTooLarge) {
-			if r.Context().Value(unknownBudgetKey{}) != nil {
-				writeOpenAIError(w, 413, "working_budget_exceeded", "unknown-length request exceeds the configured working budget; content was not dispatched")
+	var payload *RequestPayload
+	if preloaded, ok := r.Context().Value(preloadedPayloadKey{}).(*RequestPayload); ok && preloaded != nil {
+		payload = preloaded
+	} else {
+		var err error
+		payload, err = h.readPayload(r)
+		if err != nil {
+			if errors.Is(err, errRequestBodyTooLarge) {
+				if r.Context().Value(unknownBudgetKey{}) != nil {
+					writeOpenAIError(w, 413, "working_budget_exceeded", "unknown-length request exceeds the configured working budget; content was not dispatched")
+					return
+				}
+				writeOpenAIError(w, 413, "request_body_too_large", h.bodyLimitMessage())
 				return
 			}
-			writeOpenAIError(w, 413, "request_body_too_large", h.bodyLimitMessage())
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 			return
 		}
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
-		return
+		defer payload.Close() // 请求生命周期结束时（含成功/失败/panic），必定安全删除私有临时文件
 	}
-	defer payload.Close() // 请求生命周期结束时（含成功/失败/panic），必定安全删除私有临时文件
 
 	// 小请求复用内存切片；大请求保留在私有临时文件流中，避免无节制整包载入内存
 	var body []byte
@@ -156,7 +164,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	defer st.done()
 	defer func() {
-		if st.status >= 200 && st.status < 300 && st.outcome == telemetry.OutcomeSuccess && r.URL.Path != "/internal/responses-chat" {
+		if st.status >= 200 && st.status < 300 && st.outcome == telemetry.OutcomeSuccess && r.URL.Path != "/internal/responses-chat" && r.URL.Path != "/internal/anthropic-chat" {
 			finishSpool(r, true)
 		}
 	}()
@@ -484,9 +492,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					continue
 				}
-				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+				if upstream.IsConfirmedSessionDead(err) {
+					h.cfg.Pool.NoteSessionDead(acct.UID)
 				} else {
 					h.cfg.Pool.NoteError(acct.UID)
 				}
@@ -512,6 +519,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// 判定是否为跨账号重试（轮转非首选账号，或绑定账号已偏离）
 		isCrossAccount := (i > 0) || (boundUID != "" && acct.UID != boundUID)
+		attemptAT := acct.AccessTokenValue()
 
 		// 大请求（落盘至私有临时文件）：流式读取临时文件发往上游，控制堆内存驻留；大请求改写需兼顾流式与控制字段规范
 		if payload.IsSpool {
@@ -603,6 +611,74 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if status >= 400 {
+			if status == http.StatusUnauthorized {
+				var authErr error = terr
+				if authErr == nil {
+					authErr = &upstream.Error{Kind: upstream.Classify(status, string(respBody)), Status: status, Msg: string(respBody)}
+				}
+				if upstream.IsConfirmedSessionDead(authErr) {
+					uerr = &upstream.Error{Kind: upstream.ErrSessionDead, Status: status, Msg: string(respBody)}
+				} else if upstream.IsAuthFailure(authErr) {
+					replay := true
+					if attemptAT == "" || acct.AccessTokenValue() == attemptAT {
+						replay = false
+						if refreshErr := h.cfg.Upstream.RefreshTokenContext(r.Context(), acct); refreshErr != nil {
+							lastErr = refreshErr
+							if upstream.IsConfirmedSessionDead(refreshErr) {
+								uerr = &upstream.Error{Kind: upstream.ErrSessionDead, Status: status, Msg: refreshErr.Error()}
+							}
+						} else {
+							if saveErr := acct.SaveAtomic(); saveErr != nil {
+								log.Printf("ERR: [server] chat replay refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.NicknameValue()), saveErr)
+							}
+							replay = true
+						}
+					}
+					if replay {
+						if rc != nil {
+							_ = rc.Close()
+							rc = nil
+						}
+						attemptStarted = time.Now()
+						if payload.IsSpool {
+							ra, closer, rerr := payload.OpenReaderAt()
+							if rerr != nil {
+								terr = rerr
+								status = http.StatusInternalServerError
+								respBody = nil
+							} else {
+								rc, status, respBody, terr = h.cfg.Upstream.ChatStreamSpoolContext(r.Context(), acct, ra, payload.Size, clientIP, attemptMeta, isCrossAccount, spoolApplyPrompt, spoolPromptText)
+								_ = closer.Close()
+							}
+						} else {
+							attemptBody := body
+							if isCrossAccount {
+								attemptMeta.ConversationID = ""
+								attemptBody = upstream.StripConversationID(attemptBody)
+							}
+							rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, attemptBody, clientIP, attemptMeta)
+						}
+						uerr = nil
+						if errors.As(terr, &uerr) {
+							status = uerr.Status
+						}
+						if status == http.StatusUnauthorized {
+							var replayErr error = terr
+							if replayErr == nil {
+								replayErr = &upstream.Error{Kind: upstream.Classify(status, string(respBody)), Status: status, Msg: string(respBody)}
+							}
+							if upstream.IsConfirmedSessionDead(replayErr) {
+								uerr = &upstream.Error{Kind: upstream.ErrSessionDead, Status: status, Msg: string(respBody)}
+							} else if upstream.IsAuthFailure(replayErr) {
+								h.cfg.Pool.NoteAuthFailure(acct.UID, "UNAUTHORIZED: repeated post-refresh HTTP 401")
+							}
+						}
+						if status < 400 {
+							goto attemptSucceeded
+						}
+					}
+				}
+			}
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			st.status = status
 			var kind upstream.ErrKind
@@ -728,6 +804,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
+	attemptSucceeded:
 		// 成功判定与粘性绑定一律**延后到这一跳真正成功之后**（见下方流式/非流式分支）：
 		// 上游「200 已开流 + 一帧 error」是真实形态（6004 限流、内容拦截、审核），
 		// 此前在读第一帧之前就 NoteSuccess + 清 11102 负缓存 + 绑粘性 → 被限流的号

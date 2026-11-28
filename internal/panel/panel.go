@@ -31,6 +31,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelpolicy"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
@@ -79,7 +80,10 @@ type Config struct {
 	DeletionJournalPath string
 	// RequestLog 请求指标与归档（nil = 对应接口返回 501）。
 	RequestLog telemetry.Sink
-	Spool      *spool.Store // unowned pressure spool records are retained
+	// OpsLog 24h 运维审计日志（B2/B3/B4/B5/B7，nil = 仅返回 B1 HTTP 报错）。
+	OpsLog   *opslog.Store
+	Cooldown *maintenance.CooldownStore
+	Spool    *spool.Store // unowned pressure spool records are retained
 
 	// ProbeFile 模型输出上限探测结果文件（scripts/probe_max_tokens.py --panel-out
 	// 写入；空或文件不存在 = model_probes 端点返回空集，面板不显示任何实测标注）。
@@ -122,6 +126,7 @@ type Panel struct {
 	modelPolicy       *modelpolicy.Store
 	deletionsMu       sync.Mutex
 	deletions         *deletionCoordinator
+	deletedAccounts   *DeletionBlacklistStore
 	customMu          sync.RWMutex
 	customData        map[string]any
 	updateMu          sync.Mutex
@@ -272,7 +277,7 @@ const bootstrapSessionTTL = 24 * time.Hour
 // New 构建面板。
 func New(cfg Config) *Panel {
 	if cfg.CredentialQuarantineDir == "" && cfg.AuthDir != "" {
-		cfg.CredentialQuarantineDir = filepath.Join(cfg.AuthDir, ".deleted-accounts")
+		cfg.CredentialQuarantineDir = filepath.Join(filepath.Dir(cfg.AuthDir), "deleted-accounts")
 	}
 	if cfg.Tasks == nil {
 		cfg.Tasks = tasks.New(tasks.Config{Pool: cfg.Pool, Upstream: cfg.Upstream})
@@ -322,6 +327,15 @@ func New(cfg Config) *Panel {
 	}
 	if p.modelPolicy == nil {
 		p.modelPolicy, _ = modelpolicy.Open("")
+	}
+	deletedAccounts, err := newDeletionBlacklistStore(deletionBlacklistPath(cfg))
+	if err != nil {
+		log.Printf("panel: account deletion blacklist unavailable: %v", err)
+		deletedAccounts = &DeletionBlacklistStore{entries: map[string]time.Time{}}
+	}
+	p.deletedAccounts = deletedAccounts
+	if err := p.deletedAccounts.SeedFromQuarantineDir(cfg.CredentialQuarantineDir); err != nil {
+		log.Printf("panel: seed account deletion blacklist: %v", err)
 	}
 	p.quarantineWake = make(chan struct{}, 1)
 	p.routes()
@@ -536,7 +550,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/models", p.models)
 	p.mux.HandleFunc("POST /panel/api/models/refresh", p.modelsRefresh)
 	p.mux.HandleFunc("POST /panel/api/login/start", p.loginStart)
-	p.mux.HandleFunc("GET /panel/api/login/poll", p.loginPoll)
+	p.mux.HandleFunc("GET /panel/api/login/poll", p.loginPollWithBlacklist)
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.loginRegions)
 	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.importCockpit)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.accountRevive)
@@ -740,6 +754,45 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 			blocked++
 		}
 	}
+	reqTotal := int64(0)
+	reqSuccessRate := 100.0
+	if p.cfg.RequestLog != nil {
+		snap := p.cfg.RequestLog.Snapshot()
+		reqTotal = snap.Completed
+		if reqTotal > 0 {
+			reqSuccessRate = snap.HTTPSuccessRate
+		}
+	}
+	// 服务重启或加载快照后内存 reqlog 为 0 时，从 24h 持久化用量分桶与错误归档回补真实报错率。
+	if p.cfg.Usage != nil {
+		uSnap := p.cfg.Usage.Snapshot(24, nil)
+		if uSnap.Totals.Requests > reqTotal {
+			reqTotal = uSnap.Totals.Requests
+			errs := uSnap.Totals.Errors
+			if errs < 0 {
+				errs = 0
+			}
+			if errs == 0 && p.cfg.RequestLog != nil {
+				if rows, err := p.cfg.RequestLog.ReadArchive(1000, telemetry.Filter{From: time.Now().Add(-24 * time.Hour)}); err == nil {
+					var archErrs int64
+					for _, row := range rows {
+						if !row.OK && row.Outcome != telemetry.OutcomeSuccess {
+							archErrs++
+						}
+					}
+					if archErrs > errs {
+						errs = archErrs
+					}
+				}
+			}
+			if errs > reqTotal {
+				errs = reqTotal
+			}
+			if reqTotal > 0 {
+				reqSuccessRate = math.Round((float64(reqTotal-errs)/float64(reqTotal)*100)*10) / 10
+			}
+		}
+	}
 	data := map[string]any{
 		"version":                  p.cfg.Version,
 		"demo":                     p.cfg.Demo,
@@ -761,6 +814,8 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"blocked":                  blocked,
 		"isolated":                 blocked,
 		"unauthorized":             blocked,
+		"request_total_24h":        reqTotal,
+		"request_success_rate":     reqSuccessRate,
 		"accounts":                 accounts,
 		"model_locks":              modelLocks,
 	}
@@ -786,6 +841,8 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"blocked":                  blocked,
 		"isolated":                 blocked,
 		"unauthorized":             blocked,
+		"request_total_24h":        reqTotal,
+		"request_success_rate":     reqSuccessRate,
 		"accounts":                 accounts,
 		"model_locks":              modelLocks,
 		"data":                     data,
@@ -853,22 +910,38 @@ func (p *Panel) requestMetrics(w http.ResponseWriter, r *http.Request) {
 //   - summary=1：脱敏摘要，只含展示所需字段与稳定 ID，不含 request_id/账号/来源；
 //   - 默认：完整事件数组，保留给运维与既有测试使用。
 func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
-	if p.cfg.RequestLog == nil {
+	if p.cfg.RequestLog == nil && p.cfg.OpsLog == nil {
 		writeErr(w, http.StatusNotImplemented, "request logger not available")
 		return
 	}
 	q := r.URL.Query()
 	if id := strings.TrimSpace(q.Get("id")); id != "" {
-		event, err := p.findRequestLog(id)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if event == nil {
+		if strings.HasPrefix(id, "ops-") && p.cfg.OpsLog != nil {
+			if ev, ok := p.cfg.OpsLog.Find(id); ok {
+				writeJSON(w, http.StatusOK, map[string]any{"entry": ev})
+				return
+			}
 			writeErr(w, http.StatusNotFound, "request log not found")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"entry": event})
+		if p.cfg.RequestLog != nil {
+			event, err := p.findRequestLog(id)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if event != nil {
+				writeJSON(w, http.StatusOK, map[string]any{"entry": event})
+				return
+			}
+		}
+		if p.cfg.OpsLog != nil {
+			if ev, ok := p.cfg.OpsLog.Find(id); ok {
+				writeJSON(w, http.StatusOK, map[string]any{"entry": ev})
+				return
+			}
+		}
+		writeErr(w, http.StatusNotFound, "request log not found")
 		return
 	}
 	limit := 200
@@ -880,40 +953,121 @@ func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 	if limit > 1000 {
 		limit = 1000
 	}
-	rows, err := p.cfg.RequestLog.ReadArchive(limit, telemetry.Filter{
-		Outcome:   q.Get("outcome"),
-		Account:   q.Get("account"),
-		Model:     q.Get("model"),
-		ClientIP:  q.Get("client_ip"),
-		UserAgent: q.Get("user_agent"),
-		From:      parseTimeParam(q.Get("from")),
-		To:        parseTimeParam(q.Get("to")),
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+	statusFilter := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	outcomeFilter := strings.TrimSpace(q.Get("outcome"))
+	fromTs := parseTimeParam(q.Get("from"))
+	toTs := parseTimeParam(q.Get("to"))
+
+	var rows []telemetry.Event
+	if p.cfg.RequestLog != nil && statusFilter != opslog.StatusOK && statusFilter != opslog.StatusWarn {
+		rRows, err := p.cfg.RequestLog.ReadArchive(limit, telemetry.Filter{
+			Outcome:   outcomeFilter,
+			Account:   q.Get("account"),
+			Model:     q.Get("model"),
+			ClientIP:  q.Get("client_ip"),
+			UserAgent: q.Get("user_agent"),
+			From:      fromTs,
+			To:        toTs,
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		rows = rRows
 	}
-	// 空结果回 []（而不是 JSON null）：前端把 null 与"归档关闭"混在一起会走错分支，
-	// 显示成不满足筛选条件的最近请求。
 	if rows == nil {
 		rows = []telemetry.Event{}
 	}
 	if q.Get("summary") == "1" {
-		writeJSON(w, http.StatusOK, map[string]any{"entries": requestLogSummaries(rows), "limit": limit})
+		summaries := requestLogSummaries(rows)
+		if p.cfg.OpsLog != nil && (outcomeFilter == "" || outcomeFilter == "all") {
+			opsRows := p.cfg.OpsLog.Read(limit, statusFilter)
+			for _, ev := range opsRows {
+				if !fromTs.IsZero() && ev.Time.Before(fromTs) {
+					continue
+				}
+				if !toTs.IsZero() && ev.Time.After(toTs) {
+					continue
+				}
+				summaries = append(summaries, opsLogSummaryFromEvent(ev))
+			}
+			sort.SliceStable(summaries, func(i, j int) bool {
+				return summaries[i].Time.After(summaries[j].Time)
+			})
+			if len(summaries) > limit {
+				summaries = summaries[:limit]
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"entries": summaries, "limit": limit})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": rows, "limit": limit})
 }
 
-// requestLogSummary 是错误列表的最小投影：稳定 ID 用于按需取详情，
-// 其余字段只够渲染“时间/模型/类别/状态/延迟”，不含 request_id、账号、IP、UA。
+// requestLogSummary 是日志列表的脱敏摘要投影：保留既有 reqlog B1 字段，
+// 并可选透出 B2/B3/B4/B5/B7 运维事件的展示计数与失败列表（绝不含 token/secret/raw IP）。
 type requestLogSummary struct {
-	ID         string    `json:"id"`
-	Time       time.Time `json:"time"`
-	Model      string    `json:"model,omitempty"`
-	Status     int       `json:"status"`
-	Outcome    string    `json:"outcome"`
-	DurationMs int64     `json:"duration_ms"`
+	ID                  string                     `json:"id"`
+	Time                time.Time                  `json:"time"`
+	Model               string                     `json:"model,omitempty"`
+	Status              int                        `json:"status"`
+	Outcome             string                     `json:"outcome"`
+	DurationMs          int64                      `json:"duration_ms"`
+	Kind                string                     `json:"kind,omitempty"`
+	KindLabel           string                     `json:"kind_label,omitempty"`
+	LogStatus           string                     `json:"log_status,omitempty"`
+	Source              string                     `json:"source,omitempty"`
+	Summary             string                     `json:"summary,omitempty"`
+	CreditsGained       int64                      `json:"credits_gained,omitempty"`
+	Succeeded           int                        `json:"succeeded,omitempty"`
+	Skipped             int                        `json:"skipped,omitempty"`
+	Failed              int                        `json:"failed,omitempty"`
+	FailedAccounts      []opslog.FailedAccountItem `json:"failed_accounts,omitempty"`
+	NodesSucceeded      int                        `json:"nodes_succeeded,omitempty"`
+	NodesFailed         int                        `json:"nodes_failed,omitempty"`
+	BoundNodesFailed    int                        `json:"bound_nodes_failed,omitempty"`
+	SubsSucceeded       int                        `json:"subs_succeeded,omitempty"`
+	SubsFailed          int                        `json:"subs_failed,omitempty"`
+	FailedSubscriptions []opslog.FailedSubItem     `json:"failed_subscriptions,omitempty"`
+	CurrentVersion      string                     `json:"current_version,omitempty"`
+	TargetVersion       string                     `json:"target_version,omitempty"`
+	ImportedCount       int                        `json:"imported_count,omitempty"`
+	RetainedCount       int                        `json:"retained_count,omitempty"`
+}
+
+func opsLogSummaryFromEvent(ev opslog.Event) requestLogSummary {
+	code := 200
+	if ev.Status == opslog.StatusError {
+		code = 500
+	} else if ev.Status == opslog.StatusWarn {
+		code = 300
+	}
+	return requestLogSummary{
+		ID:                  ev.ID,
+		Time:                ev.Time,
+		Status:              code,
+		Outcome:             ev.Kind,
+		Kind:                ev.Kind,
+		KindLabel:           ev.KindLabel,
+		LogStatus:           ev.Status,
+		Source:              ev.Source,
+		Summary:             ev.Summary,
+		CreditsGained:       ev.CreditsGained,
+		Succeeded:           ev.Succeeded,
+		Skipped:             ev.Skipped,
+		Failed:              ev.Failed,
+		FailedAccounts:      ev.FailedAccounts,
+		NodesSucceeded:      ev.NodesSucceeded,
+		NodesFailed:         ev.NodesFailed,
+		BoundNodesFailed:    ev.BoundNodesFailed,
+		SubsSucceeded:       ev.SubsSucceeded,
+		SubsFailed:          ev.SubsFailed,
+		FailedSubscriptions: ev.FailedSubscriptions,
+		CurrentVersion:      ev.CurrentVersion,
+		TargetVersion:       ev.TargetVersion,
+		ImportedCount:       ev.ImportedCount,
+		RetainedCount:       ev.RetainedCount,
+	}
 }
 
 func requestLogSummaries(rows []telemetry.Event) []requestLogSummary {
@@ -1213,8 +1367,10 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "account requires reauthorization")
 		return
 	}
+	name := p.accountDisplayName(uid)
 	p.cfg.Pool.Revive(uid)
 	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
+	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("复活账号: %s", name), "人工清除禁用、冷却与熔断状态", uid, name, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1225,8 +1381,10 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	name := p.accountDisplayName(uid)
 	p.cfg.Pool.SetManualDisabled(uid, true)
 	log.Printf("panel: disable uid=%s（人工禁用）", uid)
+	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("手动停用账号: %s", name), "人工停用，不参与选号与自动维护任务", uid, name, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1235,22 +1393,26 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 // 让位」而非「判死」，点「恢复选号」即可立刻回到池子（无需重登或解冻）。
 func (p *Panel) accountPause(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	name := p.accountDisplayName(uid)
 	if !p.cfg.Pool.Pause(uid) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
 	log.Printf("panel: pause uid=%s（暂停选号，保号任务照常）", uid)
+	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("暂停选号: %s", name), "临时退出网关选号候选，保号任务照常", uid, name, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // accountResume 解除暂停选号（幂等，对未暂停账号为空操作）。
 func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	name := p.accountDisplayName(uid)
 	if !p.cfg.Pool.Resume(uid) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
 	log.Printf("panel: resume uid=%s（恢复参与选号）", uid)
+	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("恢复选号: %s", name), "恢复参与网关选号候选", uid, name, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1263,8 +1425,14 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	name := p.accountDisplayName(uid)
+	var beforeCredits int64
+	if st, ok := p.cfg.Pool.Status(uid); ok {
+		beforeCredits = st.Credits
+	}
 	checkinMsg := ""
 	checkinDone := false
+	var checkinErr error
 	// 企业版无签到体系（上游 400 code 10001「企业账号不支持该操作」）：不发起该调用，
 	// 端点退化为「刷新额度」——企业额度走 get-enterprise-user-usage 口径（见 upstream）。
 	// 前端对企业号不渲染「签到」按钮；此处是 API 侧防御（外部脚本/旧缓存前端仍可能调用）。
@@ -1276,6 +1444,8 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		if upstream.IsAlreadyCheckin(err) {
 			p.cfg.Pool.NoteCheckinDone(uid)
 			checkinDone = true
+		} else {
+			checkinErr = err
 		}
 	} else {
 		p.cfg.Pool.NoteCheckinDone(uid)
@@ -1290,6 +1460,12 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	}
 	remain, total, expiring, earliestAt, earliestRemaining, err := p.cfg.Upstream.UserResourceDetailedWithExpiry(a, p.expiringSoonWindow())
 	if err != nil {
+		reason := err.Error()
+		if checkinErr != nil {
+			reason = fmt.Sprintf("签到: %s; 余额: %s", checkinErr.Error(), reason)
+		}
+		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusError,
+			fmt.Sprintf("单号签到（手动）· %s · 失败", name), reason, 0)
 		resp["balance_error"] = err.Error()
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -1298,6 +1474,17 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	p.cfg.Pool.SetCreditsDetailed(uid, remain, total, expiring, earliestAt, earliestRemaining)
 	resp["credits"] = remain
 	resp["credits_total"] = total
+	delta := remain - beforeCredits
+	if delta < 0 {
+		delta = 0
+	}
+	if checkinErr != nil {
+		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusError,
+			fmt.Sprintf("单号签到（手动）· %s · 失败", name), checkinErr.Error(), delta)
+	} else {
+		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusOK,
+			fmt.Sprintf("单号签到（手动）· %s · 余额 %d", name, remain), "", delta)
+	}
 	log.Printf("panel: checkin uid=%s msg=%q credits=%d/%d", uid, checkinMsg, remain, total)
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -1313,6 +1500,11 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
+	}
+	name := p.accountDisplayName(uid)
+	var beforeCredits int64
+	if st, ok := p.cfg.Pool.Status(uid); ok {
+		beforeCredits = st.Credits
 	}
 
 	p.balanceInFlightMu.Lock()
@@ -1344,10 +1536,18 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	c.wg.Done()
 
 	if err != nil {
+		p.recordSingleTaskOps("balance", uid, name, opslog.StatusError,
+			fmt.Sprintf("余额刷新（手动）· %s · 失败", name), err.Error(), 0)
 		writeErr(w, http.StatusBadGateway, "user resource: "+err.Error())
 		return
 	}
 	p.cfg.Pool.SetCreditsDetailed(uid, remain, total, expiring, earliestAt, earliestRemaining)
+	delta := remain - beforeCredits
+	if delta < 0 {
+		delta = 0
+	}
+	p.recordSingleTaskOps("balance", uid, name, opslog.StatusOK,
+		fmt.Sprintf("余额刷新（手动）· %s · 余额 %d", name, remain), "", delta)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": remain, "credits_total": total})
 }
 
@@ -1390,12 +1590,16 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a := p.cfg.Pool.AuthByUID(uid)
+	if a != nil {
+		a.MarkDeleted()
+	}
 	credential := ""
 	if a != nil {
 		credential = a.FilePath
 	} else if hasPending {
 		credential = pending.Credential
 	}
+	name := p.accountDisplayName(uid)
 	stages := p.accountDeletionStages(uid, credential, r.Context())
 	record, err := dc.executeLocked(uid, credential, stages)
 	if err != nil {
@@ -1405,6 +1609,7 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Tasks != nil {
 		p.cfg.Tasks.EndAccountDeletion(uid)
 	}
+	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("删除账号: %s", name), "已从账号池与本地凭据目录移除", uid, name, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1530,6 +1735,9 @@ func (p *Panel) accountDeletionStages(uid, credential string, parent context.Con
 			}
 			return nil
 		}},
+		{Name: "blacklist", Run: func() error {
+			return p.rememberDeletedAccount(uid)
+		}},
 	}
 }
 
@@ -1552,6 +1760,9 @@ func (p *Panel) accountDeletionRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.cfg.Pool.BeginAccountDeletion(uid)
+	if a := p.cfg.Pool.AuthByUID(uid); a != nil {
+		a.MarkDeleted()
+	}
 	if p.cfg.Tasks != nil {
 		if err := p.cfg.Tasks.BeginAccountDeletion(uid); err != nil {
 			writeErr(w, http.StatusConflict, "account deletion task fence failed")
@@ -1591,6 +1802,9 @@ func (p *Panel) ResumePendingDeletions() {
 				return
 			}
 			p.cfg.Pool.BeginAccountDeletion(record.UID)
+			if a := p.cfg.Pool.AuthByUID(record.UID); a != nil {
+				a.MarkDeleted()
+			}
 			if p.cfg.Tasks != nil {
 				if err := p.cfg.Tasks.BeginAccountDeletion(record.UID); err != nil {
 					log.Printf("panel: account deletion recovery task fence failed")
@@ -1603,8 +1817,10 @@ func (p *Panel) ResumePendingDeletions() {
 			}
 			if _, err := dc.executeLocked(record.UID, credential, p.accountDeletionStages(record.UID, credential, context.Background())); err != nil {
 				log.Printf("panel: account deletion recovery stage failed")
-			} else if p.cfg.Tasks != nil {
-				p.cfg.Tasks.EndAccountDeletion(record.UID)
+			} else {
+				if p.cfg.Tasks != nil {
+					p.cfg.Tasks.EndAccountDeletion(record.UID)
+				}
 			}
 		}()
 	}
@@ -1650,15 +1866,9 @@ func (p *Panel) activityAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
 
-// keepaliveAll 手动触发全量 token 保活（异步执行）。
+// keepaliveAll 已收归自动保活托管，面板不再提供手动全量保活入口。
 func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
-	if p.cfg.Scheduler == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": false})
-		return
-	}
-	go p.cfg.Scheduler.RunKeepaliveNow()
-	log.Printf("panel: 手动全量保活已触发")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
+	writeErr(w, http.StatusForbidden, "访问令牌续期仅允许系统自动执行，无手动执行权限")
 }
 
 // balanceAll 手动全量刷新余额：并发查上游、写回池内 credits（含解冻语义），
@@ -1690,7 +1900,7 @@ func (p *Panel) usage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	win := usage.Window{}
+	win := usage.Window{Model: strings.TrimSpace(q.Get("model"))}
 	win.From = parseTimeParam(q.Get("from"))
 	win.To = parseTimeParam(q.Get("to"))
 	if win.From.IsZero() && win.To.IsZero() {
@@ -1847,18 +2057,48 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 				out[i] = it
 				return
 			}
+			atBefore := a.AccessTokenValue()
 			packs, remain, size, err := p.cfg.Upstream.CreditPackages(a)
 			if err != nil {
-				it.Error = err.Error()
-				// 若遇到令牌失效 (UNAUTHORIZED / TOKEN_EXPIRED)，归入隔离待授权
-				errLower := strings.ToLower(err.Error())
-				if strings.Contains(errLower, "unauthorized") || strings.Contains(errLower, "token expired") || strings.Contains(errLower, "401") {
-					p.cfg.Pool.NoteUnauthorized(s.UID, "UNAUTHORIZED: "+err.Error())
+				if upstream.IsConfirmedSessionDead(err) {
+					p.cfg.Pool.NoteSessionDead(s.UID)
+				} else if upstream.IsAuthFailure(err) {
+					// Raw 401 / OpenResty HTML is not proof of a dead session. Reuse a
+					// concurrently rotated AT, or singleflight-refresh, then replay once.
+					replay := true
+					if atBefore == "" || a.AccessTokenValue() == atBefore {
+						replay = false
+						if refreshErr := p.cfg.Upstream.RefreshTokenContext(r.Context(), a); refreshErr != nil {
+							err = refreshErr
+							if upstream.IsConfirmedSessionDead(refreshErr) {
+								p.cfg.Pool.NoteSessionDead(s.UID)
+							}
+						} else {
+							if saveErr := a.SaveAtomic(); saveErr != nil {
+								log.Printf("WARN: [panel] packages refresh save acct=%s: %v", s.UID, saveErr)
+							}
+							replay = true
+						}
+					}
+					if replay {
+						packs, remain, size, err = p.cfg.Upstream.CreditPackages(a)
+						if err != nil {
+							if upstream.IsConfirmedSessionDead(err) {
+								p.cfg.Pool.NoteSessionDead(s.UID)
+							} else if upstream.IsAuthFailure(err) {
+								p.cfg.Pool.NoteAuthFailure(s.UID, "UNAUTHORIZED: repeated post-refresh HTTP 401")
+							}
+						}
+					}
 				}
+			}
+			if err != nil {
+				it.Error = err.Error()
 				out[i] = it
 				return
 			}
 
+			p.cfg.Pool.ClearSessionDead(s.UID)
 			it.Remain = remain
 			it.Size = size
 
