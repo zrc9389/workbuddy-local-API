@@ -30,7 +30,7 @@ func TestCompletedResultsRestoreDeleteAndExpire(t *testing.T) {
 	if err := restored.SetStorage(path); err != nil {
 		t.Fatal(err)
 	}
-	if st := restored.Status(); st.Running || len(st.Steps[0].Accounts) != 2 || st.LastResult != "ok" {
+	if st := restored.Status(); st.Running || len(st.Steps[1].Accounts) != 2 || st.LastResult != "ok" {
 		t.Fatalf("restore: %+v", st)
 	}
 	if err := restored.DeleteAccount("a"); err != nil {
@@ -41,7 +41,7 @@ func TestCompletedResultsRestoreDeleteAndExpire(t *testing.T) {
 	if err := check.SetStorage(path); err != nil {
 		t.Fatal(err)
 	}
-	if st := check.Status(); len(st.Steps[0].Accounts) != 1 || st.Steps[0].Accounts[0].UID != "b" || st.Steps[0].Total != 1 {
+	if st := check.Status(); len(st.Steps[1].Accounts) != 1 || st.Steps[1].Accounts[0].UID != "b" || st.Steps[1].Total != 1 {
 		t.Fatalf("delete: %+v", st)
 	}
 	end, err := time.Parse(time.RFC3339, check.Status().LastRunAt)

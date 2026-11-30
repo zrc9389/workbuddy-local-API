@@ -25,7 +25,10 @@ const (
 	KindAccountImport   = "account_import"   // B4: 账号导入 / OAuth 登录
 	KindAccountState    = "account_state"    // 账号状态变更（401自动隔离/人工启停/复活/暂停/删除）
 	KindEgressRefresh   = "egress_refresh"   // B5: 节点与订阅刷新
+	KindEgressBinding   = "egress_binding"   // 账号节点绑定/解绑
 	KindScheduleSkipped = "schedule_skipped" // 排程停用导致原定时点未执行
+	KindConfigChange    = "config_change"    // 阈值/系统配置/排程开关修改
+	KindSecurityAlert   = "security_alert"   // 登录冷却等安全告警
 	KindSystemError     = "system_error"     // B7: 其他系统报错
 
 	StatusOK    = "ok"
@@ -47,13 +50,24 @@ type FailedAccountItem struct {
 }
 
 type TaskAccountReturn struct {
-	Name            string `json:"name,omitempty"`
-	UID8            string `json:"uid8,omitempty"`
-	Step            string `json:"step,omitempty"`
-	Status          string `json:"status"` // done | skipped | failed
-	DisabledSkipped bool   `json:"disabled_skipped,omitempty"`
-	Message         string `json:"message,omitempty"`
-	CreditsDelta    int64  `json:"credits_delta,omitempty"`
+	Name              string    `json:"name,omitempty"`
+	UID8              string    `json:"uid8,omitempty"`
+	Step              string    `json:"step,omitempty"`
+	Status            string    `json:"status"` // done | skipped | failed
+	DisabledSkipped   bool      `json:"disabled_skipped,omitempty"`
+	SkipReason        string    `json:"skip_reason,omitempty"`
+	NextAvailableAt   time.Time `json:"next_available_at,omitempty"`
+	NextAvailableText string    `json:"next_available_text,omitempty"`
+	Message           string    `json:"message,omitempty"`
+	CreditsDelta      int64     `json:"credits_delta,omitempty"`
+	TokenExpiresAt    int64     `json:"token_expires_at,omitempty"`
+	TokenRemainingSec int64     `json:"token_remaining_sec,omitempty"`
+}
+
+var opslogCST = time.FixedZone("CST", 8*60*60)
+
+func opslogDate(t time.Time) string {
+	return t.In(opslogCST).Format("2006-01-02")
 }
 
 type FailedSubItem struct {
@@ -67,10 +81,13 @@ type Event struct {
 	Time                time.Time           `json:"time"`
 	Kind                string              `json:"kind"`
 	KindLabel           string              `json:"kind_label,omitempty"`
-	Status              string              `json:"status"`           // ok | error
+	Status              string              `json:"status"`           // ok | warn | error
 	Source              string              `json:"source,omitempty"` // auto | manual | system
 	Summary             string              `json:"summary"`
 	Detail              string              `json:"detail,omitempty"`
+	DurationMS          int64               `json:"duration_ms,omitempty"`
+	ResultType          string              `json:"result_type,omitempty"`
+	SkipReason          string              `json:"skip_reason,omitempty"`
 	CreditsGained       int64               `json:"credits_gained,omitempty"`
 	Succeeded           int                 `json:"succeeded,omitempty"`
 	Skipped             int                 `json:"skipped,omitempty"`
@@ -131,8 +148,14 @@ func kindLabelFor(kind string) string {
 		return "账号状态"
 	case KindEgressRefresh:
 		return "订阅刷新"
+	case KindEgressBinding:
+		return "出口绑定"
 	case KindScheduleSkipped:
 		return "排程跳过"
+	case KindConfigChange:
+		return "配置变更"
+	case KindSecurityAlert:
+		return "安全告警"
 	case KindSystemError:
 		return "系统异常"
 	default:
@@ -265,7 +288,7 @@ func (s *Store) Record(e Event) Event {
 	}
 	if s.dir != "" && err == nil && len(raw) <= maxEventBytes {
 		_ = os.MkdirAll(s.dir, 0700)
-		p := filepath.Join(s.dir, "ops-"+e.Time.UTC().Format("2006-01-02")+".jsonl")
+		p := filepath.Join(s.dir, "ops-"+opslogDate(e.Time)+".jsonl")
 		if info, statErr := os.Stat(p); statErr == nil && info.Size()+int64(len(raw))+1 > s.maxFile {
 			_ = s.pruneLocked(s.now())
 		}
@@ -369,12 +392,14 @@ func (s *Store) pruneLocked(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	today := now.UTC().Format("2006-01-02")
-	yesterday := now.UTC().Add(-24 * time.Hour).Format("2006-01-02")
+	today := opslogDate(now)
+	yesterday := opslogDate(now.Add(-24 * time.Hour))
+	utcToday := now.UTC().Format("2006-01-02")
+	utcYesterday := now.UTC().Add(-24 * time.Hour).Format("2006-01-02")
 	for _, p := range files {
 		base := filepath.Base(p)
 		day := strings.TrimSuffix(strings.TrimPrefix(base, "ops-"), ".jsonl")
-		if day != today && day != yesterday {
+		if day != today && day != yesterday && day != utcToday && day != utcYesterday {
 			_ = os.Remove(p)
 		}
 	}

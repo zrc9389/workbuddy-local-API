@@ -209,17 +209,19 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 	})
 	s.nowFn = func() time.Time { return cur }
 
-	// 1. First checkin run: manual-disabled account is completely excluded.
+	// 1. First checkin run: manual-disabled account is explicit skipped.
 	s.RunCheckinNow()
 	if checkinHits.Load() != 1 || len(summaries) != 1 {
 		t.Fatalf("checkinHits=%d summaries=%d", checkinHits.Load(), len(summaries))
 	}
-	if summaries[0].CreditsGained != 20 || summaries[0].Succeeded != 1 || summaries[0].Skipped != 0 {
+	if summaries[0].CreditsGained != 20 || summaries[0].Succeeded != 1 || summaries[0].Skipped != 1 {
 		t.Fatalf("unexpected checkin summary: %+v", summaries[0])
 	}
 	for _, ar := range summaries[0].AccountReturns {
 		if ar.UID == "u-dis" {
-			t.Fatalf("manual-disabled account must not enter round details: %+v", ar)
+			if ar.State != "skipped" || ar.SkipReason != "disabled" {
+				t.Fatalf("manual-disabled account must be explicit skipped: %+v", ar)
+			}
 		}
 	}
 	// 2. Second checkin 5h later (<11h): u-ok skipped via cooldown!
@@ -228,8 +230,8 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 	if checkinHits.Load() != 1 {
 		t.Fatalf("expected checkin skipped within 11h cooldown, hits=%d", checkinHits.Load())
 	}
-	if summaries[1].Skipped != 1 || summaries[1].Succeeded != 0 {
-		t.Fatalf("expected only active account skipped on 2nd checkin run, got %+v", summaries[1])
+	if summaries[1].Skipped != 2 || summaries[1].Succeeded != 0 {
+		t.Fatalf("expected manual skip plus active cooldown skip on 2nd checkin run, got %+v", summaries[1])
 	}
 
 	// 3. Keepalive: >=48h skips; <48h gets one attempt plus one system retry at most.
@@ -259,16 +261,16 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 		t.Fatalf("keepalive below 48h must attempt once + retry once, hits=%d", refreshHits.Load())
 	}
 	failedTokenSummary := summaries[len(summaries)-1]
-	if failedTokenSummary.Succeeded != 0 || failedTokenSummary.Failed != 1 || failedTokenSummary.Skipped != 0 {
-		t.Fatalf("failed keepalive summary=%+v want Failed=1", failedTokenSummary)
+	if failedTokenSummary.Succeeded != 0 || failedTokenSummary.Failed != 1 || failedTokenSummary.Skipped != 1 {
+		t.Fatalf("failed keepalive summary=%+v want Failed=1 Skipped=1 (manual disabled)", failedTokenSummary)
 	}
 	s.RunKeepaliveNow()
 	if refreshHits.Load() != 2 {
 		t.Fatalf("same ExpiresAt after failed retry must stay suppressed, hits=%d", refreshHits.Load())
 	}
 	exhaustedSummary := summaries[len(summaries)-1]
-	if exhaustedSummary.Failed != 0 || exhaustedSummary.Skipped != 1 {
-		t.Fatalf("exhausted keepalive summary=%+v want Skipped=1", exhaustedSummary)
+	if exhaustedSummary.Failed != 0 || exhaustedSummary.Skipped != 2 {
+		t.Fatalf("exhausted keepalive summary=%+v want Skipped=2 (cooldown + manual disabled)", exhaustedSummary)
 	}
 
 	// First attempt fails, the single system retry succeeds; the same ExpiresAt stays locked.
@@ -281,8 +283,8 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 		t.Fatalf("retry success scenario hits=%d want 2", got)
 	}
 	retryOKSummary := summaries[len(summaries)-1]
-	if retryOKSummary.Succeeded != 1 || retryOKSummary.Failed != 0 || retryOKSummary.Skipped != 1 {
-		t.Fatalf("retry success summary=%+v want Succeeded=1 Skipped=1", retryOKSummary)
+	if retryOKSummary.Succeeded != 1 || retryOKSummary.Failed != 0 || retryOKSummary.Skipped != 2 {
+		t.Fatalf("retry success summary=%+v want Succeeded=1 Skipped=2", retryOKSummary)
 	}
 	beforeSuppressed := refreshHits.Load()
 	s.RunKeepaliveNow()
@@ -292,7 +294,9 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 	for _, sum := range summaries {
 		for _, ar := range sum.AccountReturns {
 			if ar.UID == "u-dis" {
-				t.Fatalf("manual-disabled account entered round details: %+v", ar)
+				if ar.State != "skipped" || ar.SkipReason != "disabled" || !ar.DisabledSkipped {
+					t.Fatalf("manual-disabled account must be explicit skipped: %+v", ar)
+				}
 			}
 		}
 	}

@@ -25,6 +25,12 @@ func TestAuthenticatedMaintenanceFlow(t *testing.T) {
 		return "ok", nil
 	})
 	defer svc.Close()
+	night := time.Date(2026, 11, 30, 23, 30, 0, 0, maintenance.CSTZone)
+	cooldown, err := maintenance.NewCooldownStoreWithNow("", func() time.Time { return night })
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetPolicy(maintenance.Policy{Cooldown: cooldown})
 	authenticator, err := localauth.New(filepath.Join(t.TempDir(), "password.json"))
 	if err != nil {
 		t.Fatal(err)

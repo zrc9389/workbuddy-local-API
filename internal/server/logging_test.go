@@ -283,7 +283,7 @@ func TestCompletionTokensExtraction(t *testing.T) {
 }
 
 func TestUIDPrefix(t *testing.T) {
-	if got := uidPrefix("00e26541abcdef012345"); got != "00e26541" {
+	if got := uidPrefix("acct0001abcdef012345"); got != "acct0001" {
 		t.Errorf("long uid -> %q", got)
 	}
 	if got := uidPrefix("abc"); got != "abc" {
@@ -297,16 +297,16 @@ func TestUIDPrefix(t *testing.T) {
 func TestLogChatRowFormat(t *testing.T) {
 	withChatLog(t)
 	out := captureStdout(t, func() {
-		logChatRow(412*time.Millisecond, 27100*time.Millisecond, "deepseek-v4-flash", "stream", "00e26541abcdef", "示例号", http.StatusOK, 1234)
+		logChatRow(412*time.Millisecond, 27100*time.Millisecond, "deepseek-v4-flash", "stream", "acct0001abcdef", "示例号", http.StatusOK, 1234)
 	})
 	for _, want := range []string{
-		"| #", "deepseek-v4", "| stream |", "| 200 |", "示例号(00e26541)", "TTFB=412ms", "tok=1234", "tok/s   |", "total=",
+		"| #", "deepseek-v4", "| stream |", "| 200 |", "示例号(acct0001)", "TTFB=412ms", "tok=1234", "tok/s   |", "total=",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("row missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "00e26541abcdef") {
+	if strings.Contains(out, "acct0001abcdef") {
 		t.Errorf("full uid leaked: %s", out)
 	}
 }

@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	// CooldownMultiDaily / CooldownSingleDaily 保留向后兼容导出常量；
-	// 实际去重已按北京时间 CST 自然日 / 夜间场次 / Token 有效期动态判定。
+	// CooldownMultiDaily / CooldownSingleDaily 仅为向后兼容保留导出常量。
+	// checkin/activity 按 CST 自然日去重，travel 按结构化 outcome 判定，
+	// token 按有效期判定；这两个常量不再直接决定上述主任务的实际冷却。
 	CooldownMultiDaily       = 11 * time.Hour
 	CooldownSingleDaily      = 23 * time.Hour
 	TokenCooldownWindow      = 10 * 24 * time.Hour
@@ -28,6 +29,16 @@ const (
 
 	cooldownEntryRetention = 14 * 24 * time.Hour
 	checkpointMaxAge       = 24 * time.Hour
+	reservationTTL         = 10 * time.Minute
+)
+
+const (
+	OutcomeDeparted        = "departed"
+	OutcomeTraveling       = "traveling"
+	OutcomeDailyExhausted  = "daily_exhausted"
+	OutcomeAdoptSubmitted  = "adopt_submitted"
+	OutcomeAdoptIncomplete = "adopt_incomplete"
+	OutcomeClaimed         = "claimed"
 )
 
 // CSTZone 北京时间（UTC+8），全调度与去重统一以该时区为准。
@@ -67,6 +78,11 @@ func nextCSTDayStart(now time.Time) time.Time {
 	cst := now.In(CSTZone)
 	y, m, d := cst.Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, CSTZone).AddDate(0, 0, 1)
+}
+
+// NextCSTDayStart 返回 now 之后最近一个 CST 00:00，供调度器复用同一自然日边界。
+func NextCSTDayStart(now time.Time) time.Time {
+	return nextCSTDayStart(now)
 }
 
 func nextBlackcatWindowStartCST(now time.Time) time.Time {
@@ -122,7 +138,9 @@ type CooldownEntry struct {
 	ForcedAttemptExp   int64     `json:"forced_attempt_exp,omitempty"`
 	ForcedAttemptCount int       `json:"forced_attempt_count,omitempty"`
 	ForcedSucceededExp int64     `json:"forced_succeeded_exp,omitempty"`
+	ForcedNotifiedExp  int64     `json:"forced_notified_exp,omitempty"`
 	LastMessage        string    `json:"last_message,omitempty"`
+	LastOutcome        string    `json:"last_outcome,omitempty"`
 }
 
 // PendingItem 表示断点检查点中的一个待执行 (步骤, 账号) 单元。
@@ -162,10 +180,13 @@ type AccountReturnSummary struct {
 	Step              string    `json:"step"`
 	State             string    `json:"state"`
 	SkipReason        string    `json:"skip_reason,omitempty"`
+	DisabledSkipped   bool      `json:"disabled_skipped,omitempty"`
 	Message           string    `json:"message,omitempty"`
 	CreditsDelta      int64     `json:"credits_delta,omitempty"`
 	NextAvailableAt   time.Time `json:"next_available_at,omitempty"`
 	NextAvailableText string    `json:"next_available_text,omitempty"`
+	TokenExpiresAt    int64     `json:"token_expires_at,omitempty"`
+	TokenRemainingSec int64     `json:"token_remaining_sec,omitempty"`
 }
 
 // skipDecision 是冷却判定唯一结果，Reason/Tag/NextAt 与 Skip 同步产生，避免调用方二次推导。
@@ -192,7 +213,7 @@ type RoundSummary struct {
 	Recovered      bool                   `json:"recovered,omitempty"`
 }
 
-// CooldownStore 持久化 11h/23h 产出冷却与断点续跑状态。
+// CooldownStore 持久化按任务语义计算的产出冷却、断点续跑状态与进程内执行预留。
 type CooldownStore struct {
 	mu             sync.Mutex
 	path           string
@@ -200,6 +221,7 @@ type CooldownStore struct {
 	checkpoints    map[string]Checkpoint
 	scheduleCounts map[string]int
 	scheduleSkips  map[string]time.Time
+	inFlight       map[string]time.Time
 	nowFn          func() time.Time
 }
 
@@ -218,6 +240,7 @@ func NewCooldownStoreWithNow(path string, nowFn func() time.Time) (*CooldownStor
 		entries:       make(map[string]CooldownEntry),
 		checkpoints:   make(map[string]Checkpoint),
 		scheduleSkips: make(map[string]time.Time),
+		inFlight:      make(map[string]time.Time),
 		scheduleCounts: map[string]int{
 			"token":    1,
 			"checkin":  2,
@@ -268,7 +291,8 @@ func CanonicalStep(step string) string {
 	}
 }
 
-// TaskCooldownWindow 根据任务每日调度次数决定冷却窗口：>=2 次/天为 11h，否则为 23h。
+// TaskCooldownWindow 仅保留旧的通用窗口换算供兼容调用；checkin/activity/travel
+// 的实际冷却已改为 CST 自然日与结构化 outcome，不再使用这里的 11h/23h。
 func TaskCooldownWindow(hoursPerDay int) time.Duration {
 	if hoursPerDay >= 2 {
 		return CooldownMultiDaily
@@ -353,7 +377,35 @@ func cooldownEntryRetained(e CooldownEntry, now time.Time) bool {
 	if !e.LastOutputAt.IsZero() && now.Sub(e.LastOutputAt) <= cooldownEntryRetention {
 		return true
 	}
+	if e.ForcedNotifiedExp > 0 && now.Sub(time.Unix(e.ForcedNotifiedExp, 0)) <= cooldownEntryRetention {
+		return true
+	}
 	return e.ForcedAttemptExp > 0 && now.Sub(time.Unix(e.ForcedAttemptExp, 0)) <= cooldownEntryRetention
+}
+
+// MarkForcedRefreshNotified 记录“令牌已进入强制续期窗口”的 WARN 已发送；
+// 同一到期版本只返回一次 true，避免每次签到预检/余额刷新重复刷屏。
+func (s *CooldownStore) MarkForcedRefreshNotified(uid string, exp int64, now time.Time) bool {
+	if s == nil || strings.TrimSpace(uid) == "" || exp <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.nowFn()
+	}
+	key := entryKey("token", uid)
+	entry, ok := s.entries[key]
+	if ok && entry.ForcedNotifiedExp == exp {
+		return false
+	}
+	if !ok {
+		entry = CooldownEntry{Step: "token", UID: uid}
+	}
+	entry.ForcedNotifiedExp = exp
+	s.entries[key] = entry
+	_ = s.persistLocked(now)
+	return true
 }
 
 // ShouldSkip 按北京时间 CST 自然周期、夜猫子窗口及 Token 剩余有效期判定本轮是否应跳过。
@@ -475,15 +527,20 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 		return skipDecision{}
 
 	case "travel":
-		if CSTDate(entry.LastOutputAt) != CSTDate(now) {
-			return skipDecision{}
-		}
 		msg := strings.TrimSpace(entry.LastMessage)
-		if strings.Contains(msg, "今日旅行次数已用完") || strings.Contains(msg, "今日已用完") {
+		outcome := strings.TrimSpace(entry.LastOutcome)
+		dailyExhausted := outcome == OutcomeDailyExhausted ||
+			(outcome == "" && (strings.Contains(msg, "今日旅行次数已用完") || strings.Contains(msg, "今日已用完")))
+		if dailyExhausted {
+			if CSTDate(entry.LastOutputAt) != CSTDate(now) {
+				return skipDecision{}
+			}
 			next := nextCSTDayStart(now)
 			return skipDecision{Skip: true, Reason: nextAvailableText(now, next), Tag: "cooldown", NextAt: next}
 		}
-		if (strings.Contains(msg, "已派出旅行") || strings.Contains(msg, "旅行中")) && now.Sub(entry.LastOutputAt) < 45*time.Minute {
+		departedOrTraveling := outcome == OutcomeDeparted || outcome == OutcomeTraveling ||
+			(outcome == "" && (strings.Contains(msg, "已派出旅行") || strings.Contains(msg, "旅行中")))
+		if departedOrTraveling && now.Sub(entry.LastOutputAt) < 45*time.Minute {
 			next := entry.LastOutputAt.Add(45 * time.Minute)
 			return skipDecision{Skip: true, Reason: nextAvailableText(now, next), Tag: "cooldown", NextAt: next}
 		}
@@ -509,6 +566,11 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 
 // RecordOutputConfirmed 在确认该账号该步骤产生真实有效结果后开启或刷新冷却窗口。
 func (s *CooldownStore) RecordOutputConfirmed(step, uid, msg string, now time.Time) {
+	s.RecordOutputConfirmedWithOutcome(step, uid, msg, "", now)
+}
+
+// RecordOutputConfirmedWithOutcome 在确认有效产出后记录冷却与结构化 outcome。
+func (s *CooldownStore) RecordOutputConfirmedWithOutcome(step, uid, msg, outcome string, now time.Time) {
 	if s == nil {
 		return
 	}
@@ -523,13 +585,26 @@ func (s *CooldownStore) RecordOutputConfirmed(step, uid, msg string, now time.Ti
 		now = s.nowFn()
 	}
 	key := entryKey(cStep, uid)
+	if cStep == "travel" && strings.TrimSpace(outcome) == OutcomeTraveling {
+		if prev, ok := s.entries[key]; ok && travelCooldownActive(prev, now) {
+			prev.Step = cStep
+			prev.UID = uid
+			prev.LastMessage = strings.TrimSpace(msg)
+			prev.LastOutcome = strings.TrimSpace(outcome)
+			s.entries[key] = prev
+			_ = s.persistLocked(now)
+			return
+		}
+	}
 	forcedAttemptExp := int64(0)
 	forcedAttemptCount := 0
 	forcedSucceededExp := int64(0)
+	forcedNotifiedExp := int64(0)
 	if cStep == "token" {
 		if prev, ok := s.entries[key]; ok {
 			forcedAttemptExp = prev.ForcedAttemptExp
 			forcedAttemptCount = prev.ForcedAttemptCount
+			forcedNotifiedExp = prev.ForcedNotifiedExp
 			if prev.ForcedAttemptExp > 0 {
 				forcedSucceededExp = prev.ForcedAttemptExp
 			}
@@ -542,9 +617,62 @@ func (s *CooldownStore) RecordOutputConfirmed(step, uid, msg string, now time.Ti
 		ForcedAttemptExp:   forcedAttemptExp,
 		ForcedAttemptCount: forcedAttemptCount,
 		ForcedSucceededExp: forcedSucceededExp,
+		ForcedNotifiedExp:  forcedNotifiedExp,
 		LastMessage:        strings.TrimSpace(msg),
+		LastOutcome:        strings.TrimSpace(outcome),
 	}
 	_ = s.persistLocked(now)
+}
+
+func travelCooldownActive(entry CooldownEntry, now time.Time) bool {
+	if entry.LastOutputAt.IsZero() || now.Sub(entry.LastOutputAt) >= 45*time.Minute {
+		return false
+	}
+	switch strings.TrimSpace(entry.LastOutcome) {
+	case OutcomeDeparted, OutcomeTraveling:
+		return true
+	case "":
+		msg := strings.TrimSpace(entry.LastMessage)
+		return strings.Contains(msg, "已派出旅行") || strings.Contains(msg, "旅行中")
+	default:
+		return false
+	}
+}
+
+// Reserve 为同一 (step, uid) 建立进程内单飞租约。未抢到表示另一入口正在执行，
+// 调用方应按并发跳过处理；release 可重复调用。租约带 10 分钟安全 TTL，避免异常
+// 退出永久阻塞后续执行。
+func (s *CooldownStore) Reserve(step, uid string, now time.Time) (func(), bool) {
+	if s == nil {
+		return func() {}, true
+	}
+	cStep := CanonicalStep(step)
+	uid = strings.TrimSpace(uid)
+	if cStep == "" || uid == "" {
+		return func() {}, true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.nowFn()
+	}
+	now = now.UTC()
+	key := entryKey(cStep, uid)
+	if at, ok := s.inFlight[key]; ok && now.Sub(at) < reservationTTL {
+		return nil, false
+	}
+	s.inFlight[key] = now
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if at, ok := s.inFlight[key]; ok && at.Equal(now) {
+				delete(s.inFlight, key)
+			}
+		})
+	}
+	return release, true
 }
 
 func (s *CooldownStore) MarkForcedAttemptSessionDead(uid string, exp int64, reachedDisableThreshold bool) {
@@ -781,10 +909,15 @@ func IsOutputConfirmed(step, msg string) bool {
 	msg = strings.TrimSpace(msg)
 	switch cStep {
 	case "travel":
-		if strings.Contains(msg, "领养门槛未达") {
-			return false
+		for _, marker := range []string{
+			"今日旅行次数已用完", "今日已用完", "已派出旅行", "旅行中", "旅行完成",
+			"已提交领养", "领养成功", "已领养", "已领取旅行奖励", "已领奖",
+		} {
+			if strings.Contains(msg, marker) {
+				return true
+			}
 		}
-		return msg != ""
+		return false
 	default:
 		return true
 	}
@@ -825,11 +958,11 @@ func PositiveCreditsDelta(before, after int64) int64 {
 	return after - before
 }
 
-// CreditsDeltaForStep 计算单账号单步骤积分增量。余额快照差优先；旅行显式奖励在
-// 快照未捕获到（刷新失败/延迟）时作为兜底，且同样只取正值。
+// CreditsDeltaForStep 计算单账号单步骤积分增量。余额快照差优先；旅行/活跃的
+// 显式奖励在快照未捕获到（刷新失败/延迟）时作为兜底，且同样只取正值。
 func CreditsDeltaForStep(step string, before, after, explicitReward int64, msg string) int64 {
 	delta := PositiveCreditsDelta(before, after)
-	if CanonicalStep(step) == "travel" {
+	if CanonicalStep(step) == "travel" || CanonicalStep(step) == "activity" {
 		reward := explicitReward
 		if reward <= 0 {
 			reward = travelRewardFromMessage(msg)

@@ -23,6 +23,7 @@ type Policy struct {
 	PostRoundRefresh func(context.Context)
 	OnRoundComplete  func(RoundSummary)
 	ExtraAction      Action
+	ResultAction     ResultAction
 }
 
 type Action func(context.Context, string, string) (string, error)
@@ -30,24 +31,29 @@ type AccountResult struct {
 	UID               string    `json:"uid"`
 	State             string    `json:"state"`
 	SkipReason        string    `json:"skip_reason,omitempty"`
+	DisabledSkipped   bool      `json:"disabled_skipped,omitempty"`
 	Message           string    `json:"message"`
 	CreditsDelta      int64     `json:"credits_delta,omitempty"`
 	NextAvailableAt   time.Time `json:"next_available_at,omitempty"`
 	NextAvailableText string    `json:"next_available_text,omitempty"`
+	TokenExpiresAt    int64     `json:"token_expires_at,omitempty"`
+	TokenRemainingSec int64     `json:"token_remaining_sec,omitempty"`
 }
 
 // StepSnapshot 是步骤完成瞬间的可展示快照。LastAttempt 保存最近一次尝试，
 // LastSubstantive 保存最近一次真正执行（Completed>0 或 Failed>0）的结果。
 type StepSnapshot struct {
-	State       string          `json:"state"`
-	PrevSummary string          `json:"prev_summary,omitempty"`
-	StartedAt   time.Time       `json:"started_at,omitempty"`
-	FinishedAt  time.Time       `json:"finished_at,omitempty"`
-	Completed   int             `json:"completed"`
-	Skipped     int             `json:"skipped,omitempty"`
-	Failed      int             `json:"failed"`
-	Total       int             `json:"total"`
-	Accounts    []AccountResult `json:"accounts"`
+	State         string          `json:"state"`
+	PrevSummary   string          `json:"prev_summary,omitempty"`
+	StartedAt     time.Time       `json:"started_at,omitempty"`
+	FinishedAt    time.Time       `json:"finished_at,omitempty"`
+	DurationMS    int64           `json:"duration_ms,omitempty"`
+	Completed     int             `json:"completed"`
+	Skipped       int             `json:"skipped,omitempty"`
+	Failed        int             `json:"failed"`
+	Total         int             `json:"total"`
+	CreditsGained int64           `json:"credits_gained,omitempty"`
+	Accounts      []AccountResult `json:"accounts"`
 }
 
 type Step struct {
@@ -56,15 +62,18 @@ type Step struct {
 	PrevSummary     string          `json:"prev_summary,omitempty"`
 	StartedAt       time.Time       `json:"started_at,omitempty"`
 	FinishedAt      time.Time       `json:"finished_at,omitempty"`
+	DurationMS      int64           `json:"duration_ms,omitempty"`
 	Completed       int             `json:"completed"`
 	Skipped         int             `json:"skipped,omitempty"`
 	Failed          int             `json:"failed"`
 	Total           int             `json:"total"`
+	CreditsGained   int64           `json:"credits_gained,omitempty"`
 	Accounts        []AccountResult `json:"accounts"`
 	LastAttempt     *StepSnapshot   `json:"last_attempt,omitempty"`
 	LastSubstantive *StepSnapshot   `json:"last_substantive,omitempty"`
 }
 type Status struct {
+	SchemaVersion      int    `json:"schema_version,omitempty"`
 	RunID              string `json:"run_id"`
 	Running            bool   `json:"running"`
 	Paused             bool   `json:"paused"`
@@ -78,6 +87,9 @@ type Status struct {
 	LastFailed         int    `json:"last_failed"`
 	Steps              []Step `json:"steps"`
 }
+
+const maintenanceSchemaVersion = 2
+
 type Service struct {
 	mu          sync.Mutex
 	p           *pool.Pool
@@ -92,6 +104,9 @@ type Service struct {
 	staggerMin  time.Duration
 	staggerMax  time.Duration
 	policy      Policy
+	// pendingExternal 维护轮次运行期间到达的外部步骤结果。当前轮次结束、释放
+	// Running 锁后立即合并落盘，避免 22:00 token 巡检结果被直接丢弃。
+	pendingExternal []RoundSummary
 }
 
 // SetPolicy 设置维护流水线的冷却、停用跳过、断点记录及单轮汇总策略。
@@ -148,11 +163,8 @@ func (s *Service) waitAccountStagger() bool {
 	}
 }
 
-func blockedOrSystemDisabledReason(skipSystemDisabled bool, st pool.Status) (bool, string) {
-	if !skipSystemDisabled {
-		return false, ""
-	}
-	if !st.Blocked && !(st.Disabled && !st.ManualDisabled) {
+func blockedOrSystemDisabledReason(st pool.Status) (bool, string) {
+	if !st.Blocked && (!st.Disabled || st.ManualDisabled) {
 		return false, ""
 	}
 	if reason := strings.TrimSpace(st.Reason); reason != "" {
@@ -217,7 +229,7 @@ func New(p *pool.Pool, fn Action) *Service {
 	for _, name := range stepOrder {
 		steps = append(steps, Step{Name: name, State: "pending", Accounts: []AccountResult{}})
 	}
-	return &Service{p: p, action: fn, ctx: ctx, cancel: cancel, state: Status{Steps: steps}}
+	return &Service{p: p, action: fn, ctx: ctx, cancel: cancel, state: Status{SchemaVersion: maintenanceSchemaVersion, Steps: steps}}
 }
 
 // normalizeLastExecuted computes LastExecutedAt and LastExecutedSource from
@@ -261,11 +273,7 @@ func retainedStepForRun(name string, st Step, now time.Time) Step {
 	}
 	prevSummary := st.PrevSummary
 	if prevSummary == "" && st.Total > 0 {
-		prefix := "昨日"
-		if name == "blackcat" {
-			prefix = "昨夜"
-		}
-		prevSummary = fmt.Sprintf("%s %d/%d", prefix, st.Completed, st.Total)
+		prevSummary = stepPrevSummary(name, st)
 	}
 	return Step{Name: name, State: "pending", PrevSummary: prevSummary, Accounts: []AccountResult{}}
 }
@@ -298,33 +306,156 @@ func cloneStepSnapshot(in *StepSnapshot) *StepSnapshot {
 	return &out
 }
 
+func cloneStep(in Step) Step {
+	out := in
+	out.Accounts = cloneAccountResults(in.Accounts)
+	out.LastAttempt = cloneStepSnapshot(in.LastAttempt)
+	out.LastSubstantive = cloneStepSnapshot(in.LastSubstantive)
+	return out
+}
+
+func cloneSteps(in []Step) []Step {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]Step, len(in))
+	for i := range in {
+		out[i] = cloneStep(in[i])
+	}
+	return out
+}
+
 func snapshotFromStep(st Step) *StepSnapshot {
 	return &StepSnapshot{
-		State:       st.State,
-		PrevSummary: st.PrevSummary,
-		StartedAt:   st.StartedAt,
-		FinishedAt:  st.FinishedAt,
-		Completed:   st.Completed,
-		Skipped:     st.Skipped,
-		Failed:      st.Failed,
-		Total:       st.Total,
-		Accounts:    cloneAccountResults(st.Accounts),
+		State:         st.State,
+		PrevSummary:   st.PrevSummary,
+		StartedAt:     st.StartedAt,
+		FinishedAt:    st.FinishedAt,
+		DurationMS:    st.DurationMS,
+		Completed:     st.Completed,
+		Skipped:       st.Skipped,
+		Failed:        st.Failed,
+		Total:         st.Total,
+		CreditsGained: st.CreditsGained,
+		Accounts:      cloneAccountResults(st.Accounts),
 	}
 }
 
-func applyStepSnapshot(st *Step, snap *StepSnapshot) {
-	if st == nil || snap == nil {
+func stepDurationMS(started, finished time.Time) (int64, bool) {
+	if started.IsZero() || finished.IsZero() || finished.Before(started) {
+		return 0, false
+	}
+	return finished.Sub(started).Milliseconds(), true
+}
+
+func terminalStepState(current string, completed, failed, skipped int) string {
+	switch current {
+	case "running", "pending", "dormant", "cancelled":
+		return current
+	}
+	if failed > 0 {
+		return "failed"
+	}
+	if completed == 0 && failed == 0 && skipped > 0 {
+		return "skipped"
+	}
+	return "done"
+}
+
+func finalizeStepTerminal(st *Step) {
+	if st == nil {
 		return
 	}
-	st.State = snap.State
-	st.PrevSummary = snap.PrevSummary
-	st.StartedAt = snap.StartedAt
-	st.FinishedAt = snap.FinishedAt
-	st.Completed = snap.Completed
-	st.Skipped = snap.Skipped
-	st.Failed = snap.Failed
-	st.Total = snap.Total
-	st.Accounts = cloneAccountResults(snap.Accounts)
+	st.State = terminalStepState(st.State, st.Completed, st.Failed, st.Skipped)
+	if ms, ok := stepDurationMS(st.StartedAt, st.FinishedAt); ok {
+		st.DurationMS = ms
+	}
+}
+
+func finalizeSnapshotTerminal(snap *StepSnapshot) {
+	if snap == nil {
+		return
+	}
+	snap.State = terminalStepState(snap.State, snap.Completed, snap.Failed, snap.Skipped)
+	if ms, ok := stepDurationMS(snap.StartedAt, snap.FinishedAt); ok {
+		snap.DurationMS = ms
+	}
+}
+
+func resetStepForPeriod(st *Step, state string) {
+	if st == nil {
+		return
+	}
+	if st.PrevSummary == "" && st.Total > 0 {
+		st.PrevSummary = stepPrevSummary(st.Name, *st)
+	}
+	st.State = state
+	st.Completed = 0
+	st.Skipped = 0
+	st.Failed = 0
+	st.Total = 0
+	st.StartedAt = time.Time{}
+	st.FinishedAt = time.Time{}
+	st.DurationMS = 0
+	st.CreditsGained = 0
+	st.Accounts = []AccountResult{}
+	st.LastAttempt = nil
+	st.LastSubstantive = nil
+}
+
+// stepPrevSummary keeps the daily reset label accurate for token scans: a
+// skip-only day must not be rendered as a misleading "0/N" execution count.
+func stepPrevSummary(name string, st Step) string {
+	prefix := "昨日"
+	if CanonicalStep(name) == "blackcat" {
+		prefix = "昨夜"
+	}
+	if CanonicalStep(name) == "token" && st.Skipped > 0 {
+		if st.Completed == 0 && st.Failed == 0 {
+			return fmt.Sprintf("%s 全跳过 %d/%d", prefix, st.Skipped, st.Total)
+		}
+		out := fmt.Sprintf("%s 成 %d / 跳 %d", prefix, st.Completed, st.Skipped)
+		if st.Failed > 0 {
+			out += fmt.Sprintf(" / 败 %d", st.Failed)
+		}
+		return out
+	}
+	return fmt.Sprintf("%s %d/%d", prefix, st.Completed, st.Total)
+}
+
+func recomputeStatusSummary(st *Status) {
+	if st == nil {
+		return
+	}
+	failed := 0
+	completed := 0
+	cancelled := false
+	hasHistory := st.LastFinishedAt != "" || st.LastAutoRunAt != ""
+	for _, step := range st.Steps {
+		failed += step.Failed
+		completed += step.Completed
+		if step.State == "cancelled" {
+			cancelled = true
+		}
+		if !step.FinishedAt.IsZero() || step.Total > 0 || step.Completed > 0 || step.Skipped > 0 || step.Failed > 0 || len(step.Accounts) > 0 {
+			hasHistory = true
+		}
+	}
+	st.LastFailed = failed
+	if !hasHistory {
+		if len(st.Steps) == 0 {
+			st.LastResult = ""
+		}
+		return
+	}
+	switch {
+	case failed == 0 && !cancelled:
+		st.LastResult = "ok"
+	case completed > 0:
+		st.LastResult = "partial"
+	default:
+		st.LastResult = "failed"
+	}
 }
 
 func removeAccountFromSnapshot(snap *StepSnapshot, uid string) {
@@ -365,18 +496,91 @@ func stepPureSkip(st Step) bool {
 	return st.Completed == 0 && st.Failed == 0 && st.Skipped > 0
 }
 
-// expireStepSnapshotsLocked 清理跨自然日/跨夜场已经失效的实质快照。失效后
-// 新一天的纯跳过结果可以正常成为展示态。
+func classifyTravelOutcome(step, msg string) string {
+	if CanonicalStep(step) != "travel" {
+		return ""
+	}
+	msg = strings.TrimSpace(msg)
+	switch {
+	case strings.Contains(msg, "今日旅行次数已用完") || strings.Contains(msg, "今日已用完"):
+		return OutcomeDailyExhausted
+	case strings.Contains(msg, "已派出旅行") || strings.Contains(msg, "旅行中"):
+		return OutcomeDeparted
+	case strings.Contains(msg, "已提交领养") || strings.Contains(msg, "领养成功"):
+		return OutcomeAdoptSubmitted
+	case strings.Contains(msg, "已领取旅行奖励"):
+		return OutcomeClaimed
+	default:
+		return ""
+	}
+}
+
+func classifyTravelSkipReason(step, msg string) string {
+	if CanonicalStep(step) != "travel" {
+		return ""
+	}
+	msg = strings.TrimSpace(msg)
+	switch {
+	case strings.Contains(msg, "今日旅行次数已用完") || strings.Contains(msg, "今日已用完"):
+		return OutcomeDailyExhausted
+	case strings.Contains(msg, "旅行中"):
+		return OutcomeTraveling
+	case strings.Contains(msg, "领养门槛未达"):
+		return OutcomeAdoptIncomplete
+	case strings.Contains(msg, "缺少 record_id"):
+		return "missing_record_id"
+	default:
+		return ""
+	}
+}
+
+func classifyLegacyTravelResult(step, msg string, now time.Time) (StepResult, bool) {
+	if CanonicalStep(step) != "travel" {
+		return StepResult{}, false
+	}
+	msg = strings.TrimSpace(msg)
+	switch {
+	case strings.Contains(msg, "今日旅行次数已用完") || strings.Contains(msg, "今日已用完"):
+		return StepResult{
+			State:      "skipped",
+			Message:    msg,
+			Outcome:    OutcomeDailyExhausted,
+			SkipReason: OutcomeDailyExhausted,
+			NextAt:     nextCSTDayStart(now),
+		}, true
+	case strings.Contains(msg, "旅行中"):
+		return StepResult{
+			State:      "skipped",
+			Message:    msg,
+			Outcome:    OutcomeTraveling,
+			SkipReason: OutcomeTraveling,
+			NextAt:     now.Add(45 * time.Minute),
+		}, true
+	case strings.Contains(msg, "领养门槛未达"):
+		return StepResult{
+			State:      "skipped",
+			Message:    msg,
+			Outcome:    OutcomeAdoptIncomplete,
+			SkipReason: OutcomeAdoptIncomplete,
+		}, true
+	case strings.Contains(msg, "缺少 record_id"):
+		return StepResult{State: "skipped", Message: msg, SkipReason: "missing_record_id"}, true
+	default:
+		return StepResult{}, false
+	}
+}
+
 func (s *Service) expireStepSnapshotsLocked(now time.Time) {
 	if s == nil {
 		return
 	}
 	for i := range s.state.Steps {
 		st := &s.state.Steps[i]
-		if st.LastSubstantive == nil {
-			continue
+		name := CanonicalStep(st.Name)
+		if st.LastAttempt != nil && stepSnapshotExpired(name, st.LastAttempt.FinishedAt, now) {
+			st.LastAttempt = nil
 		}
-		if stepSnapshotExpired(CanonicalStep(st.Name), st.LastSubstantive.FinishedAt, now) {
+		if st.LastSubstantive != nil && stepSnapshotExpired(name, st.LastSubstantive.FinishedAt, now) {
 			st.LastSubstantive = nil
 		}
 	}
@@ -386,12 +590,17 @@ func (s *Service) recordStepCompletionLocked(name string, st *Step, now time.Tim
 	if st == nil {
 		return
 	}
+	if st.State == "dormant" {
+		st.DurationMS = 0
+		st.LastAttempt = nil
+		st.LastSubstantive = nil
+		return
+	}
+	finalizeStepTerminal(st)
 	st.LastAttempt = snapshotFromStep(*st)
 	switch {
 	case stepSubstantive(*st):
 		st.LastSubstantive = cloneStepSnapshot(st.LastAttempt)
-	case stepPureSkip(*st) && st.LastSubstantive != nil && !stepSnapshotExpired(name, st.LastSubstantive.FinishedAt, now):
-		applyStepSnapshot(st, st.LastSubstantive)
 	default:
 		if st.LastSubstantive != nil && stepSnapshotExpired(name, st.LastSubstantive.FinishedAt, now) {
 			st.LastSubstantive = nil
@@ -406,21 +615,14 @@ func (s *Service) Status() Status {
 	if pol := s.policy; pol.Cooldown != nil && pol.Cooldown.nowFn != nil {
 		now = pol.Cooldown.nowFn()
 	}
-	s.expireStepSnapshotsLocked(now)
-	if !s.state.Running {
-		for i := range s.state.Steps {
-			st := &s.state.Steps[i]
-			if st.LastSubstantive != nil {
-				applyStepSnapshot(st, st.LastSubstantive)
-			}
-		}
-	}
+	out := s.state
+	out.SchemaVersion = maintenanceSchemaVersion
+	out.Steps = cloneSteps(s.state.Steps)
 	todayCST := CSTDate(now)
 	nightCST := CSTNightSessionKey(now)
 	inNight := InNightWindowCST(now)
 
-	normalizeLastExecuted(&s.state)
-	out := s.state
+	normalizeLastExecuted(&out)
 	if !out.Running && out.LastFinishedAt != "" {
 		if fin, err := time.Parse(time.RFC3339, out.LastFinishedAt); err == nil && !now.Before(fin.Add(retention)) {
 			out.LastResult = ""
@@ -429,86 +631,60 @@ func (s *Service) Status() Status {
 			return out
 		}
 	}
-	nowCST := now.In(CSTZone)
-	today8AM := time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), 8, 0, 0, 0, CSTZone)
 	normalizeStep := func(name string, st Step) Step {
-		if !s.state.Running {
-			if name == "blackcat" {
-				if st.State == "dormant" && st.Failed == 0 {
-					if inNight {
-						st.State = "pending"
-					}
-					st.Completed = 0
-					st.Skipped = 0
-					st.Failed = 0
-					st.Total = 0
-					st.StartedAt = time.Time{}
-					st.FinishedAt = time.Time{}
-					st.Accounts = []AccountResult{}
-					st.PrevSummary = ""
-				} else if !st.FinishedAt.IsZero() {
-					sameNight := inNight && CSTNightSessionKey(st.FinishedAt) == nightCST
-					afterDayReset := st.FinishedAt.After(now) || (!inNight && !st.FinishedAt.Before(today8AM))
-					if !sameNight && !afterDayReset {
-						if st.Total > 0 && st.PrevSummary == "" {
-							st.PrevSummary = fmt.Sprintf("昨夜 %d/%d", st.Completed, st.Total)
-						}
-						st.State = "pending"
-						if !inNight {
-							st.State = "dormant"
-						}
-						st.Completed = 0
-						st.Skipped = 0
-						st.Failed = 0
-						st.Total = 0
-						st.StartedAt = time.Time{}
-						st.FinishedAt = time.Time{}
-						st.Accounts = []AccountResult{}
-					}
-				} else if !inNight {
-					st.State = "dormant"
+		if st.LastAttempt != nil && stepSnapshotExpired(name, st.LastAttempt.FinishedAt, now) {
+			st.LastAttempt = nil
+		}
+		if st.LastSubstantive != nil && stepSnapshotExpired(name, st.LastSubstantive.FinishedAt, now) {
+			st.LastSubstantive = nil
+		}
+		if out.Running && st.State == "running" {
+			if !st.StartedAt.IsZero() {
+				elapsed := now.Sub(st.StartedAt).Milliseconds()
+				if elapsed < 0 {
+					elapsed = 0
 				}
-			} else if name == "token" {
-				if st.FinishedAt.IsZero() || CSTDate(st.FinishedAt) < todayCST {
-					if !st.FinishedAt.IsZero() && st.Total > 0 && st.PrevSummary == "" {
-						st.PrevSummary = fmt.Sprintf("昨日 %d/%d", st.Completed, st.Total)
-					}
-					st.State = "pending"
-					st.Completed = 0
-					st.Skipped = 0
-					st.Failed = 0
-					st.Total = 0
-					st.StartedAt = time.Time{}
-					st.FinishedAt = time.Time{}
-					st.Accounts = []AccountResult{}
-				}
-			} else if !st.FinishedAt.IsZero() && CSTDate(st.FinishedAt) < todayCST {
-				if st.Total > 0 && st.PrevSummary == "" {
-					st.PrevSummary = fmt.Sprintf("昨日 %d/%d", st.Completed, st.Total)
-				}
-				st.State = "pending"
-				st.Completed = 0
-				st.Skipped = 0
-				st.Failed = 0
-				st.Total = 0
-				st.StartedAt = time.Time{}
-				st.FinishedAt = time.Time{}
-				st.Accounts = []AccountResult{}
+				st.DurationMS = elapsed
 			}
+			st.Accounts = append([]AccountResult{}, st.Accounts...)
+			return st
+		}
+		if name == "blackcat" {
+			switch {
+			case !inNight && st.Failed > 0:
+				// Blocked/system-disabled failures keep their red state even after
+				// the night window closes; only skip-only/dormant snapshots sleep.
+			case !inNight:
+				resetStepForPeriod(&st, "dormant")
+			case st.State == "dormant":
+				resetStepForPeriod(&st, "pending")
+			case !st.FinishedAt.IsZero() && CSTNightSessionKey(st.FinishedAt) != nightCST:
+				resetStepForPeriod(&st, "pending")
+			}
+		} else if name == "token" && st.FinishedAt.IsZero() {
+			resetStepForPeriod(&st, "pending")
+		} else if !st.FinishedAt.IsZero() && CSTDate(st.FinishedAt) < todayCST {
+			resetStepForPeriod(&st, "pending")
+		}
+		if st.State != "running" && st.State != "pending" && st.State != "dormant" && st.State != "cancelled" {
+			finalizeStepTerminal(&st)
 		}
 		st.Accounts = append([]AccountResult{}, st.Accounts...)
 		return st
 	}
-	if len(s.state.Steps) > 0 && len(s.state.Steps) < 4 {
-		out.Steps = make([]Step, 0, len(s.state.Steps))
-		for _, st := range s.state.Steps {
+	if len(out.Steps) > 0 && len(out.Steps) < 4 {
+		original := out.Steps
+		out.Steps = make([]Step, 0, len(original))
+		for _, st := range original {
 			out.Steps = append(out.Steps, normalizeStep(CanonicalStep(st.Name), st))
 		}
+		recomputeStatusSummary(&out)
 		return out
 	}
+	original := out.Steps
 	out.Steps = make([]Step, 0, len(stepOrder))
-	byName := make(map[string]Step, len(s.state.Steps))
-	for _, st := range s.state.Steps {
+	byName := make(map[string]Step, len(original))
+	for _, st := range original {
 		byName[CanonicalStep(st.Name)] = st
 	}
 	for _, name := range stepOrder {
@@ -518,6 +694,7 @@ func (s *Service) Status() Status {
 		}
 		out.Steps = append(out.Steps, normalizeStep(name, st))
 	}
+	recomputeStatusSummary(&out)
 	return out
 }
 
@@ -527,6 +704,21 @@ func (s *Service) SyncExternalStep(sum RoundSummary) {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	if s.state.Running {
+		s.pendingExternal = append(s.pendingExternal, sum)
+		s.mu.Unlock()
+		return
+	}
+	s.applyExternalStepLocked(sum)
+	if err := s.saveLocked(); err != nil {
+		log.Printf("maintenance: external step save failed: %v", err)
+	}
+	s.mu.Unlock()
+}
+
+// applyExternalStepLocked 把外部步骤结果合并到当前状态，调用方必须已持 s.mu。
+func (s *Service) applyExternalStepLocked(sum RoundSummary) {
 	stepName := CanonicalStep(sum.Task)
 	idx := -1
 	for i, n := range stepOrder {
@@ -536,11 +728,6 @@ func (s *Service) SyncExternalStep(sum RoundSummary) {
 		}
 	}
 	if idx < 0 {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state.Running {
 		return
 	}
 	now := time.Now()
@@ -567,6 +754,7 @@ func (s *Service) SyncExternalStep(sum RoundSummary) {
 	st.Name = stepName
 	st.StartedAt = sum.StartedAt
 	st.FinishedAt = sum.FinishedAt
+	st.DurationMS = 0
 	if st.FinishedAt.IsZero() {
 		st.FinishedAt = now
 	}
@@ -574,27 +762,29 @@ func (s *Service) SyncExternalStep(sum RoundSummary) {
 	st.Skipped = sum.Skipped
 	st.Failed = sum.Failed
 	st.Total = sum.Succeeded + sum.Skipped + sum.Failed
+	st.CreditsGained = sum.CreditsGained
 	st.PrevSummary = ""
-	if sum.Failed > 0 {
-		st.State = "failed"
-	} else {
-		st.State = "done"
-	}
+	st.State = terminalStepState("done", st.Completed, st.Failed, st.Skipped)
 	accts := make([]AccountResult, 0, len(sum.AccountReturns))
 	for _, ar := range sum.AccountReturns {
 		accts = append(accts, AccountResult{
 			UID:               ar.UID,
 			State:             ar.State,
 			SkipReason:        ar.SkipReason,
+			DisabledSkipped:   ar.DisabledSkipped,
 			Message:           ar.Message,
 			CreditsDelta:      ar.CreditsDelta,
 			NextAvailableAt:   ar.NextAvailableAt,
 			NextAvailableText: ar.NextAvailableText,
+			TokenExpiresAt:    ar.TokenExpiresAt,
+			TokenRemainingSec: ar.TokenRemainingSec,
 		})
 	}
 	st.Accounts = accts
+	if ms, ok := stepDurationMS(st.StartedAt, st.FinishedAt); ok {
+		st.DurationMS = ms
+	}
 	s.recordStepCompletionLocked(stepName, st, now)
-	_ = s.saveLocked()
 }
 
 // RecordAutoExecution records a background scheduled task completion and updates
@@ -614,7 +804,7 @@ func (s *Service) RecordAutoExecution(taskKind string, at time.Time) {
 }
 
 func (s *Service) Start() bool {
-	return s.startInternal("manual", nil, false, nil)
+	return s.startInternal("manual", nil, false, []string{"checkin", "activity", "travel", "blackcat"})
 }
 
 // StartSteps 仅执行指定的规范步骤子集（保留其余步骤既有状态），供前端两段式手动执行使用。
@@ -630,7 +820,7 @@ func (s *Service) StartSteps(steps []string) bool {
 	selected := make([]string, 0, len(steps))
 	for _, raw := range steps {
 		c := CanonicalStep(raw)
-		if !allowed[c] {
+		if c == "token" || !allowed[c] {
 			return false
 		}
 		if !seen[c] {
@@ -643,10 +833,16 @@ func (s *Service) StartSteps(steps []string) bool {
 
 // StartRecoveredItems 仅补跑启动自检发现的中断待执行 (step, uid) 单元（按步骤顺序串行收口）。
 func (s *Service) StartRecoveredItems(items []PendingItem) bool {
-	if len(items) == 0 {
+	filtered := make([]PendingItem, 0, len(items))
+	for _, it := range items {
+		if CanonicalStep(it.Step) != "token" {
+			filtered = append(filtered, it)
+		}
+	}
+	if len(filtered) == 0 {
 		return false
 	}
-	return s.startInternal("recovery", items, true, nil)
+	return s.startInternal("recovery", filtered, true, nil)
 }
 
 func (s *Service) startInternal(source string, onlyItems []PendingItem, recovered bool, selectedSteps []string) bool {
@@ -672,6 +868,7 @@ func (s *Service) startInternal(source string, onlyItems []PendingItem, recovere
 		}
 	}
 	s.state = Status{
+		SchemaVersion:  maintenanceSchemaVersion,
 		RunID:          fmt.Sprintf("maintenance-%d", time.Now().UnixNano()),
 		Running:        true,
 		LastRunAt:      time.Now().Format(time.RFC3339),
@@ -753,14 +950,6 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 	}
 
 	accts := s.p.List()
-	active := make([]pool.Status, 0, len(accts))
-	for _, a := range accts {
-		if a.DeletionPending || (pol.SkipDisabled && a.ManualDisabled) {
-			continue
-		}
-		active = append(active, a)
-	}
-	accts = active
 	beforeCredits := SnapshotCredits(s.p)
 	if pol.SkipDisabled {
 		participant := make(map[string]bool, len(accts))
@@ -805,6 +994,9 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 		} else if len(accts) > 0 {
 			planned := make([]PendingItem, 0, len(accts)*len(stepOrder))
 			for _, stepName := range stepOrder {
+				if CanonicalStep(stepName) == "token" {
+					continue
+				}
 				if selectedSet != nil && !selectedSet[stepName] {
 					continue
 				}
@@ -830,7 +1022,7 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 	var completedCleanly bool
 	defer func() {
 		if completedCleanly && s.ctx.Err() == nil {
-			if pol.PostRoundRefresh != nil {
+			if pol.PostRoundRefresh != nil && (succeededCount > 0 || failedCount > 0) {
 				pol.PostRoundRefresh(s.ctx)
 			}
 			if pol.Cooldown != nil {
@@ -858,26 +1050,14 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 		s.state.Running = false
 		s.state.Paused = false
 		s.resume = nil
+		pending := s.pendingExternal
+		s.pendingExternal = nil
+		for _, sum := range pending {
+			s.applyExternalStepLocked(sum)
+		}
 		s.state.LastFinishedAt = time.Now().Format(time.RFC3339)
 		normalizeLastExecuted(&s.state)
-		s.state.LastFailed = 0
-		completed := 0
-		cancelled := false
-		for _, st := range s.state.Steps {
-			s.state.LastFailed += st.Failed
-			completed += st.Completed
-			if st.State == "cancelled" {
-				cancelled = true
-			}
-		}
-		switch {
-		case s.state.LastFailed == 0 && !cancelled:
-			s.state.LastResult = "ok"
-		case completed > 0:
-			s.state.LastResult = "partial"
-		default:
-			s.state.LastResult = "failed"
-		}
+		recomputeStatusSummary(&s.state)
 		if err := s.saveLocked(); err != nil {
 			log.Printf("maintenance: save failed: %v", err)
 		}
@@ -889,19 +1069,6 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 	aborted := false
 
 	runStepItem := func(stepIdx int, name string, a pool.Status) {
-		if cur, ok := s.p.Status(a.UID); ok {
-			if cur.DeletionPending || (pol.SkipDisabled && cur.ManualDisabled) {
-				if pol.Cooldown != nil {
-					pol.Cooldown.CompleteCheckpointItem(runID, name, a.UID)
-				}
-				s.mu.Lock()
-				if stepIdx >= 0 && s.state.Steps[stepIdx].Total > 0 {
-					s.state.Steps[stepIdx].Total--
-				}
-				s.mu.Unlock()
-				return
-			}
-		}
 		res := AccountResult{UID: a.UID, State: "done"}
 		acctName := nameByUID[a.UID]
 		if acctName == "" {
@@ -917,15 +1084,19 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 			if !exists {
 				res.State = "failed"
 				res.Message = "账号不存在"
-			} else if pol.SkipDisabled && st.ManualDisabled {
-				res.State = "skipped"
-				res.SkipReason = "disabled"
-				res.Message = "停用跳过 (手动停用)"
 			} else if st.DeletionPending {
 				res.State = "skipped"
 				res.SkipReason = "deletion_pending"
 				res.Message = "账号待删除，跳过任务"
-			} else if blocked, reason := blockedOrSystemDisabledReason(pol.SkipDisabled, st); blocked {
+			} else if st.ManualDisabled {
+				res.State = "skipped"
+				res.SkipReason = "disabled"
+				res.DisabledSkipped = true
+				res.Message = "停用跳过 (手动停用)"
+			} else if blocked, reason := blockedOrSystemDisabledReason(st); blocked {
+				res.State = "failed"
+				res.Message = reason
+			} else {
 				nowTs := time.Now()
 				if pol.Cooldown != nil {
 					nowTs = pol.Cooldown.nowFn()
@@ -937,14 +1108,8 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 					res.Message = nextAvailableText(nowTs, next)
 					res.NextAvailableAt = next
 					res.NextAvailableText = FormatNextAvailableCST(nowTs, next)
-				} else {
-					res.State = "failed"
-					res.Message = reason
 				}
-			} else {
-				nowTs := time.Now()
-				if pol.Cooldown != nil {
-					nowTs = pol.Cooldown.nowFn()
+				if res.State != "skipped" && pol.Cooldown != nil {
 					authObj := s.p.AuthByUID(a.UID)
 					if skip, reason, tag, nextAt := pol.Cooldown.ShouldSkipWithNext(name, a.UID, authObj, false, nowTs); skip {
 						res.State = "skipped"
@@ -967,9 +1132,52 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 					ranUpstream = true
 					touchedUIDs[a.UID] = true
 					creditsBefore := AccountCredits(s.p, a.UID)
-					msg, err := s.action(s.ctx, name, a.UID)
+					var (
+						msg        string
+						err        error
+						stepRes    StepResult
+						hasStepRes bool
+					)
+					var release func()
+					reserved := true
+					if pol.Cooldown != nil {
+						release, reserved = pol.Cooldown.Reserve(name, a.UID, nowTs)
+					}
+					if !reserved {
+						res.State = "skipped"
+						res.SkipReason = "concurrent"
+						res.Message = "并发执行中，跳过"
+					} else {
+						runAction := func() (string, error) {
+							if release != nil {
+								defer release()
+							}
+							if pol.ResultAction != nil {
+								var actionErr error
+								stepRes, actionErr = pol.ResultAction(s.ctx, name, a.UID)
+								hasStepRes = true
+								return stepRes.Message, actionErr
+							}
+							return s.action(s.ctx, name, a.UID)
+						}
+						msg, err = runAction()
+					}
 					creditsAfter := AccountCredits(s.p, a.UID)
 					res.Message = msg
+					if !hasStepRes && err == nil {
+						if legacyRes, ok := classifyLegacyTravelResult(name, msg, nowTs); ok {
+							stepRes = legacyRes
+							hasStepRes = true
+						}
+					}
+					if hasStepRes {
+						res.State = stepRes.State
+						res.SkipReason = stepRes.SkipReason
+						if !stepRes.NextAt.IsZero() {
+							res.NextAvailableAt = stepRes.NextAt.In(CSTZone)
+							res.NextAvailableText = FormatNextAvailableCST(nowTs, stepRes.NextAt)
+						}
+					}
 					if name == "blackcat" && err == nil && strings.Contains(msg, "非夜间窗口") {
 						res.State = "skipped"
 						res.SkipReason = "outside_window"
@@ -982,8 +1190,21 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 						} else if curSt, ok := s.p.Status(a.UID); ok && curSt.Blocked {
 							skipAccount[a.UID] = true
 						}
+					} else if res.State == "skipped" {
+						if res.SkipReason == "" {
+							res.SkipReason = classifyTravelSkipReason(name, msg)
+						}
+						if hasStepRes && stepRes.Outcome != "" && pol.Cooldown != nil {
+							pol.Cooldown.RecordOutputConfirmedWithOutcome(name, a.UID, msg, stepRes.Outcome, nowTs)
+						}
 					} else if pol.Cooldown != nil && IsOutputConfirmed(name, msg) {
-						pol.Cooldown.RecordOutputConfirmed(name, a.UID, msg, nowTs)
+						outcome := ""
+						if hasStepRes {
+							outcome = stepRes.Outcome
+						} else {
+							outcome = classifyTravelOutcome(name, msg)
+						}
+						pol.Cooldown.RecordOutputConfirmedWithOutcome(name, a.UID, msg, outcome, nowTs)
 					}
 					if res.State == "done" {
 						res.CreditsDelta = CreditsDeltaForStep(name, creditsBefore, creditsAfter, 0, msg)
@@ -1010,6 +1231,7 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 			switch res.State {
 			case "done":
 				st.Completed++
+				st.CreditsGained += res.CreditsDelta
 			case "skipped":
 				st.Skipped++
 			case "failed":
@@ -1038,6 +1260,7 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 			Step:              name,
 			State:             res.State,
 			SkipReason:        res.SkipReason,
+			DisabledSkipped:   res.DisabledSkipped,
 			Message:           res.Message,
 			CreditsDelta:      res.CreditsDelta,
 			NextAvailableAt:   res.NextAvailableAt,
@@ -1054,6 +1277,9 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 	}
 
 	for i, name := range stepOrder {
+		if CanonicalStep(name) == "token" {
+			continue
+		}
 		if selectedSet != nil && !selectedSet[CanonicalStep(name)] {
 			continue
 		}
@@ -1062,37 +1288,24 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 			nowTs = pol.Cooldown.nowFn()
 		}
 		s.mu.Lock()
-		if pol.Cooldown != nil {
-			sleepNow := name == "blackcat" && !InNightWindowCST(nowTs)
-			if sleepNow {
-				st := &s.state.Steps[i]
-				st.State = "dormant"
-				st.Completed = 0
-				st.Skipped = 0
-				st.Failed = 0
-				st.Total = 0
-				st.StartedAt = time.Time{}
-				st.FinishedAt = time.Time{}
-				st.Accounts = []AccountResult{}
-				st.PrevSummary = ""
-				s.mu.Unlock()
-				for _, a := range accts {
-					if allowedSet == nil || allowedSet[CanonicalStep(name)+"|"+a.UID] {
-						pol.Cooldown.CompleteCheckpointItem(runID, name, a.UID)
-					}
-				}
-				continue
-			}
-		}
-		s.state.Steps[i].State = "running"
-		s.state.Steps[i].StartedAt = nowTs
+		stepState := &s.state.Steps[i]
+		stepState.State = "running"
+		stepState.StartedAt = nowTs
+		stepState.FinishedAt = time.Time{}
+		stepState.DurationMS = 0
+		stepState.Completed = 0
+		stepState.Skipped = 0
+		stepState.Failed = 0
+		stepState.CreditsGained = 0
+		stepState.Accounts = []AccountResult{}
+		stepState.PrevSummary = ""
 		stepTotal := 0
 		for _, a := range accts {
 			if allowedSet == nil || allowedSet[CanonicalStep(name)+"|"+a.UID] {
 				stepTotal++
 			}
 		}
-		s.state.Steps[i].Total = stepTotal
+		stepState.Total = stepTotal
 		s.mu.Unlock()
 		for _, a := range accts {
 			if allowedSet != nil && !allowedSet[CanonicalStep(name)+"|"+a.UID] {
@@ -1144,8 +1357,12 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 				st.Total = 0
 				st.StartedAt = time.Time{}
 				st.FinishedAt = time.Time{}
+				st.DurationMS = 0
+				st.CreditsGained = 0
 				st.Accounts = []AccountResult{}
 				st.PrevSummary = ""
+				st.LastAttempt = nil
+				st.LastSubstantive = nil
 			}
 		}
 		if st.Failed > 0 {
@@ -1184,32 +1401,58 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 			if acctName == "" {
 				acctName = logfmt.UID8(it.UID)
 			}
-			if ranUpstream {
-				if !s.waitAccountStagger() {
-					aborted = true
-					break
-				}
-			}
-			ranUpstream = true
-			touchedUIDs[it.UID] = true
-			msg, err := pol.ExtraAction(s.ctx, step, it.UID)
 			state := "done"
 			var skipReason string
-			if err != nil {
+			disabledSkipped := false
+			msg := ""
+			blocked, blockReason := blockedOrSystemDisabledReason(st)
+			switch {
+			case st.DeletionPending:
+				state = "skipped"
+				skipReason = "deletion_pending"
+				msg = "账号待删除，跳过任务"
+			case st.ManualDisabled:
+				state = "skipped"
+				skipReason = "disabled"
+				disabledSkipped = true
+				msg = "停用跳过 (手动停用)"
+			case blocked:
 				state = "failed"
-				msg = err.Error()
-				failedCount++
-				failedAccounts = append(failedAccounts, FailedAccountSummary{UID: it.UID, Name: acctName, Step: step, Reason: msg})
-			} else {
-				succeededCount++
-				if pol.Cooldown != nil && IsOutputConfirmed(step, msg) {
+				msg = blockReason
+			default:
+				if ranUpstream {
+					if !s.waitAccountStagger() {
+						aborted = true
+						break
+					}
+				}
+				ranUpstream = true
+				touchedUIDs[it.UID] = true
+				var err error
+				msg, err = pol.ExtraAction(s.ctx, step, it.UID)
+				if err != nil {
+					state = "failed"
+					msg = err.Error()
+				} else if pol.Cooldown != nil && IsOutputConfirmed(step, msg) {
 					pol.Cooldown.RecordOutputConfirmed(step, it.UID, msg, pol.Cooldown.nowFn())
 				}
+			}
+			if aborted {
+				break
+			}
+			switch state {
+			case "failed":
+				failedCount++
+				failedAccounts = append(failedAccounts, FailedAccountSummary{UID: it.UID, Name: acctName, Step: step, Reason: msg})
+			case "skipped":
+				skippedCount++
+			default:
+				succeededCount++
 			}
 			if pol.Cooldown != nil {
 				pol.Cooldown.CompleteCheckpointItem(runID, step, it.UID)
 			}
-			accountReturns = append(accountReturns, AccountReturnSummary{UID: it.UID, Name: acctName, Step: step, State: state, SkipReason: skipReason, Message: msg})
+			accountReturns = append(accountReturns, AccountReturnSummary{UID: it.UID, Name: acctName, Step: step, State: state, SkipReason: skipReason, DisabledSkipped: disabledSkipped, Message: msg})
 		}
 	}
 

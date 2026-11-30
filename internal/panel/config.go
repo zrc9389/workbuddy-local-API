@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -116,6 +117,14 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 	if restartRequired == nil {
 		restartRequired = []string{}
 	}
+	p.recordOps(opslog.Event{
+		Time:    time.Now(),
+		Kind:    opslog.KindConfigChange,
+		Status:  opslog.StatusOK,
+		Source:  "manual",
+		Summary: "系统配置已保存",
+		Detail:  fmt.Sprintf("热生效完成；需重启字段 %d 个", len(restartRequired)),
+	})
 	log.Printf("panel: 配置已保存（热生效完成；需重启字段 %d 个）", len(restartRequired))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true,

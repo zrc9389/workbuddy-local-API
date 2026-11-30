@@ -191,6 +191,41 @@ func TestMergedRequestLogsSummaryFilterAndDetail(t *testing.T) {
 		t.Fatalf("expected >=6 merged entries (B1+B2+B3+B4+B5+B7), got %d", len(listResp.Entries))
 	}
 
+	// Refresh snapshots must reuse the same summary feed, never raw console lines.
+	refreshReq := httptest.NewRequest(http.MethodPost, "/panel/api/refresh", strings.NewReader(`{}`))
+	refreshReq.Header.Set("Authorization", "Bearer k")
+	refreshRec := httptest.NewRecorder()
+	p.ServeHTTP(refreshRec, refreshReq)
+	var refreshResp struct {
+		Snapshot struct {
+			Logs struct {
+				Entries []requestLogSummary `json:"entries"`
+			} `json:"logs"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal(refreshRec.Body.Bytes(), &refreshResp); err != nil {
+		t.Fatalf("decode refresh snapshot: %v body=%s", err, refreshRec.Body.String())
+	}
+	snapshotEntries := refreshResp.Snapshot.Logs.Entries
+	if len(snapshotEntries) == 0 {
+		t.Fatalf("refresh snapshot logs empty: %s", refreshRec.Body.String())
+	}
+	opsInSnapshot := 0
+	for _, item := range snapshotEntries {
+		if strings.TrimSpace(item.ID) == "" {
+			t.Fatalf("refresh snapshot contains id-less console row: %+v", item)
+		}
+		if strings.HasPrefix(item.ID, "ops-") {
+			opsInSnapshot++
+			if item.Kind == "" || item.Summary == "" || item.LogStatus == "" {
+				t.Fatalf("refresh snapshot ops entry missing display fields: %+v", item)
+			}
+		}
+	}
+	if opsInSnapshot == 0 {
+		t.Fatalf("refresh snapshot missing real ops-* entries: %+v", snapshotEntries)
+	}
+
 	// Verify status=ok filter excludes error entries (B1, failed B2/B5, B7).
 	okReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50&status=ok", nil)
 	okReq.Header.Set("Authorization", "Bearer k")
@@ -377,6 +412,26 @@ func TestOpslogAndMaintenanceCarryPerAccountCreditsDelta(t *testing.T) {
 	t.Fatal("checkin step not found")
 }
 
+func TestTaskRoundOpsCarryDurationAndPureSkipResultType(t *testing.T) {
+	ops := opslog.New("")
+	started := time.Now().Add(-240 * time.Millisecond)
+	RecordTaskRoundOps(ops, maintenance.RoundSummary{
+		Source:     "auto",
+		Task:       "travel",
+		StartedAt:  started,
+		FinishedAt: started.Add(240 * time.Millisecond),
+		Skipped:    5,
+	})
+	events := ops.Read(10, "")
+	if len(events) != 1 {
+		t.Fatalf("events=%d want 1", len(events))
+	}
+	ev := events[0]
+	if ev.Status != opslog.StatusOK || ev.ResultType != "skipped" || ev.Skipped != 5 || ev.Succeeded != 0 || ev.Failed != 0 || ev.DurationMS != 240 {
+		t.Fatalf("pure-skip task round audit mismatch: %+v", ev)
+	}
+}
+
 func TestMaintenanceStatusExposesPerAccountCreditsDelta(t *testing.T) {
 	p := pool.New("")
 	svc := maintenance.New(p, nil)
@@ -420,6 +475,49 @@ func TestMaintenanceStatusExposesPerAccountCreditsDelta(t *testing.T) {
 		}
 	}
 	t.Fatal("status response missing checkin step")
+}
+
+func TestActivityRoundCreditsFeedTodayTaskPanel(t *testing.T) {
+	ops := opslog.New("")
+	RecordTaskRoundOps(ops, maintenance.RoundSummary{
+		Source:        "auto",
+		Task:          "activity",
+		StartedAt:     time.Now().Add(-time.Minute),
+		FinishedAt:    time.Now(),
+		CreditsGained: 250,
+		Succeeded:     1,
+		AccountReturns: []maintenance.AccountReturnSummary{{
+			UID:          "uid-activity-1",
+			Name:         "ActivityUser",
+			Step:         "activity",
+			State:        "done",
+			Message:      "活跃已上报 · 连登 7 天 · 礼包+100 · 兑换 7d (+250)",
+			CreditsDelta: 250,
+		}},
+	})
+	events := ops.Read(10, "")
+	if len(events) != 1 || events[0].Kind != opslog.KindTaskRound || events[0].CreditsGained != 250 {
+		t.Fatalf("events=%+v want one activity task_round credits=250", events)
+	}
+	if len(events[0].AccountReturns) != 1 || events[0].AccountReturns[0].CreditsDelta != 250 {
+		t.Fatalf("account returns=%+v want credits_delta=250", events[0].AccountReturns)
+	}
+
+	panel := New(Config{Pool: pool.New(""), OpsLog: ops})
+	rec := httptest.NewRecorder()
+	panel.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/maintenance/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		TodayCreditsGained int64 `json:"today_credits_gained"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.TodayCreditsGained != 250 {
+		t.Fatalf("today_credits_gained=%d want 250", body.TodayCreditsGained)
+	}
 }
 
 func TestOpsLogAccountStateAndSingleTasks(t *testing.T) {

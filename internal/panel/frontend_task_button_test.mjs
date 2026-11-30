@@ -24,7 +24,7 @@ test('task buttons enable and run immediately, disable future schedules, and sto
   globalThis.fetch = async (url, options = {}) => {
     calls.push({url, options});
     if (url === '/panel/api/tasks/schedule' && failSchedule) return {status: 500, ok: false, json: async () => ({})};
-    if (url === '/panel/api/maintenance/run') return {status: 200, ok: true, json: async () => ({running: true, steps: [{name:'token', state:'running', total:16, completed:7, failed:8, accounts:[...Array.from({length:7}, (_, i) => ({uid:'ok'+i, state:'done'})), ...Array.from({length:8}, (_, i) => ({uid:'bad'+i, state:'failed', message:'401'})), {uid:'off', state:'skipped'}]}]})};
+    if (url === '/panel/api/maintenance/run') return {status: 200, ok: true, json: async () => ({running: true, steps: [{name:'token', state:'running', total:16, completed:7, skipped:1, failed:8, accounts:[...Array.from({length:7}, (_, i) => ({uid:'ok'+i, state:'done'})), ...Array.from({length:8}, (_, i) => ({uid:'bad'+i, state:'failed', message:'401'})), {uid:'off', state:'skipped'}]}]})};
     if (url === '/panel/api/maintenance/pause') {
       const paused = JSON.parse(options.body).paused;
       return {status:200, ok:true, json:async () => ({running:true, paused, steps:[]})};
@@ -54,6 +54,11 @@ test('task buttons enable and run immediately, disable future schedules, and sto
   assert.equal(globalThis.WBState.tasks.steps[0].skippedCount, 1);
   assert.equal(globalThis.WBState.tasks.steps[0].failures.length, 8);
   assert.match(dom.$('editorial-stage-body').innerHTML, /已处理 16，成功 7，跳过 1，失败 8/);
+  globalThis.WBState.tasks.selectedStepCode = '01';
+  globalThis.renderEditorialStage(false);
+  assert.match(dom.$('editorial-stage-body').innerHTML, /已处理 16\/16，成功 7，失败 8，跳过 1/);
+  globalThis.WBState.tasks.selectedStepCode = null;
+  globalThis.renderEditorialStage(false);
   handleDataAction({dataset:{action:'toggle-maintenance-pause'}}, {});
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(globalThis.WBState.tasks.pausedAll, true);
@@ -118,7 +123,7 @@ test('task buttons enable and run immediately, disable future schedules, and sto
 
   // 系统未执行 token 时显示无权限；其他休眠步骤保持休眠。
   const dormantStatus = {running: true, paused: false, steps: [
-    {name:'token', state:'dormant', total:8, completed:4, skipped:2, failed:0, accounts:[]},
+    {name:'token', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
     {name:'checkin', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
     {name:'activity', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
     {name:'travel', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},

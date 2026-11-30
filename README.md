@@ -1,4 +1,4 @@
-# WorkBuddy Local API · 3.1.0 正式版
+# WorkBuddy Local API · 3.1.1 正式版
 
 WorkBuddy 的本地 API 和管理面板。
 

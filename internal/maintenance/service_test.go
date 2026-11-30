@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -23,7 +24,7 @@ func TestSixteenAccountsIncludeIsolatedAndManuallyDisabled(t *testing.T) {
 	calls := make(map[string]int)
 	s := New(p, func(_ context.Context, step, uid string) (string, error) {
 		calls[uid]++
-		if step == "token" && uid == "u00" {
+		if step == "checkin" && uid == "u00" {
 			close(started)
 			<-release
 		}
@@ -33,6 +34,12 @@ func TestSixteenAccountsIncludeIsolatedAndManuallyDisabled(t *testing.T) {
 		return "done", nil
 	})
 	defer s.Close()
+	night := time.Date(2026, 11, 30, 23, 10, 0, 0, CSTZone)
+	cooldown, err := NewCooldownStoreWithNow(filepath.Join(t.TempDir(), "cooldown.json"), func() time.Time { return night })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPolicy(Policy{Cooldown: cooldown})
 	if !s.Start() {
 		t.Fatal("start failed")
 	}
@@ -40,20 +47,20 @@ func TestSixteenAccountsIncludeIsolatedAndManuallyDisabled(t *testing.T) {
 	p.SetManualDisabled("u14", true)
 	close(release)
 	st := waitFinished(t, s)
-	if calls["u07"] != 1 || calls["u14"] != 5 || calls["u15"] != 5 {
-		t.Fatalf("calls = %v (expected u07=1 skipped after token failure, u14=5, u15=5)", calls)
+	if calls["u07"] != 0 || calls["u14"] != 0 || calls["u15"] != 0 {
+		t.Fatalf("calls = %v (manual-disabled u07/u14/u15 must never reach upstream)", calls)
 	}
 	for idx, step := range st.Steps {
-		wantFailed := 0
-		wantU07State := "skipped"
-		if idx == 0 {
-			wantFailed = 1
-			wantU07State = "failed"
+		if step.Name == "token" {
+			if step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0 {
+				t.Fatalf("token must stay pending for system-only execution: %+v", step)
+			}
+			continue
 		}
-		if step.Total != 16 || len(step.Accounts) != 16 || step.Completed != 15 || step.Failed != wantFailed {
+		if step.Total != 16 || len(step.Accounts) != 16 || step.Completed != 13 || step.Skipped != 3 || step.Failed != 0 {
 			t.Fatalf("step[%d] = %+v", idx, step)
 		}
-		if step.Accounts[7].State != wantU07State || step.Accounts[14].State != "done" || step.Accounts[15].State != "done" {
+		if step.Accounts[7].State != "skipped" || step.Accounts[14].State != "skipped" || step.Accounts[15].State != "skipped" {
 			t.Fatalf("step[%d] results = %+v", idx, step.Accounts)
 		}
 	}
@@ -73,6 +80,12 @@ func TestUnifiedRunReportsRealOutcomesAndRejectsOverlap(t *testing.T) {
 		}
 		return "done", nil
 	})
+	night := time.Date(2026, 11, 30, 23, 10, 0, 0, CSTZone)
+	cooldown, err := NewCooldownStoreWithNow(filepath.Join(t.TempDir(), "cooldown.json"), func() time.Time { return night })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPolicy(Policy{Cooldown: cooldown})
 	if !s.Start() {
 		t.Fatal("not started")
 	}
@@ -86,10 +99,16 @@ func TestUnifiedRunReportsRealOutcomesAndRejectsOverlap(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	st := s.Status()
-	if st.Running || len(st.Steps) != 5 || calls != 5 {
+	if st.Running || len(st.Steps) != 5 || calls != 4 {
 		t.Fatal(st, calls)
 	}
 	for _, step := range st.Steps {
+		if step.Name == "token" {
+			if step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0 {
+				t.Fatal(step)
+			}
+			continue
+		}
 		if step.Completed != 1 || step.State != "done" {
 			t.Fatal(step)
 		}
@@ -118,7 +137,7 @@ func TestPauseWaitsForCurrentAccountAndResumes(t *testing.T) {
 	release := make(chan struct{})
 	s := New(p, func(ctx context.Context, step, _ string) (string, error) {
 		started <- step
-		if step == "token" {
+		if step == "checkin" {
 			select {
 			case <-release:
 			case <-ctx.Done():
@@ -131,7 +150,7 @@ func TestPauseWaitsForCurrentAccountAndResumes(t *testing.T) {
 	if !s.Start() {
 		t.Fatal("start failed")
 	}
-	if step := <-started; step != "token" {
+	if step := <-started; step != "checkin" {
 		t.Fatalf("first step: %s", step)
 	}
 	if !s.SetPaused(true) {
@@ -139,10 +158,10 @@ func TestPauseWaitsForCurrentAccountAndResumes(t *testing.T) {
 	}
 	close(release)
 	deadline := time.Now().Add(time.Second)
-	for s.Status().Steps[0].Completed == 0 && time.Now().Before(deadline) {
+	for s.Status().Steps[1].Completed == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if s.Status().Steps[0].Completed != 1 {
+	if s.Status().Steps[1].Completed != 1 {
 		t.Fatal("current account did not finish")
 	}
 	select {
@@ -155,7 +174,7 @@ func TestPauseWaitsForCurrentAccountAndResumes(t *testing.T) {
 	}
 	select {
 	case step := <-started:
-		if step != "checkin" {
+		if step != "activity" {
 			t.Fatalf("resumed at %s", step)
 		}
 	case <-time.After(time.Second):

@@ -57,8 +57,8 @@ func TestStartStepsResetsStaleUnselectedSnapshotWhileRunning(t *testing.T) {
 	if token.State != "pending" || token.Total != 0 || token.Completed != 0 || token.Skipped != 0 || token.Failed != 0 || len(token.Accounts) != 0 {
 		t.Fatalf("stale token snapshot leaked into running status: %+v", token)
 	}
-	if token.PrevSummary != "昨日 0/2" {
-		t.Fatalf("token prev summary = %q, want 昨日 0/2", token.PrevSummary)
+	if token.PrevSummary != "昨日 全跳过 2/2" {
+		t.Fatalf("token prev summary = %q, want 昨日 全跳过 2/2", token.PrevSummary)
 	}
 	if checkin.State != "done" || checkin.Completed != 1 || checkin.Total != 1 || len(checkin.Accounts) != 1 || checkin.FinishedAt != today {
 		t.Fatalf("today's synchronized step was lost: %+v", checkin)
@@ -81,11 +81,14 @@ func TestRunSkipsDeletionPendingAccounts(t *testing.T) {
 	})
 	defer s.Close()
 	s.SetPolicy(Policy{SkipDisabled: true})
-	if !s.StartSteps([]string{"token"}) {
-		t.Fatal("StartSteps was rejected")
+	if s.StartSteps([]string{"token"}) {
+		t.Fatal("manual StartSteps must reject token")
+	}
+	if !s.StartSteps([]string{"checkin"}) {
+		t.Fatal("StartSteps checkin was rejected")
 	}
 	waitFinished(t, s)
-	if len(calls) != 1 || calls[0] != "token:active" {
-		t.Fatalf("calls = %v, want only token:active", calls)
+	if len(calls) != 1 || calls[0] != "checkin:active" {
+		t.Fatalf("calls = %v, want only checkin:active", calls)
 	}
 }

@@ -65,34 +65,43 @@ func TestRealUpstreamActionsCoverAllAccounts(t *testing.T) {
 	p.SetManualDisabled("manual", true)
 	svc := New(p, UpstreamAction(p, up))
 	defer svc.Close()
+	svc.SetPolicy(Policy{SkipDisabled: true})
 	if !svc.Start() {
 		t.Fatal("start failed")
 	}
 	st := waitFinished(t, svc)
 	for idx, step := range st.Steps {
+		if idx == 0 {
+			if step.Name != "token" || step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0 {
+				t.Fatalf("step[0]=%+v want system-only token pending", step)
+			}
+			continue
+		}
 		if idx == 4 {
 			if step.Name != "blackcat" {
 				t.Fatalf("step[4]=%+v want blackcat", step)
 			}
 			if !InNightWindowCST(time.Now()) {
-				if step.State != "dormant" || step.PrevSummary != "" || step.Total != 0 || len(step.Accounts) != 0 {
-					t.Fatalf("daytime blackcat step=%+v want dormant empty track", step)
+				if step.State != "failed" || step.Total != 16 || step.Completed != 0 || step.Skipped != 8 || step.Failed != 8 || len(step.Accounts) != 16 {
+					t.Fatalf("daytime blackcat step=%+v want healthy outside_window skips + isolated failures", step)
 				}
 				continue
 			}
 		}
-		wantFailed := 0
-		wantIsolatedState := "skipped"
-		if idx == 0 {
-			wantFailed = 8
-			wantIsolatedState = "failed"
+		wantFailed := 8
+		wantCompleted := 7
+		wantSkipped := 1
+		wantIsolatedState := "failed"
+		if idx == 3 {
+			wantCompleted = 0
+			wantSkipped = 8
 		}
-		if step.Total != 16 || step.Completed != 8 || step.Failed != wantFailed || len(step.Accounts) != 16 {
+		if step.Total != 16 || step.Completed != wantCompleted || step.Skipped != wantSkipped || step.Failed != wantFailed || len(step.Accounts) != 16 {
 			t.Fatalf("step[%d]=%+v", idx, step)
 		}
 		for _, result := range step.Accounts {
-			if result.UID == "manual" && result.State != "done" {
-				t.Fatalf("manual=%+v", result)
+			if result.UID == "manual" && (result.State != "skipped" || result.SkipReason != "disabled" || !result.DisabledSkipped) {
+				t.Fatalf("manual=%+v want skipped(disabled)", result)
 			}
 			if strings.HasPrefix(result.UID, "isolated") && result.State != wantIsolatedState {
 				t.Fatalf("step[%d] isolated=%+v want %s", idx, result, wantIsolatedState)
@@ -101,26 +110,26 @@ func TestRealUpstreamActionsCoverAllAccounts(t *testing.T) {
 	}
 	for i := 0; i < 7; i++ {
 		uid := fmt.Sprintf("healthy%d", i)
-		for _, path := range []string{"/v2/plugin/auth/token/refresh", "/v2/billing/meter/daily-checkin", "/v2/billing/meter/get-user-resource", "/v2/report", "/activity/growth/streak", "/activity/growth/buddy/info", "/activity/growth/buddy/travel/status"} {
+		for _, path := range []string{"/v2/billing/meter/daily-checkin", "/v2/billing/meter/get-user-resource", "/v2/report", "/activity/growth/streak", "/activity/growth/buddy/info", "/activity/growth/buddy/travel/status"} {
 			if calls[uid][path] != 1 {
 				t.Errorf("%s %s calls=%d", uid, path, calls[uid][path])
 			}
 		}
+		if calls[uid]["/v2/plugin/auth/token/refresh"] != 0 {
+			t.Errorf("%s token refresh calls=%d want 0 (system-only)", uid, calls[uid]["/v2/plugin/auth/token/refresh"])
+		}
 	}
 	for i := 0; i < 8; i++ {
 		uid := fmt.Sprintf("isolated%d", i)
-		if calls[uid]["/v2/plugin/auth/token/refresh"] != 1 {
-			t.Errorf("%s /v2/plugin/auth/token/refresh calls=%d want 1", uid, calls[uid]["/v2/plugin/auth/token/refresh"])
-		}
-		for _, path := range []string{"/v2/billing/meter/daily-checkin", "/v2/report", "/activity/growth/buddy/info"} {
+		for _, path := range []string{"/v2/plugin/auth/token/refresh", "/v2/billing/meter/daily-checkin", "/v2/report", "/activity/growth/buddy/info"} {
 			if calls[uid][path] != 0 {
-				t.Errorf("%s %s calls=%d want 0 (skipped after token failure)", uid, path, calls[uid][path])
+				t.Errorf("%s %s calls=%d want 0 (blocked/system-disabled fail closed)", uid, path, calls[uid][path])
 			}
 		}
 	}
 	for _, path := range []string{"/v2/plugin/auth/token/refresh", "/v2/billing/meter/daily-checkin", "/v2/report", "/activity/growth/buddy/info"} {
-		if calls["manual"][path] != 1 {
-			t.Errorf("manual %s calls=%d", path, calls["manual"][path])
+		if calls["manual"][path] != 0 {
+			t.Errorf("manual %s calls=%d want 0 (disabled)", path, calls["manual"][path])
 		}
 	}
 }

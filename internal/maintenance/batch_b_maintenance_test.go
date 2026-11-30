@@ -3,6 +3,7 @@ package maintenance
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -29,6 +30,12 @@ func TestBatchBMaintenanceStaggerAndSkipOn401OrTokenFail(t *testing.T) {
 		return "ok", nil
 	})
 	defer s.Close()
+	night := time.Date(2026, 11, 30, 23, 10, 0, 0, CSTZone)
+	cooldown, err := NewCooldownStoreWithNow(filepath.Join(t.TempDir(), "cooldown.json"), func() time.Time { return night })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPolicy(Policy{Cooldown: cooldown})
 	s.SetAccountStagger(15*time.Millisecond, 25*time.Millisecond)
 
 	start := time.Now()
@@ -43,11 +50,11 @@ func TestBatchBMaintenanceStaggerAndSkipOn401OrTokenFail(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(callsByUID["u-401-2"]) != 2 {
-		t.Fatalf("expected u-401-2 to stop after checkin 401 (token+checkin=2 calls), got %v", callsByUID["u-401-2"])
+	if len(callsByUID["u-401-2"]) != 1 || callsByUID["u-401-2"][0] != "checkin" {
+		t.Fatalf("expected u-401-2 to stop after checkin 401 (1 call), got %v", callsByUID["u-401-2"])
 	}
-	if len(callsByUID["u-ok-1"]) != 5 || len(callsByUID["u-ok-3"]) != 5 {
-		t.Fatalf("healthy accounts should complete all 5 steps: u1=%v u3=%v", callsByUID["u-ok-1"], callsByUID["u-ok-3"])
+	if len(callsByUID["u-ok-1"]) != 4 || len(callsByUID["u-ok-3"]) != 4 {
+		t.Fatalf("healthy accounts should complete all 4 manual steps: u1=%v u3=%v", callsByUID["u-ok-1"], callsByUID["u-ok-3"])
 	}
 	// activity and travel steps should record skipped for u-401-2
 	for _, idx := range []int{2, 3} {

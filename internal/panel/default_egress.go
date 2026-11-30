@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 )
 
 var defaultEgressMu sync.RWMutex
@@ -103,6 +105,8 @@ func (p *Panel) SetDefaultEgress(w http.ResponseWriter, r *http.Request) {
 		_ = setLoginProxyWithProfile("", p.loginTLSProfile())
 		p.persistDefaultEgress("")
 		nextRevision := p.bumpEgressRevision()
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindEgressBinding, Status: opslog.StatusOK, Source: "manual",
+			Summary: "解绑系统默认出口", Detail: "系统默认出口已清空，后续使用本机直连；代理凭据已脱敏不记录"})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": "", "revision": nextRevision})
 		return
 	}
@@ -147,6 +151,9 @@ func (p *Panel) SetDefaultEgress(w http.ResponseWriter, r *http.Request) {
 		metaError(w, err)
 		return
 	}
+
+	p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindEgressBinding, Status: opslog.StatusOK, Source: "manual",
+		Summary: fmt.Sprintf("绑定系统默认出口: %s", target.Name), Detail: "系统默认出口已切换；代理凭据已脱敏不记录"})
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,

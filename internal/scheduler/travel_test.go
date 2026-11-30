@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -20,6 +21,7 @@ import (
 type travelStub struct {
 	buddy       string // /buddy/info 的 data.buddy 原文（"null" 或对象）
 	state       string // /travel/status 的 data 原文
+	postClaim   string // claim 成功后再次 /travel/status 的 data 原文
 	firstStatus int    // /buddy/first 的 HTTP 状态码（非 0 时按业务错误返回）
 
 	infoCalls, statusCalls, departCalls atomic.Int32
@@ -35,7 +37,11 @@ func (s *travelStub) handler() http.Handler {
 			fmt.Fprintf(w, `{"code":0,"msg":"ok","data":{"buddy":%s}}`, s.buddy)
 		case "/activity/growth/buddy/travel/status":
 			s.statusCalls.Add(1)
-			fmt.Fprintf(w, `{"code":0,"msg":"ok","data":%s}`, s.state)
+			state := s.state
+			if s.postClaim != "" && s.claimCalls.Load() > 0 {
+				state = s.postClaim
+			}
+			fmt.Fprintf(w, `{"code":0,"msg":"ok","data":%s}`, state)
 		case "/activity/growth/buddy/travel/depart":
 			s.departCalls.Add(1)
 			var body struct {
@@ -192,6 +198,7 @@ func TestRunTravelStateMachine(t *testing.T) {
 		name         string
 		buddy        string
 		state        string
+		postClaim    string
 		firstStatus  int
 		wantInfo     int32
 		wantStatus   int32
@@ -204,7 +211,8 @@ func TestRunTravelStateMachine(t *testing.T) {
 	}{
 		{
 			name: "无猫-领养成功", buddy: "null",
-			wantInfo: 1, wantFirst: 1, wantAgree: 1,
+			state:    `{"state":"idle","daily_limit_reached":false}`,
+			wantInfo: 1, wantStatus: 1, wantDepart: 1, wantFirst: 1, wantAgree: 1, wantLocation: 4,
 		},
 		{
 			name: "无猫-门槛未达-静默跳过", buddy: "null", firstStatus: 400,
@@ -228,12 +236,22 @@ func TestRunTravelStateMachine(t *testing.T) {
 		{
 			name: "有猫-arrived-领奖并派出", buddy: buddyPresent,
 			state:        `{"state":"arrived","record_id":42,"reward_credit":9,"daily_limit_reached":false}`,
-			wantInfo:     1, wantStatus: 1, wantClaim: 1, wantDepart: 1, wantLocation: 4, wantRecord: 42,
+			postClaim:    `{"state":"idle","daily_limit_reached":false}`,
+			wantInfo:     1,
+			wantStatus:   2,
+			wantClaim:    1,
+			wantDepart:   1,
+			wantLocation: 4,
+			wantRecord:   42,
 		},
 		{
 			name: "有猫-arrived-今日已派满只领奖", buddy: buddyPresent,
-			state:      `{"state":"arrived","record_id":42,"reward_credit":9,"daily_limit_reached":true}`,
-			wantInfo:   1, wantStatus: 1, wantClaim: 1, wantRecord: 42,
+			state:      `{"state":"arrived","record_id":42,"reward_credit":9,"daily_limit_reached":false}`,
+			postClaim:  `{"state":"idle","daily_limit_reached":true}`,
+			wantInfo:   1,
+			wantStatus: 2,
+			wantClaim:  1,
+			wantRecord: 42,
 		},
 		{
 			name: "有猫-arrived-缺record_id-跳过领奖", buddy: buddyPresent,
@@ -250,7 +268,7 @@ func TestRunTravelStateMachine(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fastTravel(t)
-			stub := &travelStub{buddy: tc.buddy, state: tc.state, firstStatus: tc.firstStatus}
+			stub := &travelStub{buddy: tc.buddy, state: tc.state, postClaim: tc.postClaim, firstStatus: tc.firstStatus}
 			srv := stub.server()
 			defer srv.Close()
 
@@ -279,6 +297,35 @@ func TestRunTravelStateMachine(t *testing.T) {
 				t.Errorf("record_id=%d want %d", stub.record.Load(), tc.wantRecord)
 			}
 		})
+	}
+}
+
+// TestTravelClaimRechecksDailyLimitAfterClaim 领奖成功后必须用最新状态判定派满，
+// 不能用领奖前的陈旧 daily_limit_reached 值继续派出。
+func TestTravelClaimRechecksDailyLimitAfterClaim(t *testing.T) {
+	fastTravel(t)
+	stub := &travelStub{
+		buddy:     `{"id":7,"name":"档案喵"}`,
+		state:     `{"state":"arrived","record_id":42,"daily_limit_reached":false}`,
+		postClaim: `{"state":"idle","daily_limit_reached":true}`,
+	}
+	srv := stub.server()
+	defer srv.Close()
+
+	s, p := newTravelScheduler(t, srv, "u1")
+	a := p.AuthByUID("u1")
+	res, err := s.travelOneResult(context.Background(), a)
+	if err != nil {
+		t.Fatalf("travelOneResult: %v", err)
+	}
+	if stub.statusCalls.Load() != 2 {
+		t.Fatalf("status calls=%d want 2 (claim 后重读)", stub.statusCalls.Load())
+	}
+	if stub.claimCalls.Load() != 1 || stub.departCalls.Load() != 0 {
+		t.Fatalf("claim=%d depart=%d want 1/0", stub.claimCalls.Load(), stub.departCalls.Load())
+	}
+	if res.Outcome != maintenance.OutcomeDailyExhausted {
+		t.Fatalf("outcome=%q want %q", res.Outcome, maintenance.OutcomeDailyExhausted)
 	}
 }
 
@@ -360,8 +407,8 @@ func TestRunTravelSkipsDisabledAndFailedAccounts(t *testing.T) {
 	if n := deadCalls.Load(); n != 1 {
 		t.Errorf("dead account calls=%d want 1（401 跳过本轮，不强刷 token）", n)
 	}
-	if n := disabledCalls.Load(); n != 1 {
-		t.Errorf("disabled account calls=%d want 1", n)
+	if n := disabledCalls.Load(); n != 0 {
+		t.Errorf("disabled account calls=%d want 0（系统禁用不请求上游）", n)
 	}
 	// 前列账号失败不应中断遍历：末位 ok 账号照常完成派出。
 	if n := okDepart.Load(); n != 1 {
@@ -377,7 +424,7 @@ func TestRunTravelSkipsDisabledAndFailedAccounts(t *testing.T) {
 }
 
 // TestRunTravelDisabledAccountSkipsAllCalls 禁用账号一个请求都不发。
-func TestRunTravelDisabledAccountStillRuns(t *testing.T) {
+func TestRunTravelDisabledAccountSkipsAllCalls(t *testing.T) {
 	fastTravel(t)
 	stub := &travelStub{buddy: "null"}
 	srv := stub.server()
@@ -387,8 +434,8 @@ func TestRunTravelDisabledAccountStillRuns(t *testing.T) {
 	p.Disable("u1", "test")
 	s.RunTravelNow()
 
-	if n := stub.infoCalls.Load(); n != 1 {
-		t.Errorf("info calls=%d want 1（禁用账号仍参与任务）", n)
+	if n := stub.infoCalls.Load(); n != 0 {
+		t.Errorf("info calls=%d want 0（系统禁用账号不参与任务）", n)
 	}
 }
 

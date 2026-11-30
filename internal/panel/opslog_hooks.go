@@ -46,6 +46,26 @@ func sourceDisplayLabel(src string) string {
 	}
 }
 
+func durationMSBetween(started, finished time.Time) int64 {
+	if started.IsZero() || finished.IsZero() || finished.Before(started) {
+		return 0
+	}
+	return finished.Sub(started).Milliseconds()
+}
+
+func taskRoundResultType(succeeded, skipped, failed int) string {
+	switch {
+	case failed > 0 && succeeded == 0:
+		return "failed"
+	case failed > 0 || (skipped > 0 && succeeded > 0):
+		return "partial"
+	case skipped > 0:
+		return "skipped"
+	default:
+		return "done"
+	}
+}
+
 // RecordTaskRoundOps 将单轮维护/排程汇总写入 24h 运维审计日志（B2）。
 // 分类：有失败 -> error(红)；无账号报错（含仅跳过）-> ok(绿)，不额外显示为警告。
 // 摘要只放任务与成败概览，获得积分随状态统一展示在列表右侧末尾。
@@ -56,6 +76,13 @@ func RecordTaskRoundOps(store *opslog.Store, sum maintenance.RoundSummary) {
 	status := opslog.StatusOK
 	if sum.Failed > 0 {
 		status = opslog.StatusError
+	} else {
+		for _, r := range sum.AccountReturns {
+			if r.State == "skipped" && (r.SkipReason == "token_failed" || r.SkipReason == "concurrent") {
+				status = opslog.StatusWarn
+				break
+			}
+		}
 	}
 	failedItems := make([]opslog.FailedAccountItem, 0, len(sum.FailedAccounts))
 	for _, f := range sum.FailedAccounts {
@@ -77,13 +104,18 @@ func RecordTaskRoundOps(store *opslog.Store, sum maintenance.RoundSummary) {
 			name = logfmt.UID8(r.UID)
 		}
 		returns = append(returns, opslog.TaskAccountReturn{
-			Name:            name,
-			UID8:            logfmt.UID8(r.UID),
-			Step:            r.Step,
-			Status:          r.State,
-			DisabledSkipped: r.SkipReason == "disabled",
-			Message:         r.Message,
-			CreditsDelta:    r.CreditsDelta,
+			Name:              name,
+			UID8:              logfmt.UID8(r.UID),
+			Step:              r.Step,
+			Status:            r.State,
+			DisabledSkipped:   r.DisabledSkipped || r.SkipReason == "disabled",
+			SkipReason:        r.SkipReason,
+			NextAvailableAt:   r.NextAvailableAt,
+			NextAvailableText: r.NextAvailableText,
+			Message:           r.Message,
+			CreditsDelta:      r.CreditsDelta,
+			TokenExpiresAt:    r.TokenExpiresAt,
+			TokenRemainingSec: r.TokenRemainingSec,
 		})
 	}
 	label := taskDisplayLabel(sum.Task)
@@ -106,6 +138,8 @@ func RecordTaskRoundOps(store *opslog.Store, sum maintenance.RoundSummary) {
 		Status:         status,
 		Source:         src,
 		Summary:        summary,
+		DurationMS:     durationMSBetween(sum.StartedAt, at),
+		ResultType:     taskRoundResultType(sum.Succeeded, sum.Skipped, sum.Failed),
 		CreditsGained:  sum.CreditsGained,
 		Succeeded:      sum.Succeeded,
 		Skipped:        sum.Skipped,
@@ -221,7 +255,7 @@ func (p *Panel) recordAccountState(status, source, summary, detail, uid, name, r
 	RecordAccountStateOps(p.cfg.OpsLog, status, source, summary, detail, uid, name, reason)
 }
 
-func (p *Panel) recordSingleTaskOps(step, uid, name, status, summary, errReason string, creditsGained int64) {
+func (p *Panel) recordSingleTaskOps(step, uid, name, status, summary, errReason string, creditsGained, durationMS int64, skipped bool, skipReason string) {
 	if p == nil || p.cfg.OpsLog == nil {
 		return
 	}
@@ -234,9 +268,11 @@ func (p *Panel) recordSingleTaskOps(step, uid, name, status, summary, errReason 
 		Status:        status,
 		Source:        "manual",
 		Summary:       summary,
+		DurationMS:    durationMS,
 		CreditsGained: creditsGained,
 	}
 	if status == opslog.StatusError {
+		ev.ResultType = "failed"
 		ev.Failed = 1
 		ev.FailedAccounts = []opslog.FailedAccountItem{{
 			Name:   name,
@@ -244,7 +280,21 @@ func (p *Panel) recordSingleTaskOps(step, uid, name, status, summary, errReason 
 			Step:   step,
 			Reason: errReason,
 		}}
+	} else if skipped {
+		ev.ResultType = "skipped"
+		ev.Skipped = 1
+		ev.Succeeded = 0
+		ev.SkipReason = strings.TrimSpace(skipReason)
+		ev.AccountReturns = []opslog.TaskAccountReturn{{
+			Name:       name,
+			UID8:       logfmt.UID8(uid),
+			Step:       step,
+			Status:     "skipped",
+			SkipReason: skipReason,
+			Message:    errReason,
+		}}
 	} else {
+		ev.ResultType = "done"
 		ev.Succeeded = 1
 	}
 	p.cfg.OpsLog.Record(ev)

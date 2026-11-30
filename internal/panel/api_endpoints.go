@@ -287,6 +287,20 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 		p.scheduleRev = revision + 1
 		p.scheduleMu.Unlock()
+		order := []string{"checkin_enabled", "activity_enabled", "travel_enabled", "keepalive_enabled", "blackcat_enabled", "growth_enabled", "balance_refresh_enabled"}
+		labels := map[string]string{"checkin_enabled": "签到", "activity_enabled": "活跃", "travel_enabled": "旅行", "keepalive_enabled": "令牌续期", "blackcat_enabled": "夜猫子", "growth_enabled": "成长任务", "balance_refresh_enabled": "余额刷新"}
+		parts := make([]string, 0, len(order))
+		for _, key := range order {
+			if value, ok := schedPatch[key]; ok {
+				state := "停用"
+				if value {
+					state = "启用"
+				}
+				parts = append(parts, labels[key]+"="+state)
+			}
+		}
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindConfigChange, Status: opslog.StatusOK, Source: "manual",
+			Summary: "排程开关已切换", Detail: "变更项: " + strings.Join(parts, "；")})
 	}
 	snapshot := p.scheduleSnapshot()
 	revision, _ := snapshot["revision"].(int64)

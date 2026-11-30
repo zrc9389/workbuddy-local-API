@@ -3,8 +3,10 @@ package panel
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"io"
 	"net/http"
 	"os"
@@ -152,11 +154,16 @@ func (p *Panel) toggleDisabled(w http.ResponseWriter, r *http.Request) {
 		writeRevisionConflict(w, revision, p.accountLatestSnapshot(uid, r))
 		return
 	}
-	if st, ok := p.cfg.Pool.Status(uid); ok && st.DeletionPending {
+	st, ok := p.cfg.Pool.Status(uid)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if st.DeletionPending {
 		writeErr(w, http.StatusConflict, "account deletion pending")
 		return
 	}
-	if st, ok := p.cfg.Pool.Status(uid); ok && st.Blocked && !*v.Disabled {
+	if st.Blocked && !*v.Disabled {
 		writeErr(w, http.StatusConflict, "account requires reauthorization")
 		return
 	}
@@ -167,12 +174,22 @@ func (p *Panel) toggleDisabled(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Pool.Flush()
 	if *v.Disabled {
-		p.recordAccountState("ok", "manual", "手动停用账号: "+name, "人工停用，不参与选号与自动维护任务", uid, name, "")
+		if st.ForceEnabled {
+			p.recordAccountState(opslog.StatusOK, "manual", "手动停用账号: "+name+"（已关闭强行启用）", "人工停用，不参与选号与自动维护任务", uid, name, "")
+		} else {
+			p.recordAccountState(opslog.StatusOK, "manual", "手动停用账号: "+name, "人工停用，不参与选号与自动维护任务", uid, name, "")
+		}
 	} else {
-		p.recordAccountState("ok", "manual", "手动启用账号: "+name, "解除人工停用，恢复参与选号与维护任务", uid, name, "")
+		if st.ManualDisabled && lowBalanceStatus(st) {
+			p.recordAccountState(opslog.StatusOK, "manual",
+				fmt.Sprintf("恢复低额保护: %s（余额 %d < 阈值 %d）", name, st.Credits, st.BalanceGuardLow),
+				"解除人工停用并回到低额保护；低额期间不参与选号，保号任务照常", uid, name, "")
+		} else {
+			p.recordAccountState(opslog.StatusOK, "manual", "手动启用账号: "+name, "解除人工停用，恢复参与选号与维护任务", uid, name, "")
+		}
 	}
 	revision = p.bumpAccountRevision(uid)
-	st, _ := p.cfg.Pool.Status(uid)
+	st, _ = p.cfg.Pool.Status(uid)
 	writeJSON(w, 200, map[string]any{
 		"ok":       true,
 		"account":  accountWithRevision{Status: st, Revision: revision},
@@ -180,6 +197,83 @@ func (p *Panel) toggleDisabled(w http.ResponseWriter, r *http.Request) {
 		"overview": p.overviewSnapshot(r),
 		"nodes":    p.nodesSnapshot(),
 	})
+}
+
+// forceEnable 人工把低额保护账号切到强行启用，或取消强行启用回到低额保护。
+// 对外与 toggle_disabled 独立，保留原启停接口的兼容契约。
+func (p *Panel) forceEnable(w http.ResponseWriter, r *http.Request) {
+	var v struct {
+		ForceEnabled     *bool `json:"force_enabled"`
+		ExpectedRevision int64 `json:"expected_revision"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&v) != nil || v.ForceEnabled == nil {
+		writeErr(w, http.StatusBadRequest, "force_enabled boolean required")
+		return
+	}
+	uid := r.PathValue("uid")
+	lock := p.lockAccount(uid)
+	defer lock.Unlock()
+	revision := p.accountRevision(uid)
+	if expected := requestRevision(r, v.ExpectedRevision); expected > 0 && expected != revision {
+		writeRevisionConflict(w, revision, p.accountLatestSnapshot(uid, r))
+		return
+	}
+	st, ok := p.cfg.Pool.Status(uid)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if st.DeletionPending {
+		writeErr(w, http.StatusConflict, "account deletion pending")
+		return
+	}
+	if st.ForceEnabled == *v.ForceEnabled {
+		// 幂等重放不重复写 WARN/OK 审计，也不无谓推进 revision。
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"account":  accountWithRevision{Status: st, Revision: revision},
+			"revision": revision,
+			"overview": p.overviewSnapshot(r),
+			"nodes":    p.nodesSnapshot(),
+		})
+		return
+	}
+	if *v.ForceEnabled {
+		if st.ManualDisabled {
+			writeErr(w, http.StatusConflict, "enable the account before forcing low balance override")
+			return
+		}
+		if !lowBalanceStatus(st) {
+			writeErr(w, http.StatusConflict, "account is not in low balance protection")
+			return
+		}
+	}
+	if err := p.cfg.Pool.SetForceEnabled(uid, *v.ForceEnabled); err != nil {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	name := p.accountDisplayName(uid)
+	if *v.ForceEnabled {
+		p.recordAccountState(opslog.StatusWarn, "manual",
+			fmt.Sprintf("强行启用低额账号: %s（余额 %d < 阈值 %d）", name, st.Credits, st.BalanceGuardLow),
+			"低额保护 -> 强行启用：恢复参与选号，保号任务照常", uid, name, "")
+	} else {
+		p.recordAccountState(opslog.StatusOK, "manual", "取消强行启用账号: "+name+"（恢复低额保护）",
+			"强行启用 -> 低额保护：低额期间不参与选号，保号任务照常", uid, name, "")
+	}
+	revision = p.bumpAccountRevision(uid)
+	st, _ = p.cfg.Pool.Status(uid)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"account":  accountWithRevision{Status: st, Revision: revision},
+		"revision": revision,
+		"overview": p.overviewSnapshot(r),
+		"nodes":    p.nodesSnapshot(),
+	})
+}
+
+func lowBalanceStatus(st pool.Status) bool {
+	return st.BalanceKnown && st.BalanceGuardLow > 0 && st.CreditsTotal != -1 && st.Credits < st.BalanceGuardLow
 }
 func (p *Panel) preferencesGet(w http.ResponseWriter, r *http.Request) {
 	theme := "dark"
@@ -435,6 +529,39 @@ func (p *Panel) preferencesSet(w http.ResponseWriter, r *http.Request) {
 		} else {
 			p.cfg.Pool.SetBalanceGuard(*v.Low)
 		}
+	}
+	changes := make([]string, 0, 8)
+	if v.Low != nil {
+		if *v.Low < 0 {
+			changes = append(changes, "低额保护阈值=关闭")
+		} else {
+			changes = append(changes, fmt.Sprintf("低额保护阈值=%d", *v.Low))
+		}
+	}
+	if v.RefreshHours != nil {
+		changes = append(changes, fmt.Sprintf("订阅刷新周期=%d 小时", *v.RefreshHours))
+	}
+	if v.Theme != "" {
+		changes = append(changes, "主题="+v.Theme)
+	}
+	if v.AnimationStyle != "" {
+		changes = append(changes, "动画="+v.AnimationStyle)
+	}
+	if v.MaxBodyMB != nil {
+		changes = append(changes, fmt.Sprintf("请求体上限=%d MB", *v.MaxBodyMB))
+	}
+	if v.MaxConcurrent != nil {
+		changes = append(changes, fmt.Sprintf("最大并发=%d", *v.MaxConcurrent))
+	}
+	if v.MinDiskFreeGB != nil {
+		changes = append(changes, fmt.Sprintf("磁盘保留=%.1f GB", *v.MinDiskFreeGB))
+	}
+	if v.QueueTimeoutSec != nil {
+		changes = append(changes, fmt.Sprintf("排队超时=%d 秒", *v.QueueTimeoutSec))
+	}
+	if len(changes) > 0 {
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindConfigChange, Status: opslog.StatusOK, Source: "manual",
+			Summary: "系统配置已保存", Detail: "变更项: " + strings.Join(changes, "；")})
 	}
 	p.preferencesGet(w, r)
 }

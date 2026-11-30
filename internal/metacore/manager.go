@@ -140,6 +140,10 @@ type Node struct {
 	BindingCount              int        `json:"binding_count"`
 	ActiveAccountBindingCount int        `json:"active_account_binding_count"`
 	SystemDefaultBound        bool       `json:"system_default_bound"`
+	Occupied                  bool       `json:"occupied"`
+	OccupiedBy                string     `json:"occupied_by,omitempty"`
+	BoundUID                  string     `json:"bound_uid,omitempty"`
+	OccupiedReason            string     `json:"occupied_reason,omitempty"`
 	Status                    string     `json:"status"`
 	DelayMS                   *int       `json:"delay_ms,omitempty"`
 	TestedAt                  *time.Time `json:"tested_at,omitempty"`
@@ -526,27 +530,11 @@ func (m *Manager) Nodes() NodesResponse {
 	defer m.mu.Unlock()
 	r := NodesResponse{Demo: m.opts.Demo, Nodes: []Node{}, Bindings: []Binding{}}
 	providerNames := make(map[string]string, len(m.state.Providers))
-	bindingCounts := make(map[string]int, len(m.state.Bindings))
-	activeBindingCounts := make(map[string]int, len(m.state.Bindings))
-	systemDefaultBound := make(map[string]bool, len(m.state.Bindings))
-	for _, b := range m.state.Bindings {
-		bindingCounts[b.Node]++
-		if b.UID == SystemDefaultEgressUID {
-			systemDefaultBound[b.Node] = true
-			continue
-		}
-		if m.opts.AccountActive == nil || m.opts.AccountActive(b.UID) {
-			activeBindingCounts[b.Node]++
-		}
-	}
 	for _, p := range m.state.Providers {
 		providerNames[p.ID] = p.Name
 	}
 	for _, n := range m.nodes {
 		n.History = append([]History{}, n.History...)
-		n.BindingCount = bindingCounts[n.ID]
-		n.ActiveAccountBindingCount = activeBindingCounts[n.ID]
-		n.SystemDefaultBound = systemDefaultBound[n.ID]
 		n.ProviderName = providerNames[n.Provider]
 		n.DisplayName = nodeDisplayName(n.Name, n.Provider)
 		r.Nodes = append(r.Nodes, n)
@@ -555,8 +543,69 @@ func (m *Manager) Nodes() NodesResponse {
 	for _, b := range m.state.Bindings {
 		r.Bindings = append(r.Bindings, b.Binding)
 	}
+	PopulateNodeBindingStats(&r, m.opts.AccountActive)
 	r.Total = len(r.Nodes)
 	return r
+}
+
+// PopulateNodeBindingStats derives the node display fields from the exact same
+// Binding records checked by bindLocked. active is only used to distinguish an
+// active account owner from a residual binding left by a removed/inactive UID.
+func PopulateNodeBindingStats(r *NodesResponse, active func(string) bool) {
+	if r == nil {
+		return
+	}
+	type bindingStats struct {
+		count       int
+		activeCount int
+		system      bool
+		systemUID   string
+		activeUID   string
+		residualUID string
+	}
+	stats := make(map[string]bindingStats, len(r.Bindings))
+	for _, b := range r.Bindings {
+		st := stats[b.Node]
+		st.count++
+		switch {
+		case b.UID == SystemDefaultEgressUID:
+			st.system = true
+			st.systemUID = b.UID
+		case active == nil || active(b.UID):
+			st.activeCount++
+			if st.activeUID == "" {
+				st.activeUID = b.UID
+			}
+		default:
+			if st.residualUID == "" {
+				st.residualUID = b.UID
+			}
+		}
+		stats[b.Node] = st
+	}
+	for i := range r.Nodes {
+		node := &r.Nodes[i]
+		st := stats[node.ID]
+		node.BindingCount = st.count
+		node.ActiveAccountBindingCount = st.activeCount
+		node.SystemDefaultBound = st.system
+		node.Occupied = st.count > 0
+		node.OccupiedBy = ""
+		node.BoundUID = ""
+		node.OccupiedReason = ""
+		switch {
+		case st.system:
+			node.OccupiedBy = st.systemUID
+			node.OccupiedReason = "system_default"
+		case st.activeUID != "":
+			node.OccupiedBy = st.activeUID
+			node.OccupiedReason = "account"
+		case st.residualUID != "":
+			node.OccupiedBy = st.residualUID
+			node.OccupiedReason = "deleted_account"
+		}
+		node.BoundUID = node.OccupiedBy
+	}
 }
 
 func nodeDisplayName(name, provider string) string {

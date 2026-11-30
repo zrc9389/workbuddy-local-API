@@ -2,6 +2,12 @@ package main
 
 import "testing"
 
+func TestBuiltInVersion(t *testing.T) {
+	if appVersion != "3.1.1" {
+		t.Fatalf("appVersion=%q want 3.1.1", appVersion)
+	}
+}
+
 func TestTaskDisplayNameForScheduleSkipped(t *testing.T) {
 	want := map[string]string{
 		"checkin":   "每日定时签到",

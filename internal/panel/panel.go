@@ -551,6 +551,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/maintenance/run", p.maintenanceRun)
 	p.mux.HandleFunc("POST /panel/api/maintenance/pause", p.maintenancePause)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/toggle_disabled", p.toggleDisabled)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/force_enable", p.forceEnable)
 	p.mux.HandleFunc("GET /panel/api/preferences", p.preferencesGet)
 	p.mux.HandleFunc("POST /panel/api/preferences", p.preferencesSet)
 
@@ -1037,6 +1038,8 @@ type requestLogSummary struct {
 	Status              int                        `json:"status"`
 	Outcome             string                     `json:"outcome"`
 	DurationMs          int64                      `json:"duration_ms"`
+	ResultType          string                     `json:"result_type,omitempty"`
+	SkipReason          string                     `json:"skip_reason,omitempty"`
 	Kind                string                     `json:"kind,omitempty"`
 	KindLabel           string                     `json:"kind_label,omitempty"`
 	LogStatus           string                     `json:"log_status,omitempty"`
@@ -1071,6 +1074,9 @@ func opsLogSummaryFromEvent(ev opslog.Event) requestLogSummary {
 		Time:                ev.Time,
 		Status:              code,
 		Outcome:             ev.Kind,
+		DurationMs:          ev.DurationMS,
+		ResultType:          ev.ResultType,
+		SkipReason:          ev.SkipReason,
 		Kind:                ev.Kind,
 		KindLabel:           ev.KindLabel,
 		LogStatus:           ev.Status,
@@ -1478,6 +1484,63 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := p.accountDisplayName(uid)
+	st, _ := p.cfg.Pool.Status(uid)
+	now := time.Now()
+	if st.DeletionPending {
+		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusOK,
+			fmt.Sprintf("单号签到（手动）· %s · 跳过", name), "账号待删除", 0, 0, true, "deletion_pending")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "skipped": true, "skip_reason": "deletion_pending", "message": "账号待删除，跳过签到"})
+		return
+	}
+	if st.ManualDisabled {
+		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusOK,
+			fmt.Sprintf("单号签到（手动）· %s · 跳过", name), "停用跳过 (手动停用)", 0, 0, true, "disabled")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "skipped": true, "skip_reason": "disabled", "message": "停用跳过 (手动停用)"})
+		return
+	}
+	if st.Blocked {
+		reason := strings.TrimSpace(st.Reason)
+		if reason == "" {
+			reason = "令牌已隔离，需重新登录授权"
+		}
+		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusError,
+			fmt.Sprintf("单号签到（手动）· %s · 失败", name), reason, 0, durationMSBetween(now, time.Now()), false, "")
+		writeErr(w, http.StatusConflict, "account requires reauthorization")
+		return
+	}
+	if st.Disabled {
+		reason := strings.TrimSpace(st.DisabledReason)
+		if reason == "" {
+			reason = "账号已被系统自动停用"
+		}
+		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusError,
+			fmt.Sprintf("单号签到（手动）· %s · 失败", name), reason, 0, durationMSBetween(now, time.Now()), false, "")
+		writeErr(w, http.StatusConflict, "account disabled by system")
+		return
+	}
+	if p.cfg.Cooldown != nil {
+		if skip, reason, tag, nextAt := p.cfg.Cooldown.ShouldSkipWithNext("checkin", uid, a, false, now); skip {
+			p.recordSingleTaskOps("checkin", uid, name, opslog.StatusOK,
+				fmt.Sprintf("单号签到（手动）· %s · 跳过", name), reason, 0, 0, true, tag)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":                  true,
+				"skipped":             true,
+				"skip_reason":         tag,
+				"message":             reason,
+				"next_available_at":   nextAt,
+				"next_available_text": maintenance.FormatNextAvailableCST(now, nextAt),
+			})
+			return
+		}
+		release, reserved := p.cfg.Cooldown.Reserve("checkin", uid, now)
+		if !reserved {
+			p.recordSingleTaskOps("checkin", uid, name, opslog.StatusOK,
+				fmt.Sprintf("单号签到（手动）· %s · 跳过", name), "并发执行中，跳过", 0, 0, true, "concurrent")
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "skipped": true, "skip_reason": "concurrent", "message": "并发执行中，跳过"})
+			return
+		}
+		defer release()
+	}
 	var beforeCredits int64
 	if st, ok := p.cfg.Pool.Status(uid); ok {
 		beforeCredits = st.Credits
@@ -1517,7 +1580,7 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 			reason = fmt.Sprintf("签到: %s; 余额: %s", checkinErr.Error(), reason)
 		}
 		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusError,
-			fmt.Sprintf("单号签到（手动）· %s · 失败", name), reason, 0)
+			fmt.Sprintf("单号签到（手动）· %s · 失败", name), reason, 0, durationMSBetween(now, time.Now()), false, "")
 		resp["balance_error"] = err.Error()
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -1532,10 +1595,13 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	}
 	if checkinErr != nil {
 		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusError,
-			fmt.Sprintf("单号签到（手动）· %s · 失败", name), checkinErr.Error(), delta)
+			fmt.Sprintf("单号签到（手动）· %s · 失败", name), checkinErr.Error(), delta, durationMSBetween(now, time.Now()), false, "")
 	} else {
+		if p.cfg.Cooldown != nil && !a.IsEnterprise() {
+			p.cfg.Cooldown.RecordOutputConfirmed("checkin", uid, "签到与余额已更新", now)
+		}
 		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusOK,
-			fmt.Sprintf("单号签到（手动）· %s · 余额 %d", name, remain), "", delta)
+			fmt.Sprintf("单号签到（手动）· %s · 余额 %d", name, remain), "", delta, durationMSBetween(now, time.Now()), false, "")
 	}
 	log.Printf("panel: checkin uid=%s msg=%q credits=%d/%d", uid, checkinMsg, remain, total)
 	writeJSON(w, http.StatusOK, resp)
@@ -1544,6 +1610,7 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 // accountBalance 单号余额刷新：更新余额与到期快照，不触碰冷却状态。
 func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	startedAt := time.Now()
 	if st, ok := p.cfg.Pool.Status(uid); ok && st.Blocked {
 		writeErr(w, http.StatusConflict, "account requires reauthorization")
 		return
@@ -1589,7 +1656,7 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		p.recordSingleTaskOps("balance", uid, name, opslog.StatusError,
-			fmt.Sprintf("余额刷新（手动）· %s · 失败", name), err.Error(), 0)
+			fmt.Sprintf("余额刷新（手动）· %s · 失败", name), err.Error(), 0, durationMSBetween(startedAt, time.Now()), false, "")
 		writeErr(w, http.StatusBadGateway, "user resource: "+err.Error())
 		return
 	}
@@ -1599,7 +1666,7 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 		delta = 0
 	}
 	p.recordSingleTaskOps("balance", uid, name, opslog.StatusOK,
-		fmt.Sprintf("余额刷新（手动）· %s · 余额 %d", name, remain), "", delta)
+		fmt.Sprintf("余额刷新（手动）· %s · 余额 %d", name, remain), "", delta, durationMSBetween(startedAt, time.Now()), false, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": remain, "credits_total": total})
 }
 

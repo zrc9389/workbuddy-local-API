@@ -11,6 +11,34 @@ import (
 	"time"
 )
 
+func TestPopulateNodeBindingStatsUsesConflictSourceFields(t *testing.T) {
+	resp := NodesResponse{
+		Nodes: []Node{{ID: "account"}, {ID: "missing"}, {ID: "system"}, {ID: "free"}},
+		Bindings: []Binding{
+			{UID: "active", Node: "account"},
+			{UID: "deleted-uid", Node: "missing"},
+			{UID: SystemDefaultEgressUID, Node: "system"},
+		},
+	}
+	PopulateNodeBindingStats(&resp, func(uid string) bool { return uid == "active" })
+	byID := make(map[string]Node, len(resp.Nodes))
+	for _, node := range resp.Nodes {
+		byID[node.ID] = node
+	}
+	if node := byID["account"]; !node.Occupied || node.OccupiedReason != "account" || node.OccupiedBy != "active" || node.BindingCount != 1 || node.ActiveAccountBindingCount != 1 {
+		t.Fatalf("account occupancy mismatch: %+v", node)
+	}
+	if node := byID["missing"]; !node.Occupied || node.OccupiedReason != "deleted_account" || node.OccupiedBy != "deleted-uid" || node.BindingCount != 1 || node.ActiveAccountBindingCount != 0 {
+		t.Fatalf("residual occupancy mismatch: %+v", node)
+	}
+	if node := byID["system"]; !node.Occupied || !node.SystemDefaultBound || node.OccupiedReason != "system_default" || node.OccupiedBy != SystemDefaultEgressUID {
+		t.Fatalf("system-default occupancy mismatch: %+v", node)
+	}
+	if node := byID["free"]; node.Occupied || node.OccupiedReason != "" || node.BoundUID != "" {
+		t.Fatalf("free node should not be occupied: %+v", node)
+	}
+}
+
 type fakeCore struct {
 	mu          sync.Mutex
 	live        bool

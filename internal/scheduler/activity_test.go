@@ -68,8 +68,8 @@ func TestRunActivityNowReportsEachAccount(t *testing.T) {
 	}
 }
 
-// TestRunActivityNowSkipsDisabledAndNoToken 禁用账号与无 token 账号跳过。
-func TestRunActivityNowAttemptsDisabledAndNoToken(t *testing.T) {
+// TestRunActivityNowSkipsDisabledAndNoToken 系统禁用账号直接失败且不请求上游。
+func TestRunActivityNowSkipsDisabledAndNoToken(t *testing.T) {
 	fastActivity(t)
 	stub := &reportStub{}
 	srv := httptest.NewServer(stub.handler())
@@ -85,8 +85,8 @@ func TestRunActivityNowAttemptsDisabledAndNoToken(t *testing.T) {
 
 	s.RunActivityNow()
 
-	if n := stub.calls.Load(); n != 3 {
-		t.Errorf("report calls=%d want 3", n)
+	if n := stub.calls.Load(); n != 2 {
+		t.Errorf("report calls=%d want 2（系统禁用账号不请求上游）", n)
 	}
 }
 

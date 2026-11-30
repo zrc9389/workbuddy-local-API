@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 const geometric = readFileSync(new URL('./assets/geometric.js', import.meta.url), 'utf8');
+
+test('frontend built-in version fallback is 3.1.1', () => {
+  assert.match(geometric, /coreVersion:\s*'3\.1\.1'/);
+  assert.match(geometric, /WBState\.coreVersion\s*\|\|\s*'3\.1\.1'/);
+});
 
 test('current geometry frontend exposes only the local session API families', () => {
   const sources = html + '\n' + geometric;
@@ -59,7 +65,7 @@ test('runtime inline page uses the documented API paths and methods', () => {
     ['POST','/panel/api/customization'], ['GET','/panel/api/egress'], ['GET','/panel/api/egress/default'], ['POST','/panel/api/egress/default'], ['POST','/panel/api/update/check'], ['POST','/panel/api/update/apply'],
     ['GET','/panel/api/models'], ['GET','/panel/api/music'], ['POST','/panel/api/music/upload'], ['POST','/panel/api/music/action'], ['POST','/panel/api/refresh'], ['POST','/panel/api/accounts/'],
     ['GET','/panel/api/accounts/'], ['GET','/panel/api/accounts/export'], ['GET','/panel/api/meta/accounts/'],
-    ['GET','/panel/api/meta/subscriptions'], ['GET','/panel/api/usage?hours=24'], ['GET','/panel/api/usage?hours=24&model={state}'],
+    ['GET','/panel/api/meta/subscriptions'], ['GET','/panel/api/usage?hours=24'], ['GET','/panel/api/usage?hours=6'], ['GET','/panel/api/usage?hours=24&model={state}'],
     ['GET','/panel/api/maintenance/status'], ['POST','/panel/api/maintenance/run'],
     ['GET','/panel/api/meta/tests'], ['POST','/panel/api/accounts/import'], ['POST','/panel/api/meta/tests'], ['POST','/panel/api/login/start'], ['POST','/panel/api/models/refresh'],
     ['POST','/panel/api/preferences'],
@@ -84,4 +90,27 @@ test('runtime page request and response fields stay bound to the contract', () =
     /res\.done\s*===\s*true\s*\|\|\s*res\.success\s*===\s*true/,
     /result\.components\s*\|\|\s*\{\}/,
   ]) assert.match(geometric, pattern);
+});
+
+test('log detail fetch failure closes the loading state and keeps the raw response', async () => {
+  const start = geometric.indexOf('window.selectLogDetail = async (id) => {');
+  const end = geometric.indexOf('window.exportIncidentLogsJson =', start);
+  assert.ok(start >= 0 && end > start, 'missing selectLogDetail source');
+  const item = { id: 'req-404', detailLoaded: false, raw: '' };
+  const renders = [];
+  const context = vm.createContext({
+    window: {},
+    WBState: { logs: [item], selectedLogId: '', currentChapter: 'logs' },
+    IS_PROD_ENV: true,
+    safeApiFetch: async () => ({ error: 'request log not found' }),
+    notifyEditorialStatus() {},
+    renderEditorialStage: (animate, deferred) => renders.push([animate, deferred]),
+    encodeURIComponent,
+  });
+  vm.runInContext(geometric.slice(start, end), context);
+  await context.window.selectLogDetail('req-404');
+  assert.equal(item.detailLoaded, true);
+  assert.equal(item.detailError, '未能拉取到日志详情');
+  assert.match(item.raw, /request log not found/);
+  assert.deepEqual(renders.at(-1), [false, true]);
 });

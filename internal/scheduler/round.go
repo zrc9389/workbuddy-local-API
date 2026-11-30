@@ -82,9 +82,16 @@ func accountDisplayName(uid, nick string) string {
 
 // checkSkip evaluates manual-disabled and cooldown skip rules and records the outcome if skipped.
 func (rt *roundTracker) checkSkip(st pool.Status, a *auth.Auth) bool {
-	if rt.skipDisabled && st.ManualDisabled {
+	if st.DeletionPending {
+		rt.recordSkip(st, "deletion_pending", "账号待删除，跳过任务", time.Time{})
+		return true
+	}
+	if st.ManualDisabled {
 		rt.recordSkip(st, "disabled", "停用跳过 (手动停用)", time.Time{})
 		return true
+	}
+	if st.Blocked || st.Disabled {
+		return false
 	}
 	if rt.cooldown == nil {
 		return false
@@ -96,13 +103,24 @@ func (rt *roundTracker) checkSkip(st pool.Status, a *auth.Auth) bool {
 	return false
 }
 
+func (rt *roundTracker) reserve(st pool.Status) (func(), bool) {
+	if rt == nil || rt.cooldown == nil {
+		return func() {}, true
+	}
+	release, ok := rt.cooldown.Reserve(rt.step, st.UID, rt.sched.now())
+	if !ok {
+		rt.recordSkip(st, "concurrent", "并发执行中，跳过", time.Time{})
+	}
+	return release, ok
+}
+
 // checkBlocked records an immediate failure (without making upstream HTTP calls)
 // for token-isolated or non-manual system-disabled accounts.
 func (rt *roundTracker) checkBlocked(st pool.Status) bool {
 	if st.ManualDisabled {
 		return false
 	}
-	if !st.Blocked && !(rt.skipDisabled && st.Disabled) {
+	if !st.Blocked && !st.Disabled {
 		return false
 	}
 	reason := isolatedFailureReason(st)
@@ -125,9 +143,18 @@ func isolatedFailureReason(st pool.Status) string {
 }
 
 func (rt *roundTracker) recordSkip(st pool.Status, tag, reason string, nextAt time.Time) {
+	rt.recordSkipOutcome(st, tag, reason, nextAt, "")
+}
+
+func (rt *roundTracker) recordSkipOutcome(st pool.Status, tag, reason string, nextAt time.Time, outcome string) {
 	if !nextAt.IsZero() {
 		nextAt = nextAt.In(maintenance.CSTZone)
 	}
+	if outcome != "" && rt.cooldown != nil {
+		rt.cooldown.RecordOutputConfirmedWithOutcome(rt.step, st.UID, reason, outcome, rt.sched.now())
+	}
+	reason = rt.tokenSkipReason(st.UID, tag, reason)
+	tokenExp, tokenRemain := rt.tokenMeta(st.UID)
 	rt.skipped++
 	rt.returns = append(rt.returns, maintenance.AccountReturnSummary{
 		UID:               st.UID,
@@ -135,9 +162,12 @@ func (rt *roundTracker) recordSkip(st pool.Status, tag, reason string, nextAt ti
 		Step:              rt.step,
 		State:             "skipped",
 		SkipReason:        tag,
+		DisabledSkipped:   tag == "disabled",
 		Message:           reason,
 		NextAvailableAt:   nextAt,
 		NextAvailableText: maintenance.FormatNextAvailableCST(rt.sched.now(), nextAt),
+		TokenExpiresAt:    tokenExp,
+		TokenRemainingSec: tokenRemain,
 	})
 	if rt.auto && rt.cooldown != nil {
 		rt.cooldown.CompleteCheckpointItem(rt.runID, rt.step, st.UID)
@@ -149,18 +179,25 @@ func (rt *roundTracker) recordSuccess(st pool.Status, msg string, confirmed bool
 }
 
 func (rt *roundTracker) recordSuccessCredits(st pool.Status, msg string, confirmed bool, creditsDelta int64) {
+	rt.recordSuccessCreditsOutcome(st, msg, confirmed, creditsDelta, "")
+}
+
+func (rt *roundTracker) recordSuccessCreditsOutcome(st pool.Status, msg string, confirmed bool, creditsDelta int64, outcome string) {
 	rt.touchedUIDs[st.UID] = true
 	rt.succeeded++
 	if confirmed && rt.cooldown != nil {
-		rt.cooldown.RecordOutputConfirmed(rt.step, st.UID, msg, rt.sched.now())
+		rt.cooldown.RecordOutputConfirmedWithOutcome(rt.step, st.UID, msg, outcome, rt.sched.now())
 	}
+	tokenExp, tokenRemain := rt.tokenMeta(st.UID)
 	rt.returns = append(rt.returns, maintenance.AccountReturnSummary{
-		UID:          st.UID,
-		Name:         accountDisplayName(st.UID, st.Nickname),
-		Step:         rt.step,
-		State:        "done",
-		Message:      msg,
-		CreditsDelta: creditsDelta,
+		UID:               st.UID,
+		Name:              accountDisplayName(st.UID, st.Nickname),
+		Step:              rt.step,
+		State:             "done",
+		Message:           msg,
+		CreditsDelta:      creditsDelta,
+		TokenExpiresAt:    tokenExp,
+		TokenRemainingSec: tokenRemain,
 	})
 	if rt.auto && rt.cooldown != nil {
 		rt.cooldown.CompleteCheckpointItem(rt.runID, rt.step, st.UID)
@@ -175,6 +212,7 @@ func (rt *roundTracker) recordFailure(st pool.Status, err error) {
 		reason = err.Error()
 	}
 	name := accountDisplayName(st.UID, st.Nickname)
+	tokenExp, tokenRemain := rt.tokenMeta(st.UID)
 	rt.failedList = append(rt.failedList, maintenance.FailedAccountSummary{
 		UID:    st.UID,
 		Name:   name,
@@ -182,15 +220,79 @@ func (rt *roundTracker) recordFailure(st pool.Status, err error) {
 		Reason: reason,
 	})
 	rt.returns = append(rt.returns, maintenance.AccountReturnSummary{
-		UID:     st.UID,
-		Name:    name,
-		Step:    rt.step,
-		State:   "failed",
-		Message: reason,
+		UID:               st.UID,
+		Name:              name,
+		Step:              rt.step,
+		State:             "failed",
+		Message:           reason,
+		TokenExpiresAt:    tokenExp,
+		TokenRemainingSec: tokenRemain,
 	})
 	if rt.auto && rt.cooldown != nil {
 		rt.cooldown.CompleteCheckpointItem(rt.runID, rt.step, st.UID)
 	}
+}
+
+func (rt *roundTracker) tokenMeta(uid string) (int64, int64) {
+	if rt == nil || rt.step != "token" {
+		return 0, 0
+	}
+	a := rt.sched.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		return 0, 0
+	}
+	exp := a.ExpiresAtValue()
+	if exp <= 0 {
+		return 0, 0
+	}
+	remain := exp - rt.sched.now().Unix()
+	if remain < 0 {
+		remain = 0
+	}
+	return exp, remain
+}
+
+func (rt *roundTracker) tokenSkipReason(uid, tag, reason string) string {
+	if rt == nil || rt.step != "token" || tag != "cooldown" {
+		return reason
+	}
+	exp := int64(0)
+	if a := rt.sched.cfg.Pool.AuthByUID(uid); a != nil {
+		exp = a.ExpiresAtValue()
+	}
+	if exp <= 0 {
+		return reason
+	}
+	remain := exp - rt.sched.now().Unix()
+	if remain < 0 {
+		remain = 0
+	}
+	left := tokenRemainingText(remain)
+	if remain >= int64(maintenance.TokenForcedRefreshLead/time.Second) {
+		return "有效期充足，剩余 " + left
+	}
+	if strings.TrimSpace(reason) == "" {
+		return "临期跳过，剩余 " + left
+	}
+	return reason + "，剩余 " + left
+}
+
+func tokenRemainingText(sec int64) string {
+	if sec <= 0 {
+		return "已到期"
+	}
+	days := sec / 86400
+	hours := (sec % 86400) / 3600
+	if days > 0 {
+		if hours > 0 {
+			return fmt.Sprintf("%d 天 %d 小时", days, hours)
+		}
+		return fmt.Sprintf("%d 天", days)
+	}
+	if hours > 0 {
+		return fmt.Sprintf("%d 小时", hours)
+	}
+	return fmt.Sprintf("%d 分钟", sec/60)
 }
 
 func (rt *roundTracker) finish(ctx context.Context) {

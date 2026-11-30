@@ -242,6 +242,48 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	}
 }
 
+func TestTravelTravelingReentryPreservesFirstCooldownObservation(t *testing.T) {
+	base := time.Date(2026, 11, 30, 15, 33, 0, 0, CSTZone)
+	cur := base
+	store, err := NewCooldownStoreWithNow("", func() time.Time { return cur })
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.RecordOutputConfirmedWithOutcome("travel", "u1", "已派出旅行", OutcomeDeparted, base)
+
+	cur = base.Add(20 * time.Minute)
+	store.RecordOutputConfirmedWithOutcome("travel", "u1", "旅行中 (record=42)", OutcomeTraveling, cur)
+	entry := store.entries[entryKey("travel", "u1")]
+	if !entry.LastOutputAt.Equal(base.UTC()) {
+		t.Fatalf("reentry moved first observation: got %v want %v", entry.LastOutputAt, base.UTC())
+	}
+	skip, _, _, next := store.ShouldSkipWithNext("travel", "u1", nil, false, cur.Add(10*time.Minute))
+	if !skip || !next.Equal(base.Add(45*time.Minute)) {
+		t.Fatalf("traveling reentry slid cooldown: skip=%v next=%v want %v", skip, next, base.Add(45*time.Minute))
+	}
+
+	cur = base.Add(46 * time.Minute)
+	if skip, _, _ := store.ShouldSkip("travel", "u1", nil, false, cur); skip {
+		t.Fatal("travel cooldown must expire 45 minutes after first observation")
+	}
+}
+
+func TestTravelIsOutputConfirmedOnlyAcceptsKnownMessages(t *testing.T) {
+	for _, msg := range []string{
+		"已派出旅行", "旅行中 (record=42)", "已领取旅行奖励 (+9)", "已领奖并已派出旅行",
+		"今日旅行次数已用完", "已提交领养", "已领养并已派出旅行",
+	} {
+		if !IsOutputConfirmed("travel", msg) {
+			t.Fatalf("known travel output %q was rejected", msg)
+		}
+	}
+	for _, msg := range []string{"", "temporary proxy error", "领养门槛未达，待后续重试", "该账号不适用旅行"} {
+		if IsOutputConfirmed("travel", msg) {
+			t.Fatalf("unknown travel output %q must not open cooldown", msg)
+		}
+	}
+}
+
 func TestServiceCooldownDisabledTagRoundSummaryAndRecovery(t *testing.T) {
 	nowCST := time.Now().In(CSTZone)
 	base := time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), 10, 0, 0, 0, CSTZone)
@@ -284,13 +326,15 @@ func TestServiceCooldownDisabledTagRoundSummaryAndRecovery(t *testing.T) {
 		t.Fatal("start failed")
 	}
 	st := waitFinished(t, s)
-	if step := st.Steps[0]; step.State != "done" || step.Total != 2 || step.Completed != 2 || len(step.Accounts) != 2 {
-		t.Fatalf("token should preserve today's execution result, got %+v", step)
+	if step := st.Steps[0]; step.Name != "token" || step.State != "pending" || step.Total != 0 || step.Completed != 0 || step.Skipped != 0 || len(step.Accounts) != 0 {
+		t.Fatalf("manual Start must leave token pending, got %+v", step)
 	}
 	for _, step := range st.Steps {
 		for _, account := range step.Accounts {
 			if account.UID == "u-dis" {
-				t.Fatalf("manual-disabled account leaked into %s accounts: %+v", step.Name, step.Accounts)
+				if account.State != "skipped" || account.SkipReason != "disabled" {
+					t.Fatalf("manual-disabled account must be explicit skipped in %s: %+v", step.Name, account)
+				}
 			}
 		}
 		if step.Name == "blackcat" && (step.State != "dormant" || step.Total != 0 || step.Skipped != 0 || len(step.Accounts) != 0) {
@@ -307,14 +351,14 @@ func TestServiceCooldownDisabledTagRoundSummaryAndRecovery(t *testing.T) {
 	if sum.Failed != 1 || len(sum.FailedAccounts) != 1 || sum.FailedAccounts[0].UID != "u-bad" {
 		t.Fatalf("unexpected failed summary: %+v", sum)
 	}
-	if sum.Skipped != 0 {
-		t.Fatalf("Skipped=%d want 0 (manual-disabled and dormant blackcat excluded)", sum.Skipped)
+	if sum.Skipped != 6 {
+		t.Fatalf("Skipped=%d want 6 (3 manual-disabled skips + 3 outside-window skips)", sum.Skipped)
 	}
 	if len(cs.PendingCheckpoints(time.Hour)) != 0 {
 		t.Fatalf("expected checkpoint cleared on clean finish")
 	}
 
-	// Second run 1h later: u-ok daily steps stay cooled down; u-dis remains completely excluded; u-bad retries failed checkin.
+	// Second run 1h later: u-ok daily steps stay cooled down; u-dis remains explicit skipped; u-bad retries failed checkin.
 	now2 := base.Add(1 * time.Hour)
 	cs.SetNowFunc(func() time.Time { return now2 })
 	if !s.Start() {
@@ -327,8 +371,8 @@ func TestServiceCooldownDisabledTagRoundSummaryAndRecovery(t *testing.T) {
 	if calls["checkin|u-bad"] != 2 {
 		t.Fatalf("u-bad failed checkin should retry, calls=%d", calls["checkin|u-bad"])
 	}
-	if calls["token|u-dis"] != 0 {
-		t.Fatalf("disabled account must never be called, calls=%d", calls["token|u-dis"])
+	if calls["checkin|u-dis"] != 0 {
+		t.Fatalf("disabled account must never be called, calls=%d", calls["checkin|u-dis"])
 	}
 
 	// Simulate crash checkpoint recovery for only unfinished items.
@@ -386,13 +430,15 @@ func TestManualDisabledSkipsWhileTokenIsolatedFails(t *testing.T) {
 		t.Fatal("start failed")
 	}
 	st := waitFinished(t, s)
-	if st.LastResult != "partial" || st.LastFailed != 5 {
-		t.Fatalf("expected 5 step failures (partial) for isolated account during night window, got result=%q failed=%d", st.LastResult, st.LastFailed)
+	if st.LastResult != "partial" || st.LastFailed != 4 {
+		t.Fatalf("expected 4 manual-step failures (partial) for isolated account during night window, got result=%q failed=%d", st.LastResult, st.LastFailed)
 	}
 	for _, sum := range summaries {
 		for _, ar := range sum.AccountReturns {
 			if ar.UID == "u-manual" {
-				t.Fatalf("manual account leaked into round summary: %+v", ar)
+				if ar.State != "skipped" || ar.SkipReason != "disabled" {
+					t.Fatalf("manual account must be explicit skipped in summary: %+v", ar)
+				}
 			}
 		}
 	}
@@ -403,15 +449,17 @@ func TestManualDisabledSkipsWhileTokenIsolatedFails(t *testing.T) {
 		for _, ar := range step.Accounts {
 			switch ar.UID {
 			case "u-manual":
-				t.Fatalf("manual account leaked into %s: %+v", step.Name, step.Accounts)
+				if ar.State != "skipped" || ar.SkipReason != "disabled" {
+					t.Fatalf("manual account must be explicit skipped in %s: %+v", step.Name, ar)
+				}
 			}
 		}
 	}
-	if len(summaries) == 0 || summaries[0].Failed != 5 || summaries[0].Skipped != 0 {
-		t.Fatalf("first night summary must count only active accounts, got %+v", summaries)
+	if len(summaries) == 0 || summaries[0].Failed != 4 || summaries[0].Skipped != 4 {
+		t.Fatalf("first night summary must count isolated failures and manual skips, got %+v", summaries)
 	}
 
-	// Daytime blackcat is dormant before execution, while token keeps today's skip/failure result.
+	// Daytime blackcat still surfaces isolated failures; only skip-only history sleeps.
 	dayNow := time.Date(2026, 11, 27, 14, 0, 0, 0, CSTZone)
 	cs.SetNowFunc(func() time.Time { return dayNow })
 	if !s.Start() {
@@ -423,19 +471,21 @@ func TestManualDisabledSkipsWhileTokenIsolatedFails(t *testing.T) {
 	}
 	daySum := summaries[1]
 	if daySum.Failed != 4 {
-		t.Fatalf("expected 4 failed daytime steps (token/checkin/activity/travel) while blackcat sleeps, got %+v", daySum)
+		t.Fatalf("expected 4 failed manual steps including blocked blackcat, got %+v", daySum)
 	}
 	for _, ar := range daySum.AccountReturns {
 		if ar.UID == "u-manual" {
-			t.Fatalf("manual account leaked into daytime summary: %+v", ar)
+			if ar.State != "skipped" || ar.SkipReason != "disabled" {
+				t.Fatalf("manual account must be explicit skipped in daytime summary: %+v", ar)
+			}
 		}
 	}
 	for _, step := range waitFinished(t, s).Steps {
-		if step.Name == "blackcat" && (step.State != "dormant" || step.Total != 0 || len(step.Accounts) != 0) {
-			t.Fatalf("daytime blackcat should be dormant with empty accounts, got %+v", step)
+		if step.Name == "blackcat" && (step.State != "failed" || step.Total != 3 || step.Skipped != 2 || step.Failed != 1 || len(step.Accounts) != 3) {
+			t.Fatalf("daytime blackcat must preserve isolated failure and healthy outside-window skips, got %+v", step)
 		}
-		if step.Name == "token" && (step.State != "failed" || step.Total != 2 || step.Skipped != 1 || step.Failed != 1 || len(step.Accounts) != 2) {
-			t.Fatalf("daytime token should preserve skipped and failed account results, got %+v", step)
+		if step.Name == "token" && (step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0) {
+			t.Fatalf("manual Start must leave token pending, got %+v", step)
 		}
 	}
 }
@@ -473,7 +523,7 @@ func TestTokenStepSyncPreservedTodayAndResetsAcrossDay(t *testing.T) {
 	})
 	for i := 0; i < 3; i++ {
 		step := s.Status().Steps[0]
-		if step.State != "done" || step.Total != 2 || step.Completed != 0 || step.Skipped != 2 || step.Failed != 0 || len(step.Accounts) != 2 {
+		if step.State != "skipped" || step.Total != 2 || step.Completed != 0 || step.Skipped != 2 || step.Failed != 0 || len(step.Accounts) != 2 {
 			t.Fatalf("today's token result was not preserved on Status call %d: %+v", i+1, step)
 		}
 		if !step.StartedAt.Equal(startedAt) || !step.FinishedAt.Equal(finishedAt) {
@@ -486,7 +536,7 @@ func TestTokenStepSyncPreservedTodayAndResetsAcrossDay(t *testing.T) {
 
 	cur = time.Date(2026, 11, 27, 0, 5, 0, 0, CSTZone)
 	step := s.Status().Steps[0]
-	if step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0 || step.PrevSummary != "昨日 0/2" {
+	if step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0 || step.PrevSummary != "昨日 全跳过 2/2" {
 		t.Fatalf("token should reset after CST day change, got %+v", step)
 	}
 }

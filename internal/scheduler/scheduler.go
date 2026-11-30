@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"math/rand"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -68,6 +69,9 @@ type Config struct {
 	// OnScheduleSkipped 排程已停用但原定执行时点到达时触发；pending 为当时仍应执行、
 	// 且未被冷却跳过的候选账号数。仅在 pending > 0 时回调，并按 CST 日期+小时+任务去重。
 	OnScheduleSkipped func(kind string, slot time.Time, pending int)
+	// OnTokenExpiring 令牌首次进入 48 小时强制续期窗口时回调（WARN 审计，去重由
+	// CooldownStore 的 forced_refresh 状态保证）。
+	OnTokenExpiring func(uid, name string, expiresAt int64)
 
 	// AutoJitterMax 后台定时任务唤醒后的随机抖动上限：
 	//   - 0：使用默认 3 分钟（defaultAutoJitterMax）
@@ -129,10 +133,17 @@ type Scheduler struct {
 }
 
 type BalanceRefreshResult struct {
-	Total     int `json:"total"`
-	Completed int `json:"completed"`
-	Failed    int `json:"failed"`
-	Isolated  int `json:"isolated"`
+	Total          int              `json:"total"`
+	Completed      int              `json:"completed"`
+	Failed         int              `json:"failed"`
+	Isolated       int              `json:"isolated"`
+	FailedAccounts []BalanceFailure `json:"failed_accounts,omitempty"`
+}
+
+type BalanceFailure struct {
+	UID    string `json:"uid,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Reason string `json:"reason"`
 }
 
 // New 构建。
@@ -800,8 +811,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // RunCheckinNow 立即对所有账号执行签到 + 余额刷新 + 解冻。
 // 冷却、停用和隔离账号都参与；停用只控制 API 选号。
 // 旅行已从签到剥离为独立排程（travel_hours），不再搭签到便车。
-// 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
-// 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
+// 连登奖励链已并入每日活跃上报（activity.go），签到不再重复触发。
 func (s *Scheduler) RunCheckinNow() {
 	s.runCheckin(context.Background(), false)
 }
@@ -811,12 +821,6 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 	all := s.cfg.Pool.List()
 	candidates := make([]pool.Status, 0, len(all))
 	for _, st := range all {
-		if st.DeletionPending {
-			continue
-		}
-		if s.cfg.SkipDisabledInTasks && st.ManualDisabled {
-			continue
-		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.IsGlobal() {
 			continue
@@ -826,13 +830,11 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 	rt := s.newRoundTracker("checkin", auto, candidates)
 	ranAny := false
 	for _, st := range candidates {
-		if cur, ok := s.cfg.Pool.Status(st.UID); ok && cur.DeletionPending {
-			continue
-		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil {
 			continue
 		}
+		s.notifyTokenExpiring(st, s.now())
 		if rt.checkSkip(st, a) || rt.checkBlocked(st) {
 			continue
 		}
@@ -846,6 +848,10 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 			}
 		}
 		ranAny = true
+		release, reserved := rt.reserve(st)
+		if !reserved {
+			continue
+		}
 		creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 		var checkinErr error
 		if !a.IsEnterprise() {
@@ -866,6 +872,7 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 		if err != nil {
 			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			rt.recordFailure(st, err)
+			release()
 			continue
 		}
 		s.cfg.Pool.ReenableIfCredits(st.UID, remain, total)
@@ -873,12 +880,11 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 		creditsDelta := maintenance.CreditsDeltaForStep("checkin", creditsBefore, maintenance.AccountCredits(s.cfg.Pool, st.UID), 0, "")
 		if checkinErr != nil {
 			rt.recordFailure(st, checkinErr)
+			release()
 			continue
 		}
 		rt.recordSuccessCredits(st, "签到与余额已更新", true, creditsDelta)
-	}
-	if ctx.Err() == nil {
-		s.runStreakBonus(ctx, auto)
+		release()
 	}
 	rt.finish(ctx)
 }
@@ -887,8 +893,8 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 // 停用或隔离账号仍尝试上报；账号间限速 activityAccountDelay。
 // CN 与 global 账号**都上报**（PR #45 实测国际版 /v2/report 在 workbuddy.ai 上
 // code=0 OK，点亮连登）；一条上报同时点亮 growth 连登 + 解锁 first_buddy 任务。
-// 上报成功后续跑 streak 自检（checkActivityStreak）：回读连登天数，发现
-// 「上报 200 但 streak 没涨」的静默丢弃（只读 oracle，不做重试）。
+// 上报成功后继续执行完整连登奖励链（补签/礼包/补偿/兑换/抽奖），整条链
+// 运行在 activity 的自然日冷却与 (activity, uid) 单飞锁之内。
 // RunActivityNow 是无 ctx 的外部入口（面板/测试一次性触发）；排程主循环走
 // runActivity（ctx 取消时立即放弃剩余账号，不等限速睡满）。
 func (s *Scheduler) RunActivityNow() {
@@ -901,12 +907,6 @@ func (s *Scheduler) runActivity(ctx context.Context, auto bool) {
 	all := s.cfg.Pool.List()
 	candidates := make([]pool.Status, 0, len(all))
 	for _, st := range all {
-		if st.DeletionPending {
-			continue
-		}
-		if s.cfg.SkipDisabledInTasks && st.ManualDisabled {
-			continue
-		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.IsEnterprise() {
 			continue
@@ -935,26 +935,30 @@ func (s *Scheduler) runActivity(ctx context.Context, auto bool) {
 			return
 		}
 		ranAny = true
-		if score, hErr := s.cfg.Upstream.HeatmapTodayScore(a); hErr == nil && score > 0 {
-			rt.recordSuccess(st, "今日活跃已达标（热力图已记分）", true)
+		release, reserved := rt.reserve(st)
+		if !reserved {
 			continue
 		}
 		cid := upstream.NewRandomUUID()
-		if err := s.cfg.Upstream.ReportChatActivity(a, cid, ""); err != nil {
+		activityRes, err := maintenance.RunActivityAccount(ctx, s.cfg.Pool, s.cfg.Upstream, a, cid, "")
+		if err != nil {
 			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
-			rt.recordFailure(st, err)
+			if activityRes.Reported {
+				rt.recordSuccessCredits(st, activityRes.Message, activityRes.Verified, activityRes.CreditsDelta)
+			} else {
+				rt.recordFailure(st, err)
+			}
+			release()
 			continue
 		}
-		if suspect := s.checkActivityStreak(a); suspect {
-			rt.recordSuccess(st, "活跃已上报（连登待确认）", false)
-		} else {
-			rt.recordSuccess(st, "活跃已上报，连登已确认", true)
-		}
+		rt.recordSuccessCredits(st, activityRes.Message, activityRes.Verified, activityRes.CreditsDelta)
+		release()
 	}
 	rt.finish(ctx)
 }
 
-// checkActivityStreak 上报成功后回读连登天数（只读 oracle，发现静默失败）。
+// checkActivityStreak 提供独立的只读连登自检 oracle。每日活跃主链已通过
+// GrowthStreakFull 回读连登并完成奖励，本方法保留给诊断与回归测试。
 // 背景：REPORT-active-map.md §2 实测「上报 200 但静默丢弃」（缺 userId 时 progress 不动），
 // 上报 200 ≠ streak 计分——需要回读验证闭环。
 // 异常检测口径：days==0 → warn（report OK but streak.days=0 (silent drop?)）；
@@ -976,6 +980,8 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 }
 
 // RunKeepaliveNow 立即对所有账号刷新 token；session 死亡的自动禁用。
+// 仅供调度器内部与单元测试使用，禁止从任何 HTTP handler / 面板入口调用；
+// 用户侧 token 续期入口已由维护服务与面板双层拒绝。
 // 停用和隔离账号仍尝试续期，但**不再对已禁用的号重复计数 12153**——
 // 它已经是终态，再计一次只会打出一行「— 禁用」的误导日志。
 // 12153 禁用走 Pool.NoteSessionDead 的**连续计数**语义：一次刷新失败不再立即杀号，
@@ -989,25 +995,23 @@ func (s *Scheduler) runKeepalive(ctx context.Context, auto bool) {
 	all := s.cfg.Pool.List()
 	candidates := make([]pool.Status, 0, len(all))
 	for _, st := range all {
-		if s.cfg.SkipDisabledInTasks && st.ManualDisabled {
-			continue
-		}
 		if s.cfg.Pool.AuthByUID(st.UID) == nil {
 			continue
 		}
 		candidates = append(candidates, st)
 	}
+	now := s.now()
+	for _, st := range candidates {
+		s.notifyTokenExpiring(st, now)
+	}
 	rt := s.newRoundTracker("token", auto, candidates)
 	ranAny := false
 	for _, st := range candidates {
-		if cur, ok := s.cfg.Pool.Status(st.UID); ok && cur.DeletionPending {
-			continue
-		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil {
 			continue
 		}
-		if rt.checkSkip(st, a) {
+		if rt.checkSkip(st, a) || rt.checkBlocked(st) {
 			continue
 		}
 		if auto {
@@ -1020,6 +1024,11 @@ func (s *Scheduler) runKeepalive(ctx context.Context, auto bool) {
 			}
 		}
 		ranAny = true
+		release, reserved := rt.reserve(st)
+		if !reserved {
+			continue
+		}
+		oldExpiresAt := a.ExpiresAtValue()
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			sessionDead := upstream.IsConfirmedSessionDead(err)
@@ -1032,7 +1041,8 @@ func (s *Scheduler) runKeepalive(ctx context.Context, auto bool) {
 						if saveErr := a.SaveAtomic(); saveErr != nil {
 							log.Printf("keepalive %s retry save: %v", logfmt.Label(st.UID, st.Nickname), saveErr)
 						}
-						rt.recordSuccess(st, "Token已刷新", true)
+						rt.recordSuccess(st, tokenRefreshMessage(a, oldExpiresAt, s.now()), true)
+						release()
 						continue
 					}
 					log.Printf("keepalive %s retry: %v", logfmt.Label(st.UID, st.Nickname), retryErr)
@@ -1057,15 +1067,59 @@ func (s *Scheduler) runKeepalive(ctx context.Context, auto bool) {
 				}
 			}
 			rt.recordFailure(st, err)
+			release()
 			continue
 		}
 		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
 		if err := a.SaveAtomic(); err != nil {
 			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
 		}
-		rt.recordSuccess(st, "Token已刷新", true)
+		rt.recordSuccess(st, tokenRefreshMessage(a, oldExpiresAt, s.now()), true)
+		release()
 	}
 	rt.finish(ctx)
+}
+
+func tokenRefreshMessage(a *auth.Auth, oldExpiresAt int64, now time.Time) string {
+	if oldExpiresAt > 0 {
+		remain := oldExpiresAt - now.Unix()
+		if remain < int64(maintenance.TokenForcedRefreshLead/time.Second) {
+			return "有效期不足 48 小时，已刷新"
+		}
+	}
+	if a != nil {
+		if exp := a.ExpiresAtValue(); exp > now.Unix() {
+			return "Token已刷新，有效期剩余 " + tokenRemainingText(exp-now.Unix())
+		}
+	}
+	return "Token已刷新"
+}
+
+// notifyTokenExpiring 在令牌首次进入强制续期窗口时回调一次 WARN。
+// 去重键为账号 + 本次到期时间，持久化在 CooldownEntry 中，重启后不会重复刷屏。
+func (s *Scheduler) notifyTokenExpiring(st pool.Status, now time.Time) {
+	if s == nil || s.cfg.OnTokenExpiring == nil || s.cfg.Cooldown == nil {
+		return
+	}
+	if st.ManualDisabled || st.Blocked || st.Disabled || st.UID == "" {
+		return
+	}
+	a := s.cfg.Pool.AuthByUID(st.UID)
+	if a == nil {
+		return
+	}
+	exp := a.ExpiresAtValue()
+	if exp <= 0 {
+		return
+	}
+	_, _, tag := s.cfg.Cooldown.ShouldSkipPreview("token", st.UID, a, false, now)
+	if tag != "forced_refresh" && tag != "forced_refresh_retry" {
+		return
+	}
+	if !s.cfg.Cooldown.MarkForcedRefreshNotified(st.UID, exp, now) {
+		return
+	}
+	s.cfg.OnTokenExpiring(st.UID, st.Nickname, exp)
 }
 
 // RunBalanceRefreshNow 并发查询余额并更新池内 credits。
@@ -1143,9 +1197,14 @@ func (s *Scheduler) runBalanceRefresh(ctx context.Context, auto bool) BalanceRef
 		go func(a *auth.Auth, uid string) {
 			defer wg.Done()
 			defer func() { <-s.balanceSlots }()
-			recordFailed := func() {
+			recordFailed := func(reason ...string) {
 				resultMu.Lock()
 				result.Failed++
+				text := "余额刷新失败"
+				if len(reason) > 0 && strings.TrimSpace(reason[0]) != "" {
+					text = reason[0]
+				}
+				result.FailedAccounts = append(result.FailedAccounts, BalanceFailure{UID: uid, Name: a.NicknameValue(), Reason: text})
 				resultMu.Unlock()
 			}
 			recordIsolated := func() {
@@ -1160,7 +1219,7 @@ func (s *Scheduler) runBalanceRefresh(ctx context.Context, auto bool) BalanceRef
 					recordIsolated()
 					return
 				}
-				recordFailed()
+				recordFailed(err.Error())
 			}
 			query := func() (int64, int64, int64, time.Time, int64, error) {
 				return s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
@@ -1182,7 +1241,7 @@ func (s *Scheduler) runBalanceRefresh(ctx context.Context, auto bool) BalanceRef
 						}
 						log.Printf("balance %s: refresh after 401 failed (no permanent penalty): %v", logfmt.Label(uid, a.NicknameValue()), refreshErr)
 						s.cfg.Pool.Cooldown(uid, pool.CoolSoft, time.Minute, "auth refresh transient failure")
-						recordFailed()
+						recordFailed(refreshErr.Error())
 						return
 					}
 					if saveErr := a.SaveAtomic(); saveErr != nil {
@@ -1203,14 +1262,14 @@ func (s *Scheduler) runBalanceRefresh(ctx context.Context, auto bool) BalanceRef
 							return
 						}
 						s.cfg.Pool.Cooldown(uid, pool.CoolSoft, time.Minute, "post-refresh HTTP 401")
-						recordFailed()
+						recordFailed(err.Error())
 						return
 					}
 					var ue *upstream.Error
 					if errors.As(err, &ue) && ue.Kind == upstream.ErrServer {
 						s.cfg.Pool.Cooldown(uid, pool.CoolSoft, time.Minute, "balance replay upstream error")
 					}
-					recordFailed()
+					recordFailed(err.Error())
 					return
 				}
 			}
@@ -1220,7 +1279,7 @@ func (s *Scheduler) runBalanceRefresh(ctx context.Context, auto bool) BalanceRef
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrServer {
 					s.cfg.Pool.Cooldown(uid, pool.CoolSoft, time.Minute, "balance upstream error")
 				}
-				recordFailed()
+				recordFailed(err.Error())
 				return
 			}
 			s.cfg.Pool.ClearSessionDead(uid)

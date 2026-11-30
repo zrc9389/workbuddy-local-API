@@ -7,9 +7,9 @@
   unlock   写：report -> agreement -> buddy/first（无猫号领免费猫）
 
 用法
-  python3 probe_active.py probe  00e26541
-  python3 probe_active.py report 0225284f
-  python3 probe_active.py unlock 0225284f --yes
+  python3 probe_active.py probe  acct0001
+  python3 probe_active.py report acct0002
+  python3 probe_active.py unlock acct0002 --yes
   python3 probe_active.py report ALL --yes --gap 1.05   # 全池
 
 注意
@@ -19,7 +19,7 @@
 """
 import json, os, sys, time, glob, argparse, urllib.request, urllib.error
 
-AUTHS = "/root/workbuddy2api/auths"
+AUTHS = "./auths"
 CHAT_BASE = "https://copilot.tencent.com"   # growth / report
 BILL_BASE = "https://www.codebuddy.cn"      # billing / report
 

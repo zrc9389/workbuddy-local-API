@@ -12,6 +12,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 )
 
 func TestMetaBindConflict409AndForceOverride(t *testing.T) {
@@ -22,6 +23,7 @@ func TestMetaBindConflict409AndForceOverride(t *testing.T) {
 	}
 	defer m.Close(context.Background())
 	p.cfg.Meta = m
+	p.cfg.OpsLog = opslog.New(t.TempDir())
 
 	dir := t.TempDir()
 	a1 := &auth.Auth{UID: "acct-a", FilePath: filepath.Join(dir, "a.json")}
@@ -34,6 +36,7 @@ func TestMetaBindConflict409AndForceOverride(t *testing.T) {
 		t.Fatal("no demo nodes")
 	}
 	nodeID := nodes[0].ID
+	nodeName := nodes[0].Name
 
 	// 1. acct-a binds to nodeID -> 200 OK
 	w := httptest.NewRecorder()
@@ -42,6 +45,20 @@ func TestMetaBindConflict409AndForceOverride(t *testing.T) {
 	p.MetaBind(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("acct-a bind status=%d body=%s", w.Code, w.Body.String())
+	}
+	events := p.cfg.OpsLog.Read(20, opslog.StatusOK)
+	foundBindAudit := false
+	for _, ev := range events {
+		if ev.Kind == opslog.KindEgressBinding && strings.Contains(ev.Summary, "绑定账号出口: acct-a") {
+			if !strings.Contains(ev.Summary, nodeName) && !strings.Contains(ev.Detail, nodeName) {
+				t.Fatalf("binding audit missing node name: %+v", ev)
+			}
+			foundBindAudit = true
+			break
+		}
+	}
+	if !foundBindAudit {
+		t.Fatalf("binding OK audit missing: %+v", events)
 	}
 
 	// 2. acct-a rebinds itself to nodeID -> 200 OK (no self-conflict)
@@ -93,5 +110,16 @@ func TestMetaBindConflict409AndForceOverride(t *testing.T) {
 	}
 	if len(m.Nodes().Bindings) != 2 {
 		t.Fatalf("expected 2 bindings after force bind, got %d", len(m.Nodes().Bindings))
+	}
+	after := m.Nodes()
+	var bound metacore.Node
+	for _, node := range after.Nodes {
+		if node.ID == nodeID {
+			bound = node
+			break
+		}
+	}
+	if !bound.Occupied || bound.OccupiedReason != "account" || bound.BindingCount != 2 || bound.OccupiedBy == "" {
+		t.Fatalf("post-force occupancy must match binding conflict source: %+v", bound)
 	}
 }

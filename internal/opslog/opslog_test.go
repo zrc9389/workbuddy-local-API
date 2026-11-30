@@ -1,6 +1,7 @@
 package opslog
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,5 +113,56 @@ func TestScheduleSkippedKindLabelAndWarnStatus(t *testing.T) {
 	warn := st.Read(10, StatusWarn)
 	if len(warn) != 1 || warn[0].ID != ev.ID {
 		t.Fatalf("warn events=%+v want schedule skipped event", warn)
+	}
+}
+
+func TestStoreCSTBucketsAndReadsLegacyUTCDateFile(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 30, 0, 30, 0, 0, opslogCST)
+	st := New(dir)
+	st.nowFn = func() time.Time { return now }
+
+	legacy := Event{
+		ID:      "legacy-utc",
+		Time:    time.Date(2026, 11, 29, 23, 0, 0, 0, opslogCST),
+		Kind:    KindSystemError,
+		Status:  StatusError,
+		Summary: "legacy file",
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ops-2026-11-29.jsonl"), append(raw, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ev := st.Record(Event{
+		Time:   now,
+		Kind:   KindTaskRound,
+		Status: StatusOK,
+		AccountReturns: []TaskAccountReturn{{
+			Name: "A", Step: "travel", Status: "skipped", SkipReason: "traveling",
+			NextAvailableText: "今日 10:45",
+		}},
+	})
+	if _, err := os.Stat(filepath.Join(dir, "ops-2026-11-30.jsonl")); err != nil {
+		t.Fatalf("event was not written to CST date bucket: %v", err)
+	}
+	got := st.Read(10, "")
+	if len(got) != 2 || got[0].ID != ev.ID {
+		t.Fatalf("Read merged events=%+v", got)
+	}
+	foundLegacy := false
+	for _, item := range got {
+		if item.ID == legacy.ID {
+			foundLegacy = true
+		}
+	}
+	if !foundLegacy {
+		t.Fatal("Read dropped legacy UTC-dated file within 24h")
+	}
+	if got[0].AccountReturns[0].SkipReason != "traveling" || got[0].AccountReturns[0].NextAvailableText != "今日 10:45" {
+		t.Fatalf("account return skip fields lost: %+v", got[0].AccountReturns[0])
 	}
 }

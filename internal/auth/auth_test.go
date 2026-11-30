@@ -371,13 +371,13 @@ func TestParseNicknameFallback(t *testing.T) {
 		},
 		{
 			name: "placeholder_unnamed_zh_falls_back_to_phone",
-			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"aac7d3a0-a894-4124-aff2-e17a379dbbe8","nickname":"未命名用户","phone":"13800001234"}}`,
-			want: "13800001234",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"acct0001-0000-4000-8000-000000000001","nickname":"未命名用户","phone":"13800138000"}}`,
+			want: "13800138000",
 		},
 		{
 			name: "placeholder_unnamed_zh_falls_back_to_uid",
-			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"aac7d3a0-a894-4124-aff2-e17a379dbbe8","nickname":"未命名用户"}}`,
-			want: "User-aac7d3a0",
+			raw:  `{"auth":{"accessToken":"at"},"account":{"uid":"acct0001-0000-4000-8000-000000000001","nickname":"未命名用户"}}`,
+			want: "User-acct0001",
 		},
 		{
 			name: "placeholder_unnamed_en_falls_back_to_uid",
@@ -412,27 +412,27 @@ func TestParseNicknameExtractsJWTPhoneOverFallback(t *testing.T) {
 		return hdr + "." + body + ".sig"
 	}
 
-	hkJWT := makeJWT(`{"login_method":"phone","login_value":"+852 67595864","preferred_username":"67595864"}`)
-	rawHK := `{"auth":{"accessToken":"` + hkJWT + `"},"account":{"uid":"aac7d3a0-a894-4124-aff2-e17a379dbbe8","nickname":"User-aac7d3a0"}}`
+	hkJWT := makeJWT(`{"login_method":"phone","login_value":"+852 91234567","preferred_username":"91234567"}`)
+	rawHK := `{"auth":{"accessToken":"` + hkJWT + `"},"account":{"uid":"acct0001-0000-4000-8000-000000000001","nickname":"User-acct0001"}}`
 	aHK, err := Parse([]byte(rawHK))
 	if err != nil {
 		t.Fatalf("Parse hk failed: %v", err)
 	}
-	if aHK.Nickname != "67****64" {
-		t.Fatalf("HK JWT fallback nickname = %q, want %q", aHK.Nickname, "67****64")
+	if aHK.Nickname != "91****67" {
+		t.Fatalf("HK JWT fallback nickname = %q, want %q", aHK.Nickname, "91****67")
 	}
 
-	cnJWT := makeJWT(`{"preferred_username":"19298278608"}`)
-	rawCN := `{"auth":{"accessToken":"` + cnJWT + `"},"account":{"uid":"5421671a-cbd2-4d7f-a50a-9b948c8b1eaf","nickname":"未命名用户"}}`
+	cnJWT := makeJWT(`{"preferred_username":"13800138000"}`)
+	rawCN := `{"auth":{"accessToken":"` + cnJWT + `"},"account":{"uid":"acct0002-0000-4000-8000-000000000002","nickname":"未命名用户"}}`
 	aCN, err := Parse([]byte(rawCN))
 	if err != nil {
 		t.Fatalf("Parse cn failed: %v", err)
 	}
-	if aCN.Nickname != "192****8608" {
-		t.Fatalf("CN JWT fallback nickname = %q, want %q", aCN.Nickname, "192****8608")
+	if aCN.Nickname != "138****8000" {
+		t.Fatalf("CN JWT fallback nickname = %q, want %q", aCN.Nickname, "138****8000")
 	}
 
-	rawCustom := `{"auth":{"accessToken":"` + hkJWT + `"},"account":{"uid":"aac7d3a0-a894-4124-aff2-e17a379dbbe8","nickname":"Alice"}}`
+	rawCustom := `{"auth":{"accessToken":"` + hkJWT + `"},"account":{"uid":"acct0001-0000-4000-8000-000000000001","nickname":"Alice"}}`
 	aCustom, err := Parse([]byte(rawCustom))
 	if err != nil {
 		t.Fatalf("Parse custom failed: %v", err)

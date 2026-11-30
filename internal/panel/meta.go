@@ -109,30 +109,13 @@ func (p *Panel) populateNodeBindingStats(result *metacore.NodesResponse) {
 	if result == nil {
 		return
 	}
-	allCounts := make(map[string]int, len(result.Bindings))
-	activeCounts := make(map[string]int, len(result.Bindings))
-	systemDefault := make(map[string]bool, len(result.Bindings))
-	for _, binding := range result.Bindings {
-		allCounts[binding.Node]++
-		if binding.UID == metacore.SystemDefaultEgressUID {
-			systemDefault[binding.Node] = true
-			continue
+	metacore.PopulateNodeBindingStats(result, func(uid string) bool {
+		if p.cfg.Pool == nil {
+			return true
 		}
-		active := true
-		if p.cfg.Pool != nil {
-			st, ok := p.cfg.Pool.Status(binding.UID)
-			active = ok && !st.Disabled && !st.ManualDisabled && !st.Paused && !st.DeletionPending
-		}
-		if active {
-			activeCounts[binding.Node]++
-		}
-	}
-	for i := range result.Nodes {
-		node := &result.Nodes[i]
-		node.BindingCount = allCounts[node.ID]
-		node.ActiveAccountBindingCount = activeCounts[node.ID]
-		node.SystemDefaultBound = systemDefault[node.ID]
-	}
+		st, ok := p.cfg.Pool.Status(uid)
+		return ok && !st.Disabled && !st.ManualDisabled && !st.Paused && !st.DeletionPending
+	})
 }
 
 func subscriptionCheckEvent(name, detail string, nodes int) opslog.Event {
@@ -319,6 +302,20 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "expected subscription id")
 			return
 		}
+		subLabel := v.ID
+		if sub, subErr := m.Subscription(v.ID); subErr == nil && strings.TrimSpace(sub.Name) != "" {
+			subLabel = sub.Name
+		}
+		unboundNames := make([]string, 0, 2)
+		addUnbound := func(uid string) {
+			name := p.accountDisplayName(uid)
+			for _, existing := range unboundNames {
+				if existing == name {
+					return
+				}
+			}
+			unboundNames = append(unboundNames, name)
+		}
 		select {
 		case accountMutationSlots <- struct{}{}:
 			defer func() { <-accountMutationSlots }()
@@ -350,6 +347,7 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 				p.cfg.Upstream.ForgetTransport(uid)
 			}
 			accountEgressService.Forget(a)
+			addUnbound(uid)
 			return func() error {
 				if current == "" {
 					return nil
@@ -372,6 +370,21 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 			metaError(w, err)
 			return
 		}
+		detail := fmt.Sprintf("订阅 %s 已删除", subLabel)
+		if len(unboundNames) > 0 {
+			detail += "；已解绑账号: " + strings.Join(unboundNames, "、")
+		} else {
+			detail += "；无关联账号"
+		}
+		detail += "；代理凭据已脱敏不记录"
+		p.recordOps(opslog.Event{
+			Time:    time.Now(),
+			Kind:    opslog.KindEgressBinding,
+			Status:  opslog.StatusOK,
+			Source:  "manual",
+			Summary: fmt.Sprintf("删除订阅并解绑账号: %s", subLabel),
+			Detail:  detail,
+		})
 		p.writeMetaInventory(w, http.StatusOK, map[string]any{"ok": true, "id": v.ID})
 		return
 	default:
@@ -486,6 +499,24 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 		metaError(w, err)
 		return
 	}
+	nodeName := v.Node
+	for _, node := range m.Nodes().Nodes {
+		if node.ID == v.Node {
+			if strings.TrimSpace(node.Name) != "" {
+				nodeName = node.Name
+			}
+			break
+		}
+	}
+	name := p.accountDisplayName(a.UID)
+	p.recordOps(opslog.Event{
+		Time:    time.Now(),
+		Kind:    opslog.KindEgressBinding,
+		Status:  opslog.StatusOK,
+		Source:  "manual",
+		Summary: fmt.Sprintf("绑定账号出口: %s -> %s", name, nodeName),
+		Detail:  fmt.Sprintf("账号 %s 已绑定出口节点 %s；代理凭据已脱敏不记录", name, nodeName),
+	})
 	nodes := p.nodesSnapshot()
 	egress := accountEgressSnapshot(a)
 	writeJSON(w, 200, map[string]any{

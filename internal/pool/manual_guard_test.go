@@ -1,9 +1,11 @@
 package pool
 
 import (
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
 func TestWholeAccountGuardKnownBalanceAndManual(t *testing.T) {
@@ -46,5 +48,106 @@ func TestManualAndKnownBalancePersist(t *testing.T) {
 	s, _ := q.Status("u")
 	if !s.ManualDisabled || !s.BalanceKnown || !s.BalanceBlocked {
 		t.Fatal(s)
+	}
+}
+
+func TestForceEnabledThreeStatePersistAndRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	p := New(path)
+	p.Add(&auth.Auth{UID: "u", Nickname: "Alpha"})
+	p.SetBalanceGuard(100)
+	p.SetCredits("u", 50, 1000)
+
+	s, _ := p.Status("u")
+	if !s.BalanceBlocked || s.ForceEnabled || p.Pick() != nil {
+		t.Fatalf("low guard initial state=%+v pick=%v", s, p.Pick())
+	}
+	if err := p.SetForceEnabled("u", true); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = p.Status("u")
+	if !s.ForceEnabled || s.ManualDisabled || s.BalanceBlocked || p.Pick() == nil {
+		t.Fatalf("forced state=%+v pick=%v", s, p.Pick())
+	}
+
+	p.SetManualDisabled("u", true)
+	s, _ = p.Status("u")
+	if !s.ManualDisabled || s.ForceEnabled || p.Pick() != nil {
+		t.Fatalf("manual disabled state=%+v pick=%v", s, p.Pick())
+	}
+	p.SetManualDisabled("u", false)
+	s, _ = p.Status("u")
+	if s.ManualDisabled || s.ForceEnabled || !s.BalanceBlocked || p.Pick() != nil {
+		t.Fatalf("restored low guard state=%+v pick=%v", s, p.Pick())
+	}
+
+	if err := p.SetForceEnabled("u", true); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+
+	q := New(path)
+	defer q.Close()
+	q.Add(&auth.Auth{UID: "u", Nickname: "Alpha"})
+	q.SetBalanceGuard(100)
+	s, _ = q.Status("u")
+	if !s.ForceEnabled || s.BalanceBlocked {
+		t.Fatalf("force_enabled not restored after restart: %+v", s)
+	}
+	if q.Pick() == nil {
+		t.Fatal("restored forced account should remain routable")
+	}
+
+	q.SetCredits("u", 100, 1000)
+	s, _ = q.Status("u")
+	if s.ForceEnabled || s.BalanceBlocked {
+		t.Fatalf("force_enabled must clear after balance recovery: %+v", s)
+	}
+	q.Close()
+
+	r := New(path)
+	defer r.Close()
+	r.Add(&auth.Auth{UID: "u", Nickname: "Alpha"})
+	r.SetBalanceGuard(100)
+	s, _ = r.Status("u")
+	if s.ForceEnabled {
+		t.Fatalf("cleared force_enabled must stay cleared after restart: %+v", s)
+	}
+}
+
+func TestLowGuardWarnCallbackDeduplicatesUntilRecovery(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u", Nickname: "Alpha"})
+	var got []int64
+	p.SetOnBalanceGuard(func(_, _ string, credits, _ int64) { got = append(got, credits) })
+	p.SetBalanceGuard(100)
+
+	p.SetCredits("u", 50, 1000)
+	p.SetCredits("u", 40, 1000)
+	p.SetCreditsDetailed("u", 30, 1000, 0, time.Time{}, 0)
+	if len(got) != 1 || got[0] != 50 {
+		t.Fatalf("expected one transition WARN at 50, got %v", got)
+	}
+	p.SetCredits("u", 150, 1000)
+	p.SetCredits("u", 25, 1000)
+	if len(got) != 2 || got[1] != 25 {
+		t.Fatalf("expected a new WARN after recovery transition, got %v", got)
+	}
+}
+
+func TestForceEnabledSuppressesAutoLowGuardWarn(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u"})
+	p.SetBalanceGuard(100)
+	p.SetCredits("u", 10, 1000)
+	if err := p.SetForceEnabled("u", true); err != nil {
+		t.Fatal(err)
+	}
+	p.SetCredits("u", 5, 1000)
+	var calls int
+	p.SetOnBalanceGuard(func(_, _ string, _, _ int64) { calls++ })
+	p.SetCredits("u", 4, 1000)
+	if calls != 0 {
+		t.Fatalf("forced account must not emit duplicate automatic low-guard WARN, got %d", calls)
 	}
 }

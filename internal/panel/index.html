@@ -225,6 +225,7 @@
         #project-page-view {
             padding-top: calc(58px * var(--ui-scale));
             padding-bottom: calc(14px * var(--ui-scale));
+            scrollbar-gutter: stable;
         }
         #editorial-stage-body {
             position: relative;
@@ -245,6 +246,7 @@
             padding: 4px 0;
             font-size: 11px;
             letter-spacing: 0.12em;
+            font-weight: 500;
             color: rgba(255, 255, 255, 0.36);
             transition: color 0.22s ease;
             white-space: nowrap;
@@ -258,7 +260,6 @@
         }
         .chapter-link.active {
             color: #ffffff;
-            font-weight: 500;
         }
 
         /* Comment 1: 底部操作按钮固定左右括号宽度与中间名称槽位宽度，彻底消除切换闪烁 */
@@ -410,15 +411,15 @@
             mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent 100%);
         }
 
-        /* 界面平滑渐显：纯透明度过渡，绝对零位移、零重叠、零黑闪 */
+        /* 界面平滑渐显：单层轻微上浮，零重叠、零黑闪 */
         .task-line-enter { animation: taskLineEnter 360ms ease-out both; }
         @keyframes pageStageEnter {
-            0% { opacity: 0.42; }
-            100% { opacity: 1; }
+            0% { opacity: 0.88; transform: translate3d(0, 4px, 0); }
+            100% { opacity: 1; transform: translate3d(0, 0, 0); }
         }
         .page-stage-enter {
             animation: pageStageEnter var(--page-enter-duration, 180ms) var(--ease-page-enter) both;
-            will-change: opacity;
+            will-change: opacity, transform;
         }
         @media (prefers-reduced-motion: reduce) {
             .editorial-soft-swap, .editorial-kpi-fade, .page-stage-enter, .svg-clip-spread-rect, .task-bar-grow, .task-skip-pop, .task-fault-pop, .task-line-enter {
@@ -1109,10 +1110,10 @@
                     [ &larr; MATRIX ]
                 </button>
                 <span class="w-[1px] h-3 bg-white/15 inline-block shrink-0"></span>
-                <span id="page-archive-tag" class="text-[10px] tracking-[0.22em] text-white/45 whitespace-nowrap inline-block w-[124px] font-mono shrink-0 overflow-hidden">01 // OVERVIEW</span>
+                <span id="page-archive-tag" class="text-[10px] tracking-[0.22em] text-white/45 whitespace-nowrap inline-block w-[176px] font-mono shrink-0 overflow-hidden">01 // OVERVIEW</span>
             </div>
 
-            <nav id="chapter-nav" class="flex items-center flex-nowrap space-x-3.5 shrink-0 whitespace-nowrap overflow-hidden">
+            <nav id="chapter-nav" class="flex items-center flex-1 min-w-0 justify-end flex-nowrap space-x-3.5 whitespace-nowrap overflow-hidden">
                 <button data-chapter="overview" class="chapter-link active">01 概览</button>
                 <button data-chapter="accounts" class="chapter-link">02 账号池</button>
                 <button data-chapter="egress" class="chapter-link">03 账号出口</button>
@@ -1137,7 +1138,7 @@
                 </div>
                 <!-- 标题与副标题：单行锁定，绝不换行折叠 -->
                 <div class="flex items-baseline space-x-4 h-[44px] overflow-hidden whitespace-nowrap shrink-0">
-                    <h2 id="page-title" class="text-[38px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-none whitespace-nowrap shrink-0 overflow-hidden max-w-[520px]">
+                    <h2 id="page-title" class="text-[38px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-none whitespace-nowrap shrink-0 overflow-hidden max-w-[520px]" style="display:inline-block;min-width:1px;">
                         SYSTEM OVERVIEW
                     </h2>
                     <span id="page-cn-subtitle" class="text-[13px] tracking-[0.18em] text-white/45 font-normal shrink-0">系统概览</span>

@@ -44,9 +44,19 @@ func (s *Service) SetStorage(path string) error {
 	if state.Running || (len(state.Steps) != 4 && len(state.Steps) != len(stepOrder)) {
 		return errors.New("invalid maintenance snapshot")
 	}
-	hydrateStepSnapshots(&state)
+	migrated := state.SchemaVersion < maintenanceSchemaVersion
+	if migrated {
+		migrateStatusToV2(&state, time.Now())
+	} else {
+		hydrateStepSnapshots(&state)
+	}
 	normalizeLastExecuted(&state)
 	s.state = state
+	if migrated {
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -71,10 +81,99 @@ func hydrateStepSnapshots(state *Status) {
 	}
 }
 
+func snapshotNewerThanStep(snap *StepSnapshot, st *Step) bool {
+	if snap == nil || st == nil || snap.FinishedAt.IsZero() {
+		return false
+	}
+	return st.FinishedAt.IsZero() || snap.FinishedAt.After(st.FinishedAt)
+}
+
+func applySnapshotAsCurrent(st *Step, snap *StepSnapshot) {
+	if st == nil || snap == nil {
+		return
+	}
+	st.State = snap.State
+	st.PrevSummary = snap.PrevSummary
+	st.StartedAt = snap.StartedAt
+	st.FinishedAt = snap.FinishedAt
+	st.DurationMS = snap.DurationMS
+	st.Completed = snap.Completed
+	st.Skipped = snap.Skipped
+	st.Failed = snap.Failed
+	st.Total = snap.Total
+	st.CreditsGained = snap.CreditsGained
+	st.Accounts = cloneAccountResults(snap.Accounts)
+}
+
+func expireStepForMigration(st *Step, now time.Time) {
+	if st == nil {
+		return
+	}
+	name := CanonicalStep(st.Name)
+	inNight := InNightWindowCST(now)
+	switch {
+	case name == "blackcat":
+		switch {
+		case !inNight && st.Failed > 0:
+			// A blocked/system-disabled failure is not a sleepy window miss.
+		case !inNight:
+			resetStepForPeriod(st, "dormant")
+		case st.State == "dormant":
+			resetStepForPeriod(st, "pending")
+		case !st.FinishedAt.IsZero() && CSTNightSessionKey(st.FinishedAt) != CSTNightSessionKey(now):
+			resetStepForPeriod(st, "pending")
+		}
+	case name == "token" && st.FinishedAt.IsZero():
+		resetStepForPeriod(st, "pending")
+	case !st.FinishedAt.IsZero() && CSTDate(st.FinishedAt) < CSTDate(now):
+		resetStepForPeriod(st, "pending")
+	}
+}
+
+func migrateStatusToV2(state *Status, now time.Time) {
+	if state == nil {
+		return
+	}
+	hydrateStepSnapshots(state)
+	for i := range state.Steps {
+		st := &state.Steps[i]
+		name := CanonicalStep(st.Name)
+		if name == "blackcat" && st.State == "dormant" {
+			// A dormant blackcat step has no current run. Old snapshots left behind
+			// by a closed window are presentation ghosts and must not be promoted
+			// back into today's result during the v1 -> v2 migration.
+			st.LastAttempt = nil
+			st.LastSubstantive = nil
+		}
+		if snapshotNewerThanStep(st.LastAttempt, st) {
+			applySnapshotAsCurrent(st, st.LastAttempt)
+		}
+		if st.LastAttempt != nil {
+			finalizeSnapshotTerminal(st.LastAttempt)
+			if stepSnapshotExpired(name, st.LastAttempt.FinishedAt, now) {
+				st.LastAttempt = nil
+			}
+		}
+		if st.LastSubstantive != nil {
+			finalizeSnapshotTerminal(st.LastSubstantive)
+			if stepSnapshotExpired(name, st.LastSubstantive.FinishedAt, now) {
+				st.LastSubstantive = nil
+			}
+		}
+		expireStepForMigration(st, now)
+		if st.State != "running" && st.State != "pending" && st.State != "dormant" && st.State != "cancelled" {
+			finalizeStepTerminal(st)
+		}
+	}
+	recomputeStatusSummary(state)
+	state.SchemaVersion = maintenanceSchemaVersion
+}
+
 func (s *Service) saveLocked() error {
 	if s.storagePath == "" || s.state.Running || (s.state.LastFinishedAt == "" && s.state.LastAutoRunAt == "") {
 		return nil
 	}
+	s.state.SchemaVersion = maintenanceSchemaVersion
 	data, err := json.Marshal(s.state)
 	if err != nil {
 		return err
@@ -116,6 +215,7 @@ func (s *Service) SeedStatusIfEmpty(st Status) error {
 		return errors.New("seed status requires 4 or 5 steps")
 	}
 	normalizeLastExecuted(&st)
+	st.SchemaVersion = maintenanceSchemaVersion
 	s.state = st
 	return s.saveLocked()
 }
@@ -146,6 +246,12 @@ func (s *Service) DeleteAccount(uid string) error {
 			if a.State == "failed" && step.Failed > 0 {
 				step.Failed--
 			}
+			if a.CreditsDelta > 0 {
+				step.CreditsGained -= a.CreditsDelta
+				if step.CreditsGained < 0 {
+					step.CreditsGained = 0
+				}
+			}
 			if step.Total > 0 {
 				step.Total--
 			}
@@ -157,10 +263,7 @@ func (s *Service) DeleteAccount(uid string) error {
 			step.LastSubstantive = nil
 		}
 	}
-	s.state.LastFailed = 0
-	for _, st := range s.state.Steps {
-		s.state.LastFailed += st.Failed
-	}
+	recomputeStatusSummary(&s.state)
 	if s.state.Running && s.storagePath != "" {
 		if err := os.Remove(s.storagePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -192,6 +295,6 @@ func (s *Service) Prune(now time.Time) error {
 	for _, name := range stepOrder {
 		steps = append(steps, Step{Name: name, State: "pending", Accounts: []AccountResult{}})
 	}
-	s.state = Status{Steps: steps}
+	s.state = Status{SchemaVersion: maintenanceSchemaVersion, Steps: steps}
 	return nil
 }

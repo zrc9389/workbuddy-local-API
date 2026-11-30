@@ -56,9 +56,6 @@ func (s *Scheduler) runTravel(ctx context.Context, auto bool) {
 	all := s.cfg.Pool.List()
 	candidates := make([]pool.Status, 0, len(all))
 	for _, st := range all {
-		if s.cfg.SkipDisabledInTasks && st.ManualDisabled {
-			continue
-		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.IsGlobal() || a.IsEnterprise() {
 			continue
@@ -87,14 +84,32 @@ func (s *Scheduler) runTravel(ctx context.Context, auto bool) {
 			return
 		}
 		ranAny = true
+		release, reserved := rt.reserve(st)
+		if !reserved {
+			continue
+		}
 		creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
-		msg, confirmed, err := s.travelOneOutcome(ctx, a)
+		result, err := s.travelOneResult(ctx, a)
 		creditsAfter := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 		if err != nil {
 			rt.recordFailure(st, err)
+			release()
 			continue
 		}
-		rt.recordSuccessCredits(st, msg, confirmed, maintenance.CreditsDeltaForStep("travel", creditsBefore, creditsAfter, 0, msg))
+		switch result.State {
+		case "skipped":
+			reason := result.SkipReason
+			if reason == "" {
+				reason = result.Outcome
+			}
+			rt.recordSkipOutcome(st, reason, result.Message, result.NextAt, result.Outcome)
+		case "failed":
+			rt.recordFailure(st, fmt.Errorf("%s", result.Message))
+		default:
+			rt.recordSuccessCreditsOutcome(st, result.Message, true,
+				maintenance.CreditsDeltaForStep("travel", creditsBefore, creditsAfter, 0, result.Message), result.Outcome)
+		}
+		release()
 	}
 	rt.finish(ctx)
 }
@@ -105,10 +120,15 @@ func (s *Scheduler) travelOne(ctx context.Context, a *auth.Auth) {
 }
 
 func (s *Scheduler) travelOneOutcome(ctx context.Context, a *auth.Auth) (string, bool, error) {
+	res, err := s.travelOneResult(ctx, a)
+	return res.Message, res.State == "done", err
+}
+
+func (s *Scheduler) travelOneResult(ctx context.Context, a *auth.Auth) (maintenance.StepResult, error) {
 	buddy, err := s.cfg.Upstream.BuddyInfo(a)
 	if err != nil {
 		log.Printf("travel %s: buddy-info: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
-		return "", false, err
+		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
 	}
 	if buddy == nil {
 		return s.travelAdopt(ctx, a)
@@ -116,7 +136,7 @@ func (s *Scheduler) travelOneOutcome(ctx context.Context, a *auth.Auth) (string,
 	ts, err := s.cfg.Upstream.TravelStatus(a)
 	if err != nil {
 		log.Printf("travel %s: status: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
-		return "", false, err
+		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
 	}
 	switch ts.State {
 	case travelStateArrived:
@@ -125,83 +145,132 @@ func (s *Scheduler) travelOneOutcome(ctx context.Context, a *auth.Auth) (string,
 		return s.travelDepart(a, ts)
 	case travelStateTraveling:
 		log.Printf("travel %s: skip (traveling record=%d)", logfmt.Label(a.UID, a.NicknameValue()), ts.RecordID)
-		return fmt.Sprintf("旅行中 (record=%d)", ts.RecordID), true, nil
+		return maintenance.StepResult{
+			State:      "skipped",
+			Message:    fmt.Sprintf("旅行中 (record=%d)", ts.RecordID),
+			Outcome:    maintenance.OutcomeTraveling,
+			SkipReason: maintenance.OutcomeTraveling,
+			NextAt:     s.now().Add(45 * time.Minute),
+		}, nil
 	default:
-		log.Printf("travel %s: skip (unknown state %q)", logfmt.Label(a.UID, a.NicknameValue()), ts.State)
-		return fmt.Sprintf("未知状态 (%s)", ts.State), false, nil
+		err := fmt.Errorf("未知状态 (%s)", ts.State)
+		log.Printf("travel %s: failed (unknown state %q)", logfmt.Label(a.UID, a.NicknameValue()), ts.State)
+		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
 	}
 }
 
 // travelDepart 空闲且未达当日上限时派出（每日 1 次，自然日 00:00 CST 重置）。
-func (s *Scheduler) travelDepart(a *auth.Auth, ts *upstream.TravelState) (string, bool, error) {
+func (s *Scheduler) travelDepart(a *auth.Auth, ts *upstream.TravelState) (maintenance.StepResult, error) {
 	if ts.DailyLimitReached {
 		log.Printf("travel %s: skip (daily limit reached)", logfmt.Label(a.UID, a.NicknameValue()))
-		return "今日旅行次数已用完", true, nil
+		return maintenance.StepResult{
+			State:      "skipped",
+			Message:    "今日旅行次数已用完",
+			Outcome:    maintenance.OutcomeDailyExhausted,
+			SkipReason: maintenance.OutcomeDailyExhausted,
+			NextAt:     maintenance.NextCSTDayStart(s.now()),
+		}, nil
 	}
 	if err := s.cfg.Upstream.TravelDepart(a, travelLocationID); err != nil {
 		log.Printf("travel %s: depart: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
-		return "", false, err
+		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
 	}
 	log.Printf("travel %s: depart ok location=%d", logfmt.Label(a.UID, a.NicknameValue()), travelLocationID)
-	return "已派出旅行", true, nil
+	return maintenance.StepResult{State: "done", Message: "已派出旅行", Outcome: maintenance.OutcomeDeparted}, nil
 }
 
 // travelClaim 到站领奖（必须带 record_id），领奖后若当日尚有派出额度则顺带派出新一趟。
-func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) (string, bool, error) {
+func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) (maintenance.StepResult, error) {
 	if ts.RecordID == 0 {
 		log.Printf("travel %s: claim skipped (arrived but no record_id)", logfmt.Label(a.UID, a.NicknameValue()))
-		return "到达但缺少 record_id", false, nil
+		return maintenance.StepResult{State: "skipped", Message: "到达但缺少 record_id", SkipReason: "missing_record_id"}, nil
 	}
 	reward, err := s.cfg.Upstream.TravelClaim(a, ts.RecordID)
 	if err != nil {
 		log.Printf("travel %s: claim record=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), ts.RecordID, err)
-		return "", false, err
+		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
 	}
 	log.Printf("travel %s: claim ok record=%d reward=%d", logfmt.Label(a.UID, a.NicknameValue()), ts.RecordID, reward)
 	s.refreshSingleAccountCredits(a)
-	if !ts.DailyLimitReached {
-		if depErr := s.cfg.Upstream.TravelDepart(a, travelLocationID); depErr == nil {
-			log.Printf("travel %s: compound depart ok location=%d", logfmt.Label(a.UID, a.NicknameValue()), travelLocationID)
-			if reward > 0 {
-				return fmt.Sprintf("已领奖 (+%d) 并已派出旅行", reward), true, nil
-			}
-			return "已领奖并已派出旅行", true, nil
-		}
-	}
+	base := "已领取旅行奖励"
 	if reward > 0 {
-		return fmt.Sprintf("已领取旅行奖励 (+%d)", reward), true, nil
+		base = fmt.Sprintf("已领取旅行奖励 (+%d)", reward)
 	}
-	return "已领取旅行奖励", true, nil
+	fresh, statusErr := s.cfg.Upstream.TravelStatus(a)
+	if statusErr != nil {
+		log.Printf("travel %s: post-claim status: %v", logfmt.Label(a.UID, a.NicknameValue()), statusErr)
+		return maintenance.StepResult{State: "done", Message: base, Outcome: maintenance.OutcomeClaimed}, nil
+	}
+	if fresh.DailyLimitReached {
+		return maintenance.StepResult{
+			State:   "done",
+			Message: base,
+			Outcome: maintenance.OutcomeDailyExhausted,
+			NextAt:  maintenance.NextCSTDayStart(s.now()),
+		}, nil
+	}
+	if depErr := s.cfg.Upstream.TravelDepart(a, travelLocationID); depErr == nil {
+		log.Printf("travel %s: compound depart ok location=%d", logfmt.Label(a.UID, a.NicknameValue()), travelLocationID)
+		if reward > 0 {
+			return maintenance.StepResult{State: "done", Message: fmt.Sprintf("已领奖 (+%d) 并已派出旅行", reward), Outcome: maintenance.OutcomeDeparted}, nil
+		}
+		return maintenance.StepResult{State: "done", Message: "已领奖并已派出旅行", Outcome: maintenance.OutcomeDeparted}, nil
+	}
+	return maintenance.StepResult{State: "done", Message: base, Outcome: maintenance.OutcomeClaimed}, nil
 }
 
 // travelAdopt 无猫时领养，链路：report → agreement → buddy/first。
-func (s *Scheduler) travelAdopt(ctx context.Context, a *auth.Auth) (string, bool, error) {
+func (s *Scheduler) travelAdopt(ctx context.Context, a *auth.Auth) (maintenance.StepResult, error) {
 	if s.adoptTriedToday(a.UID) {
-		return "今日已尝试领养，门槛未达", false, nil
+		return maintenance.StepResult{
+			State:      "skipped",
+			Message:    "今日已尝试领养，门槛未达",
+			Outcome:    maintenance.OutcomeAdoptIncomplete,
+			SkipReason: maintenance.OutcomeAdoptIncomplete,
+		}, nil
 	}
 	if err := s.cfg.Upstream.ReportChatActivity(a, upstream.NewRandomUUID(), ""); err != nil {
 		log.Printf("travel %s: adopt preflight report: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 	} else if !s.sleep(ctx, adoptReportGap) {
-		return "", false, ctx.Err()
+		return maintenance.StepResult{State: "failed", Message: ctx.Err().Error()}, ctx.Err()
 	}
 	if err := s.cfg.Upstream.BuddyAgreement(a); err != nil {
 		log.Printf("travel %s: agreement: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
-		return "", false, err
+		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
 	}
 	err := s.cfg.Upstream.BuddyFirst(a)
 	switch {
 	case err == nil:
 		s.refreshSingleAccountCredits(a)
 		log.Printf("travel %s: adopt ok (+300 credits)", logfmt.Label(a.UID, a.NicknameValue()))
-		return "领养成功 (+300)", true, nil
+		return s.travelAdoptDepart(a)
 	case upstream.IsBuddyTaskIncomplete(err):
 		s.markAdoptTried(a.UID)
 		log.Printf("travel %s: adopt skipped (conversation threshold not reached, retry tomorrow)", logfmt.Label(a.UID, a.NicknameValue()))
-		return "领养门槛未达，待后续重试", false, nil
+		return maintenance.StepResult{
+			State:      "skipped",
+			Message:    "领养门槛未达，待后续重试",
+			Outcome:    maintenance.OutcomeAdoptIncomplete,
+			SkipReason: maintenance.OutcomeAdoptIncomplete,
+		}, nil
 	default:
 		log.Printf("travel %s: adopt: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
-		return "", false, err
+		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
 	}
+}
+
+func (s *Scheduler) travelAdoptDepart(a *auth.Auth) (maintenance.StepResult, error) {
+	ts, err := s.cfg.Upstream.TravelStatus(a)
+	if err != nil {
+		return maintenance.StepResult{State: "done", Message: "已提交领养", Outcome: maintenance.OutcomeAdoptSubmitted}, nil
+	}
+	if ts.State == travelStateIdle && !ts.DailyLimitReached {
+		if depErr := s.cfg.Upstream.TravelDepart(a, travelLocationID); depErr == nil {
+			log.Printf("travel %s: adopt compound depart ok location=%d", logfmt.Label(a.UID, a.NicknameValue()), travelLocationID)
+			return maintenance.StepResult{State: "done", Message: "已领养并已派出旅行", Outcome: maintenance.OutcomeDeparted}, nil
+		}
+	}
+	return maintenance.StepResult{State: "done", Message: "已提交领养", Outcome: maintenance.OutcomeAdoptSubmitted}, nil
 }
 
 // adoptTriedToday 该账号当日是否已判定领养门槛未达。

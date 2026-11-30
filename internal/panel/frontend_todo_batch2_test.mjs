@@ -127,9 +127,11 @@ test('usage model rank drills into a 24H/6H model curve with model KPIs, local m
     assert.equal(dom.$('page-spec-2').textContent, compact(modelIn));
     assert.equal(dom.$('page-spec-3').textContent, `${modelCache.toFixed(1)}%`);
     const modelHtml = dom.$('editorial-stage-body').innerHTML;
-    assert.match(modelHtml, /data-usage-model-view="true"/);
-    assert.match(modelHtml, /MODEL \/\/ Model-A/);
+    assert.doesNotMatch(modelHtml, /data-usage-model-view/);
+    assert.doesNotMatch(modelHtml, /MODEL \/\/ Model-A/);
+    assert.match(modelHtml, /aria-label="模型 Model-A · 24H Token 曲线"/);
     assert.match(modelHtml, /<polyline/);
+    assert.match(modelHtml, /<div class="relative w-full h-\[132px\]">/);
     assert.equal(globalThis.localStorage.getItem('wb_usage_range'), '24H');
 
     globalThis.syncDynamicBottomButtons();
@@ -137,7 +139,34 @@ test('usage model rank drills into a 24H/6H model curve with model KPIs, local m
     assert.match(dom.$('btn-page-chord').getAttribute('data-scramble') || '', /^<-/);
     assert.equal(dom.$('btn-page-chord').getAttribute('data-scramble'), '<- EXIT');
 
-    globalThis.setUsageRange('6H');
+    const usageCalls = [];
+    const fetchBeforeRange = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+        const path = String(url);
+        usageCalls.push(path);
+        if (path.includes('/panel/api/usage?hours=6')) {
+            const sixSeries = globalSeries.slice(-6);
+            return { status: 200, ok: true, json: async () => ({
+                totals: {
+                    prompt_tokens: sixSeries.reduce((s, p) => s + p.prompt_tokens, 0),
+                    completion_tokens: sixSeries.reduce((s, p) => s + p.completion_tokens, 0),
+                    cache_hit_rate: 40
+                },
+                by_model: [{ key: 'Model-6H', requests: 6, prompt_tokens: 600, completion_tokens: 300, credits: 3 }],
+                series: sixSeries
+            }) };
+        }
+        return { status: 200, ok: true, json: async () => ({}) };
+    };
+    try {
+        globalThis.setUsageRange('6H');
+        await new Promise(resolve => setImmediate(resolve));
+    } finally {
+        globalThis.fetch = fetchBeforeRange;
+    }
+    assert.ok(usageCalls.some(path => path.includes('/panel/api/usage?hours=6')), 'switching to 6H must fetch the 6H usage window');
+    assert.equal(globalThis.WBState.usageByModelByRange['6H'][0].name, 'Model-6H');
+    assert.equal(globalThis.WBState.usageByModel, globalThis.WBState.usageByModelByRange['6H']);
     assert.equal(globalThis.localStorage.getItem('wb_usage_range'), '6H');
     const last6 = modelSeries.slice(-6);
     const hit6 = last6.reduce((s, p) => s + p.cache_hit_tokens, 0);
@@ -155,12 +184,16 @@ test('usage model rank drills into a 24H/6H model curve with model KPIs, local m
     assert.equal(globalThis.localStorage.getItem('wb_usage_view'), 'RANK');
     assert.equal(dom.$('spec-label-1').textContent, '6H 输出总量');
     assert.equal(dom.$('page-spec-3').textContent, '50.0%', 'closing the model must restore global KPIs');
-    assert.match(dom.$('editorial-stage-body').innerHTML, /data-action="open-usage-model"/);
+    const rank6Html = dom.$('editorial-stage-body').innerHTML;
+    assert.match(rank6Html, /data-action="open-usage-model"/);
+    assert.match(rank6Html, /按模型真实消耗统计 · 6H/);
+    assert.match(rank6Html, /data-model="Model-6H"/);
 
     const hLabels = count => Array.from({ length: count }, (_, i) => String(i).padStart(2, '0') + 'h');
     globalThis.WBState.usage6h = { labels: hLabels(6), axisTicks: hLabels(6), inVals: Array(6).fill(0), outVals: Array(6).fill(0) };
     globalThis.WBState.usage24h = { labels: hLabels(24), axisTicks: hLabels(24), inVals: Array(24).fill(0), outVals: Array(24).fill(0) };
     globalThis.WBState.usageRange = '24H';
+    globalThis.WBState.usageByModel = globalThis.WBState.usageByModelByRange['24H'];
 });
 
 function flushScrambleIntervals() {
@@ -683,22 +716,22 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
     assert.ok(taskDetHtml.indexOf('已完成账号明细') < taskDetHtml.indexOf('跳过账号明细'));
     assert.match(taskDetHtml, /u3[\s\S]*?触发限流[\s\S]*?tone-fault[^>]*>报错<\/span>/);
     assert.match(taskDetHtml, /u1[\s\S]*?title="已领取旅行奖励 \(\+5\)">已领奖<\/span>[\s\S]*?tone-forced[^>]*>\+5<\/span>/);
-    assert.match(taskDetHtml, /u2[\s\S]*?已停用[\s\S]*?tone-guard[^>]*>跳过<\/span>/);
+    assert.match(taskDetHtml, /u2[\s\S]*?停用跳过[\s\S]*?text-white\/45[^>]*>停用跳过<\/span>/);
     assert.match(taskDetHtml, /u4[\s\S]*?次日 00:00 可用[\s\S]*?tone-guard[^>]*>跳过<\/span>/);
     assert.doesNotMatch(taskDetHtml, />已完成<\/span>/);
     assert.doesNotMatch(taskDetHtml, /<span[^>]*>[^<]*北京时间自然日[^<]*<\/span>/);
     assert.match(readFileSync(new URL('./assets/tailwind.css', import.meta.url), 'utf8'), /\.tone-guard\s*\{[^}]*#f0c987/);
     assert.match(taskDetHtml, /overflow-y:auto/);
 
-    // Placeholder nickname fallback on frontend ("未命名用户" -> "User-aac7d3a0")
+    // Placeholder nickname fallback on frontend ("未命名用户" -> uid prefix)
     globalThis.syncOverviewData({
         accounts: [
-            { uid: 'aac7d3a0-0001-4000-8000', nickname: '未命名用户', realm: 'cn' },
-            { uid: '5421671a-0002', nickname: '192****8608', realm: 'cn' }
+            { uid: 'acct0001-0001-4000-8000', nickname: '未命名用户', realm: 'cn' },
+            { uid: 'acct0002-0002', nickname: '138****8000', realm: 'cn' }
         ]
     });
-    assert.equal(globalThis.WBState.accounts[0].name, 'User-aac7d3a0');
-    assert.equal(globalThis.WBState.accounts[1].name, '192****8608');
+    assert.equal(globalThis.WBState.accounts[0].name, 'User-acct0001');
+    assert.equal(globalThis.WBState.accounts[1].name, '138****8000');
 
     // 03 egress nodes: no idle node timeout banner when usable > 0; red fault banner only when active bound node timed out
     globalThis.WBState.currentChapter = 'egress';
@@ -805,4 +838,44 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
     const stateDetHtml = dom.$('editorial-stage-body').innerHTML;
     assert.match(stateDetHtml, /12153 session dead/);
     assert.match(stateDetHtml, /AlphaUser/);
+});
+
+test('03 activity detail shows streak bonus +N credits and keeps four columns', () => {
+    globalThis.WBState.currentChapter = 'tasks';
+    globalThis.WBState.tasks.selectedStepCode = null;
+    globalThis.syncMaintenanceData({
+        running: false,
+        paused: false,
+        today_credits_gained: 250,
+        steps: [
+            { name: 'token', state: 'done', total: 1, completed: 1, skipped: 0, failed: 0, accounts: [] },
+            { name: 'checkin', state: 'done', total: 1, completed: 1, skipped: 0, failed: 0, accounts: [] },
+            {
+                name: 'activity',
+                state: 'done',
+                total: 1,
+                completed: 1,
+                skipped: 0,
+                failed: 0,
+                credits_gained: 250,
+                accounts: [{
+                    uid: 'u-activity-detail',
+                    state: 'done',
+                    message: '活跃已上报 · 连登 7 天 · 礼包+100 · 兑换 7d (+250)',
+                    credits_delta: 250
+                }]
+            },
+            { name: 'travel', state: 'done', total: 1, completed: 1, skipped: 0, failed: 0, accounts: [] },
+            { name: 'blackcat', state: 'done', total: 1, completed: 1, skipped: 0, failed: 0, accounts: [] }
+        ]
+    });
+    assert.equal(globalThis.WBState.tasks.todayCreditsGained, 250);
+
+    globalThis.WBState.tasks.selectedStepCode = '03';
+    globalThis.renderEditorialStage(false);
+    const html = dom.$('editorial-stage-body').innerHTML;
+    assert.match(html, /03 每日活跃上报/);
+    assert.match(html, /grid-template-columns: 112px 52px minmax\(0, 1fr\) 68px;/);
+    assert.match(html, /title="活跃已上报 · 连登 7 天 · 礼包\+100 · 兑换 7d \(\+250\)">连登 7 天 · 礼包\+100 · 兑换 7d<\/span>/);
+    assert.match(html, /tone-forced[^>]*>\+250<\/span>/);
 });

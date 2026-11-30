@@ -34,8 +34,199 @@ func maintenanceCall(ctx context.Context, up *upstream.Client, a *auth.Auth, op 
 	return fn()
 }
 
+// StepResult 是维护动作的结构化结果：Done / Skipped / Failed 与 outcome 分离，
+// 避免调用方再靠中文消息猜测是否应记成功或进入何种冷却。
+type StepResult struct {
+	State      string    `json:"state"`
+	Message    string    `json:"message,omitempty"`
+	Outcome    string    `json:"outcome,omitempty"`
+	SkipReason string    `json:"skip_reason,omitempty"`
+	NextAt     time.Time `json:"next_at,omitempty"`
+}
+
+type ResultAction func(context.Context, string, string) (StepResult, error)
+
 func UpstreamAction(p *pool.Pool, up *upstream.Client) Action {
-	return upstreamActionAt(p, up, time.Now)
+	result := UpstreamResultAction(p, up)
+	return func(ctx context.Context, kind, uid string) (string, error) {
+		res, err := result(ctx, kind, uid)
+		return res.Message, err
+	}
+}
+
+// UpstreamResultAction 与 UpstreamAction 使用同一套上游语义，但保留旅行
+// outcome 与 skipped 状态，供维护流水线精确落账。
+func UpstreamResultAction(p *pool.Pool, up *upstream.Client) ResultAction {
+	return upstreamResultActionAt(p, up, time.Now)
+}
+
+func upstreamResultActionAt(p *pool.Pool, up *upstream.Client, now func() time.Time) ResultAction {
+	legacy := upstreamActionAt(p, up, now)
+	return func(ctx context.Context, kind, uid string) (StepResult, error) {
+		if CanonicalStep(kind) != "travel" {
+			msg, err := legacy(ctx, kind, uid)
+			res := StepResult{State: "done", Message: msg}
+			if err != nil {
+				res.State = "failed"
+			}
+			return res, err
+		}
+		return upstreamTravelResult(ctx, p, up, now, uid)
+	}
+}
+
+func upstreamTravelResult(ctx context.Context, p *pool.Pool, up *upstream.Client, now func() time.Time, uid string) (StepResult, error) {
+	if e := ctx.Err(); e != nil {
+		return StepResult{State: "failed", Message: e.Error()}, e
+	}
+	a := p.AuthByUID(uid)
+	if a == nil {
+		err := fmt.Errorf("account not found")
+		return StepResult{State: "failed", Message: err.Error()}, err
+	}
+	if a.IsGlobal() || a.IsEnterprise() {
+		return StepResult{State: "done", Message: "该账号不适用旅行"}, nil
+	}
+	var buddy *upstream.Buddy
+	if e := maintenanceCall(ctx, up, a, "travel-buddy-info", func() error {
+		var e error
+		buddy, e = up.BuddyInfo(a)
+		return e
+	}); e != nil {
+		return StepResult{State: "failed", Message: e.Error()}, e
+	}
+	if buddy == nil {
+		_ = maintenanceCall(ctx, up, a, "travel-pre-buddy-report", func() error {
+			return up.ReportChatActivity(a, fmt.Sprintf("pre-buddy-%d", now().UnixNano()), "")
+		})
+		timer := time.NewTimer(1050 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return StepResult{State: "failed", Message: ctx.Err().Error()}, ctx.Err()
+		case <-timer.C:
+		}
+		if e := maintenanceCall(ctx, up, a, "travel-buddy-agreement", func() error {
+			return up.BuddyAgreement(a)
+		}); e != nil {
+			return StepResult{State: "failed", Message: e.Error()}, e
+		}
+		if fe := maintenanceCall(ctx, up, a, "travel-buddy-first", func() error {
+			return up.BuddyFirst(a)
+		}); fe != nil {
+			if upstream.IsBuddyTaskIncomplete(fe) {
+				return StepResult{
+					State:      "skipped",
+					Message:    "领养门槛未达，待后续重试",
+					Outcome:    OutcomeAdoptIncomplete,
+					SkipReason: OutcomeAdoptIncomplete,
+				}, nil
+			}
+			return StepResult{State: "failed", Message: fe.Error()}, fe
+		}
+		refreshMaintenanceCredits(p, up, a)
+		log.Printf("[maintenance] account=%s travel adopt ok (+300 credits)", logfmt.UID8(uid))
+		return upstreamAdoptDepartResult(ctx, up, a, uid)
+	}
+	var st *upstream.TravelState
+	if e := maintenanceCall(ctx, up, a, "travel-status", func() error {
+		var e error
+		st, e = up.TravelStatus(a)
+		return e
+	}); e != nil {
+		return StepResult{State: "failed", Message: e.Error()}, e
+	}
+	switch st.State {
+	case "arrived":
+		if st.RecordID == 0 {
+			return StepResult{State: "skipped", Message: "到达但缺少 record_id", SkipReason: "missing_record_id"}, nil
+		}
+		var reward int64
+		if e := maintenanceCall(ctx, up, a, "travel-claim", func() error {
+			var e error
+			reward, e = up.TravelClaim(a, st.RecordID)
+			return e
+		}); e != nil {
+			return StepResult{State: "failed", Message: e.Error()}, e
+		}
+		refreshMaintenanceCredits(p, up, a)
+		base := "已领取旅行奖励"
+		if reward > 0 {
+			base = fmt.Sprintf("已领取旅行奖励 (+%d)", reward)
+		}
+		if st.DailyLimitReached {
+			return StepResult{State: "done", Message: base, Outcome: OutcomeDailyExhausted, NextAt: nextCSTDayStart(now())}, nil
+		}
+		if depErr := maintenanceCall(ctx, up, a, "travel-depart", func() error {
+			return up.TravelDepart(a, 4)
+		}); depErr == nil {
+			msg := "已领奖并已派出旅行"
+			if reward > 0 {
+				msg = fmt.Sprintf("已领奖 (+%d) 并已派出旅行", reward)
+			}
+			return StepResult{State: "done", Message: msg, Outcome: OutcomeDeparted}, nil
+		}
+		return StepResult{State: "done", Message: base, Outcome: OutcomeClaimed}, nil
+	case "idle":
+		if st.DailyLimitReached {
+			return StepResult{
+				State:      "skipped",
+				Message:    "今日旅行次数已用完",
+				Outcome:    OutcomeDailyExhausted,
+				SkipReason: OutcomeDailyExhausted,
+				NextAt:     nextCSTDayStart(now()),
+			}, nil
+		}
+		if e := maintenanceCall(ctx, up, a, "travel-depart", func() error {
+			return up.TravelDepart(a, 4)
+		}); e != nil {
+			return StepResult{State: "failed", Message: e.Error()}, e
+		}
+		return StepResult{State: "done", Message: "已派出旅行", Outcome: OutcomeDeparted}, nil
+	case "traveling":
+		return StepResult{
+			State:      "skipped",
+			Message:    fmt.Sprintf("旅行中 (record=%d)", st.RecordID),
+			Outcome:    OutcomeTraveling,
+			SkipReason: OutcomeTraveling,
+			NextAt:     now().Add(45 * time.Minute),
+		}, nil
+	default:
+		err := fmt.Errorf("unknown travel state %q", st.State)
+		return StepResult{State: "failed", Message: err.Error()}, err
+	}
+}
+
+func upstreamAdoptDepartResult(ctx context.Context, up *upstream.Client, a *auth.Auth, uid string) (StepResult, error) {
+	var st *upstream.TravelState
+	if e := maintenanceCall(ctx, up, a, "travel-status", func() error {
+		var e error
+		st, e = up.TravelStatus(a)
+		return e
+	}); e != nil {
+		return StepResult{State: "done", Message: "已提交领养", Outcome: OutcomeAdoptSubmitted}, nil
+	}
+	if st.State == "idle" && !st.DailyLimitReached {
+		if depErr := maintenanceCall(ctx, up, a, "travel-depart", func() error {
+			return up.TravelDepart(a, 4)
+		}); depErr == nil {
+			log.Printf("[maintenance] account=%s travel adopt+depart ok location=4", logfmt.UID8(uid))
+			return StepResult{State: "done", Message: "已领养并已派出旅行", Outcome: OutcomeDeparted}, nil
+		}
+	}
+	return StepResult{State: "done", Message: "已提交领养", Outcome: OutcomeAdoptSubmitted}, nil
+}
+
+func refreshMaintenanceCredits(p *pool.Pool, up *upstream.Client, a *auth.Auth) {
+	var rem, total int64
+	if err := maintenanceCall(context.Background(), up, a, "travel-balance", func() error {
+		var e error
+		rem, total, e = up.UserResource(a)
+		return e
+	}); err == nil {
+		p.SetCredits(a.UID, rem, total)
+		p.ReenableIfCredits(a.UID, rem, total)
+	}
 }
 
 func upstreamActionAt(p *pool.Pool, up *upstream.Client, now func() time.Time) Action {
@@ -82,30 +273,12 @@ func upstreamActionAt(p *pool.Pool, up *upstream.Client, now func() time.Time) A
 			p.ReenableIfCredits(uid, rem, total)
 			return "余额已回读", nil
 		case "activity":
-			if a.IsEnterprise() {
-				return "企业账号不适用", nil
-			}
-			if a.IsGlobal() {
-				return "国际版账号不适用连登", nil
-			}
 			id := fmt.Sprintf("local-%d", now().UnixNano())
-			if e := maintenanceCall(ctx, up, a, "activity-report", func() error {
-				return up.ReportChatActivity(a, id, id)
-			}); e != nil {
-				return "", e
+			res, e := RunActivityAccount(ctx, p, up, a, id, id)
+			if e != nil {
+				return res.Message, e
 			}
-			var days int
-			if e := maintenanceCall(ctx, up, a, "activity-streak", func() error {
-				var e error
-				days, e = up.GrowthStreak(a)
-				return e
-			}); e != nil {
-				return "", fmt.Errorf("活跃上报已接受，但连登回读失败: %w", e)
-			}
-			if days <= 0 {
-				return "", fmt.Errorf("活跃上报已接受，但连登尚未确认")
-			}
-			return fmt.Sprintf("活跃已上报，连登 %d 天", days), nil
+			return res.Message, nil
 		case "travel":
 			if a.IsGlobal() || a.IsEnterprise() {
 				return "该账号不适用旅行", nil

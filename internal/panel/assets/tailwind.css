@@ -208,6 +208,7 @@
         #project-page-view {
             padding-top: calc(58px * var(--ui-scale));
             padding-bottom: calc(14px * var(--ui-scale));
+            scrollbar-gutter: stable;
         }
         #editorial-stage-body {
             position: relative;
@@ -228,6 +229,7 @@
             padding: 4px 0;
             font-size: 11px;
             letter-spacing: 0.12em;
+            font-weight: 500;
             color: rgba(255, 255, 255, 0.36);
             transition: color 0.22s ease;
             white-space: nowrap;
@@ -241,7 +243,6 @@
         }
         .chapter-link.active {
             color: #ffffff;
-            font-weight: 500;
         }
 
         /* Comment 1: 底部操作按钮固定左右括号宽度与中间名称槽位宽度，彻底消除切换闪烁 */
@@ -403,21 +404,22 @@
             mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent 100%);
         }
 
-        /* 界面平滑渐显：纯透明度过渡，绝对零位移、零重叠、零黑闪 */
+        /* 界面平滑渐显：单层轻微上浮，零重叠、零黑闪 */
         @keyframes editorialSoftSwap {
-            0% { opacity: 0.42; }
-            100% { opacity: 1; }
+            0% { opacity: 0.88; transform: translate3d(0, 4px, 0); }
+            100% { opacity: 1; transform: translate3d(0, 0, 0); }
         }
         .editorial-soft-swap {
-            animation: editorialSoftSwap 180ms var(--ease-page-enter) both;
+            animation: editorialSoftSwap var(--page-enter-duration, 160ms) var(--ease-page-enter) both;
+            will-change: opacity, transform;
         }
         @keyframes pageStageEnter {
-            0% { opacity: 0.42; }
-            100% { opacity: 1; }
+            0% { opacity: 0.88; transform: translate3d(0, 4px, 0); }
+            100% { opacity: 1; transform: translate3d(0, 0, 0); }
         }
         .page-stage-enter {
             animation: pageStageEnter var(--page-enter-duration, 180ms) var(--ease-page-enter) both;
-            will-change: opacity;
+            will-change: opacity, transform;
         }
         @keyframes editorialKpiFade {
             0% { opacity: 0.32; }

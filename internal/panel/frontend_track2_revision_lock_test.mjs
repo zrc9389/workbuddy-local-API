@@ -197,7 +197,7 @@ test('refresh, account toggle and bind consume one response without redundant GE
         safeApiFetch: async (url, options) => { toggleCalls.push([url, options]); return {ok:true, account:{uid:'a', manual_disabled:true, revision:2}, overview:{accounts:[]}, nodes:{nodes:[]}}; },
         applyAccountMutationSnapshot: () => { applied++; return true; },
         syncOverviewData() {}, syncEgressData() {}, renderEditorialStage() {},
-        notifyEditorialStatus() {}, encodeURIComponent
+        notifyEditorialStatus() {}, encodeURIComponent, isRawLowBalance: () => false
     });
     await toggleContext.window.toggleAccountManual('a');
     assert.deepEqual(toggleCalls.map(call => call[0]), ['/panel/api/accounts/a/toggle_disabled']);
@@ -222,7 +222,7 @@ test('account toggle falls back to overview and nodes only when the response sna
         applyAccountMutationSnapshot: () => false,
         syncOverviewData: data => { state.overview = data; },
         syncEgressData: data => { state.nodes = data.nodes; },
-        renderEditorialStage() {}, notifyEditorialStatus() {}, encodeURIComponent
+        renderEditorialStage() {}, notifyEditorialStatus() {}, encodeURIComponent, isRawLowBalance: () => false
     });
     await toggle('a');
     assert.deepEqual(calls, ['/panel/api/accounts/a/toggle_disabled', '/panel/api/overview', '/panel/api/meta/nodes']);

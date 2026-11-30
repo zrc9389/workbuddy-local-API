@@ -72,9 +72,6 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 		if st.Paused {
 			continue
 		}
-		if s.cfg.SkipDisabledInTasks && st.ManualDisabled {
-			continue
-		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.IsGlobal() || a.IsEnterprise() {
 			continue
@@ -104,8 +101,13 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 			}
 		}
 		ranAny = true
+		release, reserved := rt.reserve(st)
+		if !reserved {
+			continue
+		}
 		if !upstream.InBlackcatHardWindow(nowForNightWindow()) {
 			log.Printf("blackcat: 临近北京时间 08:00 闭窗（>07:50），终止剩余批次防白天无效消耗")
+			release()
 			break
 		}
 		creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
@@ -113,21 +115,25 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 		if err != nil {
 			log.Printf("blackcat %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 			rt.recordFailure(st, err)
+			release()
 			continue
 		}
 		if need <= 0 {
 			rt.recordSuccess(st, "夜间对话已达标", true)
+			release()
 			continue
 		}
 		ok, err := s.cfg.Upstream.RunNightChats(a, int(need))
 		if err != nil {
 			log.Printf("blackcat %s: %d/%d 完成，中断: %v", logfmt.Label(a.UID, a.NicknameValue()), ok, need, err)
 			rt.recordFailure(st, err)
+			release()
 			continue
 		}
 		s.refreshSingleAccountCredits(a)
 		log.Printf("blackcat %s: 完成 %d 次夜间对话", logfmt.Label(a.UID, a.NicknameValue()), ok)
 		rt.recordSuccessCredits(st, fmt.Sprintf("完成 %d 次夜间对话", ok), true, maintenance.PositiveCreditsDelta(creditsBefore, maintenance.AccountCredits(s.cfg.Pool, st.UID)))
+		release()
 		if !auto && !s.sleep(ctx, activityAccountDelay) {
 			return
 		}

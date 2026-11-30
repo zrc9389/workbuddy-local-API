@@ -87,11 +87,22 @@ func TestMetaNodesExposeActiveAccountAndSystemDefaultBindings(t *testing.T) {
 	}
 	if n := got["demo/Local A"]; n.BindingCount != 2 || n.ActiveAccountBindingCount != 1 || n.SystemDefaultBound {
 		t.Fatalf("Local A counts = %+v", n)
+	} else if !n.Occupied || n.OccupiedReason != "account" || n.OccupiedBy != "active" || n.BoundUID != "active" {
+		t.Fatalf("Local A occupancy = %+v", n)
 	}
 	if n := got["demo/Local B"]; n.BindingCount != 2 || n.ActiveAccountBindingCount != 0 || n.SystemDefaultBound {
 		t.Fatalf("Local B counts = %+v", n)
+	} else if !n.Occupied || n.OccupiedReason != "deleted_account" || n.OccupiedBy == "" || n.BoundUID != n.OccupiedBy {
+		t.Fatalf("Local B residual occupancy = %+v", n)
 	}
 	if n := got["demo/Local C"]; n.BindingCount != 1 || n.ActiveAccountBindingCount != 0 || !n.SystemDefaultBound {
 		t.Fatalf("Local C counts = %+v", n)
+	} else if !n.Occupied || n.OccupiedReason != "system_default" || n.OccupiedBy != metacore.SystemDefaultEgressUID || n.BoundUID != metacore.SystemDefaultEgressUID {
+		t.Fatalf("Local C system-default occupancy = %+v", n)
+	}
+	for _, n := range result.Nodes {
+		if n.BindingCount == 0 && (n.Occupied || n.OccupiedReason != "" || n.BoundUID != "") {
+			t.Fatalf("unbound node marked occupied: %+v", n)
+		}
 	}
 }

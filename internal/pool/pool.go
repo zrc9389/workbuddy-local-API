@@ -58,6 +58,8 @@ type Pool struct {
 	// 仅在持 p.mu 时由 floorBlockedForModel 调用；回调不得反向调用 Pool 方法。
 	modelRateOf   func(realm, model string) string
 	onAutoDisable func(uid, name, reason string)
+	// onBalanceGuard 低额保护首次触发回调（释放锁后执行）。不得在回调中重入 Pool。
+	onBalanceGuard func(uid, name string, credits, low int64)
 	// 加权路由的闲置补偿调优（SetWeights 注入；默认值见 defaultIdle*）。
 	idleWeightPerHour float64
 	idleWeightMax     float64
@@ -254,6 +256,13 @@ func (p *Pool) SetOnAutoDisable(fn func(uid, name, reason string)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.onAutoDisable = fn
+}
+
+// SetOnBalanceGuard 注入余额首次跌破低额保护阈值的回调（释放锁后触发）。
+func (p *Pool) SetOnBalanceGuard(fn func(uid, name string, credits, low int64)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onBalanceGuard = fn
 }
 
 // SetMaxInFlight 注入单账号最大在途请求数；0 = 不限。负值保留原值。

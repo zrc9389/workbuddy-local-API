@@ -152,7 +152,8 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			creditsEarliestExpiry:    s.CreditsEarliestExpiry,
 			creditsEarliestRemaining: s.CreditsEarliestRemaining,
 			disabled:                 s.Disabled,
-			manualDisabled:           s.ManualDisabled, balanceKnown: s.BalanceKnown || s.Credits > 0, guardLow: p.balanceGuardLow,
+			manualDisabled:           s.ManualDisabled, forceEnabled: s.ForceEnabled,
+			balanceKnown: s.BalanceKnown || s.Credits > 0, guardLow: p.balanceGuardLow,
 			paused:           s.Paused,
 			reason:           s.Reason,
 			until:            s.Until,
@@ -166,6 +167,20 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			softStreak:       s.SoftStreak,
 			sessionDeadFails: s.SessionDeadFails,
 			consecutiveFails: s.ConsecutiveFails,
+		}
+		// 三态互斥：手动停用优先于强行启用，修复旧状态/异常写入的叠加态。
+		if e.manualDisabled && e.forceEnabled {
+			e.forceEnabled = false
+			p.dirty.Store(true)
+		}
+		// 低额保护去重标记随恢复状态初始化，避免重启后把既有低额状态重复记一条 WARN。
+		e.lowGuardNotified = e.balanceBelowGuard()
+		// 阈值在加载后才由配置注入；guardLow<=0 时不能据此判定"余额已恢复"，
+		// 否则重启会误清刚刚持久化的强行启用。SetBalanceGuard 会在阈值注入后
+		// 立即执行同一套清理逻辑。
+		if e.forceEnabled && e.guardLow > 0 && !e.balanceBelowGuard() {
+			e.forceEnabled = false
+			p.dirty.Store(true)
 		}
 		// 到期快照按当前时刻惰性清洗：已过期、零剩余或超出总余额的脏数据不恢复。
 		if e.creditsExpiring < 0 {
@@ -292,7 +307,8 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			Credits:        e.credits,
 			CreditsTotal:   e.creditsTotal,
 			Disabled:       e.disabled,
-			ManualDisabled: e.manualDisabled, BalanceKnown: e.balanceKnown,
+			ManualDisabled: e.manualDisabled, ForceEnabled: e.forceEnabled,
+			BalanceKnown:             e.balanceKnown,
 			Paused:                   e.paused,
 			Reason:                   e.reason,
 			Until:                    e.until,

@@ -82,11 +82,11 @@ func (s *Scheduler) scheduleSkipPending(kind taskKind, slot time.Time) int {
 	return pending
 }
 
-func scheduleSkipCandidate(kind taskKind, st pool.Status, a *auth.Auth, skipDisabled bool) bool {
+func scheduleSkipCandidate(kind taskKind, st pool.Status, a *auth.Auth, _ bool) bool {
 	if a == nil || st.Blocked || st.Disabled || st.DeletionPending {
 		return false
 	}
-	if st.ManualDisabled && skipDisabled {
+	if st.ManualDisabled {
 		return false
 	}
 	switch kind {

@@ -2,8 +2,10 @@ package maintenance
 
 import (
 	"context"
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -22,6 +24,12 @@ func TestStartStepsPreservesUntouchedStepStates(t *testing.T) {
 		return "ok", nil
 	})
 	defer svc.Close()
+	night := time.Date(2026, 11, 30, 23, 10, 0, 0, CSTZone)
+	cooldown, err := NewCooldownStoreWithNow(filepath.Join(t.TempDir(), "cooldown.json"), func() time.Time { return night })
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetPolicy(Policy{Cooldown: cooldown})
 
 	if svc.StartSteps(nil) {
 		t.Fatal("empty steps should be rejected")
@@ -52,19 +60,22 @@ func TestStartStepsPreservesUntouchedStepStates(t *testing.T) {
 		t.Fatalf("token step after stage 1 = %+v, want pending", st1.Steps[0])
 	}
 
-	// Stage 2: execute token only; steps 2-5 keep their finished results.
-	if !svc.StartSteps([]string{"token"}) {
-		t.Fatal("stage 2 StartSteps failed")
+	// Stage 2: token is system-only and must be rejected by the manual entry.
+	if svc.StartSteps([]string{"token"}) {
+		t.Fatal("StartSteps must reject system-only token step")
 	}
-	st2 := waitFinished(t, svc)
+	if svc.StartSteps([]string{"checkin", "token"}) {
+		t.Fatal("StartSteps must reject mixed steps containing token")
+	}
 	mu.Lock()
 	gotStage2 := append([]string(nil), calls...)
 	mu.Unlock()
-	if len(gotStage2) != 1 || gotStage2[0] != "token:u1" {
-		t.Fatalf("stage 2 calls = %v want [token:u1]", gotStage2)
+	if len(gotStage2) != 0 {
+		t.Fatalf("token rejection must not run any step, calls = %v", gotStage2)
 	}
-	if st2.Steps[0].Name != "token" || st2.Steps[0].State != "done" || st2.Steps[0].Completed != 1 {
-		t.Fatalf("token step after stage 2 = %+v", st2.Steps[0])
+	st2 := svc.Status()
+	if st2.Steps[0].Name != "token" || st2.Steps[0].State != "pending" || st2.Steps[0].Completed != 0 || len(st2.Steps[0].Accounts) != 0 {
+		t.Fatalf("token step after rejection = %+v, want untouched pending", st2.Steps[0])
 	}
 	if st2.Steps[1].Name != "checkin" || st2.Steps[1].State != "done" || st2.Steps[1].Completed != 1 {
 		t.Fatalf("checkin step should be preserved after stage 2, got %+v", st2.Steps[1])

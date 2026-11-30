@@ -63,8 +63,9 @@ func TestCheckinDoneExpiredYesterday(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
-	raw = []byte(strings.Replace(string(raw), time.Now().Format("2006-01-02"), yesterday, 1))
+	nowCST := time.Now().In(poolCST)
+	yesterday := poolDateKey(nowCST.AddDate(0, 0, -1))
+	raw = []byte(strings.Replace(string(raw), poolDateKey(nowCST), yesterday, 1))
 	if err := os.WriteFile(fp, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -547,7 +547,7 @@ func poolWithDisabledAccount() *pool.Pool {
 	return p
 }
 
-// TestRunCheckinSkipsDisabledByDefault 缺省（开关未开）下禁用账号不签到——锁定既有行为。
+// TestRunCheckinSkipsSystemDisabledByDefault 系统禁用账号不签到。
 func TestRunCheckinIncludesDisabledByDefault(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 500}
 	srv := f.server()
@@ -558,13 +558,12 @@ func TestRunCheckinIncludesDisabledByDefault(t *testing.T) {
 	s := New(Config{Pool: p, Upstream: up, CheckinHours: []int{9, 21}, KeepaliveHours: []int{22}})
 
 	s.RunCheckinNow()
-	if got := f.checkinCalls.Load(); got != 2 {
-		t.Errorf("checkin calls=%d want 2", got)
+	if got := f.checkinCalls.Load(); got != 1 {
+		t.Errorf("checkin calls=%d want 1", got)
 	}
 }
 
-// TestRunCheckinIncludesDisabledWhenConfigured 开关打开后禁用账号也签到，
-// 但**不被解冻**（ReenableIfCredits 对 disabled 是 no-op），且**仍不参与选号**。
+// TestRunCheckinIncludesDisabledWhenConfigured 旧配置开关不再覆盖系统禁用红线。
 func TestRunCheckinIncludesDisabledWhenConfigured(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 500}
 	srv := f.server()
@@ -579,8 +578,8 @@ func TestRunCheckinIncludesDisabledWhenConfigured(t *testing.T) {
 	})
 
 	s.RunCheckinNow()
-	if got := f.checkinCalls.Load(); got != 2 {
-		t.Errorf("checkin calls=%d want 2（u1 + 禁用号 u2）", got)
+	if got := f.checkinCalls.Load(); got != 1 {
+		t.Errorf("checkin calls=%d want 1（系统禁用号 u2 不发请求）", got)
 	}
 	if st, _ := p.Status("u2"); !st.Disabled {
 		t.Errorf("禁用号签到后不应被自动解冻: %+v", st)
@@ -591,8 +590,7 @@ func TestRunCheckinIncludesDisabledWhenConfigured(t *testing.T) {
 	}
 }
 
-// TestRunKeepaliveIncludesDisabledRenewsToken 开关打开后禁用账号也续期 token
-// （轮换用法下保持闲置号可用的关键）。
+// TestRunKeepaliveIncludesDisabledRenewsToken 旧配置开关不再续期系统禁用账号。
 func TestRunKeepaliveIncludesDisabledRenewsToken(t *testing.T) {
 	f := &fakeUpstream{}
 	srv := f.server()
@@ -603,8 +601,8 @@ func TestRunKeepaliveIncludesDisabledRenewsToken(t *testing.T) {
 	s := New(Config{Pool: p, Upstream: up, IncludeDisabledInTasks: true})
 
 	s.RunKeepaliveNow()
-	if got := f.refreshCalls.Load(); got != 2 {
-		t.Errorf("refresh calls=%d want 2（含禁用号续期 token）", got)
+	if got := f.refreshCalls.Load(); got != 1 {
+		t.Errorf("refresh calls=%d want 1（系统禁用号不续期 token）", got)
 	}
 }
 
@@ -640,14 +638,14 @@ func TestSetIncludeDisabledInTasksHot(t *testing.T) {
 	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunCheckinNow()
-	if got := f.checkinCalls.Load(); got != 2 {
-		t.Fatalf("前置：两个账号均应签到，got %d", got)
+	if got := f.checkinCalls.Load(); got != 1 {
+		t.Fatalf("前置：仅可用账号应签到，got %d", got)
 	}
 
 	s.SetIncludeDisabledInTasks(true)
 	s.RunCheckinNow()
-	if got := f.checkinCalls.Load(); got != 4 {
-		t.Errorf("热更新后 checkin calls=%d want 4", got)
+	if got := f.checkinCalls.Load(); got != 2 {
+		t.Errorf("热更新后 checkin calls=%d want 2", got)
 	}
 }
 
@@ -710,8 +708,8 @@ func TestPausedVsDisabledTaskParticipation(t *testing.T) {
 
 	s.RunCheckinNow()
 	// u1（正常）+ u2（暂停）签到；u3（禁用）跳过 ⇒ 2 次
-	if got := f.checkinCalls.Load(); got != 3 {
-		t.Errorf("checkin calls=%d want 3（正常、暂停和禁用均参与）", got)
+	if got := f.checkinCalls.Load(); got != 2 {
+		t.Errorf("checkin calls=%d want 2（正常和暂停参与，系统禁用失败不请求）", got)
 	}
 }
 

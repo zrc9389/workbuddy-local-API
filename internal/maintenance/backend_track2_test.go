@@ -114,7 +114,7 @@ func TestShouldSkipNextAtCST(t *testing.T) {
 	}
 }
 
-func TestLastSubstantivePreservedAcrossPureSkipAndReload(t *testing.T) {
+func TestTopStepTracksLatestPureSkipWhileHistoryPreserved(t *testing.T) {
 	daysAgo := time.Now().In(CSTZone)
 	now := cstAt(daysAgo, 10, 0)
 	cur := now
@@ -159,8 +159,8 @@ func TestLastSubstantivePreservedAcrossPureSkipAndReload(t *testing.T) {
 	})
 
 	step := svc.Status().Steps[1]
-	if step.State != "done" || step.Completed != 2 || step.Skipped != 0 || step.Total != 2 || len(step.Accounts) != 2 {
-		t.Fatalf("substantive snapshot should stay visible, got %+v", step)
+	if step.State != "skipped" || step.Completed != 0 || step.Skipped != 2 || step.Total != 2 || len(step.Accounts) != 2 {
+		t.Fatalf("top step must show the latest pure-skip result, got %+v", step)
 	}
 	if step.LastAttempt == nil || step.LastAttempt.Completed != 0 || step.LastAttempt.Skipped != 2 {
 		t.Fatalf("pure-skip attempt not recorded: %+v", step.LastAttempt)
@@ -185,8 +185,8 @@ func TestLastSubstantivePreservedAcrossPureSkipAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	restoredStep := restored.Status().Steps[1]
-	if restoredStep.Completed != 2 || restoredStep.Skipped != 0 || restoredStep.State != "done" {
-		t.Fatalf("reloaded status lost substantive display: %+v", restoredStep)
+	if restoredStep.Completed != 0 || restoredStep.Skipped != 2 || restoredStep.State != "skipped" {
+		t.Fatalf("reloaded status lost latest pure-skip display: %+v", restoredStep)
 	}
 	if restoredStep.LastAttempt == nil || restoredStep.LastAttempt.Skipped != 2 {
 		t.Fatalf("reloaded status lost attempt snapshot: %+v", restoredStep.LastAttempt)
@@ -194,8 +194,8 @@ func TestLastSubstantivePreservedAcrossPureSkipAndReload(t *testing.T) {
 
 	cur = nextCSTDayStart(now)
 	rolled := svc.Status().Steps[1]
-	if rolled.State != "pending" || rolled.Total != 0 || len(rolled.Accounts) != 0 || rolled.LastSubstantive != nil {
-		t.Fatalf("CST day rollover must expire substantive snapshot, got %+v", rolled)
+	if rolled.State != "pending" || rolled.Total != 0 || len(rolled.Accounts) != 0 || rolled.LastSubstantive != nil || rolled.LastAttempt != nil || rolled.DurationMS != 0 {
+		t.Fatalf("CST day rollover must clear result and history snapshots, got %+v", rolled)
 	}
 	svc.SyncExternalStep(RoundSummary{
 		Task:       "checkin",
@@ -247,26 +247,26 @@ func TestLastSubstantiveExpiresAtBlackcatClose(t *testing.T) {
 	eight := time.Date(now.Year(), now.Month(), now.Day()+1, 8, 0, 0, 0, CSTZone)
 	cur = eight
 	step := svc.Status().Steps[4]
-	if step.LastSubstantive != nil || step.State != "dormant" || step.Total != 0 || len(step.Accounts) != 0 {
+	if step.LastSubstantive != nil || step.LastAttempt != nil || step.State != "dormant" || step.Total != 0 || len(step.Accounts) != 0 {
 		t.Fatalf("blackcat 08:00 close must expire substantive snapshot, got %+v", step)
 	}
 }
 
-func TestStatusHonorsPersistedLastSubstantive(t *testing.T) {
+func TestV1MigrationPromotesNewerAttemptOverSubstantiveTop(t *testing.T) {
 	now := cstAt(time.Now(), 10, 0)
 	path := filepath.Join(t.TempDir(), "maintenance-status.json")
+	started := now.Add(-18 * time.Second)
 	activeSkip := &StepSnapshot{
-		State: "done", FinishedAt: now.Add(time.Minute), Completed: 0, Skipped: 2, Total: 2,
+		State: "done", StartedAt: now.Add(time.Minute), FinishedAt: now.Add(time.Minute + 240*time.Millisecond), DurationMS: 240, Completed: 0, Skipped: 2, Total: 2,
 		Accounts: []AccountResult{
 			{UID: "u1", State: "skipped", SkipReason: "cooldown"},
 			{UID: "u2", State: "skipped", SkipReason: "cooldown"},
 		},
 	}
 	substantive := &StepSnapshot{
-		State: "done", FinishedAt: now, Completed: 2, Total: 2,
+		State: "failed", StartedAt: started, FinishedAt: now, DurationMS: 18000, Completed: 0, Failed: 1, Total: 1,
 		Accounts: []AccountResult{
-			{UID: "u1", State: "done", Message: "签到成功"},
-			{UID: "u2", State: "done", Message: "签到成功"},
+			{UID: "u1", State: "failed", Message: "temporary upstream error"},
 		},
 	}
 	state := Status{
@@ -274,7 +274,7 @@ func TestStatusHonorsPersistedLastSubstantive(t *testing.T) {
 		LastAutoTask:  "checkin",
 		Steps: []Step{
 			{Name: "token", State: "pending", Accounts: []AccountResult{}},
-			{Name: "checkin", State: activeSkip.State, FinishedAt: activeSkip.FinishedAt, Completed: 0, Skipped: 2, Total: 2, Accounts: activeSkip.Accounts, LastAttempt: activeSkip, LastSubstantive: substantive},
+			{Name: "checkin", State: substantive.State, StartedAt: substantive.StartedAt, FinishedAt: substantive.FinishedAt, DurationMS: substantive.DurationMS, Completed: 0, Failed: 1, Total: 1, Accounts: substantive.Accounts, LastAttempt: activeSkip, LastSubstantive: substantive},
 			{Name: "activity", State: "pending", Accounts: []AccountResult{}},
 			{Name: "travel", State: "pending", Accounts: []AccountResult{}},
 			{Name: "blackcat", State: "pending", Accounts: []AccountResult{}},
@@ -293,8 +293,11 @@ func TestStatusHonorsPersistedLastSubstantive(t *testing.T) {
 		t.Fatal(err)
 	}
 	step := svc.Status().Steps[1]
-	if step.Completed != 2 || step.Skipped != 0 || step.Total != 2 || len(step.Accounts) != 2 || step.Accounts[0].State != "done" {
-		t.Fatalf("persisted LastSubstantive was not honored: %+v", step)
+	if step.State != "skipped" || step.Completed != 0 || step.Failed != 0 || step.Skipped != 2 || step.Total != 2 || step.DurationMS != 240 {
+		t.Fatalf("newer LastAttempt was not promoted: %+v", step)
+	}
+	if svc.Status().LastFailed != 0 || svc.Status().LastResult != "ok" || svc.Status().SchemaVersion != maintenanceSchemaVersion {
+		t.Fatalf("migration summary not recomputed: %+v", svc.Status())
 	}
 }
 
@@ -332,8 +335,8 @@ func TestInProcessPureSkipPreservesProgressAndSummaryNext(t *testing.T) {
 		t.Fatalf("pure skip should not call upstream, calls=%d", calls)
 	}
 	step := svc.Status().Steps[1]
-	if step.Completed != 1 || step.Skipped != 0 || step.Total != 1 || len(step.Accounts) != 1 {
-		t.Fatalf("in-process pure skip overwrote progress bar: %+v", step)
+	if step.State != "skipped" || step.Completed != 0 || step.Skipped != 1 || step.Total != 1 || len(step.Accounts) != 1 {
+		t.Fatalf("in-process pure skip must become the current top result: %+v", step)
 	}
 	if step.LastAttempt == nil || step.LastAttempt.Skipped != 1 {
 		t.Fatalf("in-process attempt snapshot missing: %+v", step.LastAttempt)

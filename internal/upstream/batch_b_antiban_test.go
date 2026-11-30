@@ -24,7 +24,7 @@ func TestBatchBNoStaticSchoolMachineIDOrWb2apiLiteralsAndWebUAAligned(t *testing
 	b2 := mpEventBase(a2)
 	m1, _ := b1["machineId"].(string)
 	m2, _ := b2["machineId"].(string)
-	if m1 == "" || m2 == "" || m1 == "0655736a-607f-4d9d-b430-58176ee9a090" || m2 == "0655736a-607f-4d9d-b430-58176ee9a090" {
+	if m1 == "" || m2 == "" || m1 == "00000000-0000-4000-8000-000000000000" || m2 == "00000000-0000-4000-8000-000000000000" {
 		t.Fatalf("hardcoded school machineId leaked: m1=%q m2=%q", m1, m2)
 	}
 	if m1 == m2 {

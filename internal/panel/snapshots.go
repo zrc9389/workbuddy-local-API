@@ -55,12 +55,12 @@ func (p *Panel) usageSnapshot(r *http.Request) any {
 }
 
 func (p *Panel) logsSnapshot(r *http.Request) any {
-	req := &http.Request{URL: &url.URL{Path: "/panel/api/logs"}}
+	req := &http.Request{URL: &url.URL{Path: "/panel/api/request_logs", RawQuery: "summary=1&limit=50"}}
 	if r != nil {
 		req = r.Clone(r.Context())
-		req.URL = &url.URL{Path: "/panel/api/logs"}
+		req.URL = &url.URL{Path: "/panel/api/request_logs", RawQuery: "summary=1&limit=50"}
 	}
-	return captureJSON(p.logsHandler, req)
+	return captureJSON(p.requestLogs, req)
 }
 
 func (p *Panel) nodesSnapshot() any {

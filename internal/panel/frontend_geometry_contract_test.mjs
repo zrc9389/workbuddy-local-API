@@ -19,6 +19,61 @@ function runFunction(source, name, globals) {
   return vm.runInContext(`${accountImportNoticeSource}\n${source}; ${name}`, context);
 }
 
+function readChapterMeta() {
+  const start = html.indexOf('const CHAPTER_META = {');
+  assert.notEqual(start, -1, 'missing CHAPTER_META');
+  const endMarker = '\n        };';
+  const end = html.indexOf(endMarker, start);
+  assert.ok(end > start, 'missing CHAPTER_META boundary');
+  return vm.runInNewContext(`${html.slice(start, end + endMarker.length)}; CHAPTER_META`, {});
+}
+
+function buildGeometry(geoId) {
+  const factory = runFunction(
+    functionSource('        function buildOriginalGeometry(geoId) {', '        // ==================== 框内三维平滑插值变形与纯虚线连接状态机 ===================='),
+    'buildOriginalGeometry',
+    { Math },
+  );
+  return JSON.parse(JSON.stringify(factory(geoId)));
+}
+
+test('scheduler reuses the exact tasks cross-frame geometry', () => {
+  const tasks = buildGeometry('tasks');
+  const scheduler = buildGeometry('scheduler');
+  assert.deepEqual(scheduler, tasks);
+  assert.equal(scheduler.verts.length, tasks.verts.length);
+  assert.equal(scheduler.edges.length, tasks.edges.length);
+  assert.ok(scheduler.verts.length < 32, 'scheduler must not use the 32-vertex star model');
+});
+
+test('gateway reuses the exact overview obelisk geometry', () => {
+  const overview = buildGeometry('overview');
+  const gateway = buildGeometry('gateway');
+  const fallback = buildGeometry('unknown-chapter');
+  assert.deepEqual(gateway, overview);
+  assert.deepEqual(fallback, overview);
+  assert.equal(gateway.verts.length, overview.verts.length);
+  assert.equal(gateway.edges.length, overview.edges.length);
+  assert.equal(Math.max(...gateway.verts.map(([, y]) => Math.abs(y))), 64);
+});
+
+test('chapter metadata maps gateway and scheduler to canonical geometry ids', () => {
+  const meta = readChapterMeta();
+  assert.equal(meta.scheduler.geoId, 'tasks');
+  assert.equal(meta.scheduler.geoLabel, 'CROSS FRAME');
+  assert.equal(meta.gateway.geoId, 'overview');
+  assert.equal(meta.gateway.geoLabel, 'OBELISK');
+  assert.doesNotMatch(html, /KEPLER STAR|STELLATED DODECAHEDRON|32-VERTEX|小星状十二面体|CONDUIT SLAB/);
+});
+
+test('step detail title bar keeps one divider and the first group has no border-t', () => {
+  const detail = functionSource('const sectionTitle = (text, first) =>', 'const detailGroups =');
+  assert.match(html, /justify-between items-center border-b border-white\/10 pb-2\.5/);
+  assert.match(detail, /first \? 'pt-1 pb-1' : '[^']*border-t border-white\/10[^']*'/);
+  assert.doesNotMatch(detail, /grid-template[^\n]*border-t/);
+  assert.match(html, /detailGroups\.map\(\(group, idx\) => `\$\{sectionTitle\(group\.title, idx === 0\)\}/);
+});
+
 test('expiry cursor keeps its last selected point on mouseout and redraw', () => {
   const state = {packageModelHoverIdx: -1};
   const line = {attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }};
@@ -39,7 +94,8 @@ test('expiry cursor keeps its last selected point on mouseout and redraw', () =>
 test('actual geometry account delete requires confirmation, calls backend and only mutates after success', async () => {
   const calls = [], notices = [];
   const account = {uid: 'acct-1', name: 'Primary'};
-  const state = {accounts: [account], accountPage: 0};
+  const state = {accounts: [account], accountPage: 0, frozenAccountNodeIds: ['stale'], frozenAccountNodesUid: 'acct-1'};
+  let cacheClears = 0;
   let accepted = false, response = {ok: true};
   const handler = runFunction(
     functionSource('window.deleteAccountItem = async function(uid) {', '        document.getElementById(\'btn-about\')'),
@@ -51,6 +107,7 @@ test('actual geometry account delete requires confirmation, calls backend and on
       soundscape: {triggerTileNote() {}},
       notifyEditorialStatus: value => notices.push(value),
       updateEditorialKeyFigures() {}, renderEditorialStage() {}, Math, encodeURIComponent,
+      clearAccountNodeOrderCache: () => { cacheClears++; state.frozenAccountNodeIds = null; state.frozenAccountNodesUid = null; },
       feedbackTarget: null, revisionConflictEpoch: 0,
       beginActionFeedback: () => { const finish = () => {}; finish.locked = false; return finish; },
     },
@@ -69,6 +126,8 @@ test('actual geometry account delete requires confirmation, calls backend and on
   response = {ok: true};
   await handler('acct-1');
   assert.equal(state.accounts.length, 0, 'successful backend delete updates the UI');
+	  assert.equal(cacheClears, 1, 'successful delete clears the frozen node order');
+	  assert.equal(state.frozenAccountNodeIds, null);
 });
 
 test('actual geometry refresh calls the component endpoint and treats partial results as failure state', async () => {
@@ -93,8 +152,58 @@ test('actual geometry refresh calls the component endpoint and treats partial re
   assert.equal(calls[0][0], '/panel/api/refresh');
   assert.equal(calls.length, 6);
   assert.ok(calls.some(([url]) => url === '/panel/api/usage?hours=24'));
-  assert.match(notices.at(-1), /packages/);
+  assert.match(notices.at(-1), /刷新部分成功/);
+  assert.match(notices.at(-1), /积分构成/);
   assert.ok(frameStates.includes('error'), 'partial result must not flash success');
+});
+
+test('global refresh applies partial snapshots, reports failed accounts, and refreshes active 6H usage', async () => {
+  const calls = [], applied = [], notices = [], finishStates = [];
+  const refresh = runFunction(
+    functionSource('        async function triggerGlobalDataRefresh() {', '        document.getElementById(\'btn-refresh-all\')'),
+    'triggerGlobalDataRefresh',
+    {
+      feedbackTarget: null,
+      beginActionFeedback: () => { const finish = state => finishStates.push(state); finish.locked = false; return finish; },
+      soundscape: {triggerTileNote() {}}, IS_PROD_ENV: true,
+      WBState: {usageRange: '6H'}, usageRangeRequestSeq: 0,
+      safeApiFetch: async (url, options) => {
+        calls.push([url, options]);
+        if (url === '/panel/api/refresh') return {
+          ok: false, partial: true,
+          components: {
+            balance: {ok: true, total: 3, completed: 2, failed: 1, failed_accounts: [{name: 'Broken-A'}]},
+            usage: {ok: false}
+          },
+          snapshot: {
+            overview: {accounts: [{uid: 'u1', credits: 9}]},
+            nodes: {nodes: [{id: 'n1'}]},
+            packages: {accounts: [{uid: 'u1', remain: 9, size: 20, packages: []}]},
+            logs: {entries: []},
+            usage: {totals: {prompt_tokens: 1, completion_tokens: 2}, by_model: [], series: []}
+          }
+        };
+        if (url === '/panel/api/usage?hours=6') return {totals: {prompt_tokens: 3, completion_tokens: 4}, by_model: [{key: 'M6'}], series: []};
+        return null;
+      },
+      syncOverviewData: value => applied.push(['overview', value]),
+      syncEgressData: value => applied.push(['nodes', value]),
+      syncPackagesData: value => applied.push(['packages', value]),
+      syncLogsData: value => applied.push(['logs', value]),
+      syncUsageData: (value, range) => applied.push(['usage', value, range]),
+      notifyEditorialStatus: value => notices.push(value),
+      Promise, Object, pageTransition: {state: 'IN_PAGE'}, renderEditorialStage() { applied.push(['render']); },
+    },
+  );
+  await refresh();
+  assert.deepEqual(calls.map(([url]) => url), ['/panel/api/refresh', '/panel/api/usage?hours=6']);
+  assert.deepEqual(applied.map(item => item[0]), ['overview', 'nodes', 'packages', 'logs', 'usage', 'usage', 'render']);
+  assert.equal(applied[4][2], '24H');
+  assert.equal(applied[5][2], '6H');
+  assert.match(notices.at(-1), /刷新部分成功[\s\S]*快照已更新/);
+  assert.match(notices.at(-1), /用量存储/);
+  assert.match(notices.at(-1), /Broken-A/);
+  assert.equal(finishStates.at(-1), 'error');
 });
 
 test('maintenance results escape markup and avoid repainting unchanged state', () => {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -30,7 +31,12 @@ func TestPerStepCreditsDeltaPersistsAndAvoidsDoubleCounting(t *testing.T) {
 		return "ok", nil
 	})
 	defer svc.Close()
-	svc.SetPolicy(Policy{OnRoundComplete: func(sum RoundSummary) {
+	night := time.Date(2026, 11, 30, 23, 10, 0, 0, CSTZone)
+	cooldown, err := NewCooldownStoreWithNow(filepath.Join(t.TempDir(), "cooldown.json"), func() time.Time { return night })
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetPolicy(Policy{Cooldown: cooldown, OnRoundComplete: func(sum RoundSummary) {
 		summaries = append(summaries, sum)
 	}})
 	storage := filepath.Join(t.TempDir(), "maintenance-status.json")
@@ -50,6 +56,12 @@ func TestPerStepCreditsDeltaPersistsAndAvoidsDoubleCounting(t *testing.T) {
 		"blackcat": 25,
 	}
 	for _, step := range st.Steps {
+		if step.Name == "token" {
+			if step.State != "pending" || len(step.Accounts) != 0 {
+				t.Fatalf("token must stay pending for system-only execution: %+v", step)
+			}
+			continue
+		}
 		if len(step.Accounts) != 1 {
 			t.Fatalf("%s accounts=%+v want 1", step.Name, step.Accounts)
 		}
@@ -80,6 +92,12 @@ func TestPerStepCreditsDeltaPersistsAndAvoidsDoubleCounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, step := range saved.Steps {
+		if step.Name == "token" {
+			if step.State != "pending" || len(step.Accounts) != 0 {
+				t.Fatalf("persisted token must stay pending: %+v", step)
+			}
+			continue
+		}
 		if len(step.Accounts) != 1 || step.Accounts[0].CreditsDelta != want[step.Name] {
 			t.Fatalf("persisted %s = %+v want credits_delta %d", step.Name, step.Accounts, want[step.Name])
 		}

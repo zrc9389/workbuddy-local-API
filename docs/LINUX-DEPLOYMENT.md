@@ -100,20 +100,20 @@ sudo -u workbuddy-local /opt/workbuddy-local/deployment/linux/start.sh \
 
 退出优先 Ctrl+C 并等日志结束，不把 kill -9 当正常停机。
 
-### 3.3 升级到 3.1.0 与面板在线自动更新
+### 3.3 升级到 3.1.1 与面板在线自动更新
 
-`3.0.1 预览版 / 测试版` 不能依赖旧版面板自动更新完成升级，请先手动下载 `3.1.0` 发行包或匹配架构的 `wb2api`，按本次 `SHA256SUMS.txt` 核验后再替换；`3.0.1 正式版`、`3.0.2` 及以上用户可使用面板检查并下载更新。升级只替换程序文件，保留 `/etc/workbuddy-local/config.json`、`/var/lib/workbuddy-local` 下的账号、状态、用量和密码数据，不重新生成配置，也不覆盖账号目录。
+`3.0.1 预览版 / 测试版` 不能依赖旧版面板自动更新完成升级，请先手动下载 `3.1.1` 发行包或匹配架构的 `wb2api`，按本次 `SHA256SUMS.txt` 核验后再替换；`3.0.1 正式版`、`3.0.2` 及以上用户可使用面板检查并下载更新。升级只替换程序文件，保留 `/etc/workbuddy-local/config.json`、`/var/lib/workbuddy-local` 下的账号、状态、用量和密码数据，不重新生成配置，也不覆盖账号目录。
 
 推荐的人工替换步骤（适用于保持 `/opt/workbuddy-local` 为 `root:root` 只读权限的部署）：
 
 ```sh
 # 以 amd64 为例；arm64 请替换包名。先核对归档与本次 SHA256SUMS.txt。
-tar -xzf workbuddy-local-v3.1.0-linux-amd64.tar.gz
-cd workbuddy-local-v3.1.0-linux-amd64
+tar -xzf workbuddy-local-v3.1.1-linux-amd64.tar.gz
+cd workbuddy-local-v3.1.1-linux-amd64
 sha256sum -c SHA256SUMS.txt
 sudo systemctl stop workbuddy-local.service
-sudo install -d -m 0700 /root/workbuddy-backup-pre-3.1.0
-sudo cp -a /opt/workbuddy-local/wb2api /root/workbuddy-backup-pre-3.1.0/wb2api
+sudo install -d -m 0700 /root/workbuddy-backup-pre-3.1.1
+sudo cp -a /opt/workbuddy-local/wb2api /root/workbuddy-backup-pre-3.1.1/wb2api
 sudo install -m 0755 -o root -g root ./wb2api /opt/workbuddy-local/wb2api
 sudo systemctl start workbuddy-local.service
 sudo systemctl status --no-pager workbuddy-local.service

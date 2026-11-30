@@ -115,13 +115,20 @@ func TestScheduledTasksSkipBlockedAccounts(t *testing.T) {
 		t.Fatalf("expected 4 round summaries (checkin/activity/travel/blackcat), got %d", len(summaries))
 	}
 	for _, sum := range summaries {
-		if sum.Failed != 1 || sum.Skipped != 0 {
-			t.Fatalf("%s summary=%+v want Failed=1 Skipped=0", sum.Task, sum)
+		if sum.Failed != 1 || sum.Skipped != 1 {
+			t.Fatalf("%s summary=%+v want Failed=1 Skipped=1", sum.Task, sum)
 		}
+		seenManual := false
 		for _, ar := range sum.AccountReturns {
 			if ar.UID == "u-manual-1" {
-				t.Fatalf("%s manual-disabled account entered summary: %+v", sum.Task, ar)
+				seenManual = true
+				if ar.State != "skipped" || ar.SkipReason != "disabled" || !ar.DisabledSkipped {
+					t.Fatalf("%s manual-disabled account must be explicit skipped: %+v", sum.Task, ar)
+				}
 			}
+		}
+		if !seenManual {
+			t.Fatalf("%s manual-disabled account missing from account returns: %+v", sum.Task, sum.AccountReturns)
 		}
 	}
 }

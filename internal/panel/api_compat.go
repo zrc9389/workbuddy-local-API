@@ -244,14 +244,24 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 	result := map[string]any{}
 	var packagesSnapshot any = map[string]any{}
 	allOK := true
+	anyOK := false
 	if p.cfg.Scheduler == nil {
 		result["balance"] = map[string]any{"ok": false, "error": "scheduler unavailable"}
 		allOK = false
 	} else {
 		b := p.cfg.Scheduler.RunBalanceRefreshNow()
-		result["balance"] = map[string]any{"ok": b.Failed == 0, "total": b.Total, "completed": b.Completed, "failed": b.Failed, "isolated": b.Isolated}
+		result["balance"] = map[string]any{
+			"ok":              b.Failed == 0,
+			"total":           b.Total,
+			"completed":       b.Completed,
+			"failed":          b.Failed,
+			"isolated":        b.Isolated,
+			"failed_accounts": b.FailedAccounts,
+		}
 		if b.Failed != 0 {
 			allOK = false
+		} else {
+			anyOK = true
 		}
 	}
 	if p.cfg.Usage == nil {
@@ -263,6 +273,7 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 			allOK = false
 		} else {
 			result["usage"] = map[string]any{"ok": true}
+			anyOK = true
 		}
 	}
 	if p.cfg.RequestLog == nil {
@@ -271,6 +282,7 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s := p.cfg.RequestLog.Snapshot()
 		result["errors"] = map[string]any{"ok": true, "recent": len(s.Recent), "failed": s.Failed}
+		anyOK = true
 	}
 	// Reuse the packages handler so refresh has the same upstream semantics as
 	// the packages view.  Capture its JSON without emitting a second response.
@@ -288,6 +300,7 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 			if json.Unmarshal(rec.body, &body) == nil {
 				result["packages"] = map[string]any{"ok": true, "data": body}
 				packagesSnapshot = body
+				anyOK = true
 			} else {
 				result["packages"] = map[string]any{"ok": false, "error": "invalid package response"}
 				allOK = false
@@ -295,10 +308,7 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	status := http.StatusOK
-	if !allOK {
-		// Keep the component-level report in the body, but expose failure at the
-		// HTTP boundary so callers cannot mistake an unavailable refresh service
-		// for a successful operation.
+	if p.cfg.Scheduler == nil || p.cfg.Pool == nil || !anyOK {
 		status = http.StatusServiceUnavailable
 	}
 	usageSnapshot := any(map[string]any{})
@@ -307,6 +317,7 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, status, map[string]any{
 		"ok":         allOK,
+		"partial":    !allOK,
 		"components": result,
 		"snapshot": map[string]any{
 			"overview": p.overviewSnapshot(r),

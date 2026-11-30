@@ -68,8 +68,10 @@ type Status struct {
 	Blocked         bool   `json:"blocked,omitempty"`
 	DeletionPending bool   `json:"deletion_pending,omitempty"`
 	ManualDisabled  bool   `json:"manual_disabled"`
+	ForceEnabled    bool   `json:"force_enabled"`
 	BalanceKnown    bool   `json:"balance_known"`
 	BalanceBlocked  bool   `json:"balance_blocked"`
+	BalanceGuardLow int64  `json:"balance_guard_low"`
 	SystemBlocked   bool   `json:"system_blocked"`
 	UID             string `json:"uid"`
 	Nickname        string `json:"nickname,omitempty"`
@@ -194,13 +196,19 @@ type entry struct {
 	deleting        bool
 	deletionPending bool
 	manualDisabled  bool
-	balanceKnown    bool
-	guardLow        int64
-	a               *auth.Auth
-	credits         int64
-	creditsTotal    int64   // 积分总额度（UserResource 聚合；0 = 未知）
-	creditFrac      float64 // 小数积分累加器（0.0 ~ 1.0，防止 <0.5 积分扣费归零）
-	currentWeight   float64 // Nginx SWRR 平滑加权轮询当前运行态权重
+	// forceEnabled 低额保护下的人工强制放行。独立于 manualDisabled：强行启用时
+	// 账号照常参与选号与保号任务；余额恢复至阈值以上后自动清除。
+	forceEnabled bool
+	balanceKnown bool
+	guardLow     int64
+	// lowGuardNotified 低额保护状态跃迁去重（运行态）：仅在从未触发跃迁到已触发时
+	// 回调一次 WARN，后续余额刷新不重复触发；余额恢复后复位。
+	lowGuardNotified bool
+	a                *auth.Auth
+	credits          int64
+	creditsTotal     int64   // 积分总额度（UserResource 聚合；0 = 未知）
+	creditFrac       float64 // 小数积分累加器（0.0 ~ 1.0，防止 <0.5 积分扣费归零）
+	currentWeight    float64 // Nginx SWRR 平滑加权轮询当前运行态权重
 	// creditsExpiring 配置窗口内即将过期的可用积分子集，是 credits 的一部分。
 	// creditsEarliestExpiry / creditsEarliestRemaining 是全部未来到期批次中的最早一批；
 	// 两者均由签到/余额刷新更新，供 earliest-expiry 路由和状态观测使用。
@@ -438,6 +446,7 @@ func (e *entry) fallbackKind(now time.Time) string {
 // stateAccount 单个账号的持久化状态（JSON tag 全小写下划线，向后兼容：缺字段零值）。
 type stateAccount struct {
 	ManualDisabled bool      `json:"manual_disabled"`
+	ForceEnabled   bool      `json:"force_enabled,omitempty"`
 	BalanceKnown   bool      `json:"balance_known"`
 	Credits        int64     `json:"credits"`
 	CreditsTotal   int64     `json:"credits_total,omitempty"`
@@ -570,6 +579,11 @@ const (
 // New 构建池；stateFp 非空时尝试加载旧状态，并启动后台周期性落盘 goroutine。
 
 func (e *entry) balanceBlocked() bool {
+	return e.balanceBelowGuard() && !e.forceEnabled
+}
+
+// balanceBelowGuard 仅判定余额是否落在低额保护区间，不受强行启用影响。
+func (e *entry) balanceBelowGuard() bool {
 	return e.guardLow > 0 && e.balanceKnown && e.creditsTotal != -1 && e.credits < e.guardLow
 }
 

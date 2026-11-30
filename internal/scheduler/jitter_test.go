@@ -134,9 +134,10 @@ func TestRunBatchAppliesWakeupJitterAndAccountStagger(t *testing.T) {
 		t.Fatalf("expected 6 wakeup jitter sleeps (one per task kind), got %d (all sleeps=%v)", wakeupCount, sleeps)
 	}
 	// 3 个账号 -> 每轮多账号任务有 2 次账号间错峰；
-	// 覆盖 checkin(2) + streak(2) + travel(2) + balanceRefresh(2) + activity(2) + keepalive(2) + blackcat(2) = 14 次
-	if staggerCount != 14 {
-		t.Fatalf("expected 14 per-account stagger sleeps across 7 account loops, got %d (all sleeps=%v)", staggerCount, sleeps)
+	// 覆盖 checkin(2) + travel(2) + balanceRefresh(2) + activity(2) + keepalive(2) + blackcat(2) = 12 次。
+	// 连登奖励链已并入 activity，不再在 checkin 后单独产生一轮 stagger。
+	if staggerCount != 12 {
+		t.Fatalf("expected 12 per-account stagger sleeps across 6 account loops, got %d (all sleeps=%v)", staggerCount, sleeps)
 	}
 }
 

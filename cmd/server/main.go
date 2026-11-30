@@ -47,7 +47,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-var appVersion = "3.1.0"
+var appVersion = "3.1.1"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -189,8 +189,8 @@ func run() error {
 	localAuth.SetOnCooldownLock(func(stage int, until time.Time) {
 		opsLog.Record(opslog.Event{
 			Time:    time.Now(),
-			Kind:    opslog.KindSystemError,
-			Status:  opslog.StatusError,
+			Kind:    opslog.KindSecurityAlert,
+			Status:  opslog.StatusWarn,
 			Source:  "system",
 			Summary: fmt.Sprintf("管理密码触发防爆破冷却 (阶段 %d)", stage),
 			Detail:  fmt.Sprintf("锁定至 %s", until.Format(time.RFC3339)),
@@ -355,6 +355,18 @@ func run() error {
 		panel.RecordAccountStateOps(opsLog, opslog.StatusError, "system",
 			fmt.Sprintf("账号自动隔离停用: %s", label), "", uid, label, reason)
 	})
+	p.SetOnBalanceGuard(func(uid, name string, credits, low int64) {
+		label := strings.TrimSpace(name)
+		if label == "" {
+			label = uid
+			if len(label) > 8 {
+				label = label[:8]
+			}
+		}
+		panel.RecordAccountStateOps(opsLog, opslog.StatusWarn, "system",
+			fmt.Sprintf("低额保护自动触发: %s（余额 %d < 阈值 %d）", label, credits, low),
+			"余额跌破低额保护阈值：暂停选号，保号任务照常；可在面板强行启用", uid, label, "")
+	})
 	// model.json 本地缓存接线（context_length/max_output_tokens 四级查找链第 3 级）：
 	// 数据目录与 state.json 同风格（Docker volume 持久化路径）。首次缺失/损坏自动
 	// 回落仓库内嵌种子；models.dev 按需拉取成功后原子写回。
@@ -401,6 +413,28 @@ func run() error {
 				Detail:  fmt.Sprintf("原定北京时间 %s 的 %s 时点未执行；待执行账号 %d 个。", cstSlot.Format("2006-01-02 15:04"), taskDisplayName(kind), pending),
 			})
 		},
+		OnTokenExpiring: func(uid, name string, expiresAt int64) {
+			label := strings.TrimSpace(name)
+			if label == "" {
+				label = uid
+				if len(label) > 8 {
+					label = label[:8]
+				}
+			}
+			remainText := "已到期"
+			if expiresAt > time.Now().Unix() {
+				hours := time.Until(time.Unix(expiresAt, 0)).Hours()
+				if hours >= 24 {
+					remainText = fmt.Sprintf("剩余 %.1f 天", hours/24)
+				} else {
+					remainText = fmt.Sprintf("剩余 %.1f 小时", hours)
+				}
+			}
+			panel.RecordAccountStateOps(opsLog, opslog.StatusWarn, "system",
+				fmt.Sprintf("令牌临近过期，已触发强制续期: %s（%s）", label, remainText),
+				fmt.Sprintf("到期时间 %s；已进入 48 小时强制续期窗口", time.Unix(expiresAt, 0).In(maintenance.CSTZone).Format("2006-01-02 15:04")),
+				uid, label, "")
+		},
 	})
 	log.Print("维护任务按 schedule 配置定时执行；余额刷新按配置间隔运行")
 
@@ -441,6 +475,7 @@ func run() error {
 		AccountStaggerMax: 2200 * time.Millisecond,
 	})
 	maintenanceAction := maintenance.UpstreamAction(p, up)
+	maintenanceResultAction := maintenance.UpstreamResultAction(p, up)
 	maint := maintenance.New(p, func(ctx context.Context, step, uid string) (string, error) {
 		message, err := maintenanceAction(ctx, step, uid)
 		if err != nil && step == "token" {
@@ -455,6 +490,16 @@ func run() error {
 	maint.SetPolicy(maintenance.Policy{
 		Cooldown:     cooldownStore,
 		SkipDisabled: true,
+		ResultAction: func(ctx context.Context, step, uid string) (maintenance.StepResult, error) {
+			result, err := maintenanceResultAction(ctx, step, uid)
+			if err != nil && step == "token" {
+				if status, ok := p.Status(uid); ok && status.Blocked {
+					requestLog.Begin()
+					requestLog.Record(telemetry.Event{Time: time.Now(), RequestID: fmt.Sprintf("maintenance-token-%d", time.Now().UnixNano()), Path: "maintenance/token", AccountRef: telemetry.AccountReference(uid), Status: 401, Outcome: "token_isolated"})
+				}
+			}
+			return result, err
+		},
 		PostRoundRefresh: func(ctx context.Context) {
 			sch.RunBalanceRefreshContext(ctx)
 		},
@@ -680,6 +725,22 @@ func run() error {
 				Summary: summary,
 				Detail:  detail,
 			})
+		},
+		OnRateLimited: func(uid, reason string, until time.Time) {
+			st, _ := p.Status(uid)
+			name := strings.TrimSpace(st.Nickname)
+			if name == "" {
+				name = uid
+				if len(name) > 8 {
+					name = name[:8]
+				}
+			}
+			detail := "原因: " + reason
+			if !until.IsZero() {
+				detail += "；冷却至 " + until.In(maintenance.CSTZone).Format("2006-01-02 15:04")
+			}
+			panel.RecordAccountStateOps(opsLog, opslog.StatusWarn, "system",
+				fmt.Sprintf("账号触发 429 限流冷却: %s", name), detail, uid, name, "")
 		},
 		Pressure: func() bool {
 			var m runtime.MemStats

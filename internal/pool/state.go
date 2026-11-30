@@ -176,7 +176,7 @@ func (p *Pool) Resume(uid string) bool {
 // 调用方必须已持有 p.mu。
 func (p *Pool) ReenableIfCredits(uid string, remain, total int64) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	var ev *balanceGuardEvent
 	if e, ok := p.byUID[uid]; ok {
 		e.balanceKnown = true
 		if remain > 0 && !e.disabled {
@@ -190,8 +190,11 @@ func (p *Pool) ReenableIfCredits(uid string, remain, total int64) {
 		e.creditsExpiring = 0
 		e.creditsEarliestExpiry = time.Time{}
 		e.creditsEarliestRemaining = 0
+		ev = p.refreshBalanceGuardLocked(uid, e)
 		p.dirty.Store(true)
 	}
+	p.mu.Unlock()
+	dispatchBalanceGuardEvent(ev)
 }
 
 // NoteError 记录一次错误：喂入唯一的连续失败计数器 fails + 累计错误 errTotal。
@@ -631,11 +634,13 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil),
 		Reason:                   e.reason,
 		Disabled:                 e.disabled || e.manualDisabled,
-		ManualDisabled:           e.manualDisabled, BalanceKnown: e.balanceKnown, BalanceBlocked: e.balanceBlocked(), SystemBlocked: e.disabled || e.balanceBlocked() || now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
+		ManualDisabled:           e.manualDisabled, ForceEnabled: e.forceEnabled, BalanceKnown: e.balanceKnown,
+		BalanceBlocked: e.balanceBlocked(), BalanceGuardLow: e.guardLow,
+		SystemBlocked:    e.disabled || e.balanceBlocked() || now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
 		Paused:           e.paused,
 		SuccessCount:     e.successCount,
 		ErrTotal:         e.errTotal,
-		CheckinDone:      e.lastCheckinDay == now.Format("2006-01-02"),
+		CheckinDone:      e.lastCheckinDay == poolDateKey(now),
 		TokenUsage:       e.tokenUsage,
 		LastSuccessTime:  e.lastSuccess,
 		LastErrTime:      e.lastErr,

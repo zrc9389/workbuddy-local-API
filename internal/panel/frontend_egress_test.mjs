@@ -175,3 +175,75 @@ test('egress 409 conflict prompts confirm and retries with force, and renders eg
   assert.equal(state.egressWarnings.length, 1);
   assert.equal(state.egressWarnings[0].type, 'same_subnet');
 });
+
+test('node picker sorts all occupied states last and clears frozen order after mutations', async () => {
+  const state = globalThis.WBState;
+  state.currentChapter = 'accounts';
+  state.selectedAccountUid = 'target';
+  state.selectingSystemDefault = false;
+  state.accountNodePage = 0;
+  state.accountNodeSortMode = 'LATENCY';
+  state.accounts = [{
+    uid: 'target', name: 'Target', region: 'CN', state: 'HEALTHY', manualOn: true,
+    blocked: false, deletionPending: false, egress: '—', egressNodeId: '', balance: 100, quota: 100,
+  }];
+  const payload = {
+    nodes: [
+      {id:'sys', name:'p/sys', display_name:'系统默认节点', provider:'p', status:'ok', delay_ms:1,
+        binding_count:1, active_account_binding_count:0, system_default_bound:true,
+        occupied:true, occupied_reason:'system_default', occupied_by:'__SYSTEM__'},
+      {id:'acct', name:'p/acct', display_name:'账号占用节点', provider:'p', status:'ok', delay_ms:2,
+        binding_count:1, active_account_binding_count:1, occupied:true,
+        occupied_reason:'account', occupied_by:'other'},
+      {id:'res', name:'p/res', display_name:'残留占用节点', provider:'p', status:'ok', delay_ms:3,
+        binding_count:1, active_account_binding_count:0, occupied:true,
+        occupied_reason:'deleted_account', occupied_by:'missing-uid'},
+      {id:'free', name:'p/free', display_name:'可用节点', provider:'p', status:'ok', delay_ms:4,
+        binding_count:0, active_account_binding_count:0, occupied:false},
+    ],
+    bindings: [
+      {uid:'__SYSTEM__', node:'sys'}, {uid:'other', node:'acct'}, {uid:'missing-uid', node:'res'},
+    ],
+  };
+  state.frozenAccountNodeIds = ['sys', 'acct', 'res', 'free'];
+  state.frozenAccountNodesUid = 'target';
+  globalThis.syncEgressData(payload);
+  assert.equal(state.frozenAccountNodeIds, null, 'global node sync must drop the old ordering');
+  assert.equal(state.frozenAccountNodesUid, null);
+
+  globalThis.renderEditorialStage(false);
+  const markup = domMarkup();
+  const freeAt = markup.indexOf('可用节点');
+  const sysAt = markup.indexOf('系统默认节点');
+  const acctAt = markup.indexOf('账号占用节点');
+  const resAt = markup.indexOf('残留占用节点');
+  assert.ok(freeAt >= 0 && sysAt > freeAt && acctAt > freeAt && resAt > freeAt,
+    'unoccupied nodes must render before every occupied state');
+  assert.match(markup, />默认占用</);
+  assert.match(markup, />已绑定</);
+  assert.match(markup, />残留占用</);
+
+  const requested = [];
+  globalThis.fetch = async (url) => {
+    requested.push(url);
+    if (url.endsWith('/meta/nodes')) return {status:200, ok:true, json:async()=>({...payload, nodes: payload.nodes})};
+    if (url.endsWith('/panel/api/egress')) return {status:200, ok:true, json:async()=>({accounts:[], groups:[], warnings:[]})};
+    return {status:200, ok:true, json:async()=>({ok:true})};
+  };
+  state.frozenAccountNodeIds = ['stale'];
+  state.frozenAccountNodesUid = 'target';
+  await globalThis.bindAccountEgress('target', 'free');
+  assert.notDeepEqual(state.frozenAccountNodeIds, ['stale'], 'successful bind must drop the old order snapshot');
+  assert.deepEqual(state.frozenAccountNodeIds, ['free', 'sys', 'acct', 'res'], 're-render must build a fresh order');
+  assert.ok(requested.some(url => url.endsWith('/meta/nodes')));
+
+  state.frozenAccountNodeIds = ['stale'];
+  state.frozenAccountNodesUid = '__SYSTEM__';
+  await globalThis.selectSystemDefaultEgress('');
+  assert.notDeepEqual(state.frozenAccountNodeIds, ['stale'], 'successful default-unbind must drop the old order snapshot');
+  assert.equal(state.frozenAccountNodesUid, 'target');
+});
+
+function domMarkup() {
+  return globalThis.document.getElementById('editorial-stage-body').innerHTML;
+}

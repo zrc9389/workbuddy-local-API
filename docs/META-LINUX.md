@@ -148,7 +148,7 @@ Git Bash: bash -n scripts/meta-install-linux.sh
 
 META_REAL_TEST=1 go test ./internal/metacore -run '^TestRealCoreIsolationAndNativeProviders$' -count=1 -v
 === RUN   TestRealCoreIsolationAndNativeProviders
-native_test.go:87: real kernel: windows/amd64 v1.19.32 sha256=04f8d7fc2b314771e1ecbf15951d59f0e1cb7914503c88cfb6972ff6a824e314 path=E:\workbuudy fandai\workbuddy-local\third_party\meta\bin\windows-amd64\mihomo.exe
+native_test.go:87: real kernel: windows/amd64 v1.19.32 sha256=04f8d7fc2b314771e1ecbf15951d59f0e1cb7914503c88cfb6972ff6a824e314 path=<workspace>\third_party\meta\bin\windows-amd64\mihomo.exe
 --- PASS: TestRealCoreIsolationAndNativeProviders (1.44s)
 PASS
 ok github.com/linguo2625469/workbuddy2api-panel/internal/metacore 2.512s

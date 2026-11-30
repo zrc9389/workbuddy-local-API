@@ -15,14 +15,17 @@ import (
 
 func (p *Pool) SetCredits(uid string, credits, total int64) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	var ev *balanceGuardEvent
 	if e, ok := p.byUID[uid]; ok {
 		e.balanceKnown = true
 		e.credits = credits
 		e.creditsTotal = total
 		e.creditFrac = 0
+		ev = p.refreshBalanceGuardLocked(uid, e)
 		p.dirty.Store(true)
 	}
+	p.mu.Unlock()
+	dispatchBalanceGuardEvent(ev)
 }
 
 // SetNickname 更新账号昵称并回写 auths 凭证文件。
@@ -64,13 +67,19 @@ func (p *Pool) SetNickname(uid, nickname string) bool {
 	return true
 }
 
+var poolCST = time.FixedZone("CST", 8*60*60)
+
+func poolDateKey(t time.Time) string {
+	return t.In(poolCST).Format("2006-01-02")
+}
+
 // NoteCheckinDone 标记账号今日已签到（签到成功与上游"今天已签到"幂等拒绝均算）。
 // 记录本地日期，跨零点自然过期；不触碰冷却/禁用状态（签到与冷却域正交）。
 func (p *Pool) NoteCheckinDone(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		day := time.Now().Format("2006-01-02")
+		day := poolDateKey(time.Now())
 		if e.lastCheckinDay != day {
 			e.lastCheckinDay = day
 			p.dirty.Store(true)
@@ -83,7 +92,7 @@ func (p *Pool) NoteCheckinDone(uid string) {
 // 均钳到 [0, credits]，避免上游脏数据污染选号。
 func (p *Pool) SetCreditsDetailed(uid string, credits, total, expiring int64, earliestAt time.Time, earliestRemaining int64) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	var ev *balanceGuardEvent
 	if e, ok := p.byUID[uid]; ok {
 		if credits < 0 {
 			credits = 0
@@ -112,8 +121,11 @@ func (p *Pool) SetCreditsDetailed(uid string, credits, total, expiring int64, ea
 		e.creditsExpiring = expiring
 		e.creditsEarliestExpiry = earliestAt
 		e.creditsEarliestRemaining = earliestRemaining
+		ev = p.refreshBalanceGuardLocked(uid, e)
 		p.dirty.Store(true)
 	}
+	p.mu.Unlock()
+	dispatchBalanceGuardEvent(ev)
 }
 
 // ClearExpiringSnapshots 清空所有账号的快过期/最早到期缓存。配置窗口改变时调用，
@@ -542,16 +554,17 @@ func (p *Pool) CooldownUntilTomorrow4AM(uid string, reason string) {
 	p.Cooldown(uid, CoolHard, nextDay4AM(now).Sub(now), reason)
 }
 
-// nextDay4AM 返回 now 之后最近的一个 04:00（与 now 同一时区）。
+// nextDay4AM 返回 now 之后最近的一个 CST 04:00。
 // now 在当天 04:00 之前（凌晨 00:00~04:00）时返回当天 04:00——此时签到尚未执行，
 // 该窗内触发的硬冷却等当天签到即可恢复；返回次日会白冷约一天。
 // 04:00 整及之后返回次日 04:00。
 // time.Date 对日溢出自动进位（月末→下月 1 号、年末→下年 1 号），天然覆盖跨日/跨月/跨年。
 func nextDay4AM(now time.Time) time.Time {
+	now = now.In(poolCST)
 	if now.Hour() < 4 {
-		return time.Date(now.Year(), now.Month(), now.Day(), 4, 0, 0, 0, now.Location())
+		return time.Date(now.Year(), now.Month(), now.Day(), 4, 0, 0, 0, poolCST)
 	}
-	return time.Date(now.Year(), now.Month(), now.Day()+1, 4, 0, 0, 0, now.Location())
+	return time.Date(now.Year(), now.Month(), now.Day()+1, 4, 0, 0, 0, poolCST)
 }
 
 // ReenableIfCredits 签到/余额刷新后解冻：仅当 remain > 0 且账号非禁用时，解冻

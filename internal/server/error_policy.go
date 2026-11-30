@@ -109,6 +109,26 @@ func isUpstreamTimeout(err error, clientGone bool) bool {
 // 携带的模型名。uerr 是 ChatStreamContext 返回的分类信封（可携带 RetryAfter）；
 // 零值/防御路径下为 nil，冷却时长回落既有计算。
 func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string, uerr *upstream.Error) (restricted bool) {
+	wasCooling := false
+	if kind == upstream.ErrSoftRate && h.cfg.Pool != nil {
+		if st, ok := h.cfg.Pool.Status(uid); ok {
+			wasCooling = st.Cooling
+		}
+	}
+	defer func() {
+		if kind != upstream.ErrSoftRate || wasCooling || h.cfg.Pool == nil || h.cfg.OnRateLimited == nil {
+			return
+		}
+		st, ok := h.cfg.Pool.Status(uid)
+		if !ok || !st.Cooling {
+			return
+		}
+		reason := strings.TrimSpace(st.Reason)
+		if reason == "" {
+			reason = "429 rate limit"
+		}
+		h.cfg.OnRateLimited(uid, reason, st.Until)
+	}()
 	switch kind {
 	case upstream.ErrHardCredit:
 		if h.cfg.Pool.BalanceGuard() > 0 {

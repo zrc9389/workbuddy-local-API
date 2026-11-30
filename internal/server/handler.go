@@ -57,6 +57,8 @@ type Config struct {
 	// 会话鉴权位于 localauth 边界，面板提供内嵌静态资源。
 	Panel         http.Handler
 	OnSystemError func(summary, detail string)
+	// OnRateLimited 单账号首次进入 429 冷却时回调（用于 WARN 审计，不重复刷屏）。
+	OnRateLimited func(uid, reason string, until time.Time)
 
 	// Live 运行期可变配置（面板在线改 soft_rate / 脱敏开关时立即生效）。
 	// nil 时回退静态字段（测试与裸用场景）。

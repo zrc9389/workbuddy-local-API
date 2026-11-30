@@ -103,14 +103,25 @@ function fakeDocument() {
 }
 
 function loadCommitEngine() {
+    let nowMs = 1000;
+    let timerId = 0;
+    const timers = [];
     const code = `
         const STAGE_TRANSITION_MODES = new Set(['chapter-next', 'chapter-prev', 'drill-in', 'drill-out', 'tab-swap', 'silent']);
+        const STAGE_CHAPTER_ENTER_MS = 220;
+        const STAGE_SECONDARY_ENTER_MS = 180;
+        const STAGE_REFRESH_ENTER_MS = 160;
+        const STAGE_TRANSITION_SETTLE_MS = 24;
         let activeStageTransitionMode = 'silent';
         let stageTransitionSeq = 0;
         let stageSwitchQuietUntil = 0;
+        let stageTransitionBusyUntil = 0;
+        let lastCommittedStageMarkup = '';
+        let pendingStageCommit = null;
+        let pendingStageCommitTimer = null;
         let reducedMotion = false;
         function prefersReducedMotion() { return reducedMotion; }
-        ${slice('        function commitStageMarkup(', '        function buildUsageCursorReadoutMarkup(')}
+        ${slice('        function stageCommitRouteKey(', '        function buildUsageCursorReadoutMarkup(')}
         ;({
             commitStageMarkup,
             setReduced: value => { reducedMotion = value; },
@@ -120,14 +131,32 @@ function loadCommitEngine() {
     `;
     const context = vm.createContext({
         document: fakeDocument(),
-        performance: { now: () => 1000 },
+        performance: { now: () => nowMs },
+        WBState: {chapterEpoch: 1, currentChapter: 'overview'},
+        setTimeout: (fn, ms) => {
+            const timer = {id: ++timerId, fn, at: nowMs + ms, canceled: false};
+            timers.push(timer);
+            return timer.id;
+        },
+        clearTimeout: id => {
+            const timer = timers.find(item => item.id === id);
+            if (timer) timer.canceled = true;
+        },
         Array,
         Object,
         Set,
         console
     });
     const engine = vm.runInContext(code, context);
-    return {engine};
+    return {
+        engine,
+        timers,
+        advance: ms => { nowMs += ms; },
+        flushTimers: () => {
+            const pending = timers.splice(0);
+            pending.forEach(timer => { if (!timer.canceled) timer.fn(); });
+        }
+    };
 }
 
 test('page transition classifier covers chapter, drill, tab and silent modes', () => {
@@ -164,10 +193,10 @@ test('stage replacement renders a single zero-overlap layer and triggers canvas 
     const enter = container.children[0];
     assert.equal(enter.getAttribute('data-page-enter'), 'chapter-next');
     assert.equal(enter.className.includes('page-stage-enter'), true);
-    assert.equal(enter.style['--page-enter-duration'], '180ms');
+    assert.equal(enter.style['--page-enter-duration'], '220ms');
     assert.equal(enter.style['--page-enter-x'], undefined);
     assert.equal(container.children.filter(node => node.getAttribute('data-page-exit-layer')).length, 0);
-    assert.equal(engine.getQuietUntil(), 1220);
+    assert.equal(engine.getQuietUntil(), 1260);
 });
 
 test('rapid page switches keep a single crisp layer with zero overlap', () => {
@@ -186,7 +215,39 @@ test('rapid page switches keep a single crisp layer with zero overlap', () => {
     assert.equal(seq3, seq2 + 1);
     assert.equal(container.children.length, 1);
     assert.equal(container.children[0].getAttribute('data-page-enter'), 'tab-swap');
-    assert.equal(container.children[0].style['--page-enter-duration'], '140ms');
+    assert.equal(container.children[0].style['--page-enter-duration'], '180ms');
+});
+
+test('identical stage signatures do not rebuild and async refreshes wait for transition settle', () => {
+    const {engine, timers, advance, flushTimers} = loadCommitEngine();
+    const doc = fakeDocument();
+    const container = doc.createElement('div');
+    container.appendChild(doc.createElement('div'));
+
+    engine.commitStageMarkup(container, '<div>one</div>', true, 'chapter-next');
+    const firstLayer = container.children[0];
+    const seq = engine.getSeq();
+    engine.commitStageMarkup(container, '<div>one</div>', false, 'silent');
+    assert.equal(container.children[0], firstLayer);
+    assert.equal(engine.getSeq(), seq);
+
+    container.__deferStageRefresh = true;
+    engine.commitStageMarkup(container, '<div>polled</div>', false, 'silent');
+    assert.equal(container.children.length, 1);
+    assert.equal(container.children[0].innerHTML, '<div>one</div>');
+    assert.equal(timers.length, 1);
+
+    advance(300);
+    flushTimers();
+    assert.equal(container.children.length, 1);
+    assert.equal(container.children[0].innerHTML, '<div>polled</div>');
+    assert.equal(container.children[0].getAttribute('data-page-enter'), 'refresh');
+    assert.equal(container.children[0].className.includes('editorial-soft-swap'), true);
+    assert.equal(container.children[0].style['--page-enter-duration'], '160ms');
+    assert.match(source, /function renderEditorialStage\(animate = false, deferDuringTransition = false\)/);
+    assert.match(source, /container\.__deferStageRefresh = Boolean\(deferDuringTransition\)/);
+    assert.match(source, /loadAuthenticatedPanelData\(\)\.then\(\(\) => renderEditorialStage\(false, true\)\)/);
+    assert.match(source, /ensureMaintenanceFastPolling[\s\S]*?renderEditorialStage\(false, true\)/);
 });
 
 test('prefers-reduced-motion skips stage animation and renders sharp content immediately', () => {
@@ -199,6 +260,27 @@ test('prefers-reduced-motion skips stage animation and renders sharp content imm
     assert.equal(container.children.length, 1);
     assert.equal(container.children[0].getAttribute('data-page-enter'), 'instant');
     assert.equal(container.children[0].className.includes('page-stage-enter'), false);
+});
+
+test('explicit refresh supersedes a queued background stage update', () => {
+    const {engine, timers, advance, flushTimers} = loadCommitEngine();
+    const doc = fakeDocument();
+    const container = doc.createElement('div');
+    container.appendChild(doc.createElement('div'));
+
+    engine.commitStageMarkup(container, '<div>one</div>', true, 'chapter-next');
+    container.__deferStageRefresh = true;
+    engine.commitStageMarkup(container, '<div>background</div>', false, 'silent');
+    assert.equal(container.children[0].innerHTML, '<div>one</div>');
+
+    container.__deferStageRefresh = false;
+    engine.commitStageMarkup(container, '<div>explicit</div>', false, 'silent');
+    assert.equal(container.children[0].innerHTML, '<div>explicit</div>');
+    assert.equal(timers.some(timer => timer.canceled), true);
+
+    advance(300);
+    flushTimers();
+    assert.equal(container.children[0].innerHTML, '<div>explicit</div>');
 });
 
 test('chapter epoch rejects stale async callbacks after leaving the chapter', () => {
@@ -253,8 +335,37 @@ test('chart reveal signatures prevent silent refresh replay and reset per chapte
     assert.match(source, /shouldRevealStageChart\('logs'/);
     assert.doesNotMatch(source, /const clipDef = animate \? `<defs><clipPath id="\$\{clipId\}"><rect x="0" y="0" width="540" height="140"/);
     const enterPage = slice('        function triggerEnterNewPage(', '        function triggerReturnToMatrix(');
-    assert.match(enterPage, /requestStageTransition\('silent'\);[\s\S]*?populateProjectPageContent\(projectId, false\)/);
-    assert.match(enterPage, /requestStageTransition\(enterStageTransitionMode\);[\s\S]*?renderEditorialStage\(true\)/);
+    assert.equal((enterPage.match(/populateProjectPageContent\(projectId, true\)/g) || []).length, 1);
+    assert.doesNotMatch(enterPage, /populateProjectPageContent\(projectId, false\)/);
+    assert.doesNotMatch(enterPage, /renderEditorialStage\(true\)/);
+    assert.doesNotMatch(enterPage, /scrambleText\(titleEl, titleEl\.textContent/);
+    assert.match(enterPage, /requestStageTransition\(enterStageTransitionMode\);[\s\S]*?populateProjectPageContent\(projectId, true\);[\s\S]*?startProjectArtifactPreview\(\);/);
+});
+
+test('page header only scrambles changed text and locks title width while decoding', () => {
+    const populate = slice('        function populateProjectPageContent(', '        function switchCustomizationTab(');
+    assert.match(populate, /scrambleTextIfChanged\(document\.getElementById\('page-title'\), meta\.title, 320, \{ lockWidth: true \}\)/);
+    assert.match(populate, /scrambleTextIfChanged\(document\.getElementById\('page-role'\), meta\.role, 340\)/);
+    assert.match(source, /function scrambleTextIfChanged\(element, targetText, duration = 280, options = \{\}\)/);
+    assert.match(source, /element\._scrambleTarget === target && element\._scrambleTimer/);
+    assert.match(source, /getBoundingClientRect\(\)\.width/);
+    assert.match(html, /id="page-title"[^>]*style="display:inline-block;min-width:1px;"/);
+});
+
+test('customization chapter label keeps the top bar width and active font weight stable', () => {
+    assert.match(source, /scrambleTextIfChanged\(document\.getElementById\('page-archive-tag'\), `\$\{meta\.num\} \/\/ \$\{meta\.navKey\.toUpperCase\(\)\}`, 320\);/);
+    assert.doesNotMatch(source, /getElementById\('page-archive-tag'\)[\s\S]{0,180}?lockWidth:\s*true/);
+    assert.match(html, /id="page-archive-tag"[^>]*whitespace-nowrap[^>]*w-\[176px\][^>]*overflow-hidden/);
+    assert.match(html, /id="chapter-nav"[^>]*flex-1[^>]*min-w-0[^>]*justify-end/);
+
+    for (const sheet of [css, html]) {
+        const normal = sheet.match(/(?:^|\n)\s*\.chapter-link\s*\{([\s\S]*?)\}/);
+        const active = sheet.match(/(?:^|\n)\s*\.chapter-link\.active\s*\{([\s\S]*?)\}/);
+        assert.ok(normal && active, 'missing chapter-link style blocks');
+        assert.match(normal[1], /font-weight:\s*500/);
+        assert.doesNotMatch(active[1], /font-weight\s*:/);
+        assert.match(sheet, /#project-page-view\s*\{[\s\S]*?scrollbar-gutter:\s*stable/);
+    }
 });
 
 test('opening shell timings keep 420ms main reveal, 700ms intro fade and 850ms controls reveal', () => {
@@ -283,11 +394,12 @@ test('opening shell timings keep 420ms main reveal, 700ms intro fade and 850ms c
     assert.match(events, /hintStageTransition\('tab-swap'\)/);
 });
 
-test('page transition CSS is synchronized, pure opacity, zero offset and non-black-flash', () => {
+test('page transition CSS is synchronized, single-layer soft lift and non-black-flash', () => {
     for (const sheet of [css, html]) {
         assert.match(sheet, /--ease-page-enter: cubic-bezier\(0\.22, 1, 0\.36, 1\);/);
-        assert.match(sheet, /@keyframes pageStageEnter[\s\S]*?opacity: 0\.42;[\s\S]*?opacity: 1;/);
+        assert.match(sheet, /@keyframes pageStageEnter[\s\S]*?opacity: 0\.88;[\s\S]*?translate3d\(0, 4px, 0\)[\s\S]*?opacity: 1;/);
         assert.match(sheet, /\.page-stage-enter \{[\s\S]*?180ms[\s\S]*?var\(--ease-page-enter\)/);
+        assert.doesNotMatch(sheet, /opacity: 0\.42/);
         assert.doesNotMatch(sheet, /pageStageExit|page-stage-exit|pageChapterSoften|page-chapter-soften/);
         assert.doesNotMatch(sheet, /--page-enter-x|--page-exit-x/);
         assert.match(sheet, /prefers-reduced-motion: reduce[\s\S]*?\.page-stage-enter/);
@@ -302,9 +414,17 @@ test('IN_PAGE canvas throttling yields during stage switch and recovers outside 
     assert.match(throttle, /pageTransition\.state !== 'IN_PAGE'/);
     assert.match(throttle, /lastMainWorldPaintAt = 0;/);
     assert.match(throttle, /stageSwitchQuietUntil && now < stageSwitchQuietUntil/);
-    assert.match(throttle, /now - lastMainWorldPaintAt >= MAIN_WORLD_PAGE_FRAME_MS/);
+    assert.match(throttle, /MAIN_WORLD_SWITCH_FRAME_MS/);
+    assert.match(throttle, /now - lastMainWorldPaintAt >= frameMs/);
+    assert.doesNotMatch(throttle, /if \(stageSwitchQuietUntil && now < stageSwitchQuietUntil\) \{\s*return true;/);
     assert.match(source, /const MAIN_WORLD_PAGE_FRAME_MS = 64;/);
+    assert.match(source, /const MAIN_WORLD_SWITCH_FRAME_MS = 32;/);
     assert.match(source, /if \(shouldThrottleMainWorldFrame\(now\)\) \{[\s\S]*?requestAnimationFrame\(renderMainWorld\)/);
+    const preview = slice('        function previewCanvasShouldRun(', '        // ==================== 章节填充');
+    assert.match(preview, /if \(previewRafId != null\) return;/);
+    assert.match(preview, /if \(!previewCanvasShouldRun\(\)\) return;/);
+    assert.match(preview, /previewRafId = requestAnimationFrame\(renderProjectArtifactPreview\)/);
+    assert.match(preview, /else \{\s*previewLastNow = 0;\s*\}/);
 });
 
 test('existing signature animation durations remain intact', () => {
