@@ -19,13 +19,29 @@ var dynamicModelsCache struct {
 	wait     chan struct{}
 }
 
+// PrimeDynamicModels 用本地持久化模型目录回灌 /v1/models 缓存（零上游请求）。
+// fetched 沿用原快照时间，超过 24h 时后续客户端请求仍可按 TTL 重新探测。
+func PrimeDynamicModels(infos []upstream.ModelInfo, fetched time.Time) {
+	if len(infos) == 0 {
+		return
+	}
+	if fetched.IsZero() {
+		fetched = time.Now()
+	}
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = append([]upstream.ModelInfo(nil), infos...)
+	dynamicModelsCache.fetched = fetched
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+}
+
 const (
-	// dynamicModelsTTL 模型目录按需缓存时长（3 分钟）：闲置后及时释放全量 ModelInfo 对象树。
-	dynamicModelsTTL        = 3 * time.Minute
+	// dynamicModelsTTL 模型目录按需缓存时长（24 小时）：过期后由显式客户端请求或手动刷新补拉。
+	dynamicModelsTTL        = 24 * time.Hour
 	modelsFetchFailCooldown = 5 * time.Minute
 )
 
-// models 返回模型列表：纯动态（缓存 10min），失败/无号返回空列表（无静态兜底——
+// models 返回模型列表：纯动态（缓存 24h），失败/无号返回空列表（无静态兜底——
 // 拉不出目录即意味着上游不可用，假名单只会让客户端选到 11102 的模型）。
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -183,7 +199,7 @@ func (h *Handler) baseModelList() []map[string]any {
 }
 
 // fetchGlobalModels 返回 global 模型名单（纯动态探测结果）及被探测账号。
-// 缓存/失败回落封在 upstream.FetchGlobalModels（内部 1h + 5min 负缓存）。
+// 缓存/失败回落封在 upstream.FetchGlobalModels（内部 24h + 5min 负缓存）。
 // 本方法只负责"何时探测"：池中无 global 账号 → 空名单 + nil 账号（零上游调用）。
 // 返回的 acct 供调用方在同一账号上取富 ModelInfo（FetchGlobalModelInfos 与
 // FetchGlobalModels 共享缓存，不会触发第二次上游探测）。
@@ -197,7 +213,7 @@ func (h *Handler) fetchGlobalModels() ([]string, *auth.Auth) {
 }
 
 // fetchDynamicModels 从第一个可用 CN 账号拉模型列表（含 contextWindow/maxTokens），
-// 缓存 10min。
+// 缓存 24h；启动/手动刷新已回灌时直接复用。
 // 选号与 /panel/api/models 完全同口径（AvailableUIDsForRealm("cn") 首个 + AuthByUID），
 // 而非 Pool.Pick：Pick 无 realm 过滤，混合池里可能选中 global 号去打 CN 端点，
 // 表现为偶发失败/面板与 /v1/models 两套目录（PR #38 报告并给出的选号修复）。

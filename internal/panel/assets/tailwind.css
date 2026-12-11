@@ -274,6 +274,7 @@
             pointer-events: none;
             font-variant-numeric: tabular-nums;
             display: inline-block;
+            white-space: nowrap;
         }
 
         /* Comment 12: 线性图表从左向右由快到慢快速蔓延入场动画 */
@@ -324,6 +325,9 @@
         }
         .editorial-row:hover {
             border-bottom-color: rgba(255, 255, 255, 0.34);
+        }
+        .step-detail-group .editorial-row:last-child {
+            border-bottom: none;
         }
 
         .editorial-tab {
@@ -377,6 +381,36 @@
         .editorial-text-btn:disabled {
             opacity: 0.25;
             cursor: default;
+        }
+        .wb-cooldown-trigger {
+            font-size: 11px;
+            line-height: inherit;
+            letter-spacing: -0.025em;
+            font-weight: inherit;
+            text-align: left;
+            display: inline-block;
+            width: fit-content;
+            justify-self: start;
+            align-self: center;
+            background: transparent !important;
+            border: none !important;
+            padding: 0 !important;
+            outline: none !important;
+            box-shadow: none !important;
+            -webkit-tap-highlight-color: transparent;
+            cursor: pointer;
+            text-decoration: none !important;
+            transition: color 0.18s ease;
+        }
+        .wb-cooldown-trigger:hover,
+        .wb-cooldown-trigger:focus,
+        .wb-cooldown-trigger:focus-visible,
+        .wb-cooldown-trigger:active {
+            color: #ffe5b4 !important;
+            text-decoration: none !important;
+            outline: none !important;
+            box-shadow: none !important;
+            background: transparent !important;
         }
 
         .selectable-text {

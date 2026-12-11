@@ -264,13 +264,13 @@
 
         /* Comment 1: 底部操作按钮固定左右括号宽度与中间名称槽位宽度，彻底消除切换闪烁 */
         .editorial-action-btn {
-            min-width: 176px;
+            min-width: 188px;
             height: 34px;
             display: inline-flex;
             justify-content: center;
             align-items: center;
             gap: 4px;
-            padding: 0 14px;
+            padding: 0 10px;
             font-family: 'JetBrains Mono', monospace;
             font-size: 10.5px;
             letter-spacing: 0.12em;
@@ -302,16 +302,32 @@
             font-variant-numeric: tabular-nums;
             display: inline-block;
             padding: 0 2px;
+            white-space: nowrap;
+        }
+        #btn-page-ripple .btn-mid {
+            letter-spacing: 0.08em;
         }
 
         .editorial-row {
             border-bottom: 1px solid rgba(255, 255, 255, 0.08);
             transition: border-color 0.22s ease;
-            padding-bottom: 0.65rem;
-            padding-top: 0.65rem;
         }
         .editorial-row:hover {
             border-bottom-color: rgba(255, 255, 255, 0.34);
+        }
+
+        #editorial-stage-body .task-list-scroll,
+        #editorial-stage-body .step-detail-scroll {
+            overflow-x: hidden !important;
+            overflow-y: auto;
+            scrollbar-width: none;
+            -ms-overflow-style: none;
+        }
+        #editorial-stage-body .task-list-scroll::-webkit-scrollbar,
+        #editorial-stage-body .step-detail-scroll::-webkit-scrollbar {
+            display: none !important;
+            width: 0 !important;
+            height: 0 !important;
         }
 
         .editorial-tab {
@@ -384,6 +400,31 @@
         .editorial-text-btn:disabled {
             opacity: 0.25;
             cursor: default;
+        }
+
+        .wb-cooldown-trigger {
+            display: inline-block;
+            width: fit-content;
+            justify-self: start;
+            align-self: center;
+            background: transparent !important;
+            border: none !important;
+            padding: 0 !important;
+            outline: none !important;
+            box-shadow: none !important;
+            -webkit-tap-highlight-color: transparent;
+            text-decoration: none !important;
+            transition: color 0.18s ease;
+        }
+        .wb-cooldown-trigger:hover,
+        .wb-cooldown-trigger:focus,
+        .wb-cooldown-trigger:focus-visible,
+        .wb-cooldown-trigger:active {
+            color: #ffe5b4 !important;
+            text-decoration: none !important;
+            outline: none !important;
+            box-shadow: none !important;
+            background: transparent !important;
         }
 
         .selectable-text {
@@ -752,12 +793,14 @@
             }
             #chapter-nav {
                 width: 100% !important;
+                justify-content: flex-start !important;
                 overflow-x: auto !important;
                 overflow-y: hidden !important;
                 -webkit-overflow-scrolling: touch;
                 padding-bottom: 4px !important;
                 gap: 14px !important;
             }
+            .chapter-btn,
             #chapter-nav > .chapter-link {
                 margin-left: 0 !important;
                 flex-shrink: 0 !important;
@@ -925,6 +968,14 @@
                 grid-template-columns: none !important;
                 flex: 1 1 180px !important;
             }
+            #editorial-stage-body .mobile-device-row {
+                flex-direction: column !important;
+                align-items: stretch !important;
+                gap: 4px !important;
+            }
+            #editorial-stage-body .mobile-device-row > div:first-child {
+                width: 100% !important;
+            }
             #editorial-stage-body .grid.grid-cols-4 {
                 grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
                 height: auto !important;
@@ -969,6 +1020,131 @@
                 font-size: 10.5px !important;
             }
         }
+
+        /* Static fallbacks for responsive utilities used by dynamically rendered pairing views. */
+        #editorial-stage-body .space-y-5 > :not([hidden]) ~ :not([hidden]) {
+            margin-top: 1.25rem;
+        }
+        #editorial-stage-body .space-y-6 > :not([hidden]) ~ :not([hidden]) {
+            margin-top: 1.5rem;
+        }
+        #editorial-stage-body .divide-y > :not([hidden]) ~ :not([hidden]) {
+            border-top-width: 1px;
+        }
+        #editorial-stage-body .divide-white\/10 > :not([hidden]) ~ :not([hidden]) {
+            border-color: rgba(255, 255, 255, 0.1);
+        }
+        #editorial-stage-body .gap-1 {
+            gap: 0.25rem;
+        }
+        #editorial-stage-body .h-5 {
+            height: 1.25rem;
+        }
+        #editorial-stage-body .h-8 {
+            height: 2rem;
+        }
+        #editorial-stage-body .h-9 {
+            height: 2.25rem;
+        }
+        #editorial-stage-body .min-h-\[2rem\] {
+            min-height: 2rem;
+        }
+        #editorial-stage-body .pt-4 {
+            padding-top: 1rem;
+        }
+        #editorial-stage-body .py-8 {
+            padding-top: 2rem;
+            padding-bottom: 2rem;
+        }
+        #editorial-stage-body .py-0 {
+            padding-top: 0;
+            padding-bottom: 0;
+        }
+        #editorial-stage-body .text-\[36px\] {
+            font-size: 36px;
+        }
+        #editorial-stage-body .text-\[14px\] {
+            font-size: 14px;
+        }
+        #editorial-stage-body .text-\[13\.5px\] {
+            font-size: 13.5px;
+        }
+        #editorial-stage-body .text-white\/38 {
+            color: rgba(255, 255, 255, 0.38);
+        }
+        #editorial-stage-body .text-white\/80 {
+            color: rgba(255, 255, 255, 0.8);
+        }
+        #editorial-stage-body .text-amber-300 {
+            color: rgb(252 211 77);
+        }
+        #editorial-stage-body .hover\:text-amber-200:hover {
+            color: rgb(253 230 138);
+        }
+        #editorial-stage-body .pb-5 {
+            padding-bottom: 1.25rem;
+        }
+        #editorial-stage-body .pt-5 {
+            padding-top: 1.25rem;
+        }
+        @media (min-width: 768px) {
+            #editorial-stage-body .md\:grid {
+                display: grid;
+            }
+            #editorial-stage-body .md\:grid-cols-2 {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+            #editorial-stage-body .md\:grid-cols-3 {
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+            }
+            #editorial-stage-body .md\:col-span-1 {
+                grid-column: span 1 / span 1;
+            }
+            #editorial-stage-body .md\:col-span-2 {
+                grid-column: span 2 / span 2;
+            }
+            #editorial-stage-body .md\:items-center {
+                align-items: center;
+            }
+            #editorial-stage-body .md\:contents {
+                display: contents;
+            }
+            #editorial-stage-body .md\:block {
+                display: block;
+            }
+            #editorial-stage-body .md\:hidden {
+                display: none;
+            }
+            #editorial-stage-body .md\:gap-x-3 {
+                column-gap: 0.75rem;
+            }
+            #editorial-stage-body .md\:gap-8 {
+                gap: 2rem;
+            }
+            #editorial-stage-body .md\:break-normal {
+                overflow-wrap: normal;
+                word-break: normal;
+            }
+            #editorial-stage-body .md\:truncate {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            #editorial-stage-body .task-list-scroll {
+                max-height: 224px;
+                overflow-x: hidden !important;
+                overflow-y: auto;
+                padding-right: 0;
+                overscroll-behavior: contain;
+                scrollbar-width: none;
+                -ms-overflow-style: none;
+            }
+            #editorial-stage-body .task-list-scroll::-webkit-scrollbar {
+                display: none !important;
+                width: 0 !important;
+                height: 0 !important;
+            }
+        }
 </style>
 </head>
 <body class="relative w-screen h-screen overflow-hidden select-none bg-[#050605]">
@@ -1000,7 +1176,7 @@
                 <span id="mute-label" class="inline-block w-[48px] text-left">Mute</span>
             </button>
             <span class="text-neutral-500">—</span>
-            <button id="btn-refresh-all" class="hover:text-white transition-colors py-1 px-2" title="全局数据刷新 [ 账号池 / 积分用量 / 积分构成 / 日志记录 ]">
+            <button id="btn-refresh-all" type="button" class="hover:text-white transition-colors py-1 px-2" title="全局数据刷新 [ 账号池 / 积分用量 / 积分构成 / 日志记录 ]">
                 刷新
             </button>
             <span class="text-neutral-500">—</span>
@@ -1205,8 +1381,8 @@
 
         <!-- 底部极简归档线（严格锁定 28px 高度，单行防溢出） -->
         <div class="w-full mb-1 flex justify-between items-center text-[9.5px] tracking-[0.16em] text-white/38 border-t border-white/10 pt-3 h-[28px] shrink-0 overflow-hidden pointer-events-auto">
-            <span id="page-coords" class="whitespace-nowrap overflow-hidden">PRESS [ ESC ] TO CONVERGE TILES &bull; KEYS [ 1 - 9 ] SWITCH CHAPTER</span>
-            <span id="editorial-status-line" class="whitespace-nowrap text-white/60 overflow-hidden">WORKBUDDY LOCAL WORKSPACE // 127.0.0.1:7863</span>
+            <span id="page-coords" class="whitespace-nowrap overflow-hidden">PRESS [ ESC ] TO CONVERGE TILES &bull; KEYS [ 1 - 9 / 0 ] SWITCH CHAPTER</span>
+            <span id="editorial-status-line" class="whitespace-nowrap text-white/60 overflow-hidden">WORKBUDDY LOCAL WORKSPACE // LOCAL ENDPOINT</span>
         </div>
         </div>
     </section>

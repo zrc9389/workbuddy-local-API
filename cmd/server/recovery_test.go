@@ -82,7 +82,44 @@ func TestScheduleCrashRecoveryLogsImmediatelyAndResumesRemainingOnly(t *testing.
 		t.Fatalf("expected all checkpoints cleared after clean recovery")
 	}
 	all := ops.Read(10, "")
-	if len(all) != 2 {
-		t.Fatalf("expected interrupt log + recovery completion log (2 total), got %d", len(all))
+	if len(all) != 3 || !all[0].Pinned || !strings.HasPrefix(all[0].ID, "auto-daily-") {
+		t.Fatalf("expected pinned auto-daily + interrupt + recovery logs, got %+v", all)
+	}
+}
+
+func TestFilterCrashRecoveryItemsByCSTPeriodAndWindow(t *testing.T) {
+	cst := maintenance.CSTZone
+	now := time.Date(2026, 12, 10, 1, 0, 0, 0, cst)
+	oldNight := maintenance.Checkpoint{
+		CreatedAt: time.Date(2026, 12, 9, 23, 50, 0, 0, cst),
+		Items: []maintenance.PendingItem{
+			{Step: "checkin", UID: "u-checkin"},
+			{Step: "travel", UID: "u-travel"},
+			{Step: "blackcat", UID: "u-night"},
+			{Step: "token", UID: "u-token"},
+		},
+	}
+	currentDay := maintenance.Checkpoint{
+		CreatedAt: time.Date(2026, 12, 10, 0, 30, 0, 0, cst),
+		Items:     []maintenance.PendingItem{{Step: "activity", UID: "u-activity"}},
+	}
+	got := filterCrashRecoveryItems([]maintenance.Checkpoint{oldNight, currentDay}, now)
+	if len(got) != 2 {
+		t.Fatalf("filtered items=%+v, want night blackcat + current activity", got)
+	}
+	seen := map[string]bool{}
+	for _, item := range got {
+		seen[item.Step+"|"+item.UID] = true
+	}
+	if !seen["blackcat|u-night"] || !seen["activity|u-activity"] {
+		t.Fatalf("wrong recovery items kept: %+v", got)
+	}
+	if seen["checkin|u-checkin"] || seen["travel|u-travel"] || seen["token|u-token"] {
+		t.Fatalf("stale or unsupported item leaked into recovery: %+v", got)
+	}
+
+	outsideWindow := time.Date(2026, 12, 10, 8, 5, 0, 0, cst)
+	if got := filterCrashRecoveryItems([]maintenance.Checkpoint{oldNight}, outsideWindow); len(got) != 0 {
+		t.Fatalf("blackcat outside night window was recovered: %+v", got)
 	}
 }

@@ -516,13 +516,6 @@ func readStringAt(ra io.ReaderAt, span jsonscan.Span, base int64) string {
 	_ = json.Unmarshal(b, &v)
 	return v
 }
-func minInt64(v int64, max int64) int {
-	if v < max {
-		return int(v)
-	}
-	return int(max)
-}
-
 func largeContentAt(out *bufio.Writer, ra io.ReaderAt, span jsonscan.Span) error {
 	first := make([]byte, 1)
 	if _, err := ra.ReadAt(first, span.Start); err != nil {
@@ -655,55 +648,6 @@ func writeLargeChatBody(dst io.Writer, raw map[string]json.RawMessage, messages,
 	return out.Flush()
 }
 
-func largeResponsesTools(raw json.RawMessage) ([]byte, error) {
-	items, err := jsonscan.Array(bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
-	}
-	var out bytes.Buffer
-	out.WriteByte('[')
-	for index, item := range items {
-		if index > 0 {
-			out.WriteByte(',')
-		}
-		if item.End-item.Start > 1<<20 {
-			return nil, errors.New("tool definition is too large for safe conversion")
-		}
-		value := make([]byte, item.End-item.Start)
-		copy(value, raw[item.Start:item.End])
-		var object map[string]json.RawMessage
-		if err := json.Unmarshal(value, &object); err != nil {
-			return nil, errors.New("tool must be an object")
-		}
-		var typ string
-		_ = json.Unmarshal(object["type"], &typ)
-		if typ != "function" && typ != "custom" {
-			return nil, fmt.Errorf("unsupported tool type %q", typ)
-		}
-		out.WriteString(`{"type":"function","function":{}`)
-		out.Truncate(out.Len() - 1)
-		first := true
-		if typ == "custom" && len(object["parameters"]) == 0 {
-			object["parameters"] = json.RawMessage(`{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`)
-		}
-		for _, key := range []string{"name", "description", "parameters", "strict"} {
-			if field := object[key]; len(field) > 0 {
-				if !first {
-					out.WriteByte(',')
-				}
-				first = false
-				keyJSON, _ := json.Marshal(key)
-				out.Write(keyJSON)
-				out.WriteByte(':')
-				out.Write(field)
-			}
-		}
-		out.WriteString(`}}`)
-	}
-	out.WriteByte(']')
-	return out.Bytes(), nil
-}
-
 func reqBoolRaw(raw map[string]json.RawMessage, key string) bool {
 	var v bool
 	_ = json.Unmarshal(raw[key], &v)
@@ -793,53 +737,6 @@ func (h *Handler) forwardLargeResponses(w http.ResponseWriter, r *http.Request, 
 	}
 	finishSpool(r, true)
 	return true
-}
-
-func largeCustomToolNames(raw json.RawMessage) map[string]bool {
-	out := map[string]bool{}
-	if len(raw) == 0 {
-		return out
-	}
-	items, err := jsonscan.Array(bytes.NewReader(raw))
-	if err != nil {
-		return out
-	}
-	for _, item := range items {
-		b := make([]byte, item.End-item.Start)
-		copy(b, raw[item.Start:item.End])
-		var obj map[string]json.RawMessage
-		if json.Unmarshal(b, &obj) != nil {
-			continue
-		}
-		var typ, name string
-		_ = json.Unmarshal(obj["type"], &typ)
-		_ = json.Unmarshal(obj["name"], &name)
-		if typ == "custom" && name != "" {
-			out[name] = true
-		}
-	}
-	return out
-}
-
-func (h *Handler) saveResponseHistoryRaw(id string, messages []byte, assistant []map[string]any) error {
-	base := bytes.TrimSpace(messages)
-	if len(base) == 0 || base[0] != '[' || base[len(base)-1] != ']' {
-		return errors.New("invalid generated message history")
-	}
-	base = bytes.TrimSpace(base[:len(base)-1])
-	if len(assistant) == 0 {
-		base = append(base, ']')
-		return h.cfg.History.Put(id, base)
-	}
-	if len(base) > 1 {
-		base = append(base, ',')
-	}
-	part, err := json.Marshal(assistant)
-	if err != nil {
-		return err
-	}
-	base = append(base, part[1:]...)
-	return h.cfg.History.Put(id, base)
 }
 
 // rawResponsesToMap decodes only top-level values. Large strings and schemas are
@@ -2079,14 +1976,6 @@ func (h *Handler) getResponseHistory(id string) ([]map[string]any, bool) {
 	}
 	return msgs, true
 }
-func (h *Handler) saveResponseHistory(id string, messages []map[string]any) error {
-	raw, e := json.Marshal(messages)
-	if e != nil {
-		return e
-	}
-	return h.cfg.History.Put(id, raw)
-}
-
 func cloneMessages(messages []map[string]any) []map[string]any {
 	if len(messages) == 0 {
 		return nil

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -224,6 +225,31 @@ func TestRunActivityNowSelfCheckGETFailure(t *testing.T) {
 	// 回读是只读 oracle：GET 失败不影响已发生的上报本轮走通（遍历继续）。
 	if stub.streakHits.Load() != 1 {
 		t.Errorf("streak_hits=%d want 1（GET 失败也打了 streak 请求）", stub.streakHits.Load())
+	}
+}
+
+func TestScheduledActivityReportedPartialIsSuccessAndCoolsDown(t *testing.T) {
+	fastActivity(t)
+	stub := &activityStreakStub{days: 1, streakErr: true}
+	srv := httptest.NewServer(stub.handler())
+	defer srv.Close()
+	now := time.Now().In(cstZone).Truncate(time.Second)
+	cd, err := maintenance.NewCooldownStoreWithNow("", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up, Cooldown: cd})
+	st, _ := p.Status("u1")
+	rt := s.newSlotRoundTracker("activity", st)
+	s.scheduledActivity(context.Background(), rt, st, p.AuthByUID("u1"))
+	if rt.succeeded != 1 || len(rt.returns) != 1 || rt.returns[0].State != "done" {
+		t.Fatalf("reported partial activity was not green: %+v", rt)
+	}
+	if skip, _, tag, _ := cd.ShouldSkipWithNext("activity", "u1", nil, false, now.Add(time.Minute)); !skip || tag != "cooldown" {
+		t.Fatalf("scheduled reported partial did not record cooldown: skip=%v tag=%s", skip, tag)
 	}
 }
 

@@ -22,7 +22,7 @@ globalThis.fetch = async () => ({ status: 200, ok: true, json: async () => ({}) 
 const { bootGeometricRuntime } = await import('./assets/geometric.js');
 bootGeometricRuntime();
 
-test('04 top-level pure-skip result renders one yellow bar, exact duration and disabled skip in grey', () => {
+test('04 top-level pure-skip result renders active skips yellow and disabled skips slate', () => {
     const accounts = Array.from({ length: 5 }, (_, i) => ({
         uid: `u${i + 1}`, name: `Account-${i + 1}`, region: 'CN'
     })).map((account, idx) => idx === 4 ? ({
@@ -76,9 +76,12 @@ test('04 top-level pure-skip result renders one yellow bar, exact duration and d
     const listHtml = dom.$('editorial-stage-body').innerHTML;
     const travelRow = listHtml.split('data-step-code="').find(part => part.startsWith('04')) || '';
     assert.match(travelRow, /task-seg-ok[^>]*width:0%/);
-    assert.match(travelRow, /task-seg-skip[^>]*left:0%;width:100%;opacity:1/);
+    assert.match(travelRow, /task-seg-skip[^>]*left:0%;width:80%;opacity:1/);
+    assert.match(travelRow, /task-seg-remaining[^>]*right:0;width:0%/);
+    assert.match(travelRow, /task-seg-paused[^>]*left:80%;width:20%;opacity:1/);
+    assert.match(travelRow, /task-gray-track[^>]*right:0;width:0%/);
     assert.match(travelRow, /task-seg-fault[^>]*width:0%[^>]*opacity:0/);
-    assert.match(travelRow, /style="color:#f0c987;font-weight:500;">5<\/span><span[^>]*>\/<\/span><span class="text-white\/45">0<\/span>/);
+    assert.match(travelRow, /style="color:#f0c987;font-weight:500;">4<\/span><span[^>]*>\/<\/span><span class="text-white\/45">0<\/span>/);
     assert.match(travelRow, /<span style="color:#fff">5<\/span><span[^>]*>\/5<\/span>/);
     assert.match(travelRow, /<1s/);
     assert.match(travelRow, /tone-guard[^>]*>已跳过<\/span>/);
@@ -87,9 +90,9 @@ test('04 top-level pure-skip result renders one yellow bar, exact duration and d
     globalThis.WBState.tasks.selectedStepCode = '04';
     globalThis.renderEditorialStage(false);
     const detailHtml = dom.$('editorial-stage-body').innerHTML;
-    assert.match(detailHtml, /grid-template-columns: 112px 52px minmax\(0, 1fr\) 68px;/);
+    assert.match(detailHtml, /grid-template-columns: minmax\(84px, 100px\) 34px minmax\(0, 1fr\) 62px;/);
     assert.match(detailHtml, /已处理 5\/5，成功 0，失败 0，跳过 5/);
-    assert.match(detailHtml, /跳过账号明细/);
+    assert.doesNotMatch(detailHtml, /失败账号及原因|已完成账号明细|跳过账号明细/);
     assert.match(detailHtml, /Account-1[\s\S]*?tone-guard[^>]*>跳过<\/span>/);
     assert.match(detailHtml, /Account-5[\s\S]*?停用跳过[\s\S]*?text-white\/45[^>]*>停用跳过<\/span>/);
     assert.doesNotMatch(detailHtml, /已完成账号明细/);
@@ -189,7 +192,7 @@ test('task failures use compact Chinese labels while logs keep the original erro
     assert.doesNotMatch(logHtml, /节点超时/);
 });
 
-test('step detail first group has a single divider after the title bar', () => {
+test('step detail uses one flat priority-sorted group without subgroup headings', () => {
     globalThis.WBState.accounts = ['ok', 'fail', 'skip'].map(uid => ({uid, name: uid, region: 'CN'}));
     globalThis.WBState.currentChapter = 'tasks';
     globalThis.syncMaintenanceData({
@@ -215,14 +218,6 @@ test('step detail first group has a single divider after the title bar', () => {
     globalThis.renderEditorialStage(false);
     const detailHtml = dom.$('editorial-stage-body').innerHTML;
     assert.match(detailHtml, /border-b border-white\/10 pb-2\.5/);
-    const titles = [...detailHtml.matchAll(/<div class="([^"]*)"[^>]*>(失败账号及原因|已完成账号明细|跳过账号明细)<\/div>/g)];
-    assert.equal(titles.length, 3);
-    assert.doesNotMatch(titles[0][1], /border-t/);
-    assert.match(titles[0][1], /pt-1 pb-1/);
-    for (const [, cls] of titles.slice(1)) {
-        assert.match(cls, /border-t/);
-        assert.match(cls, /border-white\/10/);
-        assert.match(cls, /pt-2\.5/);
-        assert.match(cls, /mt-2\.5/);
-    }
+    assert.doesNotMatch(detailHtml, /失败账号及原因|已完成账号明细|跳过账号明细/);
+    assert.ok(detailHtml.indexOf('account proxy connection failed') < detailHtml.indexOf('签到成功'));
 });

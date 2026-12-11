@@ -27,7 +27,43 @@ globalThis.fetch = async () => ({ status: 200, ok: true, json: async () => ({}) 
 const { bootGeometricRuntime } = await import('./assets/geometric.js');
 bootGeometricRuntime();
 
-test('paired pointerdown + touchstart on same [data-hover-model] invokes hoverUsagePoint only once', () => {
+const environmentKeys = [
+    'window', 'document', 'innerWidth', 'innerHeight', 'requestAnimationFrame',
+    'cancelAnimationFrame', 'fetch', '__geometricBooted',
+];
+
+async function withBatchEnvironment(fn) {
+    await new Promise(resolve => setImmediate(resolve));
+    const previous = {};
+    for (const key of environmentKeys) previous[key] = globalThis[key];
+    globalThis.window = globalThis;
+    globalThis.location = { protocol: 'http:', pathname: '/panel/', port: '7863', origin: 'http://127.0.0.1:7863' };
+    globalThis.innerWidth = 390;
+    globalThis.innerHeight = 844;
+    rafCalls = [];
+    globalThis.requestAnimationFrame = (cb) => {
+        rafCalls.push(cb);
+        return rafCalls.length;
+    };
+    globalThis.cancelAnimationFrame = () => {};
+    globalThis.fetch = async () => ({ status: 200, ok: true, json: async () => ({}) });
+    globalThis.__geometricBooted = false;
+    bootGeometricRuntime();
+    try {
+        await fn();
+    } finally {
+        for (const key of environmentKeys) {
+            if (previous[key] === undefined) delete globalThis[key];
+            else globalThis[key] = previous[key];
+        }
+    }
+}
+
+function isolatedTest(name, fn) {
+    test(name, () => withBatchEnvironment(fn));
+}
+
+isolatedTest('paired pointerdown + touchstart on same [data-hover-model] invokes hoverUsagePoint only once', () => {
     globalThis.WBState.usageRange = '6H';
     globalThis.WBState.usage6h = {
         labels: ['14:00', '15:00', '16:00', '17:00', '18:00', '19:00'],
@@ -59,7 +95,7 @@ test('paired pointerdown + touchstart on same [data-hover-model] invokes hoverUs
     }
 });
 
-test('document.hidden pauses background rAF rescheduling and visibilitychange resumes cleanly', () => {
+isolatedTest('document.hidden pauses background rAF rescheduling and visibilitychange resumes cleanly', () => {
     const bgLoopNames = new Set(['renderIntroGrid', 'renderMainWorld', 'renderProjectArtifactPreview', 'animateSoundWaveIcon']);
     // 1. 触发 hidden 状态下的 rAF 回调，确认所有背景视觉循环均停止重调度
     globalThis.document.hidden = true;

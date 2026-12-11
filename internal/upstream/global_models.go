@@ -50,7 +50,7 @@ var GlobalModelNames = []string{
 	"kimi-k2.6",
 }
 
-// fetchGlobalModelsCache 探测结果缓存（语义参照 CN 侧 handler.dynamicModelsCache：1h TTL +
+// fetchGlobalModelsCache 探测结果缓存（语义参照 CN 侧 handler.dynamicModelsCache：24h TTL +
 // 5min 失败负缓存）。按 Client 实例持有（effortsMu 同模式），测试新建 Client 即隔离。
 // Mutex 内嵌，与 modelList 无并发读路径竞争（唯一读写点本文件内）。
 type fetchGlobalModelsCache struct {
@@ -62,9 +62,9 @@ type fetchGlobalModelsCache struct {
 	wait     chan struct{}
 }
 
-// globalModelsTTL / globalModelsFailCooldown 探测缓存时长：成功 1h，失败 5min 负缓存。
+// globalModelsTTL / globalModelsFailCooldown 探测缓存时长：成功 24h，失败 5min 负缓存。
 const (
-	globalModelsTTL          = time.Hour
+	globalModelsTTL          = 24 * time.Hour
 	globalModelsFailCooldown = 5 * time.Minute
 )
 
@@ -79,7 +79,7 @@ var globalModelsProbePaths = []string{
 
 // FetchGlobalModels 探测 global 账号的模型名目录并返回**模型名列表**（无元数据）。
 //
-// 纯动态：成功返回并集结果（去重），缓存 1h；失败（两路全非 2xx / 解析失败 /
+// 纯动态：成功返回并集结果（去重），缓存 24h；失败（两路全非 2xx / 解析失败 /
 // 空列表）记 5min 负缓存，返回 nil（无静态回落）。缓存/负缓存命中：直接返回，零上游调用。
 //
 // 调用方负责：仅在有 global 账号时调用（无则不探测）；GlobalEnabled 关闭时（逃生门）
@@ -147,14 +147,14 @@ func (c *Client) fetchGlobalModels(a *auth.Auth, force bool) (names []string, in
 
 	names, infos, efforts, defaults, err := c.probeGlobalModels(a)
 	if err != nil || len(names) == 0 {
-		// 探测失败：负缓存 + 返回 nil（effort 桶不写，prepareBody 走 globalEffortMap 静态兜底）。
+		// 探测失败：负缓存 + 返回 nil（effort 桶不写，prepareBody 走 realmEffortMap 静态兜底）。
 		c.globalModels.lastFail = time.Now()
 		c.globalModels.names = nil
 		c.globalModels.infos = nil
 		return nil, nil
 	}
 	// global 域 effort 能力：探测下发的 supportedEfforts/defaultEffort 权威写入 global 桶
-	// （raw remote，不并入静态表——静态兜底在 prepareBody 的 globalEffortMap 与
+	// （raw remote，不并入静态表——静态兜底在 prepareBody 的 realmEffortMap 与
 	// /v1/models 的 EffortListing 里按需 fallback）。空探测不写（防清既有桶）。
 	if len(efforts) > 0 || len(defaults) > 0 {
 		c.storeEfforts("global", efforts, defaults)

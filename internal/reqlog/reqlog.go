@@ -83,6 +83,7 @@ type Recorder struct {
 	recent        []Event
 	maxEventBytes int64
 	archive       *archiveWriter
+	rev           atomic.Uint64
 }
 
 // New 创建记录器；Dir 为空或 Enabled=false 时只启用内存指标。
@@ -178,6 +179,7 @@ func (r *Recorder) Record(e Event) {
 	r.durationSum += e.DurationMs
 	keep := !r.errorsOnly || r.keepError(e)
 	if keep {
+		r.rev.Add(1)
 		r.recent = append([]Event{e}, r.recent...)
 		if len(r.recent) > recentLimit {
 			r.recent = r.recent[:recentLimit]
@@ -187,6 +189,15 @@ func (r *Recorder) Record(e Event) {
 	if keep && r.archive != nil {
 		r.archive.enqueue(e)
 	}
+}
+
+// Revision returns a monotonic sequence for retained log rows so read-side
+// caches can skip unchanged archive scans.
+func (r *Recorder) Revision() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.rev.Load()
 }
 
 // keepError 判断错误事件是否值得保留；超长事件与归档写入口径保持一致，
@@ -1454,25 +1465,6 @@ func rewriteArchiveLines(path, tmp string, keep func(line []byte) (bool, bool)) 
 		}
 	}
 	return writer.Flush()
-}
-
-func readFile(path string, filter Filter, cutoff time.Time, errorsOnly bool) ([]Event, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64<<10), 1<<20)
-	var out []Event
-	for scanner.Scan() {
-		var e Event
-		if json.Unmarshal(scanner.Bytes(), &e) != nil || errorsOnly && !isError(&e) || (!cutoff.IsZero() && !e.Time.After(cutoff)) || !filterMatch(filter, e) {
-			continue
-		}
-		out = append(out, e)
-	}
-	return out, scanner.Err()
 }
 
 func archiveNames(dir string) ([]string, error) {

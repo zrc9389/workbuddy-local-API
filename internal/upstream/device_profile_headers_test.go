@@ -1,14 +1,13 @@
 package upstream
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -36,30 +35,23 @@ func TestHeadersUsePersistedDeviceProfileAndRandomRequestID(t *testing.T) {
 	req2, _ := http.NewRequest(http.MethodPost, "https://chat.example/v2/chat/completions", nil)
 	c.ChatHeaders(req2, a2, "", ChatMeta{})
 
-	m1 := req1.Header.Get("X-Machine-ID")
-	s1 := req1.Header.Get("X-Session-ID")
-	m1b := req1b.Header.Get("X-Machine-ID")
-	s1b := req1b.Header.Get("X-Session-ID")
-	m2 := req2.Header.Get("X-Machine-ID")
-	s2 := req2.Header.Get("X-Session-ID")
-
-	if !reHex36.MatchString(m1) || !reHex36.MatchString(s1) {
-		t.Fatalf("invalid X-Machine-ID/X-Session-ID format: %q / %q", m1, s1)
+	// HTTP 出站头禁止发送 X-Machine-ID / X-Session-ID（仅在 /v2/report JSON body 中保留）。
+	if req1.Header.Get("X-Machine-ID") != "" || req1.Header.Get("X-Session-ID") != "" {
+		t.Fatalf("chat headers must not send X-Machine-ID/X-Session-ID: %q / %q",
+			req1.Header.Get("X-Machine-ID"), req1.Header.Get("X-Session-ID"))
 	}
-	if m1 != m1b || s1 != s1b {
-		t.Fatalf("same account headers drifted across requests: (%q,%q) vs (%q,%q)", m1, s1, m1b, s1b)
+	if cid := req1.Header.Get("X-Conversation-ID"); !reHex36.MatchString(strings.ReplaceAll(cid, "-", "")) && !strings.Contains(cid, "-") {
+		t.Fatalf("expected UUIDv7 X-Conversation-ID, got %q", cid)
 	}
-	dp1 := a1.DeviceProfileValue()
-	if m1 != dp1.MachineID || s1 != dp1.SessionID {
-		t.Fatalf("headers do not match persisted DeviceProfile: hdr=(%q,%q) dp=(%q,%q)", m1, s1, dp1.MachineID, dp1.SessionID)
+	if acp := req1.Header.Get("acp-connection-id"); !strings.Contains(acp, "-") {
+		t.Fatalf("expected UUIDv7 acp-connection-id, got %q", acp)
 	}
-	// 同 UID 两个独立账号对象必须互异，且不能等于旧 UID 派生哈希。
-	if m1 == m2 || s1 == s2 {
-		t.Fatalf("distinct accounts must not share machine/session IDs: (%q,%q) vs (%q,%q)", m1, s1, m2, s2)
+	if req1.Header.Get("x-stainless-package-version") != clientSDKVer {
+		t.Fatalf("missing x-stainless-package-version, got %q", req1.Header.Get("x-stainless-package-version"))
 	}
-	legacySum := sha256.Sum256([]byte("wb2a:machine:u-same"))
-	if m1 == hex.EncodeToString(legacySum[:18]) || m2 == hex.EncodeToString(legacySum[:18]) {
-		t.Fatalf("X-Machine-ID must not be UID-derived")
+	if req1.Header.Get("traceparent") == "" || req1.Header.Get("b3") == "" || req1.Header.Get("baggage") == "" {
+		t.Fatalf("missing trace/baggage headers: traceparent=%q b3=%q baggage=%q",
+			req1.Header.Get("traceparent"), req1.Header.Get("b3"), req1.Header.Get("baggage"))
 	}
 
 	// X-Request-ID 每次纯随机 32 hex 且不重复。

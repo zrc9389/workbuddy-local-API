@@ -4,7 +4,13 @@ import (
 	"context"
 	"log"
 	"sync"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 )
+
+func taskAccountExcluded(st pool.Status) bool {
+	return st.UID == "" || st.Blocked || st.Disabled || st.ImportCooldown
+}
 
 func (p *Service) Scan(ctx context.Context) (ScanResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -13,14 +19,18 @@ func (p *Service) Scan(ctx context.Context) (ScanResult, error) {
 	if err := p.ready(); err != nil {
 		return ScanResult{}, err
 	}
-	states := p.cfg.Pool.List()
-	items := make([]ScanAccountItem, len(states))
-	var wg sync.WaitGroup
-	firstScanned := true
-	for i, st := range states {
-		if st.Blocked || st.Disabled {
+	states := shuffleStates(p.cfg.Pool.List())
+	eligible := states[:0]
+	for _, st := range states {
+		if taskAccountExcluded(st) {
 			continue
 		}
+		eligible = append(eligible, st)
+	}
+	items := make([]ScanAccountItem, len(eligible))
+	var wg sync.WaitGroup
+	firstScanned := true
+	for i, st := range eligible {
 		if !firstScanned {
 			if !p.waitAccountStagger(ctx) {
 				wg.Wait()

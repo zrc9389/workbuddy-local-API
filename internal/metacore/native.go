@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -90,6 +91,7 @@ func (n *nativeCore) Validate(ctx context.Context, b []byte) error {
 	}
 	cmd := exec.CommandContext(ctx, n.opts.Binary, "-t", "-d", n.opts.Dir, "-f", path)
 	hideProcess(cmd)
+	cmd.Env = coreEnvironment(os.Environ())
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
@@ -110,6 +112,7 @@ func (n *nativeCore) Start(ctx context.Context, b []byte) error {
 	}
 	cmd := exec.Command(n.opts.Binary, "-d", n.opts.Dir, "-f", path)
 	hideProcess(cmd)
+	cmd.Env = coreEnvironment(os.Environ())
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
@@ -141,6 +144,26 @@ func (n *nativeCore) Start(ctx context.Context, b []byte) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+func coreEnvironment(environ []string) []string {
+	out := append([]string(nil), environ...)
+	present := make(map[string]bool, len(out))
+	for _, item := range out {
+		key, _, _ := strings.Cut(item, "=")
+		present[strings.ToUpper(key)] = true
+	}
+	memlimit := strings.TrimSpace(os.Getenv("WB2A_MIHOMO_MEMLIMIT"))
+	if memlimit == "" {
+		memlimit = "32MiB"
+	}
+	if !present["GOMEMLIMIT"] {
+		out = append(out, "GOMEMLIMIT="+memlimit)
+	}
+	if !present["GOGC"] {
+		out = append(out, "GOGC=20")
+	}
+	return out
 }
 func (n *nativeCore) Apply(ctx context.Context, b []byte) error {
 	return n.Request(ctx, "PUT", "/configs?force=true", map[string]string{"payload": string(b)}, nil)

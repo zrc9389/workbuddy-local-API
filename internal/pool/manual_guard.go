@@ -1,6 +1,9 @@
 package pool
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 type balanceGuardEvent struct {
 	cb      func(uid, name string, credits, low int64)
@@ -104,3 +107,55 @@ func (p *Pool) SetForceEnabled(uid string, force bool) error {
 }
 
 func (p *Pool) BalanceGuard() int64 { p.mu.RLock(); defer p.mu.RUnlock(); return p.balanceGuardLow }
+
+// SetImportCooldown 为新导入账号设置上游静默期并立即落盘。返回实际截止时间；
+// 账号不存在时返回零值。d<=0 等价于清除冷却。
+func (p *Pool) SetImportCooldown(uid string, d time.Duration) time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[uid]
+	if e == nil {
+		return time.Time{}
+	}
+	if d <= 0 {
+		e.importCooldownUntil = time.Time{}
+		p.dirty.Store(true)
+		p.saveLocked()
+		return time.Time{}
+	}
+	until := time.Now().Add(d)
+	e.importCooldownUntil = until
+	p.dirty.Store(true)
+	p.saveLocked()
+	return until
+}
+
+// ClearImportCooldown 清除账号的导入冷却（账号不存在时为空操作）。
+func (p *Pool) ClearImportCooldown(uid string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[uid]
+	if e == nil || e.importCooldownUntil.IsZero() {
+		return
+	}
+	e.importCooldownUntil = time.Time{}
+	p.dirty.Store(true)
+	p.saveLocked()
+}
+
+// InImportCooldown 报告账号当前是否仍处于导入后的上游静默期。
+func (p *Pool) InImportCooldown(uid string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e := p.byUID[uid]
+	return e != nil && !e.importCooldownUntil.IsZero() && time.Now().Before(e.importCooldownUntil)
+}

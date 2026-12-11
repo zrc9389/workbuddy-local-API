@@ -3,9 +3,41 @@ package upstream
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
+
+func TestGlobalModelsTTLIs24Hours(t *testing.T) {
+	if globalModelsTTL != 24*time.Hour {
+		t.Fatalf("globalModelsTTL=%v, want 24h", globalModelsTTL)
+	}
+}
+
+func TestPrimeModelCatalogRestoresGlobalMetadata(t *testing.T) {
+	c := New()
+	fetched := time.Now().Add(-23 * time.Hour)
+	c.PrimeModelCatalog("global", []ModelInfo{{
+		ID:            "gpt-5.6-sol",
+		Credits:       "x0.42",
+		Efforts:       []string{"low", "high"},
+		DefaultEffort: "high",
+		MaxTokens:     64000,
+	}}, fetched)
+	if got := c.ModelRate("global", "gpt-5.6-sol"); got != "0.42" {
+		t.Fatalf("ModelRate=%q, want 0.42", got)
+	}
+	efforts, defaults := c.GlobalEffortSnapshot()
+	if len(efforts["gpt-5.6-sol"]) != 2 || defaults["gpt-5.6-sol"] != "high" {
+		t.Fatalf("efforts=%v defaults=%v", efforts, defaults)
+	}
+	c.globalModels.Lock()
+	names, cachedAt := append([]string(nil), c.globalModels.names...), c.globalModels.fetched
+	c.globalModels.Unlock()
+	if len(names) != 1 || names[0] != "gpt-5.6-sol" || !cachedAt.Equal(fetched) {
+		t.Fatalf("global cache names=%v fetched=%v", names, cachedAt)
+	}
+}
 
 // TestMergeV3RoutesPriority 主路字段权威：同 id 在三路都出现时，字段取自主路
 // （桌面端 UA），后续路不得覆盖其窗口/effort/credits。
@@ -148,17 +180,17 @@ func TestDesktopUAForGlobalAccount(t *testing.T) {
 	global := &auth.Auth{UID: "u1", Domain: "www.workbuddy.ai"}
 	global.BackfillRealm()
 	ua := c.defaultWorkBuddyUAFor(global)
-	if want := "WorkBuddy AI"; !contains(ua, want) {
+	if want := "workbuddy-ai"; !contains(ua, want) {
 		t.Errorf("global desktop UA = %q, want it to contain %q", ua, want)
 	}
 	if !contains(ua, "CLI/") {
 		t.Errorf("global desktop UA = %q, want CLI segment", ua)
 	}
 	// CN 账号保持 WorkBuddy（零回归）。
-	cn := &auth.Auth{UID: "u2", Domain: "copilot.tencent.com"}
+	cn := &auth.Auth{UID: "u2", Domain: "www.workbuddy.cn"}
 	cn.BackfillRealm()
-	if ua := c.defaultWorkBuddyUAFor(cn); contains(ua, "WorkBuddy AI") {
-		t.Errorf("cn desktop UA = %q, must not contain 'WorkBuddy AI'", ua)
+	if ua := c.defaultWorkBuddyUAFor(cn); contains(ua, "workbuddy-ai") {
+		t.Errorf("cn desktop UA = %q, must not contain 'workbuddy-ai'", ua)
 	}
 }
 

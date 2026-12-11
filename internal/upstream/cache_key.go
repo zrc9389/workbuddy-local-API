@@ -53,7 +53,7 @@ func InjectPromptCacheKey(body []byte, uid, conversationID string) []byte {
 	}
 	key := buildCacheKey(uid, conv)
 	obj["prompt_cache_key"] = key
-	out, err := json.Marshal(obj)
+	out, err := marshalNoEscape(obj)
 	if err != nil {
 		return body
 	}

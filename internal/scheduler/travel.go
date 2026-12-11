@@ -35,6 +35,22 @@ var activityAccountDelay = 800 * time.Millisecond
 // 对齐 scripts/task_first_buddy.py 实测的 1.05s 间隔口径。测试可置 0。
 var adoptReportGap = 1050 * time.Millisecond
 
+// travelSubCallPause is a human-like pause between multi-API travel sub-calls.
+// Tests replace it with a no-op.
+var travelSubCallPause = func(ctx context.Context) bool {
+	return sleepCtx(ctx, dailyRandDurationSeconds(800*time.Millisecond, 3500*time.Millisecond))
+}
+
+func pauseTravel(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if travelSubCallPause == nil {
+		return true
+	}
+	return travelSubCallPause(ctx)
+}
+
 // cstZone 上游每日重置按自然日 00:00 CST（Asia/Shanghai）。中国无夏令时，固定 +8 即可，
 // 不依赖容器 tzdata。
 var cstZone = time.FixedZone("CST", 8*60*60)
@@ -67,6 +83,9 @@ func (s *Scheduler) runTravel(ctx context.Context, auto bool) {
 	for _, st := range candidates {
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil {
+			continue
+		}
+		if st.ImportCooldown {
 			continue
 		}
 		if rt.checkSkip(st, a) || rt.checkBlocked(st) {
@@ -125,6 +144,14 @@ func (s *Scheduler) travelOneOutcome(ctx context.Context, a *auth.Auth) (string,
 }
 
 func (s *Scheduler) travelOneResult(ctx context.Context, a *auth.Auth) (maintenance.StepResult, error) {
+	if s.cfg.Pool != nil {
+		if st, ok := s.cfg.Pool.Status(a.UID); ok && st.ImportCooldown {
+			return maintenance.StepResult{State: "skipped", SkipReason: "import_cooldown", Message: "导入冷却跳过"}, nil
+		}
+	}
+	if !pauseTravel(ctx) {
+		return maintenance.StepResult{State: "failed", Message: ctx.Err().Error()}, ctx.Err()
+	}
 	buddy, err := s.cfg.Upstream.BuddyInfo(a)
 	if err != nil {
 		log.Printf("travel %s: buddy-info: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
@@ -132,6 +159,9 @@ func (s *Scheduler) travelOneResult(ctx context.Context, a *auth.Auth) (maintena
 	}
 	if buddy == nil {
 		return s.travelAdopt(ctx, a)
+	}
+	if !pauseTravel(ctx) {
+		return maintenance.StepResult{State: "failed", Message: ctx.Err().Error()}, ctx.Err()
 	}
 	ts, err := s.cfg.Upstream.TravelStatus(a)
 	if err != nil {
@@ -171,6 +201,9 @@ func (s *Scheduler) travelDepart(a *auth.Auth, ts *upstream.TravelState) (mainte
 			NextAt:     maintenance.NextCSTDayStart(s.now()),
 		}, nil
 	}
+	if !pauseTravel(context.Background()) {
+		return maintenance.StepResult{State: "failed", Message: "travel pause canceled"}, context.Canceled
+	}
 	if err := s.cfg.Upstream.TravelDepart(a, travelLocationID); err != nil {
 		log.Printf("travel %s: depart: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
@@ -185,6 +218,9 @@ func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) (mainten
 		log.Printf("travel %s: claim skipped (arrived but no record_id)", logfmt.Label(a.UID, a.NicknameValue()))
 		return maintenance.StepResult{State: "skipped", Message: "到达但缺少 record_id", SkipReason: "missing_record_id"}, nil
 	}
+	if !pauseTravel(context.Background()) {
+		return maintenance.StepResult{State: "failed", Message: "travel pause canceled"}, context.Canceled
+	}
 	reward, err := s.cfg.Upstream.TravelClaim(a, ts.RecordID)
 	if err != nil {
 		log.Printf("travel %s: claim record=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), ts.RecordID, err)
@@ -192,6 +228,9 @@ func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) (mainten
 	}
 	log.Printf("travel %s: claim ok record=%d reward=%d", logfmt.Label(a.UID, a.NicknameValue()), ts.RecordID, reward)
 	s.refreshSingleAccountCredits(a)
+	if !pauseTravel(context.Background()) {
+		return maintenance.StepResult{State: "failed", Message: "travel pause canceled"}, context.Canceled
+	}
 	base := "已领取旅行奖励"
 	if reward > 0 {
 		base = fmt.Sprintf("已领取旅行奖励 (+%d)", reward)
@@ -208,6 +247,9 @@ func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) (mainten
 			Outcome: maintenance.OutcomeDailyExhausted,
 			NextAt:  maintenance.NextCSTDayStart(s.now()),
 		}, nil
+	}
+	if !pauseTravel(context.Background()) {
+		return maintenance.StepResult{State: "failed", Message: "travel pause canceled"}, context.Canceled
 	}
 	if depErr := s.cfg.Upstream.TravelDepart(a, travelLocationID); depErr == nil {
 		log.Printf("travel %s: compound depart ok location=%d", logfmt.Label(a.UID, a.NicknameValue()), travelLocationID)
@@ -234,9 +276,15 @@ func (s *Scheduler) travelAdopt(ctx context.Context, a *auth.Auth) (maintenance.
 	} else if !s.sleep(ctx, adoptReportGap) {
 		return maintenance.StepResult{State: "failed", Message: ctx.Err().Error()}, ctx.Err()
 	}
+	if !pauseTravel(ctx) {
+		return maintenance.StepResult{State: "failed", Message: ctx.Err().Error()}, ctx.Err()
+	}
 	if err := s.cfg.Upstream.BuddyAgreement(a); err != nil {
 		log.Printf("travel %s: agreement: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
+	}
+	if !pauseTravel(ctx) {
+		return maintenance.StepResult{State: "failed", Message: ctx.Err().Error()}, ctx.Err()
 	}
 	err := s.cfg.Upstream.BuddyFirst(a)
 	switch {
@@ -260,6 +308,9 @@ func (s *Scheduler) travelAdopt(ctx context.Context, a *auth.Auth) (maintenance.
 }
 
 func (s *Scheduler) travelAdoptDepart(a *auth.Auth) (maintenance.StepResult, error) {
+	if !pauseTravel(context.Background()) {
+		return maintenance.StepResult{State: "failed", Message: "travel pause canceled"}, context.Canceled
+	}
 	ts, err := s.cfg.Upstream.TravelStatus(a)
 	if err != nil {
 		return maintenance.StepResult{State: "done", Message: "已提交领养", Outcome: maintenance.OutcomeAdoptSubmitted}, nil

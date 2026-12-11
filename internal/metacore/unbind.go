@@ -42,5 +42,46 @@ func (m *Manager) DeleteAccountBinding(ctx context.Context, uid string) error {
 		m.mu.Unlock()
 		return nil
 	}
-	return m.apply(ctx, old, next)
+	removed := bindingRecord{}
+	for _, binding := range old.Bindings {
+		if binding.UID == uid {
+			removed = binding
+			break
+		}
+	}
+	reject := bindingRecord{Binding: Binding{RouteID: removed.RouteID}, Name: "REJECT"}
+	if err := m.selectOne(ctx, reject); err != nil {
+		return ErrApply
+	}
+	changed, err := m.stageRuntimeFiles(next, nil)
+	if err != nil {
+		_ = m.selectOne(ctx, removed)
+		return ErrApply
+	}
+	if err := m.updateRuntimeProviders(ctx, changed); err != nil {
+		_ = m.selectOne(ctx, removed)
+		if changed, stageErr := m.stageRuntimeFiles(old, nil); stageErr == nil {
+			_ = m.updateRuntimeProviders(ctx, changed)
+		}
+		_ = m.persist(old)
+		m.mu.Lock()
+		m.state = old
+		m.nodes = nodesFromState(old)
+		m.resident = activeNodeIDs(old)
+		m.mu.Unlock()
+		return ErrApply
+	}
+	if err := m.persist(next); err != nil {
+		_ = m.selectOne(ctx, removed)
+		if changed, stageErr := m.stageRuntimeFiles(old, nil); stageErr == nil {
+			_ = m.updateRuntimeProviders(ctx, changed)
+		}
+		return ErrApply
+	}
+	m.mu.Lock()
+	m.state = next
+	m.nodes = nodesFromState(next)
+	m.resident = activeNodeIDs(next)
+	m.mu.Unlock()
+	return nil
 }

@@ -102,8 +102,9 @@ func TestInjectThinkingDefaultEffort(t *testing.T) {
 }
 
 // TestInjectThinkingEffortNotOverridden 已有显式 reasoning_effort（snake/camel）
-// 一律不覆盖、不降级、不删除；降级由 normalizeReasoningEffort 单独负责。
+// 时 injectThinking 不覆盖；后续档位选择由 normalizeReasoningEffort 单独负责。
 func TestInjectThinkingEffortNotOverridden(t *testing.T) {
+	supported := map[string][]string{"deepseek-v4-flash": {"minimal", "low", "medium", "high", "max"}}
 	cases := []struct {
 		name string
 		body string
@@ -115,7 +116,7 @@ func TestInjectThinkingEffortNotOverridden(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			out := PrepareBodyOptWithEfforts([]byte(c.body), false, nil)
+			out := PrepareBodyOptWithEfforts([]byte(c.body), false, supported)
 			typ, _ := getThinkingType(t, out)
 			if typ != "enabled" {
 				t.Fatalf("thinking.type=%q want enabled (out=%s)", typ, out)
@@ -131,7 +132,7 @@ func TestInjectThinkingEffortNotOverridden(t *testing.T) {
 	// 显式 effort + 无 thinking → 注入 enabled 但 effort 不覆盖。
 	out := PrepareBodyOptWithEfforts(
 		[]byte(`{"model":"deepseek-v4-flash","reasoning_effort":"medium","messages":[]}`),
-		false, nil)
+		false, supported)
 	if eff, _ := objFieldString(t, out, "reasoning_effort"); eff != "medium" {
 		t.Errorf("显式 effort 被改写 %q (out=%s)", eff, out)
 	}

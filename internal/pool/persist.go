@@ -127,6 +127,36 @@ func (p *Pool) load() {
 		return
 	}
 	p.applyAccountsLocked(sf.Accounts)
+	p.applyModelLatenciesLocked(sf.ModelLatencies)
+}
+
+// applyModelLatenciesLocked 恢复持久化的模型 TTFT 样本。旧 state.json 无该字段时
+// 保持空表；只接受正样本并保留每模型最近 20 条，避免脏数据占用内存。
+// 调用方必须已持有 p.mu（New/load 初始化除外）。
+func (p *Pool) applyModelLatenciesLocked(latencies map[string][]int64) {
+	p.modelLatencies = nil
+	if len(latencies) == 0 {
+		return
+	}
+	p.modelLatencies = make(map[string][]int64, len(latencies))
+	for model, samples := range latencies {
+		if model == "" {
+			continue
+		}
+		positive := make([]int64, 0, len(samples))
+		for _, sample := range samples {
+			if sample > 0 {
+				positive = append(positive, sample)
+			}
+		}
+		if len(positive) == 0 {
+			continue
+		}
+		if len(positive) > 20 {
+			positive = append([]int64{}, positive[len(positive)-20:]...)
+		}
+		p.modelLatencies[model] = positive
+	}
 }
 
 // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
@@ -152,6 +182,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			creditsEarliestExpiry:    s.CreditsEarliestExpiry,
 			creditsEarliestRemaining: s.CreditsEarliestRemaining,
 			disabled:                 s.Disabled,
+			banned:                   s.Banned,
 			manualDisabled:           s.ManualDisabled, forceEnabled: s.ForceEnabled,
 			balanceKnown: s.BalanceKnown || s.Credits > 0, guardLow: p.balanceGuardLow,
 			paused:           s.Paused,
@@ -206,6 +237,10 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		if s.DegradeUntil != nil && now.Before(*s.DegradeUntil) {
 			e.degradeUntil = *s.DegradeUntil
 		}
+		// 导入冷却：未过期才恢复（过期/零值不复活）。
+		if s.ImportCooldownUntil != nil && now.Before(*s.ImportCooldownUntil) {
+			e.importCooldownUntil = *s.ImportCooldownUntil
+		}
 		// 模型级独立冷却（6004 重置墙钟 / 11102 负缓存）：惰性过滤已过期条目。
 		if len(s.ModelCooldowns) > 0 {
 			for m, mc := range s.ModelCooldowns {
@@ -247,6 +282,7 @@ func (p *Pool) adoptSnapshot(s snapshot) {
 func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
 	p.applyAccountsLocked(s.Accounts)
+	p.applyModelLatenciesLocked(s.ModelLatencies)
 }
 func (p *Pool) saveLocked() {
 	if p.stateFp == "" {
@@ -302,11 +338,30 @@ func (p *Pool) notePersistFail(err error) {
 func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
 	sf := stateFile{Accounts: map[string]stateAccount{}}
+	if len(p.modelLatencies) > 0 {
+		sf.ModelLatencies = make(map[string][]int64, len(p.modelLatencies))
+		for model, samples := range p.modelLatencies {
+			positive := make([]int64, 0, len(samples))
+			for _, sample := range samples {
+				if sample > 0 {
+					positive = append(positive, sample)
+				}
+			}
+			if len(positive) == 0 {
+				continue
+			}
+			if len(positive) > 20 {
+				positive = append([]int64{}, positive[len(positive)-20:]...)
+			}
+			sf.ModelLatencies[model] = positive
+		}
+	}
 	for uid, e := range p.byUID {
 		s := stateAccount{
 			Credits:        e.credits,
 			CreditsTotal:   e.creditsTotal,
 			Disabled:       e.disabled,
+			Banned:         e.banned,
 			ManualDisabled: e.manualDisabled, ForceEnabled: e.forceEnabled,
 			BalanceKnown:             e.balanceKnown,
 			Paused:                   e.paused,
@@ -336,6 +391,11 @@ func (p *Pool) stateOverviewLocked() stateFile {
 		if !e.degradeUntil.IsZero() && now.Before(e.degradeUntil) {
 			u := e.degradeUntil
 			s.DegradeUntil = &u
+		}
+		// 导入冷却截止：仅未过期才落盘。
+		if !e.importCooldownUntil.IsZero() && now.Before(e.importCooldownUntil) {
+			u := e.importCooldownUntil
+			s.ImportCooldownUntil = &u
 		}
 		// 模型级独立冷却：惰性过滤已过期条目（Hits 不落盘，重启后 11102 退避从基数重学）。
 		if len(e.modelCooldowns) > 0 {

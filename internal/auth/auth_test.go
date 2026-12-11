@@ -32,6 +32,46 @@ func TestParseFlat(t *testing.T) {
 	}
 }
 
+func TestParseNormalizesMillisecondExpiry(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "nested",
+			raw:  `{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":1799161582000},"account":{"uid":"u-ms"}}`,
+		},
+		{
+			name: "flat",
+			raw:  `{"accessToken":"at","refreshToken":"rt","expiresAt":1799161582000,"uid":"u-ms"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := Parse([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if a.ExpiresAt != 1799161582 {
+				t.Fatalf("ExpiresAt=%d want 1799161582", a.ExpiresAt)
+			}
+		})
+	}
+
+	for _, raw := range []string{
+		`{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":1799161582},"account":{"uid":"u-sec"}}`,
+		`{"accessToken":"at","refreshToken":"rt","expiresAt":1799161582,"uid":"u-sec"}`,
+	} {
+		a, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("parse seconds: %v", err)
+		}
+		if a.ExpiresAt != 1799161582 {
+			t.Fatalf("seconds ExpiresAt=%d want 1799161582", a.ExpiresAt)
+		}
+	}
+}
+
 func TestParseMissingToken(t *testing.T) {
 	if _, err := Parse([]byte(`{"uid":"u3"}`)); err == nil {
 		t.Fatal("want error for missing accessToken")
@@ -59,6 +99,26 @@ func TestSaveAtomicRoundtrip(t *testing.T) {
 	}
 	if b.AccessToken != "at" || b.UID != "u1" || b.EnterpriseID != "e1" {
 		t.Errorf("roundtrip: %+v", b)
+	}
+}
+
+func TestSaveAtomicNormalizesMillisecondExpiry(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "workbuddy-ms.json")
+	a := &Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1799161582000,
+		UID: "u-ms", FilePath: fp}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if a.ExpiresAt != 1799161582 {
+		t.Fatalf("in-memory ExpiresAt=%d want 1799161582", a.ExpiresAt)
+	}
+	raw, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !strings.Contains(string(raw), `"expiresAt": 1799161582`) {
+		t.Fatalf("saved auth did not normalize expiry: %s", raw)
 	}
 }
 

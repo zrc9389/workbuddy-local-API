@@ -9,6 +9,8 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -237,6 +239,8 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if existing := p.cfg.Pool.AuthByUID(a.UID); existing != nil {
+			existingStatus, _ := p.cfg.Pool.Status(a.UID)
+			revived := existingStatus.Disabled || existingStatus.Banned || existingStatus.Blocked || existingStatus.DeletionPending
 			// 修复同 UID 重新导入：只要新对象持有效凭证即持久化落盘并发布新对象 a，
 			// 避免将已 retired 的旧对象 existing 回填进号池导致后续 SaveAtomic 失败。
 			active := existing
@@ -250,6 +254,10 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 				}
 				active = a
 				p.cfg.Pool.Add(a)
+				if revived {
+					p.cfg.Pool.SetImportCooldown(a.UID, pool.DefaultImportCooldown)
+				}
+				p.notifyPoolMembershipChanged("")
 				p.cfg.Pool.ReviveDisabled(a.UID)
 				if p.cfg.Upstream != nil {
 					p.cfg.Upstream.ForgetTransport(a.UID)
@@ -257,7 +265,9 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 				accountEgressService.Forget(existing)
 			}
 			if it.binding != nil && p.cfg.Meta != nil {
-				_ = p.cfg.Meta.RestoreAccountBinding(ctx, a.UID, it.binding.URL, it.binding.Node, active.SetProxyAndSave)
+				if err := p.cfg.Meta.RestoreAccountBinding(ctx, a.UID, it.binding.URL, it.binding.Node, active.SetProxyAndSave); err != nil {
+					log.Printf("WARN: [accounts-import] restore binding failed uid=%s node=%s: %v", a.UID, it.binding.Node, err)
+				}
 			}
 			if unlock != nil {
 				unlock()
@@ -285,6 +295,8 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			p.cfg.Pool.Add(a)
+			p.cfg.Pool.SetImportCooldown(a.UID, pool.DefaultImportCooldown)
+			p.notifyPoolMembershipChanged("")
 			p.cfg.Pool.ReviveDisabled(a.UID)
 			if unlock != nil {
 				unlock()
@@ -320,6 +332,8 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 		}
 		// 通过 Pool.Add 以 upsert 语义写入账号对象，同时保留池内既有的健康度与统计状态。
 		p.cfg.Pool.Add(a)
+		p.cfg.Pool.SetImportCooldown(a.UID, pool.DefaultImportCooldown)
+		p.notifyPoolMembershipChanged("")
 		if p.cfg.Upstream != nil {
 			p.cfg.Upstream.ForgetTransport(a.UID)
 		}

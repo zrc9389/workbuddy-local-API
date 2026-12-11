@@ -155,6 +155,44 @@ var accountFaultMarkers = []string{
 	"账号存在异常行为",
 }
 
+// explicitBanMarkers 仅收录上游明确封号/永久停用的措辞。普通 11140
+// request illegal、12153 session dead、401、14017 trial not activated 与
+// rate limit 都不在这里，避免把可恢复的令牌隔离误标成封号。
+var explicitBanMarkers = []string{
+	"account banned",
+	"account is banned",
+	"user banned",
+	"banned",
+	"account suspended",
+	"suspended",
+	"account frozen",
+	"frozen",
+	"permanently disabled",
+	"disabled by admin",
+	"unusual activity",
+	"账号存在异常行为",
+	"账号已被封",
+	"账号被封",
+	"封号",
+	"封禁",
+}
+
+// IsExplicitBan reports whether body contains an explicit upstream ban or
+// permanent suspension message. It intentionally excludes generic auth,
+// session and rate-limit failures.
+func IsExplicitBan(body string) bool {
+	if strings.TrimSpace(body) == "" {
+		return false
+	}
+	lower := strings.ToLower(body)
+	for _, marker := range explicitBanMarkers {
+		if strings.Contains(lower, strings.ToLower(marker)) || strings.Contains(body, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsRestricted 报告错误响应是否属于 11140 设备/出口级账号限制（禁止同请求继续轮转）。
 func IsRestricted(body string) bool {
 	if body == "" {
@@ -651,6 +689,9 @@ func classifyRaw(status int, body string) ErrKind {
 			return ErrSessionDead
 		}
 	}
+	if IsExplicitBan(body) {
+		return ErrAccountFault
+	}
 	for _, m := range accountFaultMarkers {
 		if strings.Contains(lower, strings.ToLower(m)) || strings.Contains(body, m) {
 			return ErrAccountFault
@@ -794,8 +835,8 @@ type Client struct {
 	// 与 efforts 共用 realm 分层和锁；每次成功刷新模型目录时整体替换对应域。
 	modelRates map[string]map[string]string
 
-	// globalModels 缓存 global 模型名目录探测结果（成功 ∩ 静态 overlay；
-	// 1h TTL + 5min 负缓存），见 global_models.go。按实例持有，测试新建 Client 即隔离。
+	// globalModels 缓存 global 模型名目录探测结果（24h TTL + 5min 负缓存），
+	// 见 global_models.go。按实例持有，测试新建 Client 即隔离。
 	globalModels fetchGlobalModelsCache
 
 	// refreshMu / refreshInFlight 对同账号 UID 的 RefreshTokenContext 做单飞合并，
@@ -855,7 +896,8 @@ type Client struct {
 	GlobalEnabled bool
 
 	// TLSProfile 出站代理传输层 TLS 与 HTTP 协议拟态策略：
-	//   - "" 或 "chrome_auto"（默认）：经账号代理使用 uTLS HelloChrome_Auto + ALPN 自动协商 HTTP/2 / HTTP/1.1
+	//   - "" / "node_official"（默认）：Node v22.21.1 BoringSSL + API H1；Web 请求回落 Chrome 133 H2
+	//   - "chrome_auto"：全部流量使用 uTLS HelloChrome_133 + ALPN 自动协商 HTTP/2 / HTTP/1.1
 	//   - "go_h1"：回退至 Go 标准库 http.Transport + HTTP/1.1
 	TLSProfile string
 }
@@ -863,7 +905,7 @@ type Client struct {
 // effectiveTLSProfile 返回当前客户端生效的规范化 TLSProfile。
 func (c *Client) effectiveTLSProfile() string {
 	if c == nil {
-		return TLSProfileChromeAuto
+		return TLSProfileNodeOfficial
 	}
 	return NormalizeTLSProfile(c.TLSProfile)
 }
@@ -877,14 +919,15 @@ func New() *Client {
 		EgressGuard:   NewEgressGuard(DefaultEgressGuardOptions()),
 		HTTP:          &http.Client{Timeout: 120 * time.Second, Transport: tr},
 		ChatHTTP:      &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
-		ChatBaseCN:    "https://copilot.tencent.com",
-		BillingBaseCN: "https://www.codebuddy.cn",
+		ChatBaseCN:    "https://www.workbuddy.cn",
+		BillingBaseCN: "https://www.workbuddy.cn",
 		WebBaseCN:     "https://www.workbuddy.cn",
 		// GlobalEnabled 缺省 true（与 config global.enabled 缺省 true 一致；纯 CN 部署行为不变：
 		// CN 账号恒判 cn，global base 只在 realm=global 的账号上被使用）。
 		GlobalEnabled: true,
 	}
 	c.SanitizeFingerprints.Store(true)
+	registerModelsDevOwner(c)
 	return c
 }
 
@@ -970,20 +1013,25 @@ func (c *Client) chatBase(a *auth.Auth) string {
 
 // prepareBody 组装出站请求体（脱敏开关由 Client.SanitizeFingerprints 控制）。
 // realm 为账号 Realm（cn/global），供 efforts 缓存分桶（跨域 effort 集合不互相污染）。
-func (c *Client) prepareBody(body []byte, realm, uid, conversationID string) []byte {
-	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
-	if realmKey(realm) == "global" {
-		// global 域降级源 = 远端探测桶（权威）∪ 产品静态兜底表（全局 21 名内档位如
-		// deepseek-v4.1-flash ['high']）。当前探测桶为空时也按静态表降级，不全程透传
-		//。
-		efforts, defs = globalEffortMap(efforts, defs)
-	}
+func (c *Client) prepareBody(body []byte, realm, uid string, meta ChatMeta, a *auth.Auth) []byte {
+	efforts, defs := c.effortCatalogFor(realm)
 	maxOut := c.maxOutSnapshot(realm)
-	body, _ = PrepareBodyOptWithEffortsDefaultAndCaps(body, c.SanitizeFingerprints.Load(), efforts, defs, maxOut)
+	body, _ = prepareBodyOpt(body, c.SanitizeFingerprints.Load(), efforts, defs, maxOut, OfficialChatFieldOptions{
+		Enabled:           true,
+		CliVersion:        c.cliVersionFor(a),
+		StepIndex:         meta.HarnessStep,
+		PreviousMessageID: meta.PreviousMessageID,
+	})
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。
-	body = InjectPromptCacheKey(body, uid, conversationID)
+	body = InjectPromptCacheKey(body, uid, meta.ConversationID)
 	return body
+}
+
+// effortCatalogFor 返回请求改写用的档位能力表。普通请求与 spool 大包路径共用此入口，
+// 保证远端 supportedEfforts → realm 静态兜底 → 未知模型安全三档的语义完全一致。
+func (c *Client) effortCatalogFor(realm string) (map[string][]string, map[string]string) {
+	return realmEffortMap(realm, c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm))
 }
 
 func (c *Client) maxOutSnapshot(realm string) map[string]int64 {
@@ -1202,6 +1250,8 @@ func (c *Client) doRefreshTokenContext(parentCtx context.Context, a *auth.Auth) 
 		Domain:        a.Domain,
 		UID:           a.UID,
 		EnterpriseID:  a.EnterpriseID,
+		TokenSource:   a.TokenSource,
+		IdSource:      a.IdSource,
 		Nickname:      a.Nickname,
 		DeviceToken:   a.DeviceToken,
 		DeviceProfile: &deviceProfile,
@@ -1298,7 +1348,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	if len(body) > LargePayloadThreshold && !c.SanitizeFingerprints.Load() && !c.globalOn(a) && IsPayloadUnmodified(body) {
 		return c.ChatStreamReaderContext(ctx, a, bytes.NewReader(body), int64(len(body)), clientIP, meta, true)
 	}
-	prepared := c.prepareBody(body, realm, uid, meta.ConversationID)
+	prepared := c.prepareBody(body, realm, uid, meta, a)
 	if c.globalOn(a) {
 		prepared = ensureConsoleSystem(prepared)
 	}
@@ -1316,23 +1366,23 @@ func (c *Client) ChatStreamSpoolContext(ctx context.Context, a *auth.Auth, ra io
 		realm = a.Realm()
 		uid = a.UID
 	}
-	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
-	if realmKey(realm) == "global" {
-		efforts, defs = globalEffortMap(efforts, defs)
-	}
+	efforts, defs := c.effortCatalogFor(realm)
 	prepReader, prepSize, cleanup, perr := PrepareSpoolFile(ra, size, SpoolPrepareOptions{
-		TempDir:        c.TempDir,
-		Sanitize:       c.SanitizeFingerprints.Load(),
-		Efforts:        efforts,
-		DefaultEfforts: defs,
-		MaxOut:         c.maxOutSnapshot(realm),
-		EnsureSystem:   c.globalOn(a),
-		InjectCacheKey: true,
-		CacheUID:       uid,
-		CacheConvID:    meta.ConversationID,
-		StripConvID:    stripConvID,
-		ApplyPrompt:    applyPrompt,
-		PromptText:     promptText,
+		TempDir:           c.TempDir,
+		Sanitize:          c.SanitizeFingerprints.Load(),
+		Efforts:           efforts,
+		DefaultEfforts:    defs,
+		MaxOut:            c.maxOutSnapshot(realm),
+		CliVersion:        c.cliVersionFor(a),
+		HarnessStep:       meta.HarnessStep,
+		PreviousMessageID: meta.PreviousMessageID,
+		EnsureSystem:      c.globalOn(a),
+		InjectCacheKey:    true,
+		CacheUID:          uid,
+		CacheConvID:       meta.ConversationID,
+		StripConvID:       stripConvID,
+		ApplyPrompt:       applyPrompt,
+		PromptText:        promptText,
 	})
 	if perr != nil {
 		return nil, 0, nil, perr
@@ -1637,6 +1687,55 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	return out, nil
 }
 
+// PrimeModelCatalog 用本地持久化快照回灌目录元数据（启动恢复用，零上游请求）。
+// CN/global 均刷新倍率、思考档位与输出上限；global 额外填充模型名/对象缓存，
+// 使 /v1/models 在重启后可直接复用，不必等待懒探测。
+func (c *Client) PrimeModelCatalog(realm string, infos []ModelInfo, fetched time.Time) {
+	if c == nil || len(infos) == 0 {
+		return
+	}
+	if fetched.IsZero() {
+		fetched = time.Now()
+	}
+	realm = realmKey(realm)
+	c.storeModelRates(realm, infos)
+
+	efforts := make(map[string][]string, len(infos))
+	defaults := make(map[string]string, len(infos))
+	maxOuts := make(map[string]int64, len(infos))
+	names := make([]string, 0, len(infos))
+	for _, mi := range infos {
+		if mi.ID == "" {
+			continue
+		}
+		names = append(names, mi.ID)
+		if len(mi.Efforts) > 0 {
+			efforts[mi.ID] = append([]string(nil), mi.Efforts...)
+		}
+		if mi.DefaultEffort != "" {
+			defaults[mi.ID] = mi.DefaultEffort
+		}
+		if mi.MaxTokens > 0 {
+			maxOuts[mi.ID] = mi.MaxTokens
+		}
+	}
+	if len(efforts) > 0 || len(defaults) > 0 {
+		c.storeEfforts(realm, efforts, defaults)
+	}
+	if len(maxOuts) > 0 {
+		c.storeMaxOuts(realm, maxOuts)
+	}
+	if realm != "global" {
+		return
+	}
+	c.globalModels.Lock()
+	c.globalModels.names = append([]string(nil), names...)
+	c.globalModels.infos = append([]ModelInfo(nil), infos...)
+	c.globalModels.fetched = fetched
+	c.globalModels.lastFail = time.Time{}
+	c.globalModels.Unlock()
+}
+
 // mergeModelInfos 合并两路模型目录：primary 为主（同 id 以 primary 条目为准——
 // credits 等字段以主端点为权威），secondary 只补 primary 缺失的 id。
 // 去重 key = 模型 id；输出顺序 = primary 原序在前、secondary 补充项（secondary 原序）
@@ -1742,7 +1841,7 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 // nonChatModel 规则剔除非对话条目（selected 会选模型报 code=11102）。
 // 失败返回错误（调用方降级为仅企业端点）。
 func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
-	byID, err := c.fetchV3ConfigModelMap(a, codeBuddyIDEUA)
+	byID, err := c.fetchV3ConfigModelMap(a, c.v3ProbeUA(a))
 	if err != nil {
 		return nil, err
 	}
@@ -2004,32 +2103,28 @@ func v3ConfigDomain(a *auth.Auth, chatBase string) string {
 	if u, err := url.Parse(chatBase); err == nil && u.Host != "" {
 		return u.Host
 	}
-	return "copilot.tencent.com"
+	return "www.workbuddy.cn"
 }
 
-// fetchV3ConfigModelMap 拉官方 IDE 配置目录，按模型 id 建能力表。
-// 该端点对 UA 敏感：必须带 CodeBuddy/CodeBuddyIDE 版本，否则 400 code=12403。
-// ua 为该次请求的 User-Agent；空串等价 codeBuddyIDEUA。该端点对 UA 敏感且**不同 UA 下发
-// 不同模型集合**（见 codeBuddyCLIUA 注释），global 探测据此并发两路取并集。
+// fetchV3ConfigModelMap 拉官方配置目录，按模型 id 建能力表。
 func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]ModelInfo, error) {
 	req, err := http.NewRequest(http.MethodGet, c.chatBase(a)+"/v3/config", nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	// AccessToken 加锁快照（同 fetchEnterpriseModels）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	if a != nil && a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
 	}
-	req.Header.Set("X-Domain", v3ConfigDomain(a, c.chatBase(a)))
+	req.Header.Set("X-Domain", c.chatHost(a))
 	req.Header.Set("X-Product", "SaaS")
 	if ua == "" {
-		ua = codeBuddyIDEUA
+		ua = c.v3ProbeUA(a)
 	}
 	req.Header.Set("User-Agent", ua)
-	c.injectCodeBuddyRequest(req)
+	c.injectClientIdentityHeaders(req, a)
 	resp, err := c.jsonDo(req, a)
 	if err != nil {
 		return nil, err

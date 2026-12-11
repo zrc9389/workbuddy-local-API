@@ -10,6 +10,7 @@ import (
 )
 
 const delayTestURL = "https://www.gstatic.com/generate_204"
+const probeBatchSize = 32
 
 type TestJob struct {
 	Demo      bool   `json:"demo"`
@@ -98,17 +99,6 @@ func (m *Manager) startTestsOwned(ctx context.Context, nodeID string, autoRefres
 	return j, nil
 }
 
-func (m *Manager) flushPendingAutoRefresh() {
-	m.mu.Lock()
-	pending := m.pendingAutoRefresh
-	m.pendingAutoRefresh = nil
-	cb := m.opts.OnEgressRefresh
-	m.mu.Unlock()
-	if pending != nil && cb != nil {
-		go cb(*pending)
-	}
-}
-
 func (m *Manager) scheduleAutoRefreshTests(ctx context.Context, retry time.Duration) {
 	if retry <= 0 {
 		retry = 15 * time.Second
@@ -137,30 +127,20 @@ func (m *Manager) scheduleAutoRefreshTests(ctx context.Context, retry time.Durat
 func (m *Manager) runTests(ctx context.Context, cancel context.CancelFunc, nodes []Node, isBatch bool, jobID string) {
 	defer m.wg.Done()
 	defer cancel()
-	queue := make(chan Node)
-	var workers sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for n := range queue {
-				if ctx.Err() != nil {
-					return
-				}
-				m.testNode(ctx, n)
-			}
-		}()
-	}
-send:
-	for _, n := range nodes {
-		select {
-		case <-ctx.Done():
-			break send
-		case queue <- n:
+	for start := 0; start < len(nodes) && ctx.Err() == nil; start += probeBatchSize {
+		end := start + probeBatchSize
+		if end > len(nodes) {
+			end = len(nodes)
+		}
+		batch := nodes[start:end]
+		if err := m.mountProbeBatch(ctx, batch); err != nil {
+			log.Printf("metacore: probe batch mount failed: %v", err)
+		}
+		m.runTestBatch(ctx, batch)
+		if err := m.unmountProbeBatch(ctx); err != nil {
+			log.Printf("metacore: probe batch unload failed: %v", err)
 		}
 	}
-	close(queue)
-	workers.Wait()
 	m.mu.Lock()
 	state := m.snapshotLocked()
 	m.mu.Unlock()
@@ -238,6 +218,60 @@ send:
 		}
 	}
 }
+
+func (m *Manager) runTestBatch(ctx context.Context, nodes []Node) {
+	queue := make(chan Node)
+	var workers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for n := range queue {
+				if ctx.Err() != nil {
+					return
+				}
+				m.testNode(ctx, n)
+			}
+		}()
+	}
+send:
+	for _, n := range nodes {
+		select {
+		case <-ctx.Done():
+			break send
+		case queue <- n:
+		}
+	}
+	close(queue)
+	workers.Wait()
+}
+
+func (m *Manager) mountProbeBatch(ctx context.Context, nodes []Node) error {
+	if m.opts.Demo || len(nodes) == 0 {
+		return nil
+	}
+	extra := make(map[string]struct{}, len(nodes))
+	for _, node := range nodes {
+		extra[node.ID] = struct{}{}
+	}
+	m.mu.Lock()
+	s := m.snapshotLocked()
+	m.probeMounted = extra
+	m.mu.Unlock()
+	return m.syncRuntime(ctx, s, extra)
+}
+
+func (m *Manager) unmountProbeBatch(ctx context.Context) error {
+	if m.opts.Demo {
+		return nil
+	}
+	m.mu.Lock()
+	s := m.snapshotLocked()
+	m.probeMounted = map[string]struct{}{}
+	m.mu.Unlock()
+	return m.syncRuntime(ctx, s, nil)
+}
+
 func (m *Manager) testNode(ctx context.Context, n Node) {
 	m.mu.Lock()
 	current, exists := m.nodes[n.ID]

@@ -435,6 +435,9 @@ func (pm *PreloadManager) Unlock(ip, password string) (string, error) {
 
 	// 校验成功，清零当前 IP 错误计数
 	pm.noteIPAttemptResult(ip, true)
+	if pm.auth != nil {
+		pm.auth.triggerLoginSuccess()
+	}
 
 	// 3. 返回密钥（保持在 60 秒生命周期内可被同周期的合法多标签页复用，绝不擅自清空全局 Bundle）
 	keyB64 := base64.StdEncoding.EncodeToString(key)

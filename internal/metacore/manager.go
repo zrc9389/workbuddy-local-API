@@ -54,6 +54,7 @@ const (
 	maxProviders         = 16
 	maxNodes             = 1000
 	maxBindings          = 256
+	egressSlotCount      = 32
 	maxSubscriptionBytes = 4 << 20
 	maxStoredBytes       = 64 << 20
 )
@@ -87,20 +88,37 @@ type Options struct {
 	IdleTimeout     time.Duration
 	DisableIdleStop bool
 	OnUnbind        func(uid string) error
+	OnBindingMissing func(BindingMissingReport)
 	OnEgressRefresh func(EgressRefreshReport)
 	OnDrainIdle     func()
 	AccountActive   func(uid string) bool
 }
 type Binding struct {
-	UID     string `json:"uid"`
-	Node    string `json:"node"`
-	RouteID string `json:"route_id"`
-	Port    int    `json:"port"`
+	UID      string `json:"uid"`
+	Node     string `json:"node"`
+	RouteID  string `json:"route_id"`
+	Port     int    `json:"port"`
+	Provider string `json:"provider,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Missing  bool   `json:"missing,omitempty"`
 }
 type bindingRecord struct {
 	Binding
 	Provider string `json:"provider"`
 	Name     string `json:"name"`
+	Password string `json:"password"`
+}
+
+type BindingMissingReport struct {
+	UID      string `json:"uid"`
+	Provider string `json:"provider,omitempty"`
+	Node     string `json:"node,omitempty"`
+	Name     string `json:"name,omitempty"`
+}
+type slotRecord struct {
+	ID       string `json:"id"`
+	RouteID  string `json:"route_id"`
+	Port     int    `json:"port"`
 	Password string `json:"password"`
 }
 type provider struct {
@@ -119,6 +137,10 @@ type diskState struct {
 	Version       int             `json:"version"`
 	Providers     []provider      `json:"providers"`
 	Bindings      []bindingRecord `json:"bindings"`
+	// Nodes is the complete disk-backed subscription catalog. It is independent
+	// from the subset of nodes mounted in the live Mihomo runtime.
+	Nodes []catalogNode `json:"nodes,omitempty"`
+	Slots []slotRecord  `json:"slots,omitempty"`
 	// NodeHistory stores the last latency samples independently of the live
 	// Mihomo inventory.  Keeping it in the durable state makes the chart
 	// survive a service restart and lets a removed node be pruned atomically
@@ -228,6 +250,8 @@ type Manager struct {
 	pendingAutoRefreshJobID          string
 	persistMu                        sync.Mutex
 	idleCh                           chan struct{}
+	resident                         map[string]struct{}
+	probeMounted                     map[string]struct{}
 }
 
 type applyWaitKey struct{}
@@ -285,6 +309,9 @@ func newManager(o Options, e engine) (*Manager, error) {
 	}
 	if err == nil {
 		err = os.MkdirAll(filepath.Join(dir, "providers"), 0700)
+	}
+	if err == nil {
+		err = os.MkdirAll(filepath.Join(dir, "runtime"), 0700)
 	}
 	if err != nil {
 		return nil, errors.New("cannot initialize private meta directory")
@@ -348,7 +375,38 @@ func newManager(o Options, e engine) (*Manager, error) {
 		}
 	}
 	m.core = e
+	if !o.Demo {
+		changed, slotErr := m.initSlotsLocked()
+		if slotErr != nil {
+			cancel()
+			return nil, slotErr
+		}
+		if len(m.state.Nodes) == 0 {
+			if nodes, catErr := m.rebuildCatalog(context.Background(), m.state); catErr == nil {
+				m.state.Nodes = catalogFromNodeMap(nodes)
+				m.nodes = nodes
+				changed = true
+			}
+		} else {
+			m.nodes = nodesFromState(m.state)
+		}
+		if changed {
+			if err := m.persist(m.state); err != nil {
+				cancel()
+				return nil, errors.New("cannot persist meta directory")
+			}
+		}
+	} else {
+		if _, slotErr := m.initSlotsLocked(); slotErr != nil {
+			cancel()
+			return nil, slotErr
+		}
+		m.nodes = demoNodes()
+		m.state.Nodes = catalogFromNodeMap(m.nodes)
+	}
 	m.stats = Stats{Accounts: []AccountStats{}, Estimated: true}
+	m.resident = map[string]struct{}{}
+	m.probeMounted = map[string]struct{}{}
 	m.wg.Add(1)
 	go m.monitor()
 	return m, nil
@@ -541,7 +599,7 @@ func (m *Manager) Nodes() NodesResponse {
 	}
 	sort.Slice(r.Nodes, func(i, j int) bool { return r.Nodes[i].ID < r.Nodes[j].ID })
 	for _, b := range m.state.Bindings {
-		r.Bindings = append(r.Bindings, b.Binding)
+		r.Bindings = append(r.Bindings, b.publicBinding())
 	}
 	PopulateNodeBindingStats(&r, m.opts.AccountActive)
 	r.Total = len(r.Nodes)
@@ -756,6 +814,17 @@ func (m *Manager) ensure(ctx context.Context) error {
 		return ErrUnavailable
 	}
 	s := m.snapshot()
+	if len(s.Nodes) == 0 && !m.opts.Demo {
+		if nodes, catErr := m.rebuildCatalog(ctx, s); catErr == nil {
+			s.Nodes = catalogFromNodeMap(nodes)
+			m.mu.Lock()
+			m.state.Nodes = s.Nodes
+			m.mu.Unlock()
+		}
+	}
+	if _, err := m.stageRuntimeFiles(s, nil); err != nil {
+		return ErrApply
+	}
 	b, err := renderConfig(s, m.controller, m.secret)
 	if err != nil {
 		return err
@@ -766,7 +835,7 @@ func (m *Manager) ensure(ctx context.Context) error {
 	if err = m.core.Start(ctx, b); err != nil {
 		return ErrUnavailable
 	}
-	nodes, err := m.awaitStartupNodes(ctx, s)
+	nodes, err := m.awaitProviderReady(ctx, s)
 	if err != nil {
 		_ = m.core.Stop()
 		return fmt.Errorf("%w: startup provider readiness", ErrApply)
@@ -790,6 +859,7 @@ func (m *Manager) ensure(ctx context.Context) error {
 	m.lastCoreUpload = 0
 	m.lastCoreDownload = 0
 	m.prevConnections = map[string]connection{}
+	m.resident = activeNodeIDs(s)
 	m.mu.Unlock()
 	return nil
 }
@@ -864,41 +934,40 @@ func (m *Manager) bindLocked(ctx context.Context, uid, nodeID string, force bool
 		if len(next.Bindings) >= maxBindings {
 			return Binding{}, errors.New("account route limit reached")
 		}
-		addr, err := freeAddress()
-		if err != nil {
-			return Binding{}, err
+		if len(next.Slots) > 0 {
+			slot, ok := m.freeSlot(next, bindingRouteSet(next))
+			if !ok {
+				return Binding{}, errors.New("account route limit reached")
+			}
+			b = bindingRecord{Binding: Binding{UID: uid, RouteID: slot.RouteID, Port: slot.Port}, Password: slot.Password}
+		} else {
+			addr, err := freeAddress()
+			if err != nil {
+				return Binding{}, err
+			}
+			_, port, _ := net.SplitHostPort(addr)
+			var pn int
+			_, _ = fmt.Sscan(port, &pn)
+			pw, err := randomToken()
+			if err != nil {
+				return Binding{}, err
+			}
+			b = bindingRecord{Binding: Binding{UID: uid, RouteID: "acct-" + shortHash(uid), Port: pn}, Password: pw}
 		}
-		_, port, _ := net.SplitHostPort(addr)
-		var pn int
-		_, _ = fmt.Sscan(port, &pn)
-		pw, err := randomToken()
-		if err != nil {
-			return Binding{}, err
-		}
-		b = bindingRecord{Binding: Binding{UID: uid, RouteID: "acct-" + shortHash(uid), Port: pn}, Password: pw}
 	}
 	b.Node = n.ID
 	b.Provider = n.Provider
 	b.Name = n.Name
+	b.Missing = false
+	b.Binding.Provider = n.Provider
+	b.Binding.Name = n.Name
+	b.Binding.Missing = false
 	if index >= 0 {
 		next.Bindings[index] = b
 	} else {
 		next.Bindings = append(next.Bindings, b)
 	}
-	if index >= 0 {
-		return m.switchBinding(ctx, old, next, b, saveProxy)
-	}
-	if err := m.apply(ctx, old, next); err != nil {
-		return Binding{}, err
-	}
-	proxy := url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", b.Port), User: url.UserPassword("workbuddy", b.Password)}
-	if err := saveProxy(proxy.String()); err != nil {
-		if e := m.rollback(old); e != nil {
-			return Binding{}, e
-		}
-		return Binding{}, errors.New("account proxy persistence failed; route rolled back")
-	}
-	return b.Binding, nil
+	return m.switchBinding(ctx, old, next, b, index < 0, saveProxy)
 }
 func (m *Manager) waitLeasesIdleLocked(ctx context.Context) error {
 	wait := applyWaitBudget(ctx)
@@ -995,6 +1064,36 @@ func (m *Manager) apply(ctx context.Context, old, next diskState) error {
 	if err := m.ensureIdleForApply(ctx); err != nil {
 		return err
 	}
+	nodes := nodesFromState(next)
+	oldMissing := make(map[string]bool, len(old.Bindings))
+	for _, binding := range old.Bindings {
+		oldMissing[binding.UID] = binding.Missing
+	}
+	next.Bindings, _ = reconcileBindings(next.Bindings, nodes)
+	previousHistory := next.NodeHistory
+	m.mu.Lock()
+	liveHistory := make(map[string][]History, len(m.nodes))
+	for id, node := range m.nodes {
+		if len(node.History) > 0 {
+			liveHistory[id] = append([]History(nil), node.History...)
+		}
+	}
+	m.mu.Unlock()
+	next.NodeHistory = make(map[string][]History, len(next.Nodes))
+	for _, item := range next.Nodes {
+		if h := old.NodeHistory[item.ID]; len(h) > 0 {
+			next.NodeHistory[item.ID] = append([]History(nil), h...)
+		} else if h := previousHistory[item.ID]; len(h) > 0 {
+			next.NodeHistory[item.ID] = append([]History(nil), h...)
+		} else if h := liveHistory[item.ID]; len(h) > 0 {
+			next.NodeHistory[item.ID] = append([]History(nil), h...)
+		}
+	}
+	nodes = nodesFromState(next)
+	next.Bindings, _ = reconcileBindings(next.Bindings, nodes)
+	if _, err := m.stageRuntimeFiles(next, nil); err != nil {
+		return ErrApply
+	}
 	b, err := renderConfig(next, m.controller, m.secret)
 	if err != nil {
 		return ErrApply
@@ -1008,59 +1107,44 @@ func (m *Manager) apply(ctx context.Context, old, next diskState) error {
 		}
 		return ErrApply
 	}
-	nodes, err := m.readNodes(ctx, next)
-	var unbound []string
-	if err == nil {
-		next.Bindings, unbound = reconcileBindings(next.Bindings, nodes)
-		b, err = renderConfig(next, m.controller, m.secret)
-		if err == nil {
-			err = m.core.Apply(ctx, b)
+	if err = m.selectBindings(ctx, next); err != nil {
+		if e := m.rollback(old); e != nil {
+			return e
 		}
-		if err == nil {
-			err = m.selectBindings(ctx, next)
-		}
-		if err == nil {
-			err = m.verifyBindings(ctx, next)
-		}
+		return ErrApply
 	}
-	// Carry latency history into the candidate state before persisting it.
-	// Persisting first would silently drop the history on every subscription
-	// refresh or binding update, so a restart would lose the chart samples.
-	if err == nil {
-		next.NodeHistory = make(map[string][]History, len(nodes))
-		for id, n := range nodes {
-			if h := old.NodeHistory[id]; len(h) > 0 {
-				next.NodeHistory[id] = append([]History(nil), h...)
-			} else if len(n.History) > 0 {
-				next.NodeHistory[id] = append([]History(nil), n.History...)
-			}
+	if err = m.verifyBindings(ctx, next); err != nil {
+		if e := m.rollback(old); e != nil {
+			return e
 		}
-		err = m.persist(next)
+		return ErrApply
 	}
-	if err != nil {
+	if err = m.persist(next); err != nil {
 		if e := m.rollback(old); e != nil {
 			return e
 		}
 		return ErrApply
 	}
 	m.mu.Lock()
-	for id, n := range nodes {
-		if oldNode, ok := m.nodes[id]; ok {
-			n.Status = oldNode.Status
-			n.DelayMS = oldNode.DelayMS
-			n.TestedAt = oldNode.TestedAt
-			n.History = oldNode.History
-			nodes[id] = n
-		}
-	}
 	m.state = next
 	m.nodes = nodes
+	m.resident = activeNodeIDs(next)
 	m.lastUse = time.Now()
 	m.lastError = ""
 	m.mu.Unlock()
-	if m.opts.OnUnbind != nil {
-		for _, uid := range unbound {
-			_ = m.opts.OnUnbind(uid)
+	if m.opts.OnBindingMissing != nil {
+		seen := make(map[string]bool)
+		for _, binding := range next.Bindings {
+			if !binding.Missing || oldMissing[binding.UID] || seen[binding.UID] {
+				continue
+			}
+			seen[binding.UID] = true
+			m.opts.OnBindingMissing(BindingMissingReport{
+				UID:      binding.UID,
+				Provider: binding.Provider,
+				Node:     binding.Node,
+				Name:     binding.Name,
+			})
 		}
 	}
 	return nil
@@ -1068,9 +1152,12 @@ func (m *Manager) apply(ctx context.Context, old, next diskState) error {
 
 func reconcileBindings(bindings []bindingRecord, nodes map[string]Node) ([]bindingRecord, []string) {
 	updated := make([]bindingRecord, 0, len(bindings))
-	var unbound []string
 	for _, binding := range bindings {
 		if node, ok := nodes[binding.Node]; ok && node.Provider == binding.Provider && node.Name == binding.Name {
+			binding.Missing = false
+			binding.Binding.Provider = node.Provider
+			binding.Binding.Name = node.Name
+			binding.Binding.Missing = false
 			updated = append(updated, binding)
 			continue
 		}
@@ -1103,13 +1190,28 @@ func reconcileBindings(bindings []bindingRecord, nodes map[string]Node) ([]bindi
 		}
 		if ties == 1 {
 			binding.Node = bestID
+			binding.Provider = nodes[bestID].Provider
 			binding.Name = nodes[bestID].Name
+			binding.Missing = false
+			binding.Binding.Provider = binding.Provider
+			binding.Binding.Name = binding.Name
+			binding.Binding.Missing = false
 			updated = append(updated, binding)
 		} else {
-			unbound = append(unbound, binding.UID)
+			binding.Missing = true
+			binding.Binding.Missing = true
+			updated = append(updated, binding)
 		}
 	}
-	return updated, unbound
+	return updated, nil
+}
+
+func (b bindingRecord) publicBinding() Binding {
+	out := b.Binding
+	out.Provider = b.Provider
+	out.Name = b.Name
+	out.Missing = b.Missing
+	return out
 }
 
 func cloneHistoryMap(in map[string][]History) map[string][]History {
@@ -1128,6 +1230,7 @@ func cloneHistoryMap(in map[string][]History) map[string][]History {
 func (m *Manager) rollback(s diskState) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
+	_, _ = m.stageRuntimeFiles(s, nil)
 	b, _ := renderConfig(s, m.controller, m.secret)
 	err := m.core.Apply(ctx, b)
 	if err == nil {
@@ -1141,6 +1244,8 @@ func (m *Manager) rollback(s diskState) error {
 	}
 	m.mu.Lock()
 	m.state = s
+	m.nodes = nodesFromState(s)
+	m.resident = activeNodeIDs(s)
 	m.mu.Unlock()
 	if err != nil {
 		_ = m.core.Stop()
@@ -1148,12 +1253,6 @@ func (m *Manager) rollback(s diskState) error {
 		m.lastError = ErrRollback.Error()
 		m.mu.Unlock()
 		return ErrRollback
-	}
-	nodes, e := m.readNodes(ctx, s)
-	if e == nil {
-		m.mu.Lock()
-		m.nodes = nodes
-		m.mu.Unlock()
 	}
 	return nil
 }
@@ -1169,56 +1268,54 @@ func (m *Manager) persist(s diskState) error {
 	}
 	return atomicWrite(filepath.Join(m.opts.Dir, "state.json"), b)
 }
-func (m *Manager) readNodes(ctx context.Context, s diskState) (map[string]Node, error) {
-	result := map[string]Node{}
-	for _, p := range s.Providers {
-		if !effectiveProviderEnabled(p) {
-			continue
+func (m *Manager) awaitProviderReady(ctx context.Context, s diskState) (map[string]Node, error) {
+	ready, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	expected := make(map[string]map[string]bool, len(s.Providers))
+	for _, binding := range s.Bindings {
+		if expected[binding.Provider] == nil {
+			expected[binding.Provider] = map[string]bool{}
 		}
-		var r struct {
-			Proxies []coreNode `json:"proxies"`
-		}
-		if err := m.core.Request(ctx, "GET", "/providers/proxies/"+url.PathEscape(p.ID), nil, &r); err != nil {
-			return nil, err
-		}
-		if len(r.Proxies) == 0 {
-			return nil, errors.New("provider has no usable nodes")
-		}
-		for _, n := range r.Proxies {
-			if len(n.Name) > 512 || n.Name == "" || !allowedNodeType(n.Type) {
-				return nil, errors.New("unsupported provider node")
+		expected[binding.Provider][binding.Name] = true
+	}
+	for {
+		allReady := true
+		for _, provider := range s.Providers {
+			if !effectiveProviderEnabled(provider) {
+				continue
 			}
-			id := shortHash(p.ID + "\x00" + n.Name)
-			if _, ok := result[id]; ok {
-				return nil, ErrInvalid
+			var r struct {
+				Proxies []coreNode `json:"proxies"`
 			}
-			history := append([]History(nil), s.NodeHistory[id]...)
-			if len(history) > 10 {
-				history = history[len(history)-10:]
+			if err := m.core.Request(ready, "GET", "/providers/proxies/"+url.PathEscape(provider.ID), nil, &r); err != nil || len(r.Proxies) == 0 {
+				allReady = false
+				break
 			}
-			node := Node{ID: id, Name: n.Name, Type: n.Type, Provider: p.ID, Status: "untested", History: history}
-			if len(history) > 0 {
-				last := history[len(history)-1]
-				if !last.Time.IsZero() {
-					tested := last.Time
-					node.TestedAt = &tested
-					if last.Delay > 0 {
-						delay := last.Delay
-						node.Status, node.DelayMS = "ok", &delay
-					} else if last.Status == "timeout" {
-						node.Status = "timeout"
-					} else {
-						node.Status = "error"
-					}
+			seen := make(map[string]bool, len(r.Proxies))
+			for _, node := range r.Proxies {
+				seen[node.Name] = true
+			}
+			for name := range expected[provider.ID] {
+				if !seen[name] {
+					allReady = false
+					break
 				}
 			}
-			result[id] = node
-			if len(result) > maxNodes {
-				return nil, errors.New("node limit exceeded")
+			if !allReady {
+				break
 			}
 		}
+		if allReady {
+			return nodesFromState(s), nil
+		}
+		select {
+		case <-ready.Done():
+			return nil, ready.Err()
+		case <-ticker.C:
+		}
 	}
-	return result, nil
 }
 func allowedNodeType(t string) bool {
 	switch strings.ToLower(t) {
@@ -1233,6 +1330,7 @@ func (m *Manager) verifyBindings(ctx context.Context, s diskState) error {
 	if _, ok := m.core.(*nativeCore); !ok {
 		return nil
 	}
+	nodes := nodesFromState(s)
 	for _, b := range s.Bindings {
 		var group struct {
 			Now string   `json:"now"`
@@ -1241,7 +1339,13 @@ func (m *Manager) verifyBindings(ctx context.Context, s diskState) error {
 		if err := m.core.Request(ctx, "GET", "/proxies/"+url.PathEscape(b.RouteID), nil, &group); err != nil {
 			return err
 		}
-		if group.Now != b.Name {
+		expected := b.Name
+		if b.Missing {
+			expected = "REJECT"
+		} else if node, ok := nodes[b.Node]; !ok || node.Provider != b.Provider || node.Name != b.Name {
+			expected = "REJECT"
+		}
+		if group.Now != expected {
 			return errors.New("route selection mismatch")
 		}
 		if err := verifyLocalListener(ctx, b); err != nil {
@@ -1258,19 +1362,35 @@ func renderConfig(s diskState, controller, secret string) ([]byte, error) {
 			continue
 		}
 		names = append(names, p.ID)
-		providers[p.ID] = map[string]any{"type": "file", "path": p.File, "interval": 0, "health-check": map[string]any{"enable": false}, "exclude-type": "direct|reject|pass|dns", "override": map[string]any{"additional-prefix": p.ID + "/", "dialer-proxy": "", "interface-name": "", "routing-mark": 0, "udp": false, "tfo": false}}
+		providers[p.ID] = map[string]any{"type": "file", "path": runtimeProviderPath(p.ID), "interval": 0, "health-check": map[string]any{"enable": false}, "exclude-type": "direct|reject|pass|dns", "override": map[string]any{"additional-prefix": p.ID + "/", "dialer-proxy": "", "interface-name": "", "routing-mark": 0, "udp": false, "tfo": false}}
 	}
 	groups := []any{}
 	if len(names) > 0 {
 		groups = append(groups, map[string]any{"name": "inventory", "type": "select", "use": names, "lazy": true})
 	}
 	listeners := []any{}
-	for _, b := range s.Bindings {
-		if _, ok := providers[b.Provider]; !ok {
-			continue
+	if len(s.Slots) > 0 {
+		probe := map[string]any{"name": "meta-probe", "type": "select", "proxies": []string{"REJECT"}, "lazy": true}
+		if len(names) > 0 {
+			probe["use"] = names
 		}
-		groups = append(groups, map[string]any{"name": b.RouteID, "type": "select", "use": names, "lazy": true})
-		listeners = append(listeners, map[string]any{"name": b.RouteID, "type": "http", "listen": "127.0.0.1", "port": b.Port, "proxy": b.RouteID, "users": []any{map[string]string{"username": "workbuddy", "password": b.Password}}})
+		groups = append(groups, probe)
+		for _, slot := range s.Slots {
+			group := map[string]any{"name": slot.RouteID, "type": "select", "proxies": []string{"REJECT"}, "lazy": true}
+			if len(names) > 0 {
+				group["use"] = names
+			}
+			groups = append(groups, group)
+			listeners = append(listeners, map[string]any{"name": slot.RouteID, "type": "http", "listen": "127.0.0.1", "port": slot.Port, "proxy": slot.RouteID, "users": []any{map[string]string{"username": "workbuddy", "password": slot.Password}}})
+		}
+	} else {
+		for _, b := range s.Bindings {
+			if _, ok := providers[b.Provider]; !ok {
+				continue
+			}
+			groups = append(groups, map[string]any{"name": b.RouteID, "type": "select", "use": names, "lazy": true})
+			listeners = append(listeners, map[string]any{"name": b.RouteID, "type": "http", "listen": "127.0.0.1", "port": b.Port, "proxy": b.RouteID, "users": []any{map[string]string{"username": "workbuddy", "password": b.Password}}})
+		}
 	}
 	c := map[string]any{"port": 0, "socks-port": 0, "mixed-port": 0, "redir-port": 0, "tproxy-port": 0, "allow-lan": false, "bind-address": "127.0.0.1", "mode": "rule", "ipv6": false, "log-level": "silent", "external-controller": controller, "secret": secret, "external-controller-cors": map[string]any{"allow-origins": []string{}, "allow-private-network": false}, "external-ui": "", "external-controller-unix": "", "external-controller-pipe": "", "tun": map[string]any{"enable": false}, "dns": map[string]any{"enable": false}, "sniffer": map[string]any{"enable": false}, "profile": map[string]any{"store-selected": false, "store-fake-ip": false}, "find-process-mode": "off", "geodata-mode": false, "geo-auto-update": false, "listeners": listeners, "proxy-providers": providers, "proxy-groups": groups, "rules": []string{"MATCH,REJECT"}}
 	return json.Marshal(c)
@@ -1287,7 +1407,7 @@ func safeID(s string) bool {
 	return true
 }
 func validState(s diskState) bool {
-	if s.Version != 2 || len(s.Providers) > maxProviders || len(s.Bindings) > maxBindings {
+	if s.Version != 2 || len(s.Providers) > maxProviders || len(s.Bindings) > maxBindings || len(s.Nodes) > maxNodes {
 		return false
 	}
 	ids := map[string]bool{}
@@ -1304,14 +1424,40 @@ func validState(s diskState) bool {
 	if s.PendingDelete != "" && !ids[s.PendingDelete] {
 		return false
 	}
+	if len(s.Slots) > maxBindings {
+		return false
+	}
+	slotByRoute := make(map[string]slotRecord, len(s.Slots))
+	slotIDs := map[string]bool{}
+	slotPorts := map[int]bool{}
+	for _, slot := range s.Slots {
+		if !safeID(slot.ID) || slotIDs[slot.ID] || slotPorts[slot.Port] || !safeID(slot.RouteID) || slotByRoute[slot.RouteID].RouteID != "" || slot.Port < 1024 || slot.Port > 65535 || len(slot.Password) != 48 {
+			return false
+		}
+		slotIDs[slot.ID] = true
+		slotPorts[slot.Port] = true
+		slotByRoute[slot.RouteID] = slot
+	}
 	uids := map[string]bool{}
 	ports := map[int]bool{}
 	for _, b := range s.Bindings {
-		if !safeID(b.UID) || uids[b.UID] || ports[b.Port] || !enabled[b.Provider] || b.RouteID != "acct-"+shortHash(b.UID) || b.Port < 1024 || b.Port > 65535 || len(b.Password) != 48 || b.Node != shortHash(b.Provider+"\x00"+b.Name) {
+		validRoute := b.RouteID == "acct-"+shortHash(b.UID)
+		if len(s.Slots) > 0 {
+			slot, ok := slotByRoute[b.RouteID]
+			validRoute = ok && slot.Port == b.Port && slot.Password == b.Password
+		}
+		if !safeID(b.UID) || uids[b.UID] || ports[b.Port] || !enabled[b.Provider] || !validRoute || b.Port < 1024 || b.Port > 65535 || len(b.Password) != 48 || b.Node != shortHash(b.Provider+"\x00"+b.Name) {
 			return false
 		}
 		uids[b.UID] = true
 		ports[b.Port] = true
+	}
+	nodes := map[string]bool{}
+	for _, node := range s.Nodes {
+		if !safeID(node.ID) || nodes[node.ID] || node.Name == "" || len(node.Name) > 512 || !enabled[node.Provider] || !allowedNodeType(node.Type) || node.ID != shortHash(node.Provider+"\x00"+node.Name) {
+			return false
+		}
+		nodes[node.ID] = true
 	}
 	return true
 }
@@ -1365,24 +1511,6 @@ func (m *Manager) Close(ctx context.Context) error {
 // The controller version endpoint can become ready before native file providers
 // finish asynchronous initialization. Wait on read-only inventory checks before
 // admitting account traffic; do not clear bindings or silently use another node.
-func (m *Manager) awaitStartupNodes(ctx context.Context, s diskState) (map[string]Node, error) {
-	ready, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	t := time.NewTicker(100 * time.Millisecond)
-	defer t.Stop()
-	for {
-		nodes, e := m.readNodes(ready, s)
-		if e == nil {
-			return nodes, nil
-		}
-		select {
-		case <-ready.Done():
-			return nil, ready.Err()
-		case <-t.C:
-		}
-	}
-}
-
 // Busy reports whether a live config mutation would interrupt an active account lease
 // or a running meta job. Deletion callers use this to avoid freezing an account when
 // the meta stage cannot run yet.

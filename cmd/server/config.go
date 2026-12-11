@@ -3,6 +3,7 @@ package main
 
 import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/localauth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/mobile"
 
 	"encoding/json"
 	"fmt"
@@ -37,6 +38,13 @@ type Config struct {
 	} `json:"resources"`
 
 	Listen string `json:"listen"` // ":7863"
+
+	Mobile struct {
+		// Listen 安卓匹配控制面独立 TLS 1.3 监听；空字符串禁用。
+		Listen string `json:"listen"`
+		// PublicEndpoint 可选对外地址（https://host[:port]）；空值自动探测局域网 IPv4。
+		PublicEndpoint string `json:"public_endpoint"`
+	} `json:"mobile"`
 
 	AuthDir   string `json:"auth_dir"`   // ./auths
 	StateFile string `json:"state_file"` // ./data/state.json
@@ -109,25 +117,14 @@ type Config struct {
 		BlackcatEnabled  bool `json:"blackcat_enabled"`  // 缺省 true；false = 关夜猫子
 		GrowthEnabled    bool `json:"growth_enabled"`    // 缺省 true；false = 关成长任务自动排程
 
-		// IncludeDisabledInTasks 让「保号类」定时任务（签到 / 活跃上报 / token 保活 /
-		// 余额刷新）对**已禁用（disabled）**的账号也执行。
-		//
-		// 为什么需要它：面板「禁用」的语义是「不再参与选号」（见面板确认文案），但这四类
-		// 任务此前一律 `if st.Disabled { continue }`，等于把「停用流量」放大成「停止一切
-		// 上游保号行为」——被禁用的号拿不到签到积分、不续 token、余额也不再刷新；而
-		// ReenableIfCredits 明确不复活 disabled 账号（见 pool.state.go），于是签到这条唯一
-		// 的自动回血路径也断了，账号只能靠人工「解冻」回来。
-		//
-		// 对「一次只放开一个号、用禁用做流量开关」的轮换用法（同 IP 多号防风控），闲置
-		// 待命的号恰恰是最需要签到的那批——本开关即为该用法提供出口。
-		//
-		// 缺省 false = 保持既有行为，对老配置零影响。打开后禁用号仍会签到 / 保活，但
-		// **依旧不参与选号**：pool 选号侧的 disabled 过滤不受本开关影响。
+		// IncludeDisabledInTasks 仅控制后台余额刷新（RunBalanceRefresh）是否包含
+		// 手动停用（disabled）账号；01–06 日常自动化任务由 SkipDisabledInTasks（默认 true）
+		// 独立控制，手动停用账号不会执行日常任务，也不参与选号。
 		IncludeDisabledInTasks bool `json:"include_disabled_in_tasks"`
 
 		// 余额后台周期刷新：两次签到时点之间 credits 也能保持新鲜（面板/状态观测用）。
 		// 解冻语义同签到（余额 > 0 的冷却账号自动解冻），但不做签到不刷 token。
-		BalanceRefreshEnabled bool `json:"balance_refresh_enabled"` // 缺省 true；false = 关闭
+		BalanceRefreshEnabled bool `json:"balance_refresh_enabled"` // 缺省 false；true = 开启
 		BalanceRefreshMinutes int  `json:"balance_refresh_minutes"` // 缺省 5；<=0 回落 5
 	} `json:"schedule"`
 
@@ -170,7 +167,8 @@ type Config struct {
 		DeviceTokenFile string `json:"device_token_file"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
-		// TLSProfile 出站 TLS 指纹档位："chrome_auto"（默认，Chrome uTLS 自动指纹）或 "go_h1"（标准 Go HTTP/1.1 回退）。
+		// TLSProfile 出站 TLS 指纹档位："node_official"（默认，Node v22.21.1 BoringSSL + Web 回落 Chrome 133）、
+		// "chrome_auto"（全量 Chrome uTLS）或 "go_h1"（标准 Go HTTP/1.1 回退）。
 		TLSProfile string `json:"tls_profile"`
 	} `json:"upstream"`
 
@@ -264,6 +262,7 @@ func Default() *Config {
 		AuthDir:   "./auths",
 		StateFile: "./data/state.json",
 	}
+	c.Mobile.Listen = "0.0.0.0:27864"
 	// 官方更新源缺省开启：未配置 update 段时也能检查 stable 发布；
 	// 用户显式写入空 owner/repo 会反序列化覆盖为空并保持禁用。
 	c.Update.GitHubOwner = "zrc9389"
@@ -296,14 +295,14 @@ func Default() *Config {
 	c.Schedule.ActivityEnabled = true
 	c.Schedule.KeepaliveEnabled = true
 	c.Schedule.BlackcatEnabled = true
-	c.Schedule.BalanceRefreshEnabled = true
+	c.Schedule.BalanceRefreshEnabled = false
 	c.Schedule.BalanceRefreshMinutes = 5
 	c.Panel.SubscriptionRefreshHours = 12
 	c.Upstream.TimeoutSeconds = 120
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize。
 	c.Upstream.HeaderTimeoutSeconds = 0
 	c.Upstream.IdleTimeoutSeconds = 0
-	c.Upstream.TLSProfile = "chrome_auto"
+	c.Upstream.TLSProfile = "node_official"
 	// Global.Enabled 缺省 true（纯 CN 行为不变：CN 账号恒判 cn，global base 不被使用）；
 	// ChatBase/BillingBase 缺省空（回落内置默认）。
 	c.Global.Enabled = true
@@ -417,6 +416,14 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_LISTEN"); v != "" {
 		c.Listen = v
 	}
+	// 安卓控制面允许显式置空以关闭：LookupEnv 区分未设置与空值。
+	if v, ok := os.LookupEnv("WB2A_MOBILE_LISTEN"); ok {
+		c.Mobile.Listen = v
+	}
+	// 公开地址允许显式置空以恢复自动探测：LookupEnv 区分未设置与空值。
+	if v, ok := os.LookupEnv("WB2A_MOBILE_PUBLIC_ENDPOINT"); ok {
+		c.Mobile.PublicEndpoint = v
+	}
 	// Legacy WB2A_API_KEY is intentionally ignored.
 	if v := os.Getenv("WB2A_AUTH_DIR"); v != "" {
 		c.AuthDir = v
@@ -523,6 +530,12 @@ func applyEnv(c *Config) {
 }
 
 func (c *Config) normalize() error {
+	c.Mobile.Listen = strings.TrimSpace(c.Mobile.Listen)
+	endpoint, err := mobile.NormalizePublicEndpoint(c.Mobile.PublicEndpoint)
+	if err != nil {
+		return err
+	}
+	c.Mobile.PublicEndpoint = endpoint
 	if c.Panel.SubscriptionRefreshHours == 0 {
 		c.Panel.SubscriptionRefreshHours = 12
 	}
@@ -549,7 +562,7 @@ func (c *Config) normalize() error {
 		return err
 	}
 
-	var err error
+	err = nil
 	if c.Panel.PackageDetailLimit <= 0 {
 		c.Panel.PackageDetailLimit = 5
 	}
@@ -665,12 +678,14 @@ func (c *Config) normalize() error {
 		c.Upstream.IdleTimeoutSeconds = 300
 	}
 	switch p := strings.ToLower(strings.TrimSpace(c.Upstream.TLSProfile)); p {
-	case "", "chrome_auto":
+	case "", "node_official":
+		c.Upstream.TLSProfile = "node_official"
+	case "chrome_auto":
 		c.Upstream.TLSProfile = "chrome_auto"
 	case "go_h1":
 		c.Upstream.TLSProfile = "go_h1"
 	default:
-		return fmt.Errorf("upstream.tls_profile: %q 不是合法值（chrome_auto / go_h1）", c.Upstream.TLSProfile)
+		c.Upstream.TLSProfile = "node_official"
 	}
 	if !strings.HasPrefix(c.Listen, ":") && !strings.Contains(c.Listen, ":") {
 		c.Listen = ":" + c.Listen

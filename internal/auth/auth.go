@@ -38,6 +38,8 @@ type Auth struct {
 	realm        string
 	UID          string
 	EnterpriseID string
+	TokenSource  string
+	IdSource     string
 	Nickname     string
 	FilePath     string // 来源文件；refresh 后原子写回此处
 
@@ -224,7 +226,33 @@ func (a *Auth) IsGlobal() bool { return a.Realm() == "global" }
 //
 // 直读字段（EnterpriseID 自 Parse 后不再改写，与 upstream 读取方式一致），
 // 无需加锁——Realm 加锁是因为 realm/Domain 会被 RefreshToken 在锁内改写。
-func (a *Auth) IsEnterprise() bool { return strings.TrimSpace(a.EnterpriseID) != "" }
+func (a *Auth) IsEnterprise() bool { return a != nil && strings.TrimSpace(a.EnterpriseID) != "" }
+
+// TokenSourceValue returns the persisted token source tag if any.
+func (a *Auth) TokenSourceValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return strings.TrimSpace(a.TokenSource)
+}
+
+// IdSourceValue returns the persisted identity source tag if any.
+func (a *Auth) IdSourceValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return strings.TrimSpace(a.IdSource)
+}
+
+// IsAPIKey reports whether the access credential is a static API key token.
+func (a *Auth) IsAPIKey() bool {
+	at := a.AccessTokenValue()
+	return strings.HasPrefix(at, "ck_") || strings.HasPrefix(at, "pt_")
+}
 
 // isGlobalDomain 判定 domain 是否指向 www.workbuddy.ai 家族。
 // 同时接受裸域 workbuddy.ai 与任意子域（HasSuffix("www.workbuddy.ai") 或裸域本身）。
@@ -262,6 +290,13 @@ func (a *Auth) NeedsRefreshWithinAt(now time.Time, within time.Duration) (bool, 
 	return now.Add(within).Unix() > a.ExpiresAt, a.ExpiresAt
 }
 
+func normalizeExpiresAt(v int64) int64 {
+	if v >= 1_000_000_000_000 {
+		return v / 1000
+	}
+	return v
+}
+
 // Parse 兼容两种磁盘形态：
 //
 //	嵌套形 {"auth":{...},"account":{...}}  （插件 OAuth 输出）
@@ -288,6 +323,8 @@ func Parse(raw []byte) (*Auth, error) {
 			Account struct {
 				UID          string `json:"uid"`
 				EnterpriseID string `json:"enterpriseId"`
+				TokenSource  string `json:"tokenSource"`
+				IdSource     string `json:"idSource"`
 				nicknameFields
 			} `json:"account"`
 			nicknameFields
@@ -300,11 +337,13 @@ func Parse(raw []byte) (*Auth, error) {
 		a = Auth{
 			AccessToken:  n.Auth.AccessToken,
 			RefreshToken: n.Auth.RefreshToken,
-			ExpiresAt:    n.Auth.ExpiresAt,
+			ExpiresAt:    normalizeExpiresAt(n.Auth.ExpiresAt),
 			Domain:       n.Auth.Domain,
 			realm:        n.Auth.Realm,
 			UID:          n.Account.UID,
 			EnterpriseID: n.Account.EnterpriseID,
+			TokenSource:  n.Account.TokenSource,
+			IdSource:     n.Account.IdSource,
 			DeviceToken:  n.DeviceToken,
 		}
 		acctIdentity = n.Account.nicknameFields
@@ -318,6 +357,8 @@ func Parse(raw []byte) (*Auth, error) {
 			Realm        string         `json:"realm"`
 			UID          string         `json:"uid"`
 			EnterpriseID string         `json:"enterpriseId"`
+			TokenSource  string         `json:"tokenSource"`
+			IdSource     string         `json:"idSource"`
 			Account      nicknameFields `json:"account"`
 			nicknameFields
 			DeviceToken string `json:"device_token"`
@@ -328,11 +369,13 @@ func Parse(raw []byte) (*Auth, error) {
 		a = Auth{
 			AccessToken:  f.AccessToken,
 			RefreshToken: f.RefreshToken,
-			ExpiresAt:    f.ExpiresAt,
+			ExpiresAt:    normalizeExpiresAt(f.ExpiresAt),
 			Domain:       f.Domain,
 			realm:        f.Realm,
 			UID:          f.UID,
 			EnterpriseID: f.EnterpriseID,
+			TokenSource:  f.TokenSource,
+			IdSource:     f.IdSource,
 			DeviceToken:  f.DeviceToken,
 		}
 		acctIdentity = f.Account
@@ -563,6 +606,7 @@ func (a *Auth) saveAtomicLocked() error {
 	if _, statErr := os.Lstat(a.FilePath); os.IsNotExist(statErr) {
 		a.ensureDistinctDeviceProfileLocked()
 	}
+	a.ExpiresAt = normalizeExpiresAt(a.ExpiresAt)
 	doc := a.documentLocked()
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

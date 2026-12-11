@@ -62,6 +62,10 @@ type Config struct {
 	// panel 在 scheduler 之后构造，用 SetGrowthHook 事后挂载；nil 时到点跳过。
 	GrowthHook func()
 
+	// GrowthAccountAction 单账号成长执行入口（tasks.RunGrowthAccount）。设置后
+	// 每日 growth 槽位只执行触发槽位的 st.UID，禁止回落到全池 GrowthHook。
+	GrowthAccountAction func(ctx context.Context, uid string) (maintenance.StepResult, error)
+
 	// OnAutoTaskExecuted 后台定时任务执行完成回调（kind 为任务类型名，如 "checkin"）。
 	// 调度器只管时点触发通知，由调用方按需记录（例如接入 maintenance.RecordAutoExecution）。
 	OnAutoTaskExecuted func(kind string, at time.Time)
@@ -69,7 +73,7 @@ type Config struct {
 	// OnScheduleSkipped 排程已停用但原定执行时点到达时触发；pending 为当时仍应执行、
 	// 且未被冷却跳过的候选账号数。仅在 pending > 0 时回调，并按 CST 日期+小时+任务去重。
 	OnScheduleSkipped func(kind string, slot time.Time, pending int)
-	// OnTokenExpiring 令牌首次进入 48 小时强制续期窗口时回调（WARN 审计，去重由
+	// OnTokenExpiring 令牌首次进入 24 小时强制续期窗口时回调（WARN 审计，去重由
 	// CooldownStore 的 forced_refresh 状态保证）。
 	OnTokenExpiring func(uid, name string, expiresAt int64)
 
@@ -95,6 +99,11 @@ type Config struct {
 	Cooldown            *maintenance.CooldownStore
 	SkipDisabledInTasks bool
 	OnRoundComplete     func(maintenance.RoundSummary)
+
+	// DailyPlanPath 启用单账号随机每日计划；为空时回退旧整点批次逻辑（测试兼容）。
+	DailyPlanPath       string
+	Coordinator         *maintenance.AccountTaskCoordinator
+	OnDailyPlanRollover func(planDate, planNonce string, accounts int)
 }
 
 // Scheduler 调度器。
@@ -123,13 +132,18 @@ type Scheduler struct {
 	balanceMu    sync.Mutex
 
 	// 测试注入钩子（nil 时走生产默认 sleepCtx / rand.Int63n / time.Now）。
-	sleepFn    func(ctx context.Context, d time.Duration) bool
-	randInt63n func(n int64) int64
-	nowFn      func() time.Time
+	sleepFn       func(ctx context.Context, d time.Duration) bool
+	randInt63n    func(n int64) int64
+	nowFn         func() time.Time
+	acquireSlotFn func(ctx context.Context, uid string, minGap, maxGap time.Duration, deadline time.Time) (func(), error)
 
 	// scheduleSkipLogged 进程内兜底去重（未配置 CooldownStore 时仍生效）。
 	skipMu             sync.Mutex
 	scheduleSkipLogged map[string]struct{}
+
+	coordinator *maintenance.AccountTaskCoordinator
+	dailyPlan   *DailyPlanManager
+	pauseSource func() bool
 }
 
 type BalanceRefreshResult struct {
@@ -175,10 +189,131 @@ func New(cfg Config) *Scheduler {
 		balanceSlots:       make(chan struct{}, 3),
 		scheduleSkipLogged: make(map[string]struct{}),
 	}
+	s.dailyPlan = NewDailyPlanManager(cfg.DailyPlanPath)
+	if cfg.Coordinator != nil {
+		s.coordinator = cfg.Coordinator
+	} else {
+		s.coordinator = maintenance.NewAccountTaskCoordinatorWithClock(s.now)
+	}
 	s.schedMu.Lock()
 	s.syncCooldownCountsLocked()
 	s.schedMu.Unlock()
 	return s
+}
+
+// SetCoordinator injects the shared per-UID coordinator.
+func (s *Scheduler) SetCoordinator(c *maintenance.AccountTaskCoordinator) {
+	if s == nil || c == nil {
+		return
+	}
+	s.schedMu.Lock()
+	s.cfg.Coordinator = c
+	s.coordinator = c
+	s.schedMu.Unlock()
+}
+
+// SetOnDailyPlanRollover mounts the day-rollover audit callback.
+func (s *Scheduler) SetOnDailyPlanRollover(fn func(planDate, planNonce string, accounts int)) {
+	s.schedMu.Lock()
+	s.cfg.OnDailyPlanRollover = fn
+	s.schedMu.Unlock()
+}
+
+// SetDailyPlanPath enables the daily plan driver, mainly for wiring/tests.
+func (s *Scheduler) SetDailyPlanPath(path string) {
+	s.schedMu.Lock()
+	s.cfg.DailyPlanPath = path
+	s.dailyPlan = NewDailyPlanManager(path)
+	s.schedMu.Unlock()
+	poke(s.rearmSchedule)
+}
+
+// ScheduleTravelSecond persists the automatic reclaim time for a dispatched or
+// already-traveling cat and wakes the daily-plan loop immediately.
+func (s *Scheduler) ScheduleTravelSecond(uid string, arriveAt time.Time) {
+	if s == nil || strings.TrimSpace(uid) == "" || arriveAt.IsZero() {
+		return
+	}
+	s.schedMu.Lock()
+	dp := s.dailyPlan
+	s.schedMu.Unlock()
+	if dp == nil {
+		return
+	}
+	second := ComputeTravelSecondAt(arriveAt, s.now())
+	if err := dp.UpdateSlot(uid, "travel", func(slot *TaskSlotPlan) {
+		slot.SecondAt = second.Unix()
+		slot.SecondDone = false
+	}); err != nil {
+		log.Printf("scheduler: persist travel second failed uid=%s: %v", logfmt.UID8(uid), err)
+		return
+	}
+	log.Printf("scheduler: travel second planned uid=%s at=%s", logfmt.UID8(uid), second.Format("15:04"))
+	poke(s.rearmSchedule)
+}
+
+// ReenableManualPaused repairs today's slots skipped only by manual pause. The
+// step list comes from maintenance after it clears the stale disabled-skip rows.
+func (s *Scheduler) ReenableManualPaused(uid string, steps []string) (int, error) {
+	if s == nil || strings.TrimSpace(uid) == "" || len(steps) == 0 {
+		return 0, nil
+	}
+	s.schedMu.Lock()
+	dp := s.dailyPlan
+	cd := s.cfg.Cooldown
+	s.schedMu.Unlock()
+	if dp == nil {
+		return 0, nil
+	}
+	now := s.now()
+	filtered := make([]string, 0, len(steps))
+	for _, step := range steps {
+		if cd != nil && s.cfg.Pool != nil {
+			a := s.cfg.Pool.AuthByUID(uid)
+			if skip, _, _, _ := cd.ShouldSkipWithNext(step, uid, a, false, now); skip {
+				continue
+			}
+		}
+		filtered = append(filtered, step)
+	}
+	if len(filtered) == 0 {
+		return 0, nil
+	}
+	n, err := dp.RescheduleManualPaused(now, uid, filtered)
+	if n > 0 {
+		poke(s.rearmSchedule)
+	}
+	return n, err
+}
+
+// SetPausedSource wires the shared maintenance pause flag into the scheduler.
+// A nil source means "not paused". Pause transitions must also call
+// NotifyPauseChanged to wake a parked daily-plan loop immediately.
+func (s *Scheduler) SetPausedSource(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.schedMu.Lock()
+	s.pauseSource = fn
+	s.schedMu.Unlock()
+	poke(s.rearmSchedule)
+}
+
+func (s *Scheduler) NotifyPauseChanged() {
+	if s == nil {
+		return
+	}
+	poke(s.rearmSchedule)
+}
+
+func (s *Scheduler) isPaused() bool {
+	if s == nil {
+		return false
+	}
+	s.schedMu.Lock()
+	fn := s.pauseSource
+	s.schedMu.Unlock()
+	return fn != nil && fn()
 }
 
 func (s *Scheduler) syncCooldownCountsLocked() {
@@ -265,6 +400,13 @@ func (s *Scheduler) SetExpiringSoonWindow(d time.Duration) {
 func (s *Scheduler) SetGrowthHook(fn func()) {
 	s.schedMu.Lock()
 	s.cfg.GrowthHook = fn
+	s.schedMu.Unlock()
+}
+
+// SetGrowthAccountAction mounts the per-account growth executor.
+func (s *Scheduler) SetGrowthAccountAction(fn func(context.Context, string) (maintenance.StepResult, error)) {
+	s.schedMu.Lock()
+	s.cfg.GrowthAccountAction = fn
 	s.schedMu.Unlock()
 }
 
@@ -358,6 +500,37 @@ func poke(ch chan struct{}) {
 	}
 }
 
+// NotifyPoolChanged wakes the scheduler so an account added or removed mid-run
+// is reflected in the daily plan and next wake-up immediately.
+func (s *Scheduler) NotifyPoolChanged() {
+	if s == nil {
+		return
+	}
+	poke(s.rearmSchedule)
+}
+
+// RemoveAccount immediately drops a deleted account from the persisted daily
+// plan and wakes waitSlot so a ghost slot cannot keep the scheduler parked.
+func (s *Scheduler) RemoveAccount(uid string) error {
+	if s == nil || strings.TrimSpace(uid) == "" {
+		return nil
+	}
+	s.schedMu.Lock()
+	dp := s.dailyPlan
+	coord := s.coordinator
+	s.schedMu.Unlock()
+	var err error
+	if dp != nil {
+		err = dp.RemoveAccount(uid)
+	}
+	if coord != nil {
+		_ = coord.CancelAccount(uid)
+		coord.Forget(uid)
+	}
+	poke(s.rearmSchedule)
+	return err
+}
+
 // beijingLocation 锁定北京时间（CST / UTC+8），调度器统一按北京时间计算任务触发整点，
 // 彻底解耦海外 VPS 与各类容器宿主机的默认 UTC 零时区差异。
 var beijingLocation = time.FixedZone("CST", 8*3600)
@@ -388,6 +561,9 @@ const (
 	taskBlackcat
 	taskGrowth
 )
+
+const allTaskDisabledMask = (1 << taskCheckin) | (1 << taskTravel) | (1 << taskActivity) |
+	(1 << taskKeepalive) | (1 << taskBlackcat) | (1 << taskGrowth)
 
 func (k taskKind) String() string {
 	switch k {
@@ -452,31 +628,8 @@ func (s *Scheduler) nextWake(now time.Time) (time.Time, []taskKind) {
 	return earliest, kinds
 }
 
-// wakeupGraceDelay 迟到唤醒补跑的派发前网络宽限：Windows Modern Standby exit 后
-// 网络栈/DNS 1-2s 才恢复（实测 dial tcp lookup no such host 与
-// Kernel-Power 507 standby exit ≤1s 重合），宽限 5s 覆盖 90%+ 唤醒场景。
-// 只对迟到补跑生效（准点触发零延迟），零配置。测试可缩短（与
-// travelAccountDelay「测试可置 0」同口径）。
-var wakeupGraceDelay = 5 * time.Second
-
 // keepaliveRetryDelay 系统保活失败后的唯一一次自动重试退避；测试可置 0。
 var keepaliveRetryDelay = 15 * time.Second
-
-// wakeupLateThreshold 迟到判定阈值：now 晚于槽位计划时刻超过 1s 才算迟到补跑。
-// 毫秒级抖动（timer 正常触发的偏移量级）不算，避免准点触发被误宽限。
-const wakeupLateThreshold = 1 * time.Second
-
-// awaitWakeupGrace 迟到唤醒补跑派发前的网络宽限：槽位时刻已过点超过阈值
-// （机器刚从睡眠唤醒）时先等满 wakeupGraceDelay 让网络栈/DNS 就绪再派发。
-// 准点/阈值内抖动零延迟直接放行。ctx 取消立即返回 false（优雅停机不等宽限
-// 睡满，本批放弃，下轮 nextWake 照旧从"现在"起算）。返回是否继续派发。
-func awaitWakeupGrace(ctx context.Context, planned time.Time) bool {
-	if late := time.Since(planned); late <= wakeupLateThreshold {
-		return ctx.Err() == nil // 准点触发：零延迟放行
-	}
-	log.Printf("wakeup grace %s: late catch-up for slot %s", wakeupGraceDelay, planned.Format("15:04"))
-	return sleepCtx(ctx, wakeupGraceDelay)
-}
 
 // wallclockCheckStep 墙钟校验段长：等待槽位时单次 timer 的最大时长，每段醒来用
 // 墙钟重判是否到点。值是「时点精度」与「空闲唤醒频率」的折中——60s 段内时点
@@ -529,71 +682,6 @@ func (s *Scheduler) waitSlot(ctx context.Context, next time.Time, step time.Dura
 	}
 }
 
-// Run 主循环，阻塞直到 ctx 取消。
-// Reconfigure 触发 rearmSchedule 时提前唤醒重算（新时点/开关立即生效）。
-func (s *Scheduler) Run(ctx context.Context) {
-	var lastDispatchedSlot time.Time
-	for {
-		s.schedMu.Lock()
-		signedMax := s.cfg.SignedWakeupOffsetMax
-		s.schedMu.Unlock()
-
-		searchFrom := s.now().In(beijingLocation)
-		if signedMax > 0 && !lastDispatchedSlot.IsZero() && !searchFrom.After(lastDispatchedSlot) {
-			searchFrom = lastDispatchedSlot
-		}
-
-		next, kinds := s.nextWake(searchFrom)
-		if next.IsZero() {
-			// 全部任务禁用：不空转，等重排通知（在线改配置重新启用）或退出信号。
-			select {
-			case <-ctx.Done():
-				return
-			case <-s.rearmSchedule:
-				continue
-			}
-		}
-
-		wakeAt := next
-		switch s.waitSlot(ctx, wakeAt, wallclockCheckStep) {
-		case slotCancel:
-			return
-		case slotRearm:
-			continue // 排程已变：重算下一次唤醒
-		case slotFired:
-			if !s.awaitWakeupGraceAt(ctx, next) {
-				return // ctx 取消：放弃本批，优雅退出
-			}
-			lastDispatchedSlot = next
-			s.emitScheduleSkipped(ctx, next, kinds)
-			kinds = s.enabledTaskKinds(kinds)
-			if len(kinds) == 0 {
-				continue
-			}
-			if signedMax > 0 {
-				s.runBatchSigned(ctx, next, signedMax, kinds)
-			} else {
-				s.runBatch(ctx, kinds)
-			}
-		}
-	}
-}
-
-func (s *Scheduler) awaitWakeupGraceAt(ctx context.Context, planned time.Time) bool {
-	if late := s.now().Sub(planned); late <= wakeupLateThreshold {
-		return ctx.Err() == nil
-	}
-	log.Printf("wakeup grace %s: late catch-up for slot %s", wakeupGraceDelay, planned.Format("15:04"))
-	return s.sleep(ctx, wakeupGraceDelay)
-}
-
-func (s *Scheduler) signedOffset(maxD time.Duration) time.Duration {
-	if maxD <= 0 {
-		return 0
-	}
-	return time.Duration(s.randN(int64(maxD) + 1))
-}
-
 func (s *Scheduler) isTaskDisabled(k taskKind) bool {
 	s.schedMu.Lock()
 	defer s.schedMu.Unlock()
@@ -615,26 +703,56 @@ func (s *Scheduler) isTaskDisabled(k taskKind) bool {
 	}
 }
 
-// runBatchSigned 对同一计划整点的一组任务各自施加 [0, +maxOff] 单向正向随机偏移，避免提前越线或重复调度。
-func (s *Scheduler) runBatchSigned(ctx context.Context, baseSlot time.Time, maxOff time.Duration, kinds []taskKind) {
-	var wg sync.WaitGroup
-	for _, k := range kinds {
-		wg.Add(1)
-		go func(k taskKind) {
-			defer wg.Done()
-			target := baseSlot.Add(s.signedOffset(maxOff))
-			if wait := target.Sub(s.now()); wait > 0 {
-				if !s.sleep(ctx, wait) {
-					return
-				}
-			}
-			if ctx.Err() != nil || s.isTaskDisabled(k) {
-				return
-			}
-			s.dispatchScheduledKind(ctx, k)
-		}(k)
+func (s *Scheduler) taskDisabledMask() uint32 {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	var mask uint32
+	if s.cfg.CheckinDisabled {
+		mask |= 1 << taskCheckin
 	}
-	wg.Wait()
+	if s.cfg.TravelDisabled {
+		mask |= 1 << taskTravel
+	}
+	if s.cfg.ActivityDisabled {
+		mask |= 1 << taskActivity
+	}
+	if s.cfg.KeepaliveDisabled {
+		mask |= 1 << taskKeepalive
+	}
+	if s.cfg.BlackcatDisabled {
+		mask |= 1 << taskBlackcat
+	}
+	if s.cfg.GrowthDisabled {
+		mask |= 1 << taskGrowth
+	}
+	return mask
+}
+
+func (s *Scheduler) enabledStepNames() []string {
+	s.schedMu.Lock()
+	checkin, travel, activity := !s.cfg.CheckinDisabled, !s.cfg.TravelDisabled, !s.cfg.ActivityDisabled
+	keepalive, blackcat, growth := !s.cfg.KeepaliveDisabled, !s.cfg.BlackcatDisabled, !s.cfg.GrowthDisabled
+	s.schedMu.Unlock()
+	out := make([]string, 0, 6)
+	if checkin {
+		out = append(out, "checkin")
+	}
+	if activity {
+		out = append(out, "activity")
+	}
+	if travel {
+		out = append(out, "travel")
+	}
+	if growth {
+		out = append(out, "growth")
+	}
+	if blackcat {
+		out = append(out, "blackcat")
+	}
+	if keepalive {
+		out = append(out, "token")
+	}
+	return out
 }
 
 func (s *Scheduler) dispatchScheduledKind(ctx context.Context, k taskKind) {
@@ -834,6 +952,9 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 		if a == nil {
 			continue
 		}
+		if st.ImportCooldown {
+			continue
+		}
 		s.notifyTokenExpiring(st, s.now())
 		if rt.checkSkip(st, a) || rt.checkBlocked(st) {
 			continue
@@ -920,6 +1041,9 @@ func (s *Scheduler) runActivity(ctx context.Context, auto bool) {
 		if a == nil {
 			continue
 		}
+		if st.ImportCooldown {
+			continue
+		}
 		if rt.checkSkip(st, a) || rt.checkBlocked(st) {
 			continue
 		}
@@ -992,6 +1116,16 @@ func (s *Scheduler) RunKeepaliveNow() {
 }
 
 func (s *Scheduler) runKeepalive(ctx context.Context, auto bool) {
+	now := s.now()
+	scanWindowKind, scanWindowKey := "", ""
+	if auto && s.cfg.Cooldown != nil {
+		scanWindowKind = maintenance.ScanWindowCSTDate
+		scanWindowKey = maintenance.CSTDate(now)
+		if _, ok := s.cfg.Cooldown.BeginScan("token", scanWindowKind, scanWindowKey, now); !ok {
+			log.Printf("keepalive: CST %s token daily scan already claimed, skip duplicate", scanWindowKey)
+			return
+		}
+	}
 	all := s.cfg.Pool.List()
 	candidates := make([]pool.Status, 0, len(all))
 	for _, st := range all {
@@ -1000,15 +1134,19 @@ func (s *Scheduler) runKeepalive(ctx context.Context, auto bool) {
 		}
 		candidates = append(candidates, st)
 	}
-	now := s.now()
 	for _, st := range candidates {
 		s.notifyTokenExpiring(st, now)
 	}
 	rt := s.newRoundTracker("token", auto, candidates)
+	rt.scanWindowKind = scanWindowKind
+	rt.scanWindowKey = scanWindowKey
 	ranAny := false
 	for _, st := range candidates {
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil {
+			continue
+		}
+		if st.ImportCooldown {
 			continue
 		}
 		if rt.checkSkip(st, a) || rt.checkBlocked(st) {
@@ -1027,6 +1165,26 @@ func (s *Scheduler) runKeepalive(ctx context.Context, auto bool) {
 		release, reserved := rt.reserve(st)
 		if !reserved {
 			continue
+		}
+		exp := a.ExpiresAtValue()
+		remain := exp - now.Unix()
+		if exp <= 0 || remain >= int64(maintenance.TokenForcedRefreshLead/time.Second) {
+			reason := "Token 到期时间未知，等待 401 被动刷新"
+			var nextAt time.Time
+			if exp > 0 {
+				nextAt = time.Unix(exp, 0).Add(-maintenance.TokenForcedRefreshLead)
+				reason = "Token 有效期充足（剩余 >= 24 小时，无需刷新）"
+			}
+			rt.recordSkip(st, "cooldown", reason, nextAt)
+			release()
+			continue
+		}
+		if rt.cooldown != nil {
+			if skip, reason, tag, nextAt := rt.cooldown.ShouldSkipWithNext("token", st.UID, a, false, now); skip {
+				rt.recordSkip(st, tag, reason, nextAt)
+				release()
+				continue
+			}
 		}
 		oldExpiresAt := a.ExpiresAtValue()
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
@@ -1084,7 +1242,7 @@ func tokenRefreshMessage(a *auth.Auth, oldExpiresAt int64, now time.Time) string
 	if oldExpiresAt > 0 {
 		remain := oldExpiresAt - now.Unix()
 		if remain < int64(maintenance.TokenForcedRefreshLead/time.Second) {
-			return "有效期不足 48 小时，已刷新"
+			return "有效期不足 24 小时，已刷新"
 		}
 	}
 	if a != nil {
@@ -1101,7 +1259,7 @@ func (s *Scheduler) notifyTokenExpiring(st pool.Status, now time.Time) {
 	if s == nil || s.cfg.OnTokenExpiring == nil || s.cfg.Cooldown == nil {
 		return
 	}
-	if st.ManualDisabled || st.Blocked || st.Disabled || st.UID == "" {
+	if st.ManualDisabled || st.Blocked || st.Disabled || st.ImportCooldown || st.UID == "" {
 		return
 	}
 	a := s.cfg.Pool.AuthByUID(st.UID)
@@ -1142,6 +1300,9 @@ func (s *Scheduler) refreshSingleAccountCredits(a *auth.Auth) {
 	if s == nil || s.cfg.Pool == nil || s.cfg.Upstream == nil || a == nil {
 		return
 	}
+	if st, ok := s.cfg.Pool.Status(a.UID); ok && st.ImportCooldown {
+		return
+	}
 	remain, total, expiring, earliestAt, earliestRemaining, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, s.ExpiringSoonWindow())
 	if err != nil {
 		return
@@ -1160,6 +1321,9 @@ func (s *Scheduler) runBalanceRefresh(ctx context.Context, auto bool) BalanceRef
 	includeDisabled := s.includeDisabledInTasks()
 	first := true
 	for _, st := range s.cfg.Pool.List() {
+		if st.ImportCooldown {
+			continue
+		}
 		if st.Blocked {
 			resultMu.Lock()
 			result.Isolated++
@@ -1349,4 +1513,12 @@ func (s *Scheduler) SetBalanceInterval(d time.Duration) {
 	}
 	s.balanceInterval.Store(int64(d))
 	poke(s.rearmBalance)
+}
+
+// DailyPlanSnapshot returns a deep copy of today's plan for panel display state.
+func (s *Scheduler) DailyPlanSnapshot() *DailyPlan {
+	if s == nil || s.dailyPlan == nil {
+		return nil
+	}
+	return s.dailyPlan.Snapshot()
 }

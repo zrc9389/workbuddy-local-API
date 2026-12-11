@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"io"
 	"net/http"
@@ -16,11 +17,265 @@ import (
 
 var animationStyles = map[string]bool{"names": true, "orbital": true, "scan": true, "minimal": true}
 
+var maintenanceWindowNow = time.Now
+
 func normalizeAnimationStyle(style string) string {
 	if animationStyles[style] {
 		return style
 	}
 	return "names"
+}
+
+func (p *Panel) eligibleMaintenanceAccounts() int {
+	if p == nil || p.cfg.Pool == nil {
+		return 0
+	}
+	count := 0
+	for _, st := range p.cfg.Pool.List() {
+		if st.DeletionPending || st.Blocked || (st.Disabled && !st.ManualDisabled) || p.deletedAccounts.Contains(st.UID) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+type stepPoolBreakdown struct {
+	paused      int
+	isolated    int
+	banned      int
+	total       int
+	preAccounts []maintenance.AccountResult
+}
+
+func (p *Panel) stepAccountGone(uid string, statusByUID map[string]pool.Status, poolHasEntries bool) bool {
+	if strings.TrimSpace(uid) == "" {
+		return false
+	}
+	if p != nil && p.deletedAccounts != nil && p.deletedAccounts.Contains(uid) {
+		return true
+	}
+	if st, ok := statusByUID[uid]; ok {
+		return st.DeletionPending
+	}
+	return poolHasEntries
+}
+
+func (p *Panel) filterDeletedSnapshot(snap *maintenance.StepSnapshot, statusByUID map[string]pool.Status, poolHasEntries bool) bool {
+	if snap == nil {
+		return false
+	}
+	kept := make([]maintenance.AccountResult, 0, len(snap.Accounts))
+	removed := false
+	for _, account := range snap.Accounts {
+		if p.stepAccountGone(account.UID, statusByUID, poolHasEntries) {
+			removed = true
+			continue
+		}
+		kept = append(kept, account)
+	}
+	if !removed {
+		return false
+	}
+	snap.Accounts = kept
+	snap.Completed, snap.Skipped, snap.Failed, snap.Expired, snap.CreditsGained = 0, 0, 0, 0, 0
+	for _, account := range snap.Accounts {
+		switch account.State {
+		case "done":
+			snap.Completed++
+			snap.CreditsGained += account.CreditsDelta
+		case "skipped":
+			snap.Skipped++
+		case "failed":
+			snap.Failed++
+		}
+		if account.Expired {
+			snap.Expired++
+			if account.State != "failed" {
+				snap.Failed++
+			}
+		}
+	}
+	snap.Total = len(snap.Accounts)
+	return true
+}
+
+func (p *Panel) filterDeletedStepAccounts(step *maintenance.Step, statusByUID map[string]pool.Status, poolHasEntries bool) bool {
+	if step == nil {
+		return false
+	}
+	kept := make([]maintenance.AccountResult, 0, len(step.Accounts))
+	removed := false
+	for _, account := range step.Accounts {
+		if p.stepAccountGone(account.UID, statusByUID, poolHasEntries) {
+			removed = true
+			continue
+		}
+		kept = append(kept, account)
+	}
+	if removed {
+		step.Accounts = kept
+		step.Completed, step.Skipped, step.Failed, step.Expired, step.CreditsGained = 0, 0, 0, 0, 0
+		for _, account := range step.Accounts {
+			switch account.State {
+			case "done":
+				step.Completed++
+				step.CreditsGained += account.CreditsDelta
+			case "skipped":
+				step.Skipped++
+			case "failed":
+				step.Failed++
+			}
+			if account.Expired {
+				step.Expired++
+				if account.State != "failed" {
+					step.Failed++
+				}
+			}
+		}
+		step.Total = len(step.Accounts)
+		if step.Total == 0 && step.State != "running" && step.State != "cancelled" {
+			if maintenance.CanonicalStep(step.Name) == "token" {
+				step.State = "no_permission"
+			} else if step.State != "dormant" {
+				step.State = "pending"
+			}
+		}
+	}
+	changed := removed
+	if len(step.PreAccounts) > 0 {
+		pre := make([]maintenance.AccountResult, 0, len(step.PreAccounts))
+		for _, account := range step.PreAccounts {
+			if p.stepAccountGone(account.UID, statusByUID, poolHasEntries) {
+				changed = true
+				continue
+			}
+			pre = append(pre, account)
+		}
+		step.PreAccounts = pre
+	}
+	if p.filterDeletedSnapshot(step.LastAttempt, statusByUID, poolHasEntries) {
+		changed = true
+	}
+	if p.filterDeletedSnapshot(step.LastSubstantive, statusByUID, poolHasEntries) {
+		changed = true
+	}
+	if p.filterDeletedSnapshot(step.PrevExecution, statusByUID, poolHasEntries) {
+		changed = true
+	}
+	return changed
+}
+
+func (p *Panel) filterMaintenanceStatusForDeletion(st maintenance.Status) maintenance.Status {
+	if p == nil || p.cfg.Pool == nil {
+		return st
+	}
+	states := p.cfg.Pool.List()
+	if len(states) == 0 && (p.deletedAccounts == nil || len(p.deletedAccounts.List()) == 0) {
+		return st
+	}
+	statusByUID := make(map[string]pool.Status, len(states))
+	for _, status := range states {
+		statusByUID[status.UID] = status
+	}
+	poolHasEntries := len(statusByUID) > 0
+	for i := range st.Steps {
+		p.filterDeletedStepAccounts(&st.Steps[i], statusByUID, poolHasEntries)
+	}
+	return st
+}
+
+func poolStatusMessage(st pool.Status, fallback string) string {
+	if msg := strings.TrimSpace(st.DisabledReason); msg != "" {
+		return msg
+	}
+	if msg := strings.TrimSpace(st.Reason); msg != "" {
+		return msg
+	}
+	return fallback
+}
+
+// stepPoolBreakdown pre-classifies pool accounts that are not yet represented
+// in this step's account results, so the progress bar and step detail can
+// render paused / token-isolated / banned accounts before the executor reaches them.
+func (p *Panel) stepPoolBreakdown(step maintenance.Step, eligibleTotal int) stepPoolBreakdown {
+	out := stepPoolBreakdown{total: eligibleTotal}
+	if p == nil || p.cfg.Pool == nil {
+		return out
+	}
+	poolStates := p.cfg.Pool.List()
+	statusByUID := make(map[string]pool.Status, len(poolStates))
+	for _, st := range poolStates {
+		statusByUID[st.UID] = st
+	}
+	poolHasEntries := len(statusByUID) > 0
+	poolTotal := 0
+	seen := make(map[string]struct{}, len(step.Accounts))
+	for _, res := range step.Accounts {
+		if p.stepAccountGone(res.UID, statusByUID, poolHasEntries) {
+			continue
+		}
+		if res.UID != "" {
+			seen[res.UID] = struct{}{}
+		}
+		skipReason := strings.TrimSpace(res.SkipReason)
+		if res.DisabledSkipped || strings.EqualFold(skipReason, "disabled") || strings.EqualFold(skipReason, "import_cooldown") {
+			out.paused++
+		}
+	}
+	for _, st := range poolStates {
+		if st.UID == "" || st.DeletionPending || p.deletedAccounts.Contains(st.UID) {
+			continue
+		}
+		poolTotal++
+		if _, ok := seen[st.UID]; ok {
+			continue
+		}
+		switch {
+		case st.Banned || st.State == "BANNED":
+			out.banned++
+			out.preAccounts = append(out.preAccounts, maintenance.AccountResult{
+				UID:         st.UID,
+				State:       "failed",
+				FailureKind: "banned",
+				Message:     poolStatusMessage(st, "账号已被封禁"),
+			})
+		case st.Blocked || (st.Disabled && !st.ManualDisabled):
+			out.isolated++
+			out.preAccounts = append(out.preAccounts, maintenance.AccountResult{
+				UID:         st.UID,
+				State:       "failed",
+				FailureKind: "isolated",
+				Message:     poolStatusMessage(st, "令牌已隔离"),
+			})
+		case st.ManualDisabled || st.Paused:
+			out.paused++
+			out.preAccounts = append(out.preAccounts, maintenance.AccountResult{
+				UID:             st.UID,
+				State:           "skipped",
+				SkipReason:      "disabled",
+				DisabledSkipped: true,
+				Message:         "停用跳过 (手动停用)",
+			})
+		case st.ImportCooldown || st.State == "IMPORT_COOLDOWN":
+			out.paused++
+			out.preAccounts = append(out.preAccounts, maintenance.AccountResult{
+				UID:             st.UID,
+				State:           "skipped",
+				SkipReason:      "import_cooldown",
+				DisabledSkipped: true,
+				Message:         "导入冷却跳过",
+			})
+		}
+	}
+	// poolTotal already includes paused/isolated/banned rows. Taking max keeps
+	// the historical eligible_total contract while allowing token (whose
+	// eligibleTotal is 0) to expose real pre-rendered progress.
+	out.total = eligibleTotal
+	if poolTotal > out.total {
+		out.total = poolTotal
+	}
+	return out
 }
 
 // savedAnimationStyle reads the raw config so a preference that the typed
@@ -62,6 +317,44 @@ func (p *Panel) maintenanceStatus(w http.ResponseWriter, r *http.Request) {
 	} else {
 		st = p.cfg.Maintenance.Status()
 	}
+	st = p.filterMaintenanceStatusForDeletion(st)
+	eligibleTotal := p.eligibleMaintenanceAccounts()
+	for i := range st.Steps {
+		name := maintenance.CanonicalStep(st.Steps[i].Name)
+		step := &st.Steps[i]
+		step.DurationMS = step.ManualDurationMS
+		hasActivity := step.Total > 0 || step.Completed > 0 || step.Skipped > 0 || step.Failed > 0 || step.Expired > 0 || len(step.Accounts) > 0
+		if name == "token" {
+			bd := p.stepPoolBreakdown(*step, eligibleTotal)
+			if !hasActivity && bd.total == 0 && len(bd.preAccounts) == 0 {
+				continue
+			}
+			step.EligibleTotal = eligibleTotal
+			step.PoolTotal = bd.total
+			step.PausedAccounts = bd.paused
+			step.IsolatedAccounts = bd.isolated
+			step.BannedAccounts = bd.banned
+			step.PreAccounts = bd.preAccounts
+			continue
+		}
+		if step.State == "dormant" || step.State == "no_permission" {
+			continue
+		}
+		step.EligibleTotal = eligibleTotal
+		bd := p.stepPoolBreakdown(*step, eligibleTotal)
+		step.PoolTotal = bd.total
+		step.PausedAccounts = bd.paused
+		step.IsolatedAccounts = bd.isolated
+		step.BannedAccounts = bd.banned
+		step.PreAccounts = bd.preAccounts
+	}
+	var plan *scheduler.DailyPlan
+	if p.cfg.Scheduler != nil {
+		plan = p.cfg.Scheduler.DailyPlanSnapshot()
+	}
+	for i := range st.Steps {
+		applyTaskDisplay(&st.Steps[i], plan, now)
+	}
 	writeJSON(w, 200, struct {
 		maintenance.Status
 		TodayCreditsGained int64  `json:"today_credits_gained"`
@@ -96,7 +389,11 @@ func (p *Panel) maintenanceRun(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			switch c {
-			case "checkin", "activity", "travel", "blackcat":
+			case "checkin", "activity", "travel", "blackcat", "growth":
+				if c == "blackcat" && !maintenance.InNightWindowCST(maintenanceWindowNow()) {
+					writeErr(w, http.StatusConflict, "夜猫子对话仅限夜间窗口（23:00-08:00 CST）执行，当前休眠中")
+					return
+				}
 				clean = append(clean, c)
 			default:
 				if strings.TrimSpace(raw) != "" {
@@ -109,9 +406,9 @@ func (p *Panel) maintenanceRun(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "expected at least one valid step")
 			return
 		}
-		started = p.cfg.Maintenance.StartSteps(clean)
+		started = p.cfg.Maintenance.StartStepsFrom(requestOpsSource(r), clean)
 	} else {
-		started = p.cfg.Maintenance.StartSteps([]string{"checkin", "activity", "travel", "blackcat"})
+		started = p.cfg.Maintenance.StartFrom(requestOpsSource(r))
 	}
 	if !started {
 		writeErr(w, 409, "maintenance already running")
@@ -167,25 +464,35 @@ func (p *Panel) toggleDisabled(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "account requires reauthorization")
 		return
 	}
+	wasManualDisabled := st.ManualDisabled
 	name := p.accountDisplayName(uid)
+	source := requestOpsSource(r)
 	if !p.cfg.Pool.SetManualDisabled(uid, *v.Disabled) {
 		writeErr(w, 404, "account not found")
 		return
 	}
 	p.cfg.Pool.Flush()
+	if wasManualDisabled && !*v.Disabled && p.cfg.Maintenance != nil {
+		steps := p.cfg.Maintenance.ReenableManualDisabled(uid)
+		if p.cfg.Scheduler != nil && len(steps) > 0 {
+			if _, err := p.cfg.Scheduler.ReenableManualPaused(uid, steps); err != nil {
+				fmt.Printf("panel: manual re-enable reschedule uid=%s failed: %v\n", uid, err)
+			}
+		}
+	}
 	if *v.Disabled {
 		if st.ForceEnabled {
-			p.recordAccountState(opslog.StatusOK, "manual", "手动停用账号: "+name+"（已关闭强行启用）", "人工停用，不参与选号与自动维护任务", uid, name, "")
+			p.recordAccountState(opslog.StatusOK, source, "手动停用账号: "+name+"（已关闭强行启用）", "人工停用，不参与选号与自动维护任务", uid, name, "")
 		} else {
-			p.recordAccountState(opslog.StatusOK, "manual", "手动停用账号: "+name, "人工停用，不参与选号与自动维护任务", uid, name, "")
+			p.recordAccountState(opslog.StatusOK, source, "手动停用账号: "+name, "人工停用，不参与选号与自动维护任务", uid, name, "")
 		}
 	} else {
 		if st.ManualDisabled && lowBalanceStatus(st) {
-			p.recordAccountState(opslog.StatusOK, "manual",
+			p.recordAccountState(opslog.StatusOK, source,
 				fmt.Sprintf("恢复低额保护: %s（余额 %d < 阈值 %d）", name, st.Credits, st.BalanceGuardLow),
 				"解除人工停用并回到低额保护；低额期间不参与选号，保号任务照常", uid, name, "")
 		} else {
-			p.recordAccountState(opslog.StatusOK, "manual", "手动启用账号: "+name, "解除人工停用，恢复参与选号与维护任务", uid, name, "")
+			p.recordAccountState(opslog.StatusOK, source, "手动启用账号: "+name, "解除人工停用，恢复参与选号与维护任务", uid, name, "")
 		}
 	}
 	revision = p.bumpAccountRevision(uid)
@@ -253,12 +560,13 @@ func (p *Panel) forceEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := p.accountDisplayName(uid)
+	source := requestOpsSource(r)
 	if *v.ForceEnabled {
-		p.recordAccountState(opslog.StatusWarn, "manual",
+		p.recordAccountState(opslog.StatusWarn, source,
 			fmt.Sprintf("强行启用低额账号: %s（余额 %d < 阈值 %d）", name, st.Credits, st.BalanceGuardLow),
 			"低额保护 -> 强行启用：恢复参与选号，保号任务照常", uid, name, "")
 	} else {
-		p.recordAccountState(opslog.StatusOK, "manual", "取消强行启用账号: "+name+"（恢复低额保护）",
+		p.recordAccountState(opslog.StatusOK, source, "取消强行启用账号: "+name+"（恢复低额保护）",
 			"强行启用 -> 低额保护：低额期间不参与选号，保号任务照常", uid, name, "")
 	}
 	revision = p.bumpAccountRevision(uid)

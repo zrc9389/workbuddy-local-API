@@ -1,6 +1,7 @@
 {
   "update": {"github_owner": "zrc9389", "github_repo": "workbuddy-local-API", "channel": "stable"},
   "listen": "127.0.0.1:7863",
+  "mobile": {"listen": "0.0.0.0:27864", "public_endpoint": ""},
   "auth_dir": "./auths",
   "state_file": "./data/state.json",
   "server": {
@@ -69,7 +70,7 @@
     "device_token": "",
     "device_token_file": "",
     "passthrough_ip": false,
-    "tls_profile": "chrome_auto"
+    "tls_profile": "node_official"
   },
   "features": {
     "sanitize_blacklist_fingerprints": true,

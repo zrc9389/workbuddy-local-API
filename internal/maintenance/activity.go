@@ -14,6 +14,45 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
+// activitySubCallPause is the human-like pause between upstream sub-calls.
+// Tests replace it with a no-op to keep the suite fast.
+var activitySubCallPause = func(ctx context.Context) bool {
+	return sleepContext(ctx, cryptoDurationInclusive(800*time.Millisecond, 3500*time.Millisecond))
+}
+
+// SetActivitySubCallPauseForTesting lets other packages' tests exclude real
+// human pauses without changing production defaults.
+func SetActivitySubCallPauseForTesting(fn func(context.Context) bool) {
+	if fn == nil {
+		return
+	}
+	activitySubCallPause = fn
+}
+
+func pauseActivity(ctx context.Context) bool {
+	if e := ctx.Err(); e != nil {
+		return false
+	}
+	if activitySubCallPause == nil {
+		return true
+	}
+	return activitySubCallPause(ctx)
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // ActivityAccountResult 是单账号「活跃上报 + 连登奖励链」的结构化结果。
 // Reported/Verified 分离，便于调用方在「上报已接受但连登回读失败」时保留
 // 已发生的活跃产出，同时不把整条链误记为可冷却的成功。
@@ -83,6 +122,9 @@ func RunActivityAccount(ctx context.Context, p *pool.Pool, up *upstream.Client, 
 		res.Message = "活跃已上报 · 国际版不适用连登"
 		return res, nil
 	}
+	if !pauseActivity(ctx) {
+		return res, ctx.Err()
+	}
 
 	rewards, err := RunStreakRewardsAccount(ctx, p, up, a)
 	res.Days = rewards.Days
@@ -130,6 +172,9 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 		missedYesterday, e = up.HeatmapYesterdayMissed(a)
 		return e
 	}); e == nil && missedYesterday {
+		if !pauseActivity(ctx) {
+			return res, ctx.Err()
+		}
 		var full *upstream.StreakFull
 		if e := maintenanceCall(ctx, up, a, "streak-makeup-status", func() error {
 			var e error
@@ -152,6 +197,9 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 	if e := ctx.Err(); e != nil {
 		return res, e
 	}
+	if !pauseActivity(ctx) {
+		return res, ctx.Err()
+	}
 	var giftCredit int64
 	if e := maintenanceCall(ctx, up, a, "streak-claim-gift", func() error {
 		var e error
@@ -160,6 +208,9 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 	}); e == nil && giftCredit > 0 {
 		res.GiftCredits = giftCredit
 		log.Printf("streak-bonus %s: 🎊 新手礼包 +%dc", logfmt.Label(a.UID, a.NicknameValue()), giftCredit)
+	}
+	if !pauseActivity(ctx) {
+		return res, ctx.Err()
 	}
 	var compensationCredit int64
 	if e := maintenanceCall(ctx, up, a, "streak-claim-compensation", func() error {
@@ -174,6 +225,9 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 	// 1. 读取连登天数与 7/14/28 天档位状态。
 	if e := ctx.Err(); e != nil {
 		return res, e
+	}
+	if !pauseActivity(ctx) {
+		return res, ctx.Err()
 	}
 	var full *upstream.StreakFull
 	if e := maintenanceCall(ctx, up, a, "streak-status", func() error {
@@ -202,6 +256,9 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 		if status == "locked" || status == "claimed" || strings.TrimSpace(tier.Tier) == "" {
 			continue
 		}
+		if !pauseActivity(ctx) {
+			return res, ctx.Err()
+		}
 		if e := maintenanceCall(ctx, up, a, "streak-redeem-"+tier.Tier, func() error {
 			return up.GrowthRedeemTier(a, tier.Tier)
 		}); e != nil {
@@ -217,6 +274,9 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 	}
 
 	// 3. 抽完当前可用次数（兑换刚发的次数已在服务端累加）。
+	if !pauseActivity(ctx) {
+		return res, ctx.Err()
+	}
 	var chances int
 	if e := maintenanceCall(ctx, up, a, "streak-lottery-summary", func() error {
 		var e error
@@ -229,6 +289,9 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 	for i := 0; i < chances; i++ {
 		if e := ctx.Err(); e != nil {
 			return res, e
+		}
+		if !pauseActivity(ctx) {
+			return res, ctx.Err()
 		}
 		var raw json.RawMessage
 		if e := maintenanceCall(ctx, up, a, "streak-lottery-draw", func() error {
@@ -249,6 +312,10 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 }
 
 func refreshActivityRewardCredits(ctx context.Context, p *pool.Pool, up *upstream.Client, a *auth.Auth, res *StreakRewardResult) {
+	if !pauseActivity(ctx) {
+		res.CreditsAfter = AccountCredits(p, a.UID)
+		return
+	}
 	var remain, total int64
 	err := maintenanceCall(ctx, up, a, "activity-balance", func() error {
 		var e error

@@ -1,0 +1,15 @@
+.toolchain/
+.toolchain/workbuddy-release.jks
+local.properties
+.gradle/
+build/
+**/build/
+*.apk
+*.aab
+*.jks
+*.keystore
+.idea/
+.kotlin/
+*.iml
+.DS_Store
+

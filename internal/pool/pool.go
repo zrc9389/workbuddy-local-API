@@ -4,6 +4,7 @@ package pool
 
 import (
 	"errors"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,13 +46,6 @@ type Pool struct {
 	degradeThreshold   int
 	degradeCooldown    time.Duration
 	degradeCooldownMax time.Duration
-	// creditFloor 积分保底（SetCreditFloor 注入；0 = 关闭，缺省即现状）。
-	// 账号 credits < floor 时不再参与选号——防止收费请求把余额打穿、连免费模型都
-	// 402 冷却到次日签到。签到回血（SetCreditsDetailed）越过 floor 即自动恢复。
-	// 全池触底且无免费模型可接时选号返回 nil（硬语义：宁 503 不打穿）。
-	// 收费与否的判据见 floorBlockedForModel：本地实测台账优先，缺失时用上游目录
-	// 倍率（modelRateOf 注入）兜底，避免「无观测的高价新模型」绕过保底。
-	creditFloor int64
 	// modelRateOf 按 (realm, 模型) 查上游目录积分倍率（"0.79" / "" = 未知）。
 	// 由 main 用 upstream.Client.ModelRate 注入——pool 不依赖 upstream 包（避免
 	// 循环依赖与分层破坏），nil 时倍率兜底不生效（退化为仅本地台账判定）。
@@ -219,24 +213,6 @@ func (p *Pool) SetDegrade(threshold int, cooldown, cooldownMax time.Duration) {
 	}
 	if cooldownMax > 0 {
 		p.degradeCooldownMax = cooldownMax
-	}
-}
-
-// CreditFloor 透出生效的积分保底值（/status 用）。0 = 关闭。
-func (p *Pool) CreditFloor() int64 {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.creditFloor
-}
-
-// SetCreditFloor 注入积分保底线（main 从 config 解析后调用）。
-// 0 = 关闭（缺省即现状，零回归）；负值非法保留原值（0）。
-// 语义见 Pool.creditFloor 字段注释。
-func (p *Pool) SetCreditFloor(n int64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if n >= 0 {
-		p.creditFloor = n
 	}
 }
 
@@ -433,9 +409,6 @@ func (p *Pool) MinInFlightForRealm(realm, reqModel string) int {
 		if !healthyOf(e) {
 			continue
 		}
-		if p.floorBlockedForRealmModel(e, reqModel, realm, now) {
-			continue
-		}
 		if p.inFlightFull(e) {
 			continue
 		}
@@ -463,9 +436,6 @@ func (p *Pool) HealthyForModelRealm(uid, model, realm string) bool {
 	if !e.healthyForModel(now, model) {
 		return false
 	}
-	if p.floorBlockedForRealmModel(e, model, realm, now) {
-		return false
-	}
 	return true
 }
 
@@ -491,7 +461,7 @@ func (p *Pool) Add(a *auth.Auth) {
 
 // SyncToDir 用最新扫描结果对齐池：新账号加入、消失的账号剔除（状态保留）。
 // 剔除结果持久化回 state.json，避免已删账号在下次启动时被 load() 复活。
-func (p *Pool) SyncToDir(auths []*auth.Auth) {
+func (p *Pool) SyncToDir(auths []*auth.Auth) []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	seen := make(map[string]bool, len(auths))
@@ -500,15 +470,19 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 		p.upsertLocked(a)
 	}
 	changed := false
+	removed := make([]string, 0)
 	for uid := range p.byUID {
 		if !seen[uid] {
 			delete(p.byUID, uid)
 			changed = true
+			removed = append(removed, uid)
 		}
 	}
 	if changed {
 		p.saveLocked()
 	}
+	sort.Strings(removed)
+	return removed
 }
 
 // Remove 从池中移除账号并立即落盘（管理面板用）。返回被移除账号的凭证
@@ -552,7 +526,21 @@ func (p *Pool) RemoveChecked(uid string) (*auth.Auth, error) {
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
+		oldAuth := e.a
+		oldAccess := ""
+		oldRefresh := ""
+		if oldAuth != nil {
+			oldAccess = strings.TrimSpace(oldAuth.AccessTokenValue())
+			oldRefresh = strings.TrimSpace(oldAuth.RefreshTokenValue())
+		}
 		e.a = a // 保留 credits/cooling 状态
+		// 新凭证/重新授权是封号的权威解除信号；普通禁用状态仍由调用方显式复活。
+		if e.banned && (oldAccess != "" || oldRefresh != "") &&
+			(oldAccess != strings.TrimSpace(a.AccessTokenValue()) ||
+				oldRefresh != strings.TrimSpace(a.RefreshTokenValue())) {
+			e.banned = false
+		}
+		p.dirty.Store(true)
 		return
 	}
 	p.byUID[a.UID] = &entry{a: a, guardLow: p.balanceGuardLow}

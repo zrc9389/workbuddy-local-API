@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/egress"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
 	"io"
 	"net/http"
+	"strings"
 )
 
 // One bounded service across panels caps process-wide probe concurrency and observation memory.
@@ -90,6 +93,7 @@ func (p *Panel) AccountSetProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	accountEgressService.Forget(a)
 	result := accountEgressService.Matrix([]*auth.Auth{a}).Accounts[0]
+	p.annotateEgressResult(&result)
 	writeJSON(w, 200, map[string]any{"ok": true, "account": result})
 }
 func (p *Panel) AccountEgress(w http.ResponseWriter, r *http.Request) {
@@ -107,6 +111,7 @@ func (p *Panel) AccountEgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := accountEgressService.Probe(r.Context(), p.cfg.Upstream, a)
+	p.annotateEgressResult(&result)
 	if err != nil {
 		code := http.StatusBadGateway
 		if errors.Is(err, egress.ErrBusy) {
@@ -133,7 +138,9 @@ func (p *Panel) EgressMatrix(w http.ResponseWriter, r *http.Request) {
 			accounts = append(accounts, a)
 		}
 	}
-	writeJSON(w, 200, accountEgressService.Matrix(accounts))
+	matrix := accountEgressService.Matrix(accounts)
+	p.annotateEgressMatrix(&matrix)
+	writeJSON(w, 200, matrix)
 }
 
 func accountEgressSnapshot(a *auth.Auth) any {
@@ -141,4 +148,51 @@ func accountEgressSnapshot(a *auth.Auth) any {
 		return map[string]any{}
 	}
 	return accountEgressService.Matrix([]*auth.Auth{a})
+}
+
+func (p *Panel) annotateEgressResult(result *egress.Result) {
+	if p == nil || result == nil || p.cfg.Meta == nil {
+		return
+	}
+	bindings := p.metaBindingsByUID()
+	binding, ok := bindings[result.UID]
+	if !ok {
+		return
+	}
+	name := strings.TrimSpace(binding.Name)
+	if name == "" {
+		name = strings.TrimSpace(binding.Node)
+	}
+	if name == "" {
+		name = "未知节点"
+	}
+	result.BindingName = name
+	result.BindingProvider = binding.Provider
+	if binding.Missing {
+		result.BindingMissing = true
+		result.BindingWarning = fmt.Sprintf("节点已下线 (%s)", name)
+	}
+}
+
+func (p *Panel) annotateEgressMatrix(matrix *egress.Matrix) {
+	if p == nil || matrix == nil {
+		return
+	}
+	for i := range matrix.Accounts {
+		p.annotateEgressResult(&matrix.Accounts[i])
+	}
+}
+
+func (p *Panel) metaBindingsByUID() map[string]metacore.Binding {
+	out := map[string]metacore.Binding{}
+	if p == nil || p.cfg.Meta == nil {
+		return out
+	}
+	resp := p.cfg.Meta.Nodes()
+	for _, binding := range resp.Bindings {
+		if binding.Missing {
+			out[binding.UID] = binding
+		}
+	}
+	return out
 }

@@ -7,6 +7,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
 func TestDefault(t *testing.T) {
@@ -652,7 +657,7 @@ func TestWriteDefault(t *testing.T) {
 	if c.Listen != "127.0.0.1:7863" || c.AuthDir != "./auths" || c.StateFile != "./data/state.json" {
 		t.Errorf("generated defaults off: %+v", c)
 	}
-	if len(c.Schedule.CheckinHours) == 0 || len(c.Schedule.BlackcatHours) != 1 || c.Schedule.BlackcatHours[0] != 1 || !c.Schedule.CheckinEnabled || !c.Schedule.TravelEnabled || !c.Schedule.ActivityEnabled || !c.Schedule.KeepaliveEnabled || !c.Schedule.GrowthEnabled || !c.Schedule.BlackcatEnabled || !c.Schedule.BalanceRefreshEnabled {
+	if len(c.Schedule.CheckinHours) == 0 || len(c.Schedule.BlackcatHours) != 1 || c.Schedule.BlackcatHours[0] != 1 || !c.Schedule.CheckinEnabled || !c.Schedule.TravelEnabled || !c.Schedule.ActivityEnabled || !c.Schedule.KeepaliveEnabled || !c.Schedule.GrowthEnabled || !c.Schedule.BlackcatEnabled || c.Schedule.BalanceRefreshEnabled {
 		t.Errorf("generated schedule off: %+v", c.Schedule)
 	}
 	// 已存在的文件不覆盖：二次写入同一路径必须报错
@@ -662,23 +667,23 @@ func TestWriteDefault(t *testing.T) {
 }
 
 func TestBalanceRefreshDefaults(t *testing.T) {
-	// 缺省：启用 + 30 分钟
+	// 缺省：关闭定时轮询（按需查询）
 	c := Default()
 	if err := c.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if !c.Schedule.BalanceRefreshEnabled || c.BalanceRefreshInterval != 5*time.Minute {
+	if c.Schedule.BalanceRefreshEnabled || c.BalanceRefreshInterval != 0 {
 		t.Errorf("default balance refresh: enabled=%v interval=%v", c.Schedule.BalanceRefreshEnabled, c.BalanceRefreshInterval)
 	}
-	// 显式配置 10 分钟
+	// 显式开启 + 10 分钟
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
-	os.WriteFile(fp, []byte(`{"schedule":{"balance_refresh_minutes":10}}`), 0o600)
+	os.WriteFile(fp, []byte(`{"schedule":{"balance_refresh_enabled":true,"balance_refresh_minutes":10}}`), 0o600)
 	c2, err := Load(fp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c2.BalanceRefreshInterval != 10*time.Minute {
+	if !c2.Schedule.BalanceRefreshEnabled || c2.BalanceRefreshInterval != 10*time.Minute {
 		t.Errorf("interval=%v want 10m", c2.BalanceRefreshInterval)
 	}
 	// 显式关闭：interval 归零（不启动）
@@ -690,14 +695,14 @@ func TestBalanceRefreshDefaults(t *testing.T) {
 	if c3.BalanceRefreshInterval != 0 {
 		t.Errorf("disabled interval=%v want 0", c3.BalanceRefreshInterval)
 	}
-	// 启用但 minutes<=0 → 回落默认 30
-	os.WriteFile(fp, []byte(`{"schedule":{"balance_refresh_minutes":-5}}`), 0o600)
+	// 启用但 minutes<=0 → 回落默认 5 分钟
+	os.WriteFile(fp, []byte(`{"schedule":{"balance_refresh_enabled":true,"balance_refresh_minutes":-5}}`), 0o600)
 	c4, err := Load(fp)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c4.BalanceRefreshInterval != 5*time.Minute {
-		t.Errorf("fallback interval=%v want 30m", c4.BalanceRefreshInterval)
+		t.Errorf("fallback interval=%v want 5m", c4.BalanceRefreshInterval)
 	}
 }
 
@@ -898,28 +903,28 @@ func TestServerReadTimeout(t *testing.T) {
 	}
 }
 
-// TestUpstreamTLSProfileDefault 默认值为 chrome_auto，旧配置缺省与空串/纯空白均回落 chrome_auto。
+// TestUpstreamTLSProfileDefault 默认值为 node_official，旧配置缺省与空串/纯空白均回落 node_official。
 func TestUpstreamTLSProfileDefault(t *testing.T) {
 	c := Default()
-	if c.Upstream.TLSProfile != "chrome_auto" {
-		t.Fatalf("Default().Upstream.TLSProfile=%q want chrome_auto", c.Upstream.TLSProfile)
+	if c.Upstream.TLSProfile != "node_official" {
+		t.Fatalf("Default().Upstream.TLSProfile=%q want node_official", c.Upstream.TLSProfile)
 	}
 	if err := c.normalize(); err != nil {
 		t.Fatalf("normalize default: %v", err)
 	}
-	if c.Upstream.TLSProfile != "chrome_auto" {
-		t.Fatalf("normalized default=%q want chrome_auto", c.Upstream.TLSProfile)
+	if c.Upstream.TLSProfile != "node_official" {
+		t.Fatalf("normalized default=%q want node_official", c.Upstream.TLSProfile)
 	}
 
 	c2, err := Load("")
 	if err != nil {
 		t.Fatalf("Load empty: %v", err)
 	}
-	if c2.Upstream.TLSProfile != "chrome_auto" {
-		t.Errorf("Load(\"\").Upstream.TLSProfile=%q want chrome_auto", c2.Upstream.TLSProfile)
+	if c2.Upstream.TLSProfile != "node_official" {
+		t.Errorf("Load(\"\").Upstream.TLSProfile=%q want node_official", c2.Upstream.TLSProfile)
 	}
 
-	// 旧配置（无 tls_profile 键）、显式空串、纯空白均回落 chrome_auto。
+	// 旧配置（无 tls_profile 键）、显式空串、纯空白均回落 node_official。
 	cases := []struct {
 		name string
 		raw  string
@@ -939,14 +944,14 @@ func TestUpstreamTLSProfileDefault(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load(%s): %v", tc.name, err)
 			}
-			if got.Upstream.TLSProfile != "chrome_auto" {
-				t.Errorf("tls_profile=%q want chrome_auto", got.Upstream.TLSProfile)
+			if got.Upstream.TLSProfile != "node_official" {
+				t.Errorf("tls_profile=%q want node_official", got.Upstream.TLSProfile)
 			}
 		})
 	}
 }
 
-// TestUpstreamTLSProfileJSON JSON 显式配置 go_h1 与 chrome_auto 正确解析。
+// TestUpstreamTLSProfileJSON JSON 显式配置 go_h1、chrome_auto 与 node_official 正确解析。
 func TestUpstreamTLSProfileJSON(t *testing.T) {
 	cases := []struct {
 		raw  string
@@ -954,6 +959,7 @@ func TestUpstreamTLSProfileJSON(t *testing.T) {
 	}{
 		{`{"upstream":{"tls_profile":"go_h1"}}`, "go_h1"},
 		{`{"upstream":{"tls_profile":"chrome_auto"}}`, "chrome_auto"},
+		{`{"upstream":{"tls_profile":"node_official"}}`, "node_official"},
 	}
 	for _, tc := range cases {
 		dir := t.TempDir()
@@ -1000,19 +1006,19 @@ func TestUpstreamTLSProfileEnvOverride(t *testing.T) {
 		}
 	})
 
-	t.Run("env_invalid_rejected", func(t *testing.T) {
+	t.Run("env_unknown_normalized", func(t *testing.T) {
 		t.Setenv("WB2A_TLS_PROFILE", "safari_auto")
-		_, err := Load("")
-		if err == nil {
-			t.Fatal("want error for invalid WB2A_TLS_PROFILE")
+		c, err := Load("")
+		if err != nil {
+			t.Fatalf("Load: %v", err)
 		}
-		if !strings.Contains(err.Error(), "upstream.tls_profile") {
-			t.Errorf("error should mention upstream.tls_profile: %v", err)
+		if c.Upstream.TLSProfile != "node_official" {
+			t.Errorf("tls_profile=%q want node_official", c.Upstream.TLSProfile)
 		}
 	})
 }
 
-// TestUpstreamTLSProfileNormalizeAndInvalid 验证大小写/空白归一化与非法值快速失败。
+// TestUpstreamTLSProfileNormalizeAndInvalid 验证大小写/空白归一化与未知值安全回落。
 func TestUpstreamTLSProfileNormalizeAndInvalid(t *testing.T) {
 	validCases := []struct {
 		in   string
@@ -1022,7 +1028,8 @@ func TestUpstreamTLSProfileNormalizeAndInvalid(t *testing.T) {
 		{"\tCHROME_AUTO\n", "chrome_auto"},
 		{"  GO_H1 ", "go_h1"},
 		{"Go_H1", "go_h1"},
-		{"   ", "chrome_auto"},
+		{"  Node_Official  ", "node_official"},
+		{"   ", "node_official"},
 	}
 	for _, tc := range validCases {
 		c, err := ParseConfig([]byte(`{"upstream":{"tls_profile":` + mustJSON(t, tc.in) + `}}`))
@@ -1036,14 +1043,136 @@ func TestUpstreamTLSProfileNormalizeAndInvalid(t *testing.T) {
 
 	invalidCases := []string{"firefox", "chrome", "h1", "go_h2", "auto"}
 	for _, bad := range invalidCases {
-		_, err := ParseConfig([]byte(`{"upstream":{"tls_profile":` + mustJSON(t, bad) + `}}`))
+		c, err := ParseConfig([]byte(`{"upstream":{"tls_profile":` + mustJSON(t, bad) + `}}`))
+		if err != nil {
+			t.Errorf("ParseConfig(%q): unexpected error %v", bad, err)
+			continue
+		}
+		if c.Upstream.TLSProfile != "node_official" {
+			t.Errorf("ParseConfig(%q): tls_profile=%q want node_official", bad, c.Upstream.TLSProfile)
+		}
+	}
+}
+
+func TestMobilePublicEndpointNormalizeAndValidate(t *testing.T) {
+	validCases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"example.com:8443", "https://example.com:8443"},
+		{"https://Example.COM:443/", "https://example.com:443"},
+		{"  https://example.com  ", "https://example.com"},
+		{"localhost:27864", "https://localhost:27864"},
+		{"[2001:db8::1]:8443", "https://[2001:db8::1]:8443"},
+	}
+	for _, tc := range validCases {
+		c, err := ParseConfig([]byte(`{"mobile":{"public_endpoint":` + mustJSON(t, tc.in) + `}}`))
+		if err != nil {
+			t.Fatalf("ParseConfig(%q): %v", tc.in, err)
+		}
+		if c.Mobile.PublicEndpoint != tc.want {
+			t.Errorf("input=%q got=%q want=%q", tc.in, c.Mobile.PublicEndpoint, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"http://example.com",
+		"https://example.com/path",
+		"https://exa mple.com",
+		"https://example.com:99999",
+		"https://user@example.com",
+		"https://example.com?x=1",
+		"https://example.com#frag",
+		"0.0.0.0:8443",
+	}
+	for _, bad := range invalidCases {
+		_, err := ParseConfig([]byte(`{"mobile":{"public_endpoint":` + mustJSON(t, bad) + `}}`))
 		if err == nil {
 			t.Errorf("ParseConfig(%q): want error, got nil", bad)
 			continue
 		}
-		if !strings.Contains(err.Error(), "upstream.tls_profile") {
-			t.Errorf("ParseConfig(%q): error %q should mention upstream.tls_profile", bad, err.Error())
+		if !strings.Contains(err.Error(), "mobile.public_endpoint") {
+			t.Errorf("ParseConfig(%q): error %q should mention mobile.public_endpoint", bad, err.Error())
 		}
+	}
+}
+
+func TestMobilePublicEndpointEnvOverride(t *testing.T) {
+	t.Run("normalizes_env", func(t *testing.T) {
+		t.Setenv("WB2A_MOBILE_PUBLIC_ENDPOINT", "edge.example:9443")
+		c, err := Load("")
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if c.Mobile.PublicEndpoint != "https://edge.example:9443" {
+			t.Fatalf("public_endpoint=%q", c.Mobile.PublicEndpoint)
+		}
+	})
+
+	t.Run("empty_env_clears_file_value", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(`{"mobile":{"public_endpoint":"https://file.example:8443"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("WB2A_MOBILE_PUBLIC_ENDPOINT", "")
+		c, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if c.Mobile.PublicEndpoint != "" {
+			t.Fatalf("empty env must override file value, got %q", c.Mobile.PublicEndpoint)
+		}
+	})
+
+	t.Run("invalid_env_rejected", func(t *testing.T) {
+		t.Setenv("WB2A_MOBILE_PUBLIC_ENDPOINT", "http://edge.example")
+		_, err := Load("")
+		if err == nil || !strings.Contains(err.Error(), "mobile.public_endpoint") {
+			t.Fatalf("invalid env endpoint should fail clearly: %v", err)
+		}
+	})
+}
+
+func TestSaveConfigPersistsNormalizedMobilePublicEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:7863"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := saveConfig(
+		[]byte(`{"mobile":{"public_endpoint":"edge.example:9443"}}`),
+		path,
+		livecfg.New(livecfg.Snapshot{}),
+		pool.New(""),
+		upstream.New(),
+		scheduler.New(scheduler.Config{}),
+	)
+	if err != nil {
+		t.Fatalf("saveConfig: %v", err)
+	}
+	var saved struct {
+		Mobile struct {
+			PublicEndpoint string `json:"public_endpoint"`
+		} `json:"mobile"`
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Mobile.PublicEndpoint != "https://edge.example:9443" {
+		t.Fatalf("saved public_endpoint=%q", saved.Mobile.PublicEndpoint)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Mobile.PublicEndpoint != "https://edge.example:9443" {
+		t.Fatalf("loaded public_endpoint=%q", loaded.Mobile.PublicEndpoint)
 	}
 }
 

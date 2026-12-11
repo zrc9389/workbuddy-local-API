@@ -71,7 +71,7 @@ func enterpriseTestScheduler(t *testing.T, enterprise bool) (*Scheduler, *record
 	srv := r.server()
 	t.Cleanup(srv.Close)
 
-	a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+	a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()}
 	if enterprise {
 		a.EnterpriseID = "ent-1"
 	}

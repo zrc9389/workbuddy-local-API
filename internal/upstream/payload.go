@@ -43,7 +43,7 @@ func PrepareBodyOpt(src []byte, sanitize bool) []byte {
 	return PrepareBodyOptWithEffortsAndDefault(src, sanitize, nil, nil)
 }
 
-// PrepareBodyOptWithEfforts 在 PrepareBodyOpt 基础上按模型 supportedEfforts 降级 reasoning_effort。
+// PrepareBodyOptWithEfforts 在 PrepareBodyOpt 基础上按模型 supportedEfforts 规范化并取档 reasoning_effort。
 func PrepareBodyOptWithEfforts(src []byte, sanitize bool, efforts map[string][]string) []byte {
 	return PrepareBodyOptWithEffortsAndDefault(src, sanitize, efforts, nil)
 }
@@ -57,10 +57,10 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 // PrepareBodyOptWithEffortsDefaultAndCaps 完整出站改写管线（含 maxOut 输出预算补齐与下限保护），
 // 返回改写后的请求体字节切片与本次实际生效的思考档位字符串。
 func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64) ([]byte, string) {
-	return prepareBodyOpt(src, sanitize, efforts, defaultEfforts, maxOut)
+	return prepareBodyOpt(src, sanitize, efforts, defaultEfforts, maxOut, OfficialChatFieldOptions{CliVersion: defaultCliVersionCN})
 }
 
-func prepareBodyOpt(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64) ([]byte, string) {
+func prepareBodyOpt(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, official OfficialChatFieldOptions) ([]byte, string) {
 	if len(src) == 0 {
 		return src, ""
 	}
@@ -92,6 +92,7 @@ func prepareBodyOpt(src []byte, sanitize bool, efforts map[string][]string, defa
 		obj["messages"] = msgs
 	}
 	modelName, _ := obj["model"].(string)
+	sanitizeReasoningEffort(obj)
 	injectThinking(obj, lookupDefaultEffort(defaultEfforts, modelName))
 	effort := normalizeReasoningEffort(obj, efforts)
 	if maxOut != nil {
@@ -110,7 +111,8 @@ func prepareBodyOpt(src []byte, sanitize bool, efforts map[string][]string, defa
 		guardEmptyTextParts(msgs)
 	}
 	mirrorUpstreamReasoning(obj)
-	out, err := json.Marshal(obj)
+	applyOfficialChatFields(obj, official)
+	out, err := marshalNoEscape(obj)
 	if err != nil {
 		return src, effort
 	}
@@ -169,69 +171,152 @@ func clampGPTMinMaxTokens(obj map[string]any) {
 	}
 }
 
-// effortRank 档位从低到高。
-var effortRank = map[string]int{"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
+// effortRank 官方档位从低到高；none/off 同为关闭档，保持各自的官方词形。
+var effortRank = map[string]int{
+	"none": 0, "off": 0, "minimal": 1, "low": 2,
+	"medium": 3, "high": 4, "xhigh": 5, "max": 6,
+}
 
-// normalizeReasoningEffort 按模型 supportedEfforts 降级 reasoning_effort（snake/camel 双字段兼容），
-// 并返回本次最终生效的档位字符串（未携带或非已知档位时返回空串）。
-func normalizeReasoningEffort(obj map[string]any, efforts map[string][]string) string {
-	key := ""
-	if _, present := obj["reasoning_effort"]; present {
-		key = "reasoning_effort"
-	} else if _, present := obj["reasoningEffort"]; present {
-		key = "reasoningEffort"
-	} else {
-		return ""
+// effortAliases 客户端常用别名到官方档位的唯一映射表。
+var effortAliases = map[string]string{
+	"ultra":      "max",
+	"ultrathink": "max",
+	"extreme":    "max",
+	"maximum":    "max",
+	"extra_high": "xhigh",
+	"x-high":     "xhigh",
+	"xhigh":      "xhigh",
+	"light":      "low",
+}
+
+// safeEfforts 无远端与静态能力数据时，新模型统一收敛到的安全三档。
+var safeEfforts = []string{"low", "high", "max"}
+
+// canonicalEffort 规范化单个档位：trim + 小写 + 别名归一，再校验官方词表。
+func canonicalEffort(raw string) (string, bool) {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if alias, ok := effortAliases[value]; ok {
+		value = alias
 	}
-	reqRaw, ok := obj[key].(string)
+	_, ok := effortRank[value]
+	return value, ok
+}
+
+func reasoningEffortKey(obj map[string]any) string {
+	if _, ok := obj["reasoning_effort"]; ok {
+		return "reasoning_effort"
+	}
+	if _, ok := obj["reasoningEffort"]; ok {
+		return "reasoningEffort"
+	}
+	return ""
+}
+
+// sanitizeReasoningEffort 在缺省补档前清洗客户端显式档位。非法值（空串、数字、
+// 乱写字符串、非 string）删除双字段，等价于客户端未传，后续照常走模型缺省流程。
+func sanitizeReasoningEffort(obj map[string]any) (string, bool) {
+	key := reasoningEffortKey(obj)
+	if key == "" {
+		return "", false
+	}
+	raw, ok := obj[key].(string)
+	if !ok {
+		delete(obj, "reasoning_effort")
+		delete(obj, "reasoningEffort")
+		return "", false
+	}
+	value, ok := canonicalEffort(raw)
+	if !ok {
+		delete(obj, "reasoning_effort")
+		delete(obj, "reasoningEffort")
+		return "", false
+	}
+	obj[key] = value
+	if key == "reasoning_effort" {
+		delete(obj, "reasoningEffort")
+	} else {
+		delete(obj, "reasoning_effort")
+	}
+	return value, true
+}
+
+func canonicalEfforts(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		value, ok := canonicalEffort(item)
+		if !ok {
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
+}
+
+// chooseReasoningEffort 按模型支持集合取档：精确命中保持；否则向上取最近支持档；
+// 高于最高档封顶，低于最低档取最低档。none/off 不向上抬成开启档。
+func chooseReasoningEffort(requested string, supported []string) string {
+	requestedRank, ok := effortRank[requested]
+	if !ok {
+		return requested
+	}
+	for _, candidate := range supported {
+		if candidate == requested {
+			return requested
+		}
+	}
+	if requestedRank == effortRank["none"] {
+		return requested
+	}
+	up, upRank := "", 1<<30
+	highest, highestRank := "", -1
+	for _, candidate := range supported {
+		rank, known := effortRank[candidate]
+		if !known {
+			continue
+		}
+		if rank > requestedRank && rank < upRank {
+			up, upRank = candidate, rank
+		}
+		if rank > highestRank {
+			highest, highestRank = candidate, rank
+		}
+	}
+	if up != "" {
+		return up
+	}
+	if highest != "" {
+		return highest
+	}
+	return requested
+}
+
+// normalizeReasoningEffort 清洗并规范化 reasoning_effort（snake/camel 双字段兼容），
+// 再按模型 supportedEfforts 取档，返回本次最终生效的档位字符串。
+func normalizeReasoningEffort(obj map[string]any, efforts map[string][]string) string {
+	requested, ok := sanitizeReasoningEffort(obj)
 	if !ok {
 		return ""
 	}
-	reqStr := strings.TrimSpace(strings.ToLower(reqRaw))
-	reqIdx, known := effortRank[reqStr]
-	if !known {
-		return ""
-	}
-	if len(efforts) == 0 {
-		return reqStr
-	}
 	model, _ := obj["model"].(string)
 	if model == "" {
-		return reqStr
+		return requested
 	}
-	supported, ok := efforts[model]
-	if !ok || len(supported) == 0 {
-		return reqStr
+	supported := canonicalEfforts(efforts[model])
+	if len(supported) == 0 {
+		supported = safeEfforts
 	}
-	// 在 ≤请求档位的支持档里选最高档；命中且与请求不同才改写。
-	best, bestIdx := "", -1
-	for _, candidate := range supported {
-		idx, candidateKnown := effortRank[strings.TrimSpace(strings.ToLower(candidate))]
-		if candidateKnown && idx <= reqIdx && idx > bestIdx {
-			best, bestIdx = candidate, idx
-		}
+	effective := chooseReasoningEffort(requested, supported)
+	if effective != requested {
+		key := reasoningEffortKey(obj)
+		obj[key] = effective
+		log.Printf("reasoning_effort adjusted model=%s %s -> %s", model, requested, effective)
 	}
-	if best != "" {
-		if !strings.EqualFold(best, reqStr) {
-			obj[key] = best
-			log.Printf("reasoning_effort downgraded model=%s %s -> %s", model, reqStr, best)
-		}
-		return strings.TrimSpace(strings.ToLower(best))
-	}
-	// 支持档全部高于请求档：取最低支持档。
-	lowest, lowestIdx := "", 1<<30
-	for _, candidate := range supported {
-		idx, candidateKnown := effortRank[strings.TrimSpace(strings.ToLower(candidate))]
-		if candidateKnown && idx < lowestIdx {
-			lowest, lowestIdx = candidate, idx
-		}
-	}
-	if lowest != "" {
-		obj[key] = lowest
-		log.Printf("reasoning_effort floored model=%s %s -> %s", model, reqStr, lowest)
-		return strings.TrimSpace(strings.ToLower(lowest))
-	}
-	return reqStr
+	return effective
 }
 
 // normalizeRoles 把 messages 里的 developer 角色归一为 system。
@@ -305,7 +390,7 @@ func ensureConsoleSystem(body []byte) []byte {
 		}
 	}
 	obj["messages"] = append([]any{map[string]any{"role": "system", "content": "You are a helpful assistant."}}, msgs...)
-	out, err := json.Marshal(obj)
+	out, err := marshalNoEscape(obj)
 	if err != nil {
 		return body
 	}
@@ -453,17 +538,73 @@ func IsPayloadUnmodified(src []byte) bool {
 	if len(src) == 0 {
 		return false
 	}
-	var peek struct {
-		Stream              bool            `json:"stream"`
-		StreamOptions       json.RawMessage `json:"stream_options"`
-		MaxCompletionTokens json.RawMessage `json:"max_completion_tokens"`
-		PromptCacheKey      string          `json:"prompt_cache_key"`
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(src, &obj); err != nil {
+		return false
 	}
-	if err := json.Unmarshal(src, &peek); err == nil {
-		if !peek.Stream || len(peek.StreamOptions) == 0 || len(peek.MaxCompletionTokens) > 0 {
+	var stream bool
+	if raw, ok := obj["stream"]; !ok || json.Unmarshal(raw, &stream) != nil || !stream {
+		return false
+	}
+	if _, ok := obj["stream_options"]; !ok {
+		return false
+	}
+	if _, ok := obj["max_completion_tokens"]; ok {
+		return false
+	}
+	if _, ok := obj["cache_retention"]; !ok {
+		return false
+	}
+	if hasReasoningEffortRaw(obj) {
+		if _, ok := obj["reasoning_summary"]; !ok {
 			return false
 		}
+	}
+	rawMsgs, hasMsgs := obj["messages"]
+	if !hasMsgs || len(rawMsgs) == 0 || rawMsgs[0] != '[' {
 		return true
+	}
+	var msgs []struct {
+		Role string `json:"role"`
+	}
+	if err := json.Unmarshal(rawMsgs, &msgs); err != nil {
+		return false
+	}
+	var extra map[string]json.RawMessage
+	rawExtra, hasExtra := obj["extra_vars"]
+	if !hasExtra || json.Unmarshal(rawExtra, &extra) != nil {
+		return false
+	}
+	if _, ok := extra["harnessMetadata"]; !ok {
+		return false
+	}
+	if len(msgs) > 0 && strings.EqualFold(strings.TrimSpace(msgs[len(msgs)-1].Role), "user") {
+		if _, ok := extra["initiator"]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func hasReasoningEffortRaw(obj map[string]json.RawMessage) bool {
+	// 字段存在即视为需要走完整改写：即使值是非 string 或空串，也要进入
+	// sanitizeReasoningEffort 删除非法字段，不能被大包零拷贝快路径绕过。
+	if _, ok := obj["reasoning_effort"]; ok {
+		return true
+	}
+	if _, ok := obj["reasoningEffort"]; ok {
+		return true
+	}
+	var reasoning map[string]json.RawMessage
+	if raw, ok := obj["reasoning"]; ok && json.Unmarshal(raw, &reasoning) == nil {
+		if rawEffort, ok := reasoning["effort"]; ok {
+			var effort any
+			if json.Unmarshal(rawEffort, &effort) == nil {
+				if _, ok := effort.(string); ok {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }

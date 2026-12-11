@@ -30,6 +30,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/mobile"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelpolicy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -52,11 +53,13 @@ type Config struct {
 	Tasks                   *tasks.Service // Shared task service; nil creates a default in New.
 	Pool                    *pool.Pool
 	Upstream                *upstream.Client
-	Scheduler               *scheduler.Scheduler // 手动触发签到/保活；nil 时对应接口返回 501
-	AuthDir                 string               // OAuth 登录完成后凭证落盘目录
-	CredentialQuarantineDir string               // Deleted credentials retained for seven days
-	RedisMode               string               // "upstash" / "noop"，仅观测透出
-	Version                 string               // 面板版本号（展示用）
+	Scheduler               *scheduler.Scheduler    // 手动触发签到/保活；nil 时对应接口返回 501
+	AuthDir                 string                  // OAuth 登录完成后凭证落盘目录
+	CredentialQuarantineDir string                  // Deleted credentials retained for seven days
+	DeletionBlacklist       *DeletionBlacklistStore // Optional shared durable deletion tombstones
+	RedisMode               string                  // "upstash" / "noop"，仅观测透出
+	Version                 string                  // 面板版本号（展示用）
+	Listen                  string                  // 网关监听地址（仅展示，不含 HTTP server）
 
 	// Live 运行期可变配置（在线改配置立即生效）。
 	Live *livecfg.Holder
@@ -91,12 +94,18 @@ type Config struct {
 	ProbeFile string
 	// ModelsCachePath 存放模型目录快照；空值禁用持久化。
 	ModelsCachePath string
+	// ModelsSynced 在本地缓存恢复或手动刷新成功后回调（realm, infos, fetched）。
+	// main 用它把持久化目录回灌到上游倍率/档位缓存与 /v1/models 缓存，避免重启空窗。
+	ModelsSynced func(realm string, infos []upstream.ModelInfo, fetched time.Time)
 
 	// ModelPolicy 模型策略存储器（前端 model-policy 管理用）
 	ModelPolicy *modelpolicy.Store
 
 	// RestartService 自定义服务重启回调；nil 时使用默认自重启/配置重载机制
 	RestartService func() error
+
+	// Mobile 安卓匹配控制面；nil 时面板移动配对页显示未启用。
+	Mobile *mobile.Server
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -141,6 +150,7 @@ type Panel struct {
 	configRevision   int64
 	scheduleMu       sync.Mutex
 	scheduleRev      int64
+	refreshGuard     refreshFlightGuard
 	egressWriteMu    sync.Mutex
 	egressRevMu      sync.Mutex
 	egressRev        int64
@@ -149,6 +159,10 @@ type Panel struct {
 	accountRevisions map[string]int64
 	bulkMu           sync.Mutex
 	bulkOps          map[string]bool
+	mobileMu         sync.RWMutex
+	pipelineMu       sync.RWMutex
+	pipelinePaused   bool
+	pipelineReason   string
 }
 
 type inFlightBalanceCall struct {
@@ -162,10 +176,10 @@ type inFlightBalanceCall struct {
 // 防止"开了添加账号弹窗就走开"的会话永久滞留。
 const loginTTL = 15 * time.Minute
 
-// 面板模型目录缓存：优化为按需缓存 3 分钟；上游失败负缓存 60 秒。
-// 手动刷新冷却 2 分钟，避免面板连点放大上游请求。闲置时避免大对象树长期霸占内存。
+// 面板模型目录缓存：GET 只读本地快照，24 小时后标记过期；上游失败负缓存 60 秒。
+// 手动刷新冷却 2 分钟，避免面板连点放大上游请求。仅手动刷新允许访问上游。
 const (
-	panelModelsTTL          = 3 * time.Minute
+	panelModelsTTL          = 24 * time.Hour
 	panelModelsFailCooldown = 60 * time.Second
 	panelModelsRefreshCool  = 2 * time.Minute
 )
@@ -190,11 +204,23 @@ type panelModelsResult struct {
 	err       error
 }
 
-// modelsDomain 按域读取/刷新模型目录（调用方已确认该域有可用账号）。
-// 命中 TTL 直接返回；失败负缓存期内不打上游。成功 3 分钟 TTL（panelModelsTTL），失败 60 秒负缓存；
-// 失败时保留旧条目，由调用方按旧快照继续展示。
+// modelsDomain 按域读取本地快照（force=false，零上游请求）或手动刷新目录（force=true）。
+// GET 路径只读持久化/内存快照；超过 panelModelsTTL 仍返回旧条目并标 stale。
+// 手动刷新失败时保留旧条目，并记录 60 秒负缓存供后续手动刷新节流。
 func (p *Panel) modelsDomain(realm string, force bool, fetch func() ([]upstream.ModelInfo, error)) panelModelsResult {
 	var snap *panelModelsSnapshot
+	if !force {
+		p.modelsMu.Lock()
+		snap = p.modelsCache[realm]
+		if snap == nil || len(snap.infos) == 0 {
+			p.modelsMu.Unlock()
+			return panelModelsResult{}
+		}
+		age := cacheAge(snap.fetched)
+		res := panelModelsResult{infos: snap.infos, fromCache: true, stale: age >= panelModelsTTL, age: age}
+		p.modelsMu.Unlock()
+		return res
+	}
 	for {
 		p.modelsMu.Lock()
 		snap = p.modelsCache[realm]
@@ -202,28 +228,10 @@ func (p *Panel) modelsDomain(realm string, force bool, fetch func() ([]upstream.
 			snap = &panelModelsSnapshot{}
 			p.modelsCache[realm] = snap
 		}
-		if !force {
-			if !snap.lastFail.IsZero() && time.Since(snap.lastFail) < panelModelsFailCooldown {
-				res := panelModelsResult{infos: snap.infos, fromCache: true, stale: len(snap.infos) > 0, age: cacheAge(snap.fetched), err: fmt.Errorf("%s", snap.lastErr)}
-				p.modelsMu.Unlock()
-				return res
-			}
-			if len(snap.infos) > 0 && time.Since(snap.fetched) < panelModelsTTL && snap.lastFail.IsZero() {
-				res := panelModelsResult{infos: snap.infos, fromCache: true, age: time.Since(snap.fetched)}
-				p.modelsMu.Unlock()
-				return res
-			}
-		}
 		if snap.wait == nil {
 			snap.wait = make(chan struct{})
 			p.modelsMu.Unlock()
 			break
-		}
-		// 旧快照已过成功 TTL：不再阻塞等别人拉，直接按旧列表返回（标 stale）。
-		if len(snap.infos) > 0 {
-			res := panelModelsResult{infos: snap.infos, fromCache: true, stale: true, age: cacheAge(snap.fetched)}
-			p.modelsMu.Unlock()
-			return res
 		}
 		// 该域已有拉取在途：等它结束后重新判定（命中缓存/负缓存，或紧接着自己拉）。
 		wait := snap.wait
@@ -234,7 +242,6 @@ func (p *Panel) modelsDomain(realm string, force bool, fetch func() ([]upstream.
 	infos, err := fetch()
 	now := time.Now()
 	p.modelsMu.Lock()
-	defer p.modelsMu.Unlock()
 	close(snap.wait)
 	snap.wait = nil
 	if err != nil || len(infos) == 0 {
@@ -244,13 +251,20 @@ func (p *Panel) modelsDomain(realm string, force bool, fetch func() ([]upstream.
 		snap.lastFail = now
 		snap.lastErr = err.Error()
 		p.persistModelsCacheLocked()
-		return panelModelsResult{infos: snap.infos, fromCache: len(snap.infos) > 0, stale: len(snap.infos) > 0, age: cacheAge(snap.fetched), err: err}
+		cachedInfos := snap.infos
+		age := cacheAge(snap.fetched)
+		p.modelsMu.Unlock()
+		return panelModelsResult{infos: cachedInfos, fromCache: len(cachedInfos) > 0, stale: len(cachedInfos) > 0, age: age, err: err}
 	}
 	snap.infos = infos
 	snap.fetched = now
 	snap.lastFail = time.Time{}
 	snap.lastErr = ""
 	p.persistModelsCacheLocked()
+	p.modelsMu.Unlock()
+	if p.cfg.ModelsSynced != nil {
+		p.cfg.ModelsSynced(realm, append([]upstream.ModelInfo(nil), infos...), now)
+	}
 	return panelModelsResult{infos: infos}
 }
 
@@ -324,6 +338,10 @@ func New(cfg Config) *Panel {
 			"sloganMode": "manual",
 		},
 	}
+	if cfg.Maintenance != nil && cfg.Scheduler != nil {
+		cfg.Scheduler.SetPausedSource(cfg.Maintenance.Paused)
+		cfg.Maintenance.SetOnPauseChange(func(bool) { cfg.Scheduler.NotifyPauseChanged() })
+	}
 	// Read extension fields from raw config, which the typed config ignores.
 	if cfg.ConfigPath != "" {
 		if raw, err := os.ReadFile(cfg.ConfigPath); err == nil {
@@ -351,10 +369,14 @@ func New(cfg Config) *Panel {
 	if p.modelPolicy == nil {
 		p.modelPolicy, _ = modelpolicy.Open("")
 	}
-	deletedAccounts, err := newDeletionBlacklistStore(deletionBlacklistPath(cfg))
-	if err != nil {
-		log.Printf("panel: account deletion blacklist unavailable: %v", err)
-		deletedAccounts = &DeletionBlacklistStore{entries: map[string]time.Time{}}
+	deletedAccounts := cfg.DeletionBlacklist
+	if deletedAccounts == nil {
+		var err error
+		deletedAccounts, err = newDeletionBlacklistStore(deletionBlacklistPath(cfg))
+		if err != nil {
+			log.Printf("panel: account deletion blacklist unavailable: %v", err)
+			deletedAccounts = &DeletionBlacklistStore{entries: map[string]time.Time{}}
+		}
 	}
 	p.deletedAccounts = deletedAccounts
 	if err := p.deletedAccounts.SeedFromQuarantineDir(cfg.CredentialQuarantineDir); err != nil {
@@ -363,7 +385,44 @@ func New(cfg Config) *Panel {
 	p.quarantineWake = make(chan struct{}, 1)
 	p.routes()
 	p.RestoreDefaultEgress(context.Background())
+	p.BackfillModelTTFTFromArchive(time.Now())
 	return p
+}
+
+// BackfillModelTTFTFromArchive 从最近 7 天请求归档补齐缺失模型的 TTFT 样本。
+// 本地 state.json 尚未包含 model_latencies 时，归档中的 ttfb_ms 是唯一可信来源；
+// 已有正样本的模型不覆盖，重复调用也不会重复播种。
+func (p *Panel) BackfillModelTTFTFromArchive(now time.Time) {
+	if p == nil || p.cfg.Pool == nil || p.cfg.RequestLog == nil {
+		return
+	}
+	rows, err := p.cfg.RequestLog.ReadArchive(1000, telemetry.Filter{From: now.Add(-7 * 24 * time.Hour)})
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	latest := p.cfg.Pool.ModelTTFTLatest()
+	missing := map[string]bool{}
+	for _, ev := range rows {
+		model := strings.TrimSpace(ev.Model)
+		if model == "" || ev.TTFBMs <= 0 {
+			continue
+		}
+		if _, ok := latest[model]; !ok {
+			missing[model] = true
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	// ReadArchive 按新到旧返回；反序遍历让每个模型保留末尾（更新）样本。
+	for i := len(rows) - 1; i >= 0; i-- {
+		ev := rows[i]
+		model := strings.TrimSpace(ev.Model)
+		if model == "" || ev.TTFBMs <= 0 || !missing[model] {
+			continue
+		}
+		p.cfg.Pool.RecordModelLatency(model, ev.TTFBMs)
+	}
 }
 
 // PruneCredentialQuarantine deletes deleted credentials only after the seven-day
@@ -535,6 +594,13 @@ func (p *Panel) bootstrapStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Panel) routes() {
+	p.mux.HandleFunc("GET /panel/api/mobile/status", p.mobileStatus)
+	p.mux.HandleFunc("POST /panel/api/mobile/pair/code", p.mobilePairCode)
+	p.mux.HandleFunc("GET /panel/api/mobile/devices", p.mobileDevices)
+	p.mux.HandleFunc("POST /panel/api/mobile/devices/revoke", p.mobileRevokeDevice)
+	p.mux.HandleFunc("DELETE /panel/api/mobile/devices/{id}", p.mobileRevokeDevice)
+	p.mux.HandleFunc("POST /panel/api/mobile/tls/rotate", p.mobileRotateTLS)
+
 	p.mux.HandleFunc("GET /panel/api/meta/status", p.MetaStatus)
 	p.mux.HandleFunc("GET /panel/api/meta/nodes", p.MetaNodes)
 	p.mux.HandleFunc("GET /panel/api/meta/stats", p.MetaStats)
@@ -774,50 +840,18 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	// 统计隔离待授权账号数 (Comment 16)
 	blocked := 0
 	for _, acc := range accounts {
-		if acc.State == "BLOCKED" || acc.Blocked {
+		if !acc.Banned && (acc.State == "BLOCKED" || acc.Blocked) {
 			blocked++
 		}
 	}
 	accountsWithRev := p.accountsWithRevision(accounts)
-	reqTotal := int64(0)
-	reqSuccessRate := 100.0
-	if p.cfg.RequestLog != nil {
-		snap := p.cfg.RequestLog.Snapshot()
-		reqTotal = snap.Completed
-		if reqTotal > 0 {
-			reqSuccessRate = snap.HTTPSuccessRate
+	banned := 0
+	for _, acc := range accounts {
+		if acc.Banned {
+			banned++
 		}
 	}
-	// 服务重启或加载快照后内存 reqlog 为 0 时，从 24h 持久化用量分桶与错误归档回补真实报错率。
-	if p.cfg.Usage != nil {
-		uSnap := p.cfg.Usage.Snapshot(24, nil)
-		if uSnap.Totals.Requests > reqTotal {
-			reqTotal = uSnap.Totals.Requests
-			errs := uSnap.Totals.Errors
-			if errs < 0 {
-				errs = 0
-			}
-			if errs == 0 && p.cfg.RequestLog != nil {
-				if rows, err := p.cfg.RequestLog.ReadArchive(1000, telemetry.Filter{From: time.Now().Add(-24 * time.Hour)}); err == nil {
-					var archErrs int64
-					for _, row := range rows {
-						if !row.OK && row.Outcome != telemetry.OutcomeSuccess {
-							archErrs++
-						}
-					}
-					if archErrs > errs {
-						errs = archErrs
-					}
-				}
-			}
-			if errs > reqTotal {
-				errs = reqTotal
-			}
-			if reqTotal > 0 {
-				reqSuccessRate = math.Round((float64(reqTotal-errs)/float64(reqTotal)*100)*10) / 10
-			}
-		}
-	}
+	reqTotal, _, reqSuccessRate := p.requestHealth24h()
 	data := map[string]any{
 		"version":                  p.cfg.Version,
 		"demo":                     p.cfg.Demo,
@@ -837,6 +871,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"paused":                   paused,
 		"in_flight_full":           inFlightFull,
 		"blocked":                  blocked,
+		"banned":                   banned,
 		"isolated":                 blocked,
 		"unauthorized":             blocked,
 		"request_total_24h":        reqTotal,
@@ -864,6 +899,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"paused":                   paused,
 		"in_flight_full":           inFlightFull,
 		"blocked":                  blocked,
+		"banned":                   banned,
 		"isolated":                 blocked,
 		"unauthorized":             blocked,
 		"request_total_24h":        reqTotal,
@@ -872,6 +908,67 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"model_locks":              modelLocks,
 		"data":                     data,
 	})
+}
+
+// requestHealth24h 是 Web Panel 与移动端共享的 24h 请求健康口径。
+// 内存 reqlog 在重启后归零，因此用量分桶的 requests 更大时必须接管请求总数，
+// 并保留其 errors；errors 缺失时再从请求归档回补真实失败数。
+func (p *Panel) requestHealth24h() (requests, errors int64, successRate float64) {
+	successRate = 100
+	if p == nil {
+		return 0, 0, successRate
+	}
+	var snapshotErrors int64
+	if p.cfg.RequestLog != nil {
+		snap := p.cfg.RequestLog.Snapshot()
+		requests = snap.Completed
+		if requests > 0 {
+			successRate = snap.HTTPSuccessRate
+			if successRate < 100 {
+				snapshotErrors = int64(math.Round(float64(requests) * (100 - successRate) / 100))
+			}
+		}
+	}
+	if p.cfg.Usage == nil {
+		return requests, snapshotErrors, successRate
+	}
+
+	uSnap := p.cfg.Usage.Snapshot(24, nil)
+	if uSnap.Totals.Requests > requests {
+		requests = uSnap.Totals.Requests
+		usageErrors := uSnap.Totals.Errors
+		if usageErrors < 0 {
+			usageErrors = 0
+		}
+		if usageErrors == 0 && p.cfg.RequestLog != nil {
+			if rows, err := p.cfg.RequestLog.ReadArchive(1000, telemetry.Filter{From: time.Now().Add(-24 * time.Hour)}); err == nil {
+				var archErrs int64
+				for _, row := range rows {
+					if !row.OK && row.Outcome != telemetry.OutcomeSuccess {
+						archErrs++
+					}
+				}
+				if archErrs > usageErrors {
+					usageErrors = archErrs
+				}
+			}
+		}
+		if snapshotErrors > usageErrors {
+			usageErrors = snapshotErrors
+		}
+		errors = usageErrors
+		if errors > requests {
+			errors = requests
+		}
+		if requests > 0 {
+			successRate = math.Round((float64(requests-errors)/float64(requests)*100)*10) / 10
+		}
+		return requests, errors, successRate
+	}
+	if snapshotErrors > requests {
+		snapshotErrors = requests
+	}
+	return requests, snapshotErrors, successRate
 }
 
 // TelemetrySnapshot 导出轻量级、只读、完全脱敏的系统实时指标快照。
@@ -1014,9 +1111,12 @@ func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 				if !toTs.IsZero() && ev.Time.After(toTs) {
 					continue
 				}
-				summaries = append(summaries, opsLogSummaryFromEvent(ev))
+				summaries = append(summaries, opsLogSummaryFromEvent(ev, p.cfg.OpsLog.Now()))
 			}
 			sort.SliceStable(summaries, func(i, j int) bool {
+				if summaries[i].Pinned != summaries[j].Pinned {
+					return summaries[i].Pinned
+				}
 				return summaries[i].Time.After(summaries[j].Time)
 			})
 			if len(summaries) > limit {
@@ -1044,11 +1144,14 @@ type requestLogSummary struct {
 	KindLabel           string                     `json:"kind_label,omitempty"`
 	LogStatus           string                     `json:"log_status,omitempty"`
 	Source              string                     `json:"source,omitempty"`
+	SourceLabel         string                     `json:"source_label,omitempty"`
+	Pinned              bool                       `json:"pinned,omitempty"`
 	Summary             string                     `json:"summary,omitempty"`
 	CreditsGained       int64                      `json:"credits_gained,omitempty"`
 	Succeeded           int                        `json:"succeeded,omitempty"`
 	Skipped             int                        `json:"skipped,omitempty"`
 	Failed              int                        `json:"failed,omitempty"`
+	Expired             int                        `json:"expired,omitempty"`
 	FailedAccounts      []opslog.FailedAccountItem `json:"failed_accounts,omitempty"`
 	NodesSucceeded      int                        `json:"nodes_succeeded,omitempty"`
 	NodesFailed         int                        `json:"nodes_failed,omitempty"`
@@ -1062,7 +1165,7 @@ type requestLogSummary struct {
 	RetainedCount       int                        `json:"retained_count,omitempty"`
 }
 
-func opsLogSummaryFromEvent(ev opslog.Event) requestLogSummary {
+func opsLogSummaryFromEvent(ev opslog.Event, now time.Time) requestLogSummary {
 	code := 200
 	if ev.Status == opslog.StatusError {
 		code = 500
@@ -1081,11 +1184,14 @@ func opsLogSummaryFromEvent(ev opslog.Event) requestLogSummary {
 		KindLabel:           ev.KindLabel,
 		LogStatus:           ev.Status,
 		Source:              ev.Source,
+		SourceLabel:         firstNonEmpty(ev.SourceLabel, opslog.SourceLabel(ev.Source)),
+		Pinned:              opslog.ActivePinned(ev, now),
 		Summary:             ev.Summary,
 		CreditsGained:       ev.CreditsGained,
 		Succeeded:           ev.Succeeded,
 		Skipped:             ev.Skipped,
 		Failed:              ev.Failed,
+		Expired:             ev.Expired,
 		FailedAccounts:      ev.FailedAccounts,
 		NodesSucceeded:      ev.NodesSucceeded,
 		NodesFailed:         ev.NodesFailed,
@@ -1134,19 +1240,14 @@ func (p *Panel) findRequestLog(id string) (*telemetry.Event, error) {
 	return nil, nil
 }
 
-// models 查询上游模型列表与 reasoning 实际档位：10 分钟内读本面板缓存，过期才直连
-// 上游（失败 60 秒负缓存）。回答"该模型到底支持哪几档思考"，同时刷新 client 的
-// effort 降级能力缓存。
-// 与 /v1/models 同口径的双域输出：CN 域模型加 "cn:" 前缀、global 域加 "global:" 前缀
-// （gateway 路由协议，前端显示的 id 就是调用时要填的完整 model 值）。
-// 各域独立探测、独立容错：某域无可用账号则整域跳过；两域全空时才报错
-// （有错误明细回 502，一个账号都没有回 503）。响应带 cached / cache_age_seconds，
-// 旧列表兜底时另带 stale:true。
+// models 只读本地模型目录缓存，绝不触发腾讯上游请求。24 小时内为 fresh，
+// 超过 24 小时仍返回旧快照并标 stale:true；从未同步则返回空列表。
+// 与 /v1/models 同口径的双域输出：CN 域模型加 "cn:" 前缀、global 域加 "global:" 前缀。
 func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	p.serveModels(w, false)
 }
 
-// modelsRefresh 手动刷新模型目录（POST）。成功后五分钟内复用缓存；
+// modelsRefresh 手动刷新模型目录（POST）。成功后两分钟内复用缓存；
 // 失败不启动冷却，允许恢复后立即重试。
 func (p *Panel) modelsRefresh(w http.ResponseWriter, r *http.Request) {
 	p.modelsRefreshMu.Lock()
@@ -1169,9 +1270,8 @@ func (p *Panel) modelsRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveModels 读取（force=false）或强制刷新（force=true）两域模型目录。
-// 缓存按 realm 分键、每域单快照，与 /v1/models 的全局缓存口径一致；
-// 失败负缓存期内不打上游，已有旧列表继续返回（不清空）。
+// serveModels 读取（force=false，纯本地）或强制刷新（force=true，仅手动按钮）两域模型目录。
+// GET 路径不得调用任何账号或 FetchModels；旧快照超过 24 小时只标记 stale，不补打上游。
 func (p *Panel) serveModels(w http.ResponseWriter, force bool) bool {
 	out := make([]map[string]any, 0)
 	var fetchErrs []string
@@ -1179,13 +1279,40 @@ func (p *Panel) serveModels(w http.ResponseWriter, force bool) bool {
 	anyStale := false
 	ageSeconds := 0
 
-	// CN 域：有可用 CN 账号才查（此前无条件 Pool.Pick+FetchModels——选中 global
-	// 账号时打 CN 端点必然失败，混合池表现为偶发 502，纯 global 池必炸）。
-	if uids := p.cfg.Pool.AvailableUIDsForRealm("cn"); len(uids) > 0 {
-		if acct := p.cfg.Pool.AuthByUID(uids[0]); acct != nil {
-			res := p.modelsDomain("cn", force, func() ([]upstream.ModelInfo, error) {
-				return p.cfg.Upstream.FetchModels(acct)
-			})
+	loadDomain := func(realm string) (panelModelsResult, bool) {
+		if !force {
+			return p.modelsDomain(realm, false, nil), true
+		}
+		if p.cfg.Pool == nil || p.cfg.Upstream == nil {
+			return panelModelsResult{}, false
+		}
+		if realm == "global" && !p.cfg.Upstream.GlobalEnabled {
+			return panelModelsResult{}, false
+		}
+		uids := p.cfg.Pool.AvailableUIDsForRealm(realm)
+		if len(uids) == 0 {
+			return panelModelsResult{}, false
+		}
+		acct := p.cfg.Pool.AuthByUID(uids[0])
+		if acct == nil {
+			return panelModelsResult{}, false
+		}
+		if realm == "global" {
+			return p.modelsDomain("global", true, func() ([]upstream.ModelInfo, error) {
+				infos := p.cfg.Upstream.FetchGlobalModelInfosRefresh(acct, true)
+				if len(infos) == 0 {
+					return nil, fmt.Errorf("上游未返回可用模型")
+				}
+				return infos, nil
+			}), true
+		}
+		return p.modelsDomain("cn", true, func() ([]upstream.ModelInfo, error) {
+			return p.cfg.Upstream.FetchModels(acct)
+		}), true
+	}
+
+	if res, ok := loadDomain("cn"); ok {
+		if force {
 			if res.err != nil {
 				fetchErrs = append(fetchErrs, "cn: "+res.err.Error())
 				anyStale = true
@@ -1193,42 +1320,21 @@ func (p *Panel) serveModels(w http.ResponseWriter, force bool) bool {
 			if !res.fromCache {
 				allCached = false
 			}
-			anyStale = anyStale || res.stale
-			if res.age > time.Duration(ageSeconds)*time.Second {
-				ageSeconds = int(res.age / time.Second)
-			}
-			for _, mi := range res.infos {
-				entry := panelModelEntry("cn", mi, mi.Efforts, mi.DefaultEffort, p.cfg.Upstream.HTTP)
-				if p.cfg.Pool != nil {
-					trend := p.cfg.Pool.ModelLatencies(mi.ID)
-					if len(trend) == 0 {
-						trend = p.cfg.Pool.ModelLatencies("cn:" + mi.ID)
-					}
-					if len(trend) > 0 {
-						entry["trend"] = trend
-						entry["ttft"] = trend[len(trend)-1]
-					} else {
-						entry["trend"] = []int64{}
-						entry["ttft"] = 0
-					}
-				}
-				out = append(out, entry)
-			}
+		}
+		anyStale = anyStale || res.stale
+		if res.age > time.Duration(ageSeconds)*time.Second {
+			ageSeconds = int(res.age / time.Second)
+		}
+		for _, mi := range res.infos {
+			entry := panelModelEntry("cn", mi, mi.Efforts, mi.DefaultEffort, panelHTTPClient(p))
+			entry = p.attachModelTrend(entry, mi.ID, "cn")
+			out = append(out, entry)
 		}
 	}
 
-	// global 域：路由开关开且有可用 global 账号才查（独立目录端点，FetchGlobalModelInfos；
-	// Upstream.GlobalEnabled 是探测侧同一道闸，与 main 装配的 config global.enabled 一致）。
-	if p.cfg.Upstream.GlobalEnabled {
-		if uids := p.cfg.Pool.AvailableUIDsForRealm("global"); len(uids) > 0 {
-			if acct := p.cfg.Pool.AuthByUID(uids[0]); acct != nil {
-				res := p.modelsDomain("global", force, func() ([]upstream.ModelInfo, error) {
-					infos := p.cfg.Upstream.FetchGlobalModelInfosRefresh(acct, force)
-					if len(infos) == 0 {
-						return nil, fmt.Errorf("上游未返回可用模型")
-					}
-					return infos, nil
-				})
+	if p.cfg.Upstream != nil && p.cfg.Upstream.GlobalEnabled {
+		if res, ok := loadDomain("global"); ok {
+			if force {
 				if res.err != nil {
 					fetchErrs = append(fetchErrs, "global: "+res.err.Error())
 					anyStale = true
@@ -1236,40 +1342,38 @@ func (p *Panel) serveModels(w http.ResponseWriter, force bool) bool {
 				if !res.fromCache {
 					allCached = false
 				}
-				anyStale = anyStale || res.stale
-				if res.age > time.Duration(ageSeconds)*time.Second {
-					ageSeconds = int(res.age / time.Second)
+			}
+			anyStale = anyStale || res.stale
+			if res.age > time.Duration(ageSeconds)*time.Second {
+				ageSeconds = int(res.age / time.Second)
+			}
+			efforts, defaults := p.cfg.Upstream.GlobalEffortSnapshot()
+			for _, mi := range res.infos {
+				remoteEfforts, remoteDefault := efforts[mi.ID], defaults[mi.ID]
+				if len(remoteEfforts) == 0 {
+					remoteEfforts = mi.Efforts
 				}
-				efforts, defaults := p.cfg.Upstream.GlobalEffortSnapshot()
-				for _, mi := range res.infos {
-					remoteEfforts, remoteDefault := efforts[mi.ID], defaults[mi.ID]
-					if len(remoteEfforts) == 0 {
-						remoteEfforts = mi.Efforts
-					}
-					if remoteDefault == "" {
-						remoteDefault = mi.DefaultEffort
-					}
-					entry := panelModelEntry("global", mi, remoteEfforts, remoteDefault, p.cfg.Upstream.HTTP)
-					if p.cfg.Pool != nil {
-						trend := p.cfg.Pool.ModelLatencies(mi.ID)
-						if len(trend) == 0 {
-							trend = p.cfg.Pool.ModelLatencies("global:" + mi.ID)
-						}
-						if len(trend) > 0 {
-							entry["trend"] = trend
-							entry["ttft"] = trend[len(trend)-1]
-						} else {
-							entry["trend"] = []int64{}
-							entry["ttft"] = 0
-						}
-					}
-					out = append(out, entry)
+				if remoteDefault == "" {
+					remoteDefault = mi.DefaultEffort
 				}
+				entry := panelModelEntry("global", mi, remoteEfforts, remoteDefault, panelHTTPClient(p))
+				entry = p.attachModelTrend(entry, mi.ID, "global")
+				out = append(out, entry)
 			}
 		}
 	}
 
 	if len(out) == 0 {
+		if !force {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":                true,
+				"models":            out,
+				"cached":            false,
+				"stale":             false,
+				"cache_age_seconds": 0,
+			})
+			return true
+		}
 		if len(fetchErrs) > 0 {
 			writeErr(w, http.StatusBadGateway, "fetch models: "+strings.Join(fetchErrs, "; "))
 			return false
@@ -1281,13 +1385,36 @@ func (p *Panel) serveModels(w http.ResponseWriter, force bool) bool {
 		"ok":                true,
 		"models":            out,
 		"cached":            allCached,
+		"stale":             anyStale,
 		"cache_age_seconds": ageSeconds,
-	}
-	if anyStale {
-		body["stale"] = true
 	}
 	writeJSON(w, http.StatusOK, body)
 	return !anyStale
+}
+
+func panelHTTPClient(p *Panel) *http.Client {
+	if p == nil || p.cfg.Upstream == nil {
+		return nil
+	}
+	return p.cfg.Upstream.HTTP
+}
+
+func (p *Panel) attachModelTrend(entry map[string]any, modelID, realm string) map[string]any {
+	if p == nil || p.cfg.Pool == nil {
+		return entry
+	}
+	trend := p.cfg.Pool.ModelLatencies(modelID)
+	if len(trend) == 0 {
+		trend = p.cfg.Pool.ModelLatencies(realm + ":" + modelID)
+	}
+	if len(trend) > 0 {
+		entry["trend"] = trend
+		entry["ttft"] = trend[len(trend)-1]
+	} else {
+		entry["trend"] = []int64{}
+		entry["ttft"] = 0
+	}
+	return entry
 }
 
 // panelModelEntry 构造单个模型条目（两域共用）：id 带 realm 前缀（调用值即显示值），
@@ -1518,6 +1645,12 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "account disabled by system")
 		return
 	}
+	if st.ImportCooldown {
+		p.recordSingleTaskOps("checkin", uid, name, opslog.StatusOK,
+			fmt.Sprintf("单号签到（手动）· %s · 跳过", name), "导入冷却跳过", 0, 0, true, "import_cooldown")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "skipped": true, "skip_reason": "import_cooldown", "message": "导入冷却跳过"})
+		return
+	}
 	if p.cfg.Cooldown != nil {
 		if skip, reason, tag, nextAt := p.cfg.Cooldown.ShouldSkipWithNext("checkin", uid, a, false, now); skip {
 			p.recordSingleTaskOps("checkin", uid, name, opslog.StatusOK,
@@ -1611,8 +1744,19 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	startedAt := time.Now()
-	if st, ok := p.cfg.Pool.Status(uid); ok && st.Blocked {
+	st, ok := p.cfg.Pool.Status(uid)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if st.Blocked {
 		writeErr(w, http.StatusConflict, "account requires reauthorization")
+		return
+	}
+	if st.ImportCooldown {
+		p.recordSingleTaskOps("balance", uid, p.accountDisplayName(uid), opslog.StatusOK,
+			"余额刷新（手动）· 跳过", "导入冷却跳过", 0, 0, true, "import_cooldown")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "skipped": true, "skip_reason": "import_cooldown", "message": "导入冷却跳过"})
 		return
 	}
 	a := p.cfg.Pool.AuthByUID(uid)
@@ -1689,6 +1833,28 @@ func (p *Panel) ensureDeletionCoordinator() (*deletionCoordinator, error) {
 	return coordinator, nil
 }
 
+func (p *Panel) notifyPoolMembershipChanged(removedUID string) {
+	if p == nil {
+		return
+	}
+	if p.cfg.Maintenance != nil {
+		if removedUID != "" {
+			_ = p.cfg.Maintenance.DeleteAccount(removedUID)
+		} else {
+			p.cfg.Maintenance.NotifyAccountsChanged()
+		}
+	}
+	if p.cfg.Scheduler != nil {
+		if removedUID != "" {
+			if err := p.cfg.Scheduler.RemoveAccount(removedUID); err != nil {
+				log.Printf("panel: scheduler plan purge failed uid=%s: %v", removedUID, err)
+			}
+		} else {
+			p.cfg.Scheduler.NotifyPoolChanged()
+		}
+	}
+}
+
 func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	dc, err := p.ensureDeletionCoordinator()
@@ -1696,7 +1862,13 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "account deletion journal unavailable")
 		return
 	}
-	unlock := dc.lockFor(uid)
+	lockCtx, lockCancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer lockCancel()
+	unlock, lockErr := dc.lockForContext(lockCtx, uid)
+	if lockErr != nil {
+		writeErr(w, http.StatusConflict, "account deletion is already in progress")
+		return
+	}
 	defer unlock()
 	pending, hasPending := dc.journal.get(uid)
 	_, exists := p.cfg.Pool.Status(uid)
@@ -1712,6 +1884,7 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	if a != nil {
 		a.MarkDeleted()
 	}
+	p.notifyPoolMembershipChanged(uid)
 	credential := ""
 	if a != nil {
 		credential = a.FilePath
@@ -1738,12 +1911,15 @@ func (p *Panel) accountDeletionStages(uid, credential string, parent context.Con
 			if _, ok := p.cfg.Pool.Status(uid); !ok {
 				return nil
 			}
+			freezeCtx, freezeCancel := context.WithTimeout(parent, 20*time.Second)
+			defer freezeCancel()
 			p.cfg.Pool.BeginAccountDeletion(uid)
+			p.notifyPoolMembershipChanged(uid)
 			if p.cfg.Tasks != nil {
 				if err := p.cfg.Tasks.BeginAccountDeletion(uid); err != nil {
 					return err
 				}
-				if err := p.cfg.Tasks.WaitAccountIdle(parent, uid); err != nil {
+				if err := p.cfg.Tasks.WaitAccountIdle(freezeCtx, uid); err != nil {
 					return err
 				}
 			}
@@ -1755,8 +1931,8 @@ func (p *Panel) accountDeletionStages(uid, credential string, parent context.Con
 					return nil
 				}
 				select {
-				case <-parent.Done():
-					return parent.Err()
+				case <-freezeCtx.Done():
+					return freezeCtx.Err()
 				case <-ticker.C:
 				}
 			}
@@ -1867,7 +2043,13 @@ func (p *Panel) accountDeletionRetry(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "account deletion journal unavailable")
 		return
 	}
-	unlock := dc.lockFor(uid)
+	lockCtx, lockCancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer lockCancel()
+	unlock, lockErr := dc.lockForContext(lockCtx, uid)
+	if lockErr != nil {
+		writeErr(w, http.StatusConflict, "account deletion is already in progress")
+		return
+	}
 	defer unlock()
 	record, ok := dc.journal.get(uid)
 	if !ok {
@@ -1882,6 +2064,7 @@ func (p *Panel) accountDeletionRetry(w http.ResponseWriter, r *http.Request) {
 	if a := p.cfg.Pool.AuthByUID(uid); a != nil {
 		a.MarkDeleted()
 	}
+	p.notifyPoolMembershipChanged(uid)
 	if p.cfg.Tasks != nil {
 		if err := p.cfg.Tasks.BeginAccountDeletion(uid); err != nil {
 			writeErr(w, http.StatusConflict, "account deletion task fence failed")
@@ -1914,7 +2097,13 @@ func (p *Panel) ResumePendingDeletions() {
 	}
 	for _, pending := range dc.pending() {
 		func() {
-			unlock := dc.lockFor(pending.UID)
+			lockCtx, lockCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer lockCancel()
+			unlock, lockErr := dc.lockForContext(lockCtx, pending.UID)
+			if lockErr != nil {
+				log.Printf("panel: account deletion recovery lock timed out uid=%s", pending.UID)
+				return
+			}
 			defer unlock()
 			record, ok := dc.journal.get(pending.UID)
 			if !ok {
@@ -1924,6 +2113,7 @@ func (p *Panel) ResumePendingDeletions() {
 			if a := p.cfg.Pool.AuthByUID(record.UID); a != nil {
 				a.MarkDeleted()
 			}
+			p.notifyPoolMembershipChanged(record.UID)
 			if p.cfg.Tasks != nil {
 				if err := p.cfg.Tasks.BeginAccountDeletion(record.UID); err != nil {
 					log.Printf("panel: account deletion recovery task fence failed")

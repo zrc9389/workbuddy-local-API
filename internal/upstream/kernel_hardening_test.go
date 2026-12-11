@@ -37,8 +37,8 @@ func TestNilAuthSafety(t *testing.T) {
 
 	// ChatHeaders 对 a == nil 不 panic，且写入默认 X-No-User-Id 头
 	c.ChatHeaders(req, nil, "127.0.0.1", ChatMeta{})
-	if req.Header.Get("X-No-User-Id") != "1" {
-		t.Errorf("expected X-No-User-Id: 1, got %s", req.Header.Get("X-No-User-Id"))
+	if req.Header.Get("X-No-User-Id") != "true" {
+		t.Errorf("expected X-No-User-Id: true, got %s", req.Header.Get("X-No-User-Id"))
 	}
 
 	// ChatStreamContext 在 a == nil 时安全处理 body 并发起请求（不发生 nil pointer panic）

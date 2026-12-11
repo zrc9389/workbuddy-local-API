@@ -36,13 +36,32 @@ import (
 )
 
 const (
-	desktopReportPath    = "/v2/report"
-	desktopAppearanceSet = "/v2/user-asset/appearance/set"
-	// desktopUA 桌面客户端 UA（统一对齐 defaultClientVersion / defaultCliVersion）。
-	desktopUA = "WorkBuddy/" + defaultClientVersion + " WorkBuddy/" + defaultClientVersion + " CLI/" + defaultCliVersion
+	desktopReportPath        = "/v2/report"
+	desktopAppearanceSet     = "/v2/user-asset/appearance/set"
+	desktopVersionCN         = "5.12.3"
+	desktopCommitCN          = "ecf7b820832c1ea9d8139651012fe64f67514636"
+	desktopReleaseDateCN     = int64(1796233767233)
+	desktopVersionGlobal     = "5.12.3"
+	desktopCommitGlobal      = "0c00400aa0ad242b3dee2db21d6260361b230804"
+	desktopReleaseDateGlobal = int64(1796361597057)
+	// desktopUA 桌面客户端 CN 默认 UA。
+	desktopUA = "WorkBuddy/" + desktopVersionCN + " WorkBuddy/" + desktopVersionCN + " CLI/" + defaultCliVersionCN
 )
 
-// desktopBase 桌面端 /v2/report 与 user-asset 走 chatBase（copilot.tencent.com）。
+func desktopTriple(a *auth.Auth) (ver, commit string, releaseDate int64) {
+	if a != nil && a.IsGlobal() {
+		return desktopVersionGlobal, desktopCommitGlobal, desktopReleaseDateGlobal
+	}
+	return desktopVersionCN, desktopCommitCN, desktopReleaseDateCN
+}
+
+func (c *Client) desktopUAFor(a *auth.Auth) string {
+	ver, _, _ := desktopTriple(a)
+	brand := uaBrandFor(a)
+	return brand + "/" + ver + " " + brand + "/" + ver + " CLI/" + c.cliVersionFor(a)
+}
+
+// desktopBase 桌面端 /v2/report 与 user-asset 走 chatBase。
 func (c *Client) desktopBase(a *auth.Auth) string { return c.chatBase(a) }
 
 // DesktopEvent 桌面端事件：业务字段任意（map），公共指纹由 ReportDesktopEvent 注入。
@@ -53,6 +72,7 @@ type DesktopEvent map[string]any
 func desktopFingerprint(a *auth.Auth) map[string]any {
 	now := time.Now().UnixMilli()
 	dp := a.EnsureDeviceProfile()
+	ver, commit, releaseDate := desktopTriple(a)
 	uid, nick := "", ""
 	if a != nil {
 		uid = a.UID
@@ -65,15 +85,15 @@ func desktopFingerprint(a *auth.Auth) map[string]any {
 		"username":     nick,
 		"userNickname": nick,
 		"product":      "SaaS",
-		"releaseDate":  int64(1789036585355),
-		"commit":       "5f9692923c93033111c51ad7b003eb80204a9b75",
+		"releaseDate":  releaseDate,
+		"commit":       commit,
 		"ideName":      "WorkBuddy",
 		"ideType":      "WorkBuddy",
-		"ideVersion":   defaultClientVersion,
+		"ideVersion":   ver,
 		"machineId":    dp.MachineID,
 		"sessionId":    dp.SessionID,
 		"extName":      "workbuddy-desktop",
-		"extVersion":   defaultClientVersion,
+		"extVersion":   ver,
 		"os":           dp.OS,
 		"arch":         dp.Arch,
 		"osVersion":    dp.OSVersion,
@@ -114,13 +134,14 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
-	req.Header.Set("User-Agent", desktopUA)
-	req.Header.Set("X-Domain", c.desktopBase(a))
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
+	req.Header.Set("X-Domain", c.chatHost(a))
 	req.Header.Set("X-Product", "SaaS")
 	req.Header.Set("X-Request-ID", session.NewMessageID())
-	if a.UID != "" {
+	if a != nil && a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
 	}
+	c.injectClientIdentityHeaders(req, a)
 	_, err = c.doJSON(req, a)
 	return err
 }
@@ -215,11 +236,12 @@ func (c *Client) SetAppearanceTheme(a *auth.Auth, resourceKey string) error {
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
-	req.Header.Set("User-Agent", desktopUA)
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
 	req.Header.Set("X-Product", "SaaS")
-	if a.UID != "" {
+	if a != nil && a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
 	}
+	c.injectClientIdentityHeaders(req, a)
 	_, err = c.doJSON(req, a)
 	return err
 }

@@ -188,11 +188,16 @@ func TestBatchBLargePayloadSanitizeNoBypassValidJSON11128AndMetadataUserID(t *te
 	c.ChatBaseCN = ts.URL
 	c.SanitizeFingerprints.Store(true)
 	largeBody, _ := json.Marshal(map[string]any{
-		"model":          "gpt-4o",
-		"stream":         true,
-		"stream_options": map[string]any{"include_usage": true},
-		"max_tokens":     11128,
-		"metadata":       map[string]any{"user_id": "user_secret_fingerprint_12345", "keep": "yes"},
+		"model":           "gpt-4o",
+		"stream":          true,
+		"stream_options":  map[string]any{"include_usage": true},
+		"max_tokens":      11128,
+		"cache_retention": "long",
+		"extra_vars": map[string]any{
+			"harnessMetadata": `{"schemaVersion":1,"harnessVersion":"2.181.0","stepIndex":0,"agent":{"depth":0}}`,
+			"initiator":       "user",
+		},
+		"metadata": map[string]any{"user_id": "user_secret_fingerprint_12345", "keep": "yes"},
 		"messages": []any{
 			map[string]any{"role": "system", "content": "You are a coding agent running in the Codex CLI, a terminal-based coding assistant."},
 			map[string]any{"role": "user", "content": strings.Repeat("a", LargePayloadThreshold+4096)},

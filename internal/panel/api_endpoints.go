@@ -9,19 +9,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/egress"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
-)
-
-// 全局任务流水线启用状态（支持通过 /tasks/toggle 进行动态启停控制）
-var (
-	pipelineMu     sync.RWMutex
-	pipelineActive = true
-	pipelineReason = "running"
 )
 
 // decodeJSONBodyStrict 解析请求体并进行严格防御性检查：
@@ -65,10 +57,13 @@ func decodeJSONBodyStrict(w http.ResponseWriter, r *http.Request, maxBytes int64
 // tasksRun 任务流水线触发接口 (/panel/api/tasks/run)
 // 支持可选请求体 {"concurrency": 1..4, "growth": true}
 func (p *Panel) tasksRun(w http.ResponseWriter, r *http.Request) {
-	pipelineMu.RLock()
-	active := pipelineActive
-	reason := pipelineReason
-	pipelineMu.RUnlock()
+	p.pipelineMu.RLock()
+	active := !p.pipelinePaused
+	reason := p.pipelineReason
+	if reason == "" {
+		reason = "running"
+	}
+	p.pipelineMu.RUnlock()
 
 	if !active {
 		writeJSON(w, http.StatusLocked, map[string]any{
@@ -119,14 +114,21 @@ func (p *Panel) tasksRun(w http.ResponseWriter, r *http.Request) {
 	started, total, seq, msg := p.cfg.Tasks.StartGrowthQueue(concurrency, growth)
 	if started && p.cfg.Scheduler != nil {
 		go func() {
+			deadline := time.NewTimer(30 * time.Minute)
+			defer deadline.Stop()
+			ticker := time.NewTicker(1 * time.Second)
+			defer ticker.Stop()
 			for {
-				time.Sleep(1 * time.Second)
-				st := p.cfg.Tasks.QueueStatus()
-				if !st.Running {
-					break
+				select {
+				case <-deadline.C:
+					return
+				case <-ticker.C:
+					if !p.cfg.Tasks.QueueStatus().Running {
+						p.cfg.Scheduler.RunBalanceRefreshNow()
+						return
+					}
 				}
 			}
-			p.cfg.Scheduler.RunBalanceRefreshNow()
 		}()
 	}
 	if seq == -1 {
@@ -165,8 +167,8 @@ func (p *Panel) tasksToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pipelineMu.Lock()
-	defer pipelineMu.Unlock()
+	p.pipelineMu.Lock()
+	defer p.pipelineMu.Unlock()
 
 	var newActive bool
 	action := strings.ToLower(strings.TrimSpace(req.Action))
@@ -181,21 +183,21 @@ func (p *Panel) tasksToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pipelineActive = newActive
-	if pipelineActive {
-		pipelineReason = "running"
+	p.pipelinePaused = !newActive
+	if newActive {
+		p.pipelineReason = "running"
 	} else {
-		pipelineReason = "manually paused"
+		p.pipelineReason = "manually paused"
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true,
 		"data": map[string]any{
-			"active": pipelineActive,
-			"status": pipelineReason,
+			"active": newActive,
+			"status": p.pipelineReason,
 		},
-		"active": pipelineActive,
-		"status": pipelineReason,
+		"active": newActive,
+		"status": p.pipelineReason,
 	})
 }
 
@@ -287,20 +289,14 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 		p.scheduleRev = revision + 1
 		p.scheduleMu.Unlock()
-		order := []string{"checkin_enabled", "activity_enabled", "travel_enabled", "keepalive_enabled", "blackcat_enabled", "growth_enabled", "balance_refresh_enabled"}
-		labels := map[string]string{"checkin_enabled": "签到", "activity_enabled": "活跃", "travel_enabled": "旅行", "keepalive_enabled": "令牌续期", "blackcat_enabled": "夜猫子", "growth_enabled": "成长任务", "balance_refresh_enabled": "余额刷新"}
-		parts := make([]string, 0, len(order))
-		for _, key := range order {
-			if value, ok := schedPatch[key]; ok {
-				state := "停用"
-				if value {
-					state = "启用"
-				}
-				parts = append(parts, labels[key]+"="+state)
+		summary := "自动任务开关关闭"
+		for _, enabled := range schedPatch {
+			if enabled {
+				summary = "自动任务开关开启"
+				break
 			}
 		}
-		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindConfigChange, Status: opslog.StatusOK, Source: "manual",
-			Summary: "排程开关已切换", Detail: "变更项: " + strings.Join(parts, "；")})
+		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindConfigChange, Status: opslog.StatusOK, Source: requestOpsSource(r), Summary: summary})
 	}
 	snapshot := p.scheduleSnapshot()
 	revision, _ := snapshot["revision"].(int64)

@@ -6,6 +6,67 @@
 import { initEditorialEventDelegation, handleDataAction } from './editorial-events.js';
 'use strict';
 let mainSceneActive = false;
+
+function runtimeLocation() {
+    try {
+        if (typeof window !== 'undefined' && window.location) return window.location;
+    } catch (_) {}
+    try {
+        if (typeof location !== 'undefined' && location) return location;
+    } catch (_) {}
+    return null;
+}
+
+export function resolvePanelHost(fallback = '127.0.0.1:7863') {
+    const loc = runtimeLocation();
+    const host = String(loc?.host || '').trim();
+    if (host) return host;
+    const origin = String(loc?.origin || '').trim();
+    if (origin) {
+        try {
+            const parsed = new URL(origin);
+            if (parsed.host) return parsed.host;
+        } catch (_) {}
+    }
+    const port = String(loc?.port || '').trim();
+    if (/^\d+$/.test(port)) return `127.0.0.1:${port}`;
+    return fallback;
+}
+
+export function resolvePanelOrigin(fallback = 'http://127.0.0.1:7863') {
+    const loc = runtimeLocation();
+    const origin = String(loc?.origin || '').trim().replace(/\/+$/, '');
+    if (origin) return origin;
+    const host = resolvePanelHost('');
+    if (host) {
+        const protocol = String(loc?.protocol || 'http:').trim() || 'http:';
+        return `${protocol}//${host}`;
+    }
+    return fallback;
+}
+
+function resolvePanelPort(fallback = '7863') {
+    const loc = runtimeLocation();
+    const direct = String(loc?.port || '').trim();
+    if (/^\d+$/.test(direct)) return direct;
+    const host = resolvePanelHost('');
+    const match = host.match(/:(\d+)$/) || host.match(/^\[[^\]]+\]:(\d+)$/);
+    return match ? match[1] : fallback;
+}
+
+function syncRuntimeEndpointLabels() {
+    const status = document.getElementById('editorial-status-line');
+    if (status) status.textContent = `WORKBUDDY LOCAL WORKSPACE // ${resolvePanelHost()}`;
+}
+
+function hasStoredOverviewMode() {
+    try {
+        const saved = typeof localStorage !== 'undefined' && localStorage.getItem('wb_overview_mode');
+        return saved === 'TRAFFIC' || saved === 'RESOURCE';
+    } catch (_) {
+        return false;
+    }
+}
 // CN 是模型家族筛选，不改变上游提供的路由域；仅识别明确的模型名前缀。
 export function isChineseModel(model) {
     const matches = value => {
@@ -1455,6 +1516,7 @@ export function accountImportNotice(result, baseMessage) {
         let backendPreloadFinished = false;
         let backendPreloadSuccess = false;
         let backendPreloadEpoch = 0;
+        let backendRetryDelayMs = 1200;
         let memoryEncryptedBundle = null;
         const REVISION_CONFLICT_MESSAGE = '数据已被另一设备更新，已自动同步最新状态，请确认后重试';
         const apiRevisions = {
@@ -1469,6 +1531,141 @@ export function accountImportNotice(result, baseMessage) {
         const accountRevisionCache = Object.create(null);
         const inFlightActionKeys = new Set();
         let revisionConflictEpoch = 0;
+        let accountDeletionEpoch = 0;
+
+        function deletionTombstones() {
+            const state = typeof WBState !== 'undefined' ? WBState : (typeof window !== 'undefined' ? window.WBState : null);
+            if (!state) return null;
+            let tombstones = state.deletedUIDs;
+            if (tombstones instanceof Set) return tombstones;
+            const values = Array.isArray(tombstones) ? tombstones : (tombstones && typeof tombstones === 'object' ? Object.keys(tombstones) : []);
+            tombstones = new Set(values.map(value => String(value || '')).filter(Boolean));
+            state.deletedUIDs = tombstones;
+            return tombstones;
+        }
+
+        function isDeletedAccountUID(uid) {
+            const key = String(uid || '');
+            if (!key) return false;
+            const tombstones = deletionTombstones();
+            return Boolean(tombstones && tombstones.has(key));
+        }
+
+        function rememberDeletedAccountUID(uid) {
+            const key = String(uid || '');
+            if (!key) return '';
+            const tombstones = deletionTombstones();
+            if (tombstones) tombstones.add(key);
+            accountDeletionEpoch++;
+            return key;
+        }
+
+        function filterDeletedAccountResults(items) {
+            return (Array.isArray(items) ? items : []).filter(item => item && !isDeletedAccountUID(item.uid));
+        }
+
+        function recountDeletedStepView(step, uid) {
+            const key = String(uid || '');
+            const oldTotal = Math.max(0, Number(step?.totalCount || 0));
+            const removeUID = list => filterDeletedAccountResults(list).filter(item => String(item?.uid || '') !== key);
+            if (Array.isArray(step?.accounts)) step.accounts = removeUID(step.accounts);
+            if (Array.isArray(step?.preAccounts)) step.preAccounts = removeUID(step.preAccounts);
+            if (Array.isArray(step?.doneAccounts)) step.doneAccounts = removeUID(step.doneAccounts);
+            if (Array.isArray(step?.skips)) step.skips = removeUID(step.skips);
+            if (Array.isArray(step?.failures)) step.failures = removeUID(step.failures);
+            if (Array.isArray(step?.preSkips)) step.preSkips = removeUID(step.preSkips);
+            if (Array.isArray(step?.preFailures)) step.preFailures = removeUID(step.preFailures);
+            if (step?.prevExecution && typeof step.prevExecution === 'object') {
+                const prev = step.prevExecution;
+                prev.doneAccounts = removeUID(prev.doneAccounts);
+                prev.skips = removeUID(prev.skips);
+                prev.failures = removeUID(prev.failures);
+                prev.completed = prev.doneAccounts.length;
+                prev.skipped = prev.skips.length;
+                prev.failed = prev.failures.length;
+                prev.expired = prev.failures.filter(item => item?.expired).length;
+                prev.total = Math.max(prev.completed + prev.skipped + prev.failed, Math.max(0, Number(prev.total || 0) - 1));
+                if (prev.doneAccounts.length + prev.skips.length + prev.failures.length === 0) prev.total = 0;
+            }
+            step.okCount = Array.isArray(step.doneAccounts) ? step.doneAccounts.length : Math.max(0, Number(step.okCount || 0) - 1);
+            step.skippedCount = Array.isArray(step.skips) ? step.skips.length : Math.max(0, Number(step.skippedCount || 0) - 1);
+            step.failedCount = Array.isArray(step.failures) ? step.failures.length : Math.max(0, Number(step.failedCount || 0) - 1);
+            step.expiredCount = Array.isArray(step.failures)
+                ? step.failures.filter(item => item?.expired).length
+                : Math.max(0, Number(step.expiredCount || 0) - 1);
+            step.disabledSkippedCount = Array.isArray(step.skips)
+                ? step.skips.filter(item => item?.disabledSkipped || item?.skipReason === 'disabled').length
+                : Math.max(0, Number(step.disabledSkippedCount || 0));
+            step.processedCount = step.okCount + step.skippedCount + step.failedCount;
+            step.totalCount = Math.max(step.processedCount, Math.max(0, oldTotal - 1));
+            const progressTotal = step.totalCount > 0 ? step.totalCount : 1;
+            step.progress = step.backendState === 'dormant' ? 0 : Math.min(100, step.processedCount * 100 / progressTotal);
+            if (Number(step.runnableTotal) > 0) step.runnableTotal = Math.max(0, Number(step.runnableTotal) - 1);
+            if (Number(step.runnableCompleted) > 0) step.runnableCompleted = Math.max(0, Number(step.runnableCompleted) - 1);
+            if (Number(step.runnableSkipped) > 0) step.runnableSkipped = Math.max(0, Number(step.runnableSkipped) - 1);
+            if (Number(step.runnableFailed) > 0) step.runnableFailed = Math.max(0, Number(step.runnableFailed) - 1);
+            if (Number(step.runnableExpired) > 0) step.runnableExpired = Math.max(0, Number(step.runnableExpired) - 1);
+        }
+
+        function purgeDeletedUIDFromWBState(uid) {
+            const key = String(uid || '');
+            if (!key) return;
+            const state = typeof WBState !== 'undefined' ? WBState : (typeof window !== 'undefined' ? window.WBState : null);
+            if (!state) return;
+            state.accounts = (Array.isArray(state.accounts) ? state.accounts : []).filter(account => String(account?.uid || '') !== key);
+            const steps = Array.isArray(state.tasks?.steps) ? state.tasks.steps : [];
+            for (const step of steps) recountDeletedStepView(step, key);
+            if (state.selectedAccountUid === key) state.selectedAccountUid = null;
+            if (state.cooldownInspectUid === key) state.cooldownInspectUid = null;
+        }
+
+        function sanitizeOverviewPayloadForDeletion(payload) {
+            if (!payload || typeof payload !== 'object' || !Array.isArray(payload.accounts)) return payload;
+            payload.accounts = payload.accounts.filter(account => account && !isDeletedAccountUID(account.uid));
+            return payload;
+        }
+
+        function sanitizeMaintenanceSnapshotForDeletion(snap) {
+            if (!snap || typeof snap !== 'object' || !Array.isArray(snap.accounts)) return false;
+            const kept = filterDeletedAccountResults(snap.accounts);
+            if (kept.length === snap.accounts.length) return false;
+            snap.accounts = kept;
+            snap.completed = kept.filter(item => item.state === 'done').length;
+            snap.skipped = kept.filter(item => item.state === 'skipped').length;
+            snap.failed = kept.filter(item => item.state === 'failed' || item.expired).length;
+            snap.expired = kept.filter(item => item.expired).length;
+            snap.total = kept.length;
+            return true;
+        }
+
+        function sanitizeMaintenancePayloadForDeletion(payload) {
+            if (!payload || typeof payload !== 'object' || !Array.isArray(payload.steps)) return payload;
+            for (const step of payload.steps) {
+                if (!step || typeof step !== 'object') continue;
+                let changed = false;
+                if (Array.isArray(step.accounts)) {
+                    const kept = filterDeletedAccountResults(step.accounts);
+                    changed = changed || kept.length !== step.accounts.length;
+                    step.accounts = kept;
+                }
+                if (Array.isArray(step.pre_accounts)) {
+                    const kept = filterDeletedAccountResults(step.pre_accounts);
+                    changed = changed || kept.length !== step.pre_accounts.length;
+                    step.pre_accounts = kept;
+                }
+                changed = sanitizeMaintenanceSnapshotForDeletion(step.last_attempt) || changed;
+                changed = sanitizeMaintenanceSnapshotForDeletion(step.last_substantive) || changed;
+                changed = sanitizeMaintenanceSnapshotForDeletion(step.prev_execution) || changed;
+                if (changed && Array.isArray(step.accounts)) {
+                    step.completed = step.accounts.filter(item => item.state === 'done').length;
+                    step.skipped = step.accounts.filter(item => item.state === 'skipped').length;
+                    step.failed = step.accounts.filter(item => item.state === 'failed' || item.expired).length;
+                    step.expired = step.accounts.filter(item => item.expired).length;
+                    step.total = step.accounts.length;
+                }
+            }
+            return payload;
+        }
 
         function normalizeRevision(value) {
             const num = Number(value);
@@ -1598,9 +1795,13 @@ export function accountImportNotice(result, baseMessage) {
                 if (account && latestAccount) {
                     account.revision = accountRevision || account.revision || 0;
                     account.manualOn = !latestAccount.manual_disabled;
-                    account.blocked = Boolean(latestAccount.blocked);
+                    const banned = latestAccount.banned === true || latestAccount.state === 'BANNED';
+                    account.banned = banned;
+                    account.blocked = Boolean(latestAccount.blocked) || banned;
+                    account.paused = latestAccount.paused === true;
                     account.deletionPending = Boolean(latestAccount.deletion_pending);
-                    account.state = latestAccount.blocked ? 'BLOCKED' : (latestAccount.cooling ? 'COOLING' : (latestAccount.state || account.state));
+                    account.state = banned ? 'BANNED' : (latestAccount.blocked ? 'BLOCKED' : (latestAccount.cooling ? 'COOLING' : (latestAccount.state || account.state)));
+                    syncAccountCooldownFields(account, latestAccount);
                 }
                 if (latest?.nodes) syncEgressData(Array.isArray(latest.nodes) ? { nodes: latest.nodes } : latest.nodes);
             } else if (kind === 'preferences') {
@@ -1674,9 +1875,13 @@ export function accountImportNotice(result, baseMessage) {
             }
         }
         const MAX_LOADING_WAIT_MS = 6000; // 最长等待 6 秒保底防死锁
+        const BACKEND_RETRY_INITIAL_MS = 1200;
+        const BACKEND_RETRY_MAX_MS = 30000;
 
         async function safeApiFetch(url, options = {}, timeoutMs = 3000, acceptErrorJSON = false) {
             if (!IS_PROD_ENV) return null;
+            const path = requestPath(url);
+            const requestDeletionEpoch = typeof accountDeletionEpoch === 'number' ? accountDeletionEpoch : 0;
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
@@ -1697,6 +1902,12 @@ export function accountImportNotice(result, baseMessage) {
                     handleRevisionConflictPayload(payload, url);
                     return acceptErrorJSON ? payload : null;
                 }
+                const currentDeletionEpoch = typeof accountDeletionEpoch === 'number' ? accountDeletionEpoch : 0;
+                if ((path === '/panel/api/overview' || path === '/panel/api/maintenance/status') && requestDeletionEpoch !== currentDeletionEpoch) {
+                    return null;
+                }
+                if (path === '/panel/api/overview' && typeof sanitizeOverviewPayloadForDeletion === 'function') sanitizeOverviewPayloadForDeletion(payload);
+                if (path === '/panel/api/maintenance/status' && typeof sanitizeMaintenancePayloadForDeletion === 'function') sanitizeMaintenancePayloadForDeletion(payload);
                 rememberRevisionFromResponse(url, payload);
                 return payload;
             } catch (err) {
@@ -1826,9 +2037,13 @@ export function accountImportNotice(result, baseMessage) {
                     const revision = rememberAccountRevision(uid, result.account.revision ?? result.revision);
                     if (revision > 0) account.revision = revision;
                     if (typeof result.account.manual_disabled === 'boolean') account.manualOn = !result.account.manual_disabled;
-                    if (typeof result.account.blocked === 'boolean') account.blocked = result.account.blocked;
+                    const banned = result.account.banned === true || result.account.state === 'BANNED';
+                    account.banned = banned;
+                    if (typeof result.account.blocked === 'boolean') account.blocked = result.account.blocked || banned;
+                    if (typeof result.account.paused === 'boolean') account.paused = result.account.paused;
                     if (typeof result.account.deletion_pending === 'boolean') account.deletionPending = result.account.deletion_pending;
-                    if (typeof result.account.cooling === 'boolean') account.state = result.account.blocked ? 'BLOCKED' : (result.account.cooling ? 'COOLING' : (result.account.state || account.state));
+                    if (typeof result.account.cooling === 'boolean') account.state = banned ? 'BANNED' : (result.account.blocked ? 'BLOCKED' : (result.account.cooling ? 'COOLING' : (result.account.state || account.state)));
+                    syncAccountCooldownFields(account, result.account);
                     applied = true;
                 }
             }
@@ -1836,6 +2051,101 @@ export function accountImportNotice(result, baseMessage) {
             if (nodeSnapshot) { syncEgressData(nodeSnapshot); applied = true; }
             if (result.egress && typeof result.egress === 'object') { syncEgressMatrixData(result.egress); applied = true; }
             return applied;
+        }
+
+        function parseCooldownEpoch(value) {
+            if (value == null || value === '') return 0;
+            if (typeof value === 'number') {
+                if (!Number.isFinite(value) || value <= 0) return 0;
+                return value > 1e12 ? value : value * 1000;
+            }
+            const text = String(value).trim();
+            if (!text) return 0;
+            if (/^\d+(?:\.\d+)?$/.test(text)) {
+                const numeric = Number(text);
+                if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+                return numeric > 1e12 ? numeric : numeric * 1000;
+            }
+            const parsed = Date.parse(text);
+            return Number.isFinite(parsed) ? parsed : 0;
+        }
+
+        function formatCooldownStamp(value, nowMs = Date.now(), forceDate = false) {
+            const ms = typeof value === 'number' ? value : parseCooldownEpoch(value);
+            if (!Number.isFinite(ms) || ms <= nowMs) return '—';
+            const date = new Date(ms);
+            const now = new Date(nowMs);
+            const pad = n => String(n).padStart(2, '0');
+            const time = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+            const sameDay = date.getFullYear() === now.getFullYear()
+                && date.getMonth() === now.getMonth()
+                && date.getDate() === now.getDate();
+            if (sameDay && !forceDate) return time;
+            return `${pad(date.getMonth() + 1)}.${pad(date.getDate())} ${time}`;
+        }
+
+        function effectiveAccountCooldownMs(raw, nowMs = Date.now()) {
+            const breaker = parseCooldownEpoch(raw?.breaker_until);
+            const until = parseCooldownEpoch(raw?.until);
+            const fallbackSec = Math.max(0, Number(raw?.cool_remaining_sec) || 0);
+            const fallback = fallbackSec > 0 ? nowMs + fallbackSec * 1000 : 0;
+            return Math.max(breaker > nowMs ? breaker : 0, until > nowMs ? until : 0, fallback);
+        }
+
+        function modelCooldownRows(acc) {
+            const rows = Array.isArray(acc?.rateLimitedModels) ? acc.rateLimitedModels : [];
+            const nowMs = Date.now();
+            return rows.map(row => {
+                const resetAt = parseCooldownEpoch(row?.reset_at);
+                const until = parseCooldownEpoch(row?.until);
+                const expiryMs = resetAt > nowMs ? resetAt : until;
+                if (!expiryMs || expiryMs <= nowMs) return null;
+                return { ...row, expiryMs };
+            }).filter(Boolean).sort((a, b) =>
+                a.expiryMs - b.expiryMs || String(a.model || '').localeCompare(String(b.model || '')));
+        }
+
+        function activeModelCooldowns(acc) {
+            return modelCooldownRows(acc);
+        }
+
+        function cooldownKindLabel(kind) {
+            const value = String(kind || '').toLowerCase();
+            if (value === 'model_unavailable' || value === 'unavailable' || value === '11102') return '模型不可用';
+            return '6004 限流';
+        }
+
+        function remainingCooldownText(expiryMs, nowMs = Date.now()) {
+            const sec = Math.max(0, Math.ceil((expiryMs - nowMs) / 1000));
+            if (sec <= 0) return '—';
+            const hours = Math.floor(sec / 3600);
+            const minutes = Math.floor((sec % 3600) / 60);
+            const seconds = sec % 60;
+            if (hours > 0) return `${hours}小时${minutes}分`;
+            if (minutes > 0) return `${minutes}分${seconds}秒`;
+            return `${seconds}秒`;
+        }
+
+        function formatCooldownHms(expiryMs, nowMs = Date.now()) {
+            const sec = Math.max(0, Math.ceil((expiryMs - nowMs) / 1000));
+            if (sec <= 0) return '00:00:00';
+            const pad = n => String(n).padStart(2, '0');
+            return `${pad(Math.floor(sec / 3600))}:${pad(Math.floor((sec % 3600) / 60))}:${pad(sec % 60)}`;
+        }
+
+        function syncAccountCooldownFields(account, raw) {
+            if (!account || !raw) return;
+            if (raw.breaker_until !== undefined) account.breakerUntil = raw.breaker_until || '';
+            if (raw.until !== undefined) account.coolUntil = raw.until || '';
+            if (raw.cool_kind !== undefined) account.coolKind = raw.cool_kind || '';
+            if (raw.reason !== undefined) account.coolReason = raw.reason || '';
+            if (Array.isArray(raw.rate_limited_models)) account.rateLimitedModels = raw.rate_limited_models;
+            if (raw.cool_remaining_sec !== undefined) account.coolSec = raw.cool_remaining_sec || 0;
+            account.breakerAt = formatCooldownStamp(effectiveAccountCooldownMs({
+                breaker_until: account.breakerUntil,
+                until: account.coolUntil,
+                cool_remaining_sec: account.coolSec
+            }));
         }
 
         function syncOverviewData(ov) {
@@ -1851,15 +2161,26 @@ export function accountImportNotice(result, baseMessage) {
             if (typeof ov.request_total_24h === 'number') WBState.requestTotal24h = Math.max(0, ov.request_total_24h);
             if (typeof ov.request_success_rate === 'number') WBState.requestSuccessRate = Math.max(0, Math.min(100, ov.request_success_rate));
             if (Array.isArray(ov.accounts)) {
-                const merged = ov.accounts.map((raw, idx) => {
+                const visibleAccounts = typeof filterDeletedAccountResults === 'function'
+                    ? filterDeletedAccountResults(ov.accounts)
+                    : ov.accounts;
+                const merged = visibleAccounts.map((raw, idx) => {
                     const previous = WBState.accounts.find(account => account.uid === String(raw.uid));
                     const isCooling = Boolean(raw.cooling);
                     const isManualOff = Boolean(raw.manual_disabled);
+                    const isBanned = raw.banned === true || raw.state === 'BANNED';
                     const forceEnabled = raw.force_enabled === true;
+                    const importCooldown = raw.import_cooldown === true;
+                    const importCooldownUntilRaw = raw.import_cooldown_until || '';
+                    const parsedImportUntil = typeof importCooldownUntilRaw === 'number'
+                        ? importCooldownUntilRaw
+                        : Date.parse(importCooldownUntilRaw);
+                    const importCooldownUntilMs = Number.isFinite(parsedImportUntil) ? parsedImportUntil : 0;
+                    const importCooldownActive = importCooldown && (importCooldownUntilMs <= 0 || Date.now() < importCooldownUntilMs);
                     const guardLow = typeof raw.balance_guard_low === 'number' ? raw.balance_guard_low : WBState.configThreshold;
                     const uidStr = String(raw.uid || ("acc-" + (idx + 1)));
                     const revision = rememberAccountRevision(uidStr, raw.revision) || previous?.revision || 0;
-                    return {
+                    const account = {
                         uid: uidStr,
                         revision,
                         name: resolveAccountDisplayName(raw.nickname, uidStr, "账号-" + (idx + 1)),
@@ -1870,19 +2191,44 @@ export function accountImportNotice(result, baseMessage) {
                         deletionPending: Boolean(raw.deletion_pending),
                         forceOverride: forceEnabled,
                         balanceBlocked: raw.balance_blocked === true,
+                        disabled: raw.disabled === true,
                         balanceGuardLow: guardLow,
                         balanceKnown: typeof raw.balance_known === 'boolean' ? raw.balance_known : true,
+                        breakerUntil: raw.breaker_until || '',
+                        coolUntil: raw.until || '',
+                        coolKind: raw.cool_kind || '',
+                        coolReason: raw.reason || '',
+                        rateLimitedModels: Array.isArray(raw.rate_limited_models) ? raw.rate_limited_models : [],
                         coolSec: raw.cool_remaining_sec || 0,
-                        state: raw.blocked ? 'BLOCKED' : (isCooling ? 'COOLING' : (raw.state || 'HEALTHY')),
-                        blocked: Boolean(raw.blocked),
+                        cooling: isCooling,
+                        importCooldown,
+                        importCooldownUntil: importCooldownUntilRaw,
+                        importCooldownUntilMs,
+                        breakerAt: '—',
+                        state: isBanned ? 'BANNED' : (raw.blocked ? 'BLOCKED' : (raw.deletion_pending ? 'DELETING' : ((raw.disabled || isManualOff) ? 'DISABLED' : (raw.paused ? 'PAUSED' : (importCooldownActive ? 'IMPORT_COOLDOWN' : (isCooling ? 'COOLING' : 'HEALTHY')))))),
+                        blocked: Boolean(raw.blocked) || isBanned,
+                        banned: isBanned,
+                        paused: raw.paused === true,
                         egress: raw.egress || previous?.egress || '—',
                         egressNodeId: raw.egress_node_id || previous?.egressNodeId || '',
+                        egressMissing: typeof raw.egress_missing === 'boolean' ? raw.egress_missing : (previous?.egressMissing === true),
+                        egressBindingName: raw.egress_binding_name || previous?.egressBindingName || '',
+                        egressProvider: raw.egress_provider || previous?.egressProvider || '',
                         tokenExpiresAt: typeof raw.token_expires_at === 'number' ? raw.token_expires_at : 0,
                         unlimited: false,
-                        packages: raw.blocked ? [] : (previous?.packages || [])
+                        packages: (raw.blocked || isBanned) ? [] : (previous?.packages || [])
                     };
+                    account.breakerAt = formatCooldownStamp(effectiveAccountCooldownMs({
+                        breaker_until: account.breakerUntil,
+                        until: account.coolUntil,
+                        cool_remaining_sec: account.coolSec
+                    }));
+                    return account;
                 });
-                WBState.accounts = merged;
+                WBState.accounts = typeof isDeletedAccountUID === 'function'
+                    ? merged.filter(account => !isDeletedAccountUID(account.uid))
+                    : merged;
+                scheduleImportCooldownOverviewRefresh();
             }
         }
 
@@ -1951,11 +2297,31 @@ export function accountImportNotice(result, baseMessage) {
                 });
             }
             if (Array.isArray(eg.bindings)) {
-                for (const account of WBState.accounts) { account.egress = '—'; account.egressNodeId = ''; }
+                for (const account of WBState.accounts) {
+                    account.egress = '—';
+                    account.egressNodeId = '';
+                    account.egressMissing = false;
+                    account.egressBindingName = '';
+                    account.egressProvider = '';
+                }
                 for (const binding of eg.bindings) {
-                const account = WBState.accounts.find(item => item.uid === binding.uid);
-                const node = WBState.nodes.find(item => item.id === binding.node);
-                if (account && node) { account.egress = node.name; account.egressNodeId = node.id; }
+                    const account = WBState.accounts.find(item => item.uid === binding.uid);
+                    if (!account) continue;
+                    const node = WBState.nodes.find(item => item.id === binding.node);
+                    const provider = String(binding.provider || node?.subId || '');
+                    const rawName = String(binding.name || node?.name || binding.node || '');
+                    const prefix = provider ? provider + '/' : '';
+                    const bindingName = rawName.startsWith(prefix) ? rawName.slice(prefix.length) : rawName;
+                    account.egressNodeId = String(binding.node || '');
+                    account.egressBindingName = bindingName;
+                    account.egressProvider = provider;
+                    if (binding.missing === true || !node) {
+                        account.egressMissing = true;
+                        account.egress = '节点已下线 (' + (bindingName || '未知节点') + ')';
+                    } else {
+                        account.egressMissing = false;
+                        account.egress = node.name;
+                    }
                 }
             }
         }
@@ -1970,6 +2336,12 @@ export function accountImportNotice(result, baseMessage) {
                     if (account) {
                         account.exitIp = item.status === 'ok' && item.ip ? String(item.ip) : '';
                         account.exitSubnet = item.status === 'ok' && item.subnet ? String(item.subnet) : '';
+                        account.egressBindingName = String(item.binding_name || account.egressBindingName || '');
+                        account.egressProvider = String(item.binding_provider || account.egressProvider || '');
+                        if (item.binding_missing === true) {
+                            account.egressMissing = true;
+                            account.egress = String(item.binding_warning || ('节点已下线 (' + (account.egressBindingName || '未知节点') + ')'));
+                        }
                     }
                 }
             }
@@ -2002,6 +2374,7 @@ export function accountImportNotice(result, baseMessage) {
                 ttft: (typeof item.ttft === 'number' && item.ttft > 0) ? item.ttft : (typeof item.latency === 'number' && item.latency > 0 ? item.latency : null),
                 trend: Array.isArray(item.trend) ? item.trend : []}));
             WBState.modelCacheHot = result.cached === true;
+            WBState.modelsStale = result.stale === true;
             const ageSec = (typeof result.cache_age_seconds === 'number') ? result.cache_age_seconds : 0;
             WBState.modelsLastRefreshed = Date.now() - (ageSec * 1000);
             return true;
@@ -2010,7 +2383,7 @@ export function accountImportNotice(result, baseMessage) {
         function syncLogsData(logs) {
             if (!logs) return;
             if (Array.isArray(logs.entries)) {
-                WBState.logs = logs.entries.filter(item => item && String(item.id || '').trim()).map(item => {
+                const mappedLogs = logs.entries.filter(item => item && String(item.id || '').trim()).map(item => {
                     let timeStr = '12:00:00';
                     let timestamp = null;
                     if (item.time) {
@@ -2048,6 +2421,7 @@ export function accountImportNotice(result, baseMessage) {
                         kindLabel,
                         logStatus,
                         source: String(item.source || ''),
+                        pinned: Boolean(item.pinned),
                         model: String(item.model || '—'),
                         code,
                         uid: String(item.account_uid || ''),
@@ -2061,6 +2435,7 @@ export function accountImportNotice(result, baseMessage) {
                         succeeded: Number(item.succeeded || 0),
                         skipped: Number(item.skipped || 0),
                         failed: Number(item.failed || 0),
+                        expired: Number(item.expired || 0),
                         failedAccounts: Array.isArray(item.failed_accounts) ? item.failed_accounts : [],
                         accountReturns: Array.isArray(item.account_returns) ? item.account_returns : [],
                         nodesSucceeded: Number(item.nodes_succeeded || 0),
@@ -2078,6 +2453,11 @@ export function accountImportNotice(result, baseMessage) {
                         raw: ''
                     };
                 });
+                mappedLogs.sort((a, b) => {
+                    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+                    return Number(b.timestamp || 0) - Number(a.timestamp || 0);
+                });
+                WBState.logs = mappedLogs;
                 rebuildErrorModelSeries();
             }
         }
@@ -2219,8 +2599,21 @@ export function accountImportNotice(result, baseMessage) {
             return points;
         }
 
+        function isTaskRoundExpired(logItem) {
+            if (!logItem || logItem.kind !== 'task_round') return false;
+            const resultType = String(logItem.resultType || logItem.result_type || '').toLowerCase();
+            return resultType === 'expired' || Number(logItem.expired || 0) > 0;
+        }
+
         function resolveLogStatusKey(logItem) {
             if (logItem && logItem.kind === 'schedule_skipped') return 'warn';
+            if (logItem && logItem.kind === 'task_round') {
+                const resultType = String(logItem.resultType || logItem.result_type || '').toLowerCase();
+                if (isTaskRoundExpired(logItem) || resultType === 'failed') return 'error';
+                if (resultType === 'partial') return Number(logItem.failed || 0) > 0 ? 'error' : 'warn';
+                if (resultType === 'skipped') return 'warn';
+                if (resultType === 'done') return 'ok';
+            }
             return logItem?.logStatus === 'ok' ? 'ok' : (logItem?.logStatus === 'warn' ? 'warn' : (!logItem?.logStatus && logItem?.code > 0 && logItem?.code < 400 ? 'ok' : 'error'));
         }
 
@@ -2294,6 +2687,19 @@ export function accountImportNotice(result, baseMessage) {
             const miss = (missVals || []).reduce((sum, value) => sum + (Number(value) || 0), 0);
             const denom = hit + miss;
             return denom > 0 ? (hit / denom) * 100 : null;
+        }
+
+        function usageCacheRateFromTotals(totals, fallbackRate = null) {
+            if (Number.isFinite(totals?.cache_hit_rate)) return Number(totals.cache_hit_rate);
+            const hit = Number(totals?.cache_hit_tokens);
+            const miss = Number(totals?.cache_miss_tokens);
+            const prompt = Number(totals?.prompt_tokens);
+            const safeHit = Number.isFinite(hit) ? Math.max(0, hit) : 0;
+            const safeMiss = Number.isFinite(miss) ? Math.max(0, miss) : 0;
+            let denom = safeHit + safeMiss;
+            if (denom <= 0 && Number.isFinite(prompt) && prompt > 0) denom = prompt;
+            if (denom > 0) return (safeHit / denom) * 100;
+            return Number.isFinite(fallbackRate) ? fallbackRate : null;
         }
 
         function buildUsageWindowSeries(data) {
@@ -2392,9 +2798,7 @@ export function accountImportNotice(result, baseMessage) {
                         total_tokens: data.totals.total_tokens || 0,
                         cache_hit_rate: data.totals.cache_hit_rate
                     };
-                    WBState.usageCacheHitRate = Number.isFinite(data.totals.cache_hit_rate)
-                        ? data.totals.cache_hit_rate
-                        : windows.h24.cacheHitRate;
+                    WBState.usageCacheHitRate = usageCacheRateFromTotals(data.totals, windows.h24.cacheHitRate);
                 }
                 if (hasSeries) {
                     WBState.usage24h = windows.h24;
@@ -2448,9 +2852,7 @@ export function accountImportNotice(result, baseMessage) {
                 total_tokens: data?.totals?.total_tokens || 0,
                 cache_hit_rate: data?.totals?.cache_hit_rate
             };
-            WBState.usageModelCacheHitRate = Number.isFinite(data?.totals?.cache_hit_rate)
-                ? data.totals.cache_hit_rate
-                : windows.h24.cacheHitRate;
+            WBState.usageModelCacheHitRate = usageCacheRateFromTotals(data?.totals, windows.h24.cacheHitRate);
             WBState.usageModel24h = windows.h24;
             WBState.usageModel6h = windows.h6;
             WBState.selectedUsageModel = model;
@@ -2690,55 +3092,102 @@ export function accountImportNotice(result, baseMessage) {
             return `${targetParts.month}月${targetParts.day}日 ${hhmm}`;
         }
 
-        function compactTaskDescription(value, state = 'done') {
-            const clean = stripDisplayedCreditsSuffix(value).replace(/[，,。.!！\s]+$/g, '').trim();
-            if (!clean) return state === 'done' ? '已完成' : (state === 'failed' ? '执行失败' : '已跳过');
-            if (state === 'skipped') {
-                if (/停用|disabled/i.test(clean)) return '停用跳过';
-                if (/当日已实质完成|自然日|去重/.test(clean)) return '当日已实质完成';
-                if (/冷却/.test(clean)) return '冷却跳过';
-                if (/非夜间窗口|待开窗/.test(clean)) return '等待夜间窗口';
-                if (/次数已用完/.test(clean)) return '今日次数已用完';
-                return clean.length > 24 ? `${clean.slice(0, 22)}…` : clean;
-            }
-            if (state === 'done' && clean.startsWith('活跃已上报 · ')) {
-                const detail = clean.slice('活跃已上报 · '.length);
-                return detail.length > 24 ? `${detail.slice(0, 22)}…` : detail;
-            }
-            if (state === 'failed') {
-                if (/UNAUTHORIZED|token\s*expired|access\s*token.*(?:expired|invalid)|12153|refresh\s*token\s*is\s*invalid|令牌.*(?:失效|过期)|401/i.test(clean)) return '令牌失效需重登';
-                if (/account\s*(?:is\s*)?blocked|account\s*(?:is\s*)?banned|blocked|banned|suspend(?:ed)?|封禁/i.test(clean)) return '账号被封禁';
-                if (/account\s*(?:is\s*)?disabled|系统禁用|系统已停用|账号.*(?:禁用|停用)/i.test(clean)) return '账号已禁用';
-                if (/account\s+proxy\s+connection\s+failed|proxyconnect|\bsocks\b|\begress\b|proxy[^\n]*(?:timeout|timed?\s*out|failed|error|closed|refused)|timeout|deadline\s+exceeded|timed\s*out|i\/o\s*timeout|TLS\s*handshake\s*timeout|节点超时/i.test(clean)) return '节点超时';
-                if (/429|rate\s*limit|too\s*many\s*requests|限流/i.test(clean)) return '触发限流';
-                if (/connection\s*refused|dial\s*tcp|EOF|network|网络|连接失败/i.test(clean)) return '连接失败';
-                if (/403|forbidden/i.test(clean)) return '无访问权限';
-                if (/50[234]|unavailable|bad\s*gateway/i.test(clean)) return '上游服务异常';
-                return clean.length > 24 ? `${clean.slice(0, 22)}…` : clean;
-            }
-            if (/已领奖/.test(clean) && /派出|派送|旅行/.test(clean)) return '已领奖并派出';
-            if (/已领取.*旅行奖励|领取.*旅行奖励|旅行奖励.*领取/.test(clean)) return '已领奖';
-            if (/旅行中/.test(clean)) return '旅行中';
-            if (/今日.*次数.*用完|次数已用完/.test(clean)) return '今日已用完';
-            if (/已领奖|已领取/.test(clean)) return '已领奖';
-            if (/成功|完成/.test(clean) && clean.length > 14) return '已完成';
-            return clean.length > 24 ? `${clean.slice(0, 22)}…` : clean;
+        function splitTaskDescriptionTime(value) {
+            const clean = String(value || '');
+            const match = clean.match(/\s*·\s*((?:今日|次日|明天|\d{1,2}月\d{1,2}日)\s+\d{1,2}:\d{2}\s+可用)\s*$/);
+            if (!match || match.index === undefined) return { text: clean, suffix: '' };
+            return { text: clean.slice(0, match.index).trim(), suffix: ' · ' + match[1] };
         }
 
-        function summarizeSkipDescription(item) {
+        function clipTaskDescription(value) {
+            const clean = String(value || '').trim();
+            return clean.length >= 48 ? clean.slice(0, 46) + '…' : clean;
+        }
+
+        function compactTaskDescription(value, state = 'done') {
+            const raw = String(value ?? '');
+            const clean = stripDisplayedCreditsSuffix(raw).replace(/[，,。.!！\s]+$/g, '').trim();
+            if (!clean) return state === 'done' ? '已完成' : (state === 'failed' ? '执行失败' : '已跳过');
+            const parts = splitTaskDescriptionTime(clean);
+            const base = parts.text;
+            const withTime = text => text + parts.suffix;
+            if (state === 'skipped') {
+                if (/停用|disabled/i.test(base)) return withTime('停用跳过');
+                if (/领养门槛未达|领养未达/.test(base)) return withTime('领养未达');
+                if (/当前无待办成长任务|暂无待办/.test(base)) return withTime('暂无待办');
+                if (/非夜间窗口|待开窗|夜间窗口未开/.test(base)) return withTime('夜间窗口未开');
+                if (/次数已用完|今日已用完/.test(base)) return withTime('今日已用完');
+                if (/当日已实质完成|自然日|去重|今日已上报/.test(base)) {
+                    return withTime(/今日已上报/.test(base) ? '今日已上报' : '当日已实质完成');
+                }
+                if (/冷却/.test(base)) return withTime('冷却跳过');
+                return withTime(clipTaskDescription(base));
+            }
+            if (state === 'done' && /^活跃已上报/.test(base)) {
+                const detail = base.replace(/^活跃已上报\s*(?:[·，,]\s*)?/, '').trim();
+                return withTime(detail ? '已上报 · ' + detail : '已上报');
+            }
+            if (state === 'failed') {
+                if (/任务超时|已过期|超出官方有效时间窗口/i.test(base)) return '任务超时';
+                if (/UNAUTHORIZED|token\s*expired|access\s*token.*(?:expired|invalid)|12153|refresh\s*token\s*is\s*invalid|令牌.*(?:失效|过期)|401/i.test(base)) return '令牌失效需重登';
+                if (/account\s*(?:is\s*)?blocked|account\s*(?:is\s*)?banned|blocked|banned|suspend(?:ed)?|封禁/i.test(base)) return '账号被封禁';
+                if (/account\s*(?:is\s*)?disabled|系统禁用|系统已停用|账号.*(?:禁用|停用)/i.test(base)) return '账号已禁用';
+                if (/account\s+proxy\s+connection\s+failed|proxyconnect|\bsocks\b|\begress\b|proxy[^\n]*(?:timeout|timed?\s*out|failed|error|closed|refused)|timeout|deadline\s+exceeded|timed\s*out|i\/o\s*timeout|TLS\s*handshake\s*timeout|节点超时/i.test(base)) return '节点超时';
+                if (/429|rate\s*limit|too\s*many\s*requests|限流/i.test(base)) return '触发限流';
+                if (/connection\s*refused|dial\s*tcp|EOF|network|网络|连接失败/i.test(base)) return '连接失败';
+                if (/403|forbidden/i.test(base)) return '无访问权限';
+                if (/50[234]|unavailable|bad\s*gateway/i.test(base)) return '上游服务异常';
+                return clipTaskDescription(base);
+            }
+            if (/领养门槛未达|领养未达/.test(base)) return withTime('领养未达');
+            if (/^当前无待办成长任务|^暂无待办/.test(base)) return withTime('暂无待办');
+            if (/^非夜间窗口|^待开窗|^夜间窗口未开/.test(base)) return withTime('夜间窗口未开');
+            if (/^签到成功$/.test(base)) return withTime('签到完成');
+            if (/^已领奖/.test(base) && /派出|派送|旅行/.test(base)) {
+                const credits = raw.match(/已领奖\s*[（(]\s*\+?\s*(\d+)\s*[）)]/);
+                return withTime(credits ? '已领奖 +' + credits[1] + ' 并派出' : '已领奖并派出');
+            }
+            if (/^已派出旅行/.test(base)) return withTime('已派出');
+            if (/^已领取.*旅行奖励|领取.*旅行奖励|旅行奖励.*领取/.test(base)) return withTime('已领奖');
+            if (/^旅行中/.test(base)) return withTime('旅行中');
+            if (/今日.*次数.*用完|^次数已用完$|^今日已用完$/.test(base)) return withTime('今日已用完');
+            if (/^已领奖|^已领取$/.test(base)) return withTime('已领奖');
+            if (/^完成\s*(\d+)\s*次夜间对话$/.test(base)) {
+                return withTime('完成 ' + base.match(/^完成\s*(\d+)\s*次夜间对话$/)[1] + ' 次对话');
+            }
+            if (/^夜间对话已达标$/.test(base)) return withTime('夜间已达标');
+            if (/^成长任务完成[:：]/.test(base)) {
+                const done = base.match(/成功\s*(\d+)\s*项/);
+                const credits = base.match(/领奖\s*\+?\s*(\d+)\s*分/);
+                return withTime(done ? '完成 ' + done[1] + ' 项' + (credits ? ' · +' + credits[1] + ' 分' : '') : '已完成');
+            }
+            if (/^已完成\s*(\d+)\s*项成长任务/.test(base)) {
+                const done = base.match(/^已完成\s*(\d+)\s*项成长任务/);
+                const credits = base.match(/领奖\s*\+?\s*(\d+)\s*分/);
+                return withTime('完成 ' + done[1] + ' 项' + (credits ? ' · +' + credits[1] + ' 分' : ''));
+            }
+            if (/成功|完成/.test(base) && base.length > 14) return withTime('已完成');
+            return withTime(clipTaskDescription(base));
+        }
+
+        function summarizeSkipDescription(item, stepKey = '') {
             if (item?.skipReason === 'disabled' || item?.skip_reason === 'disabled' || item?.disabled_skipped) return '停用跳过';
             const raw = String(item?.reason || item?.message || item?.skip_reason || '');
             const clean = stripDisplayedCreditsSuffix(raw).replace(/[，,。.!！\s]+$/g, '').trim();
             const reasonKey = String(item?.skipReason || item?.skip_reason || '').toLowerCase();
-            const reasonLabel = /daily|dedup|自然日|当日已确认|去重/.test(reasonKey + ' ' + clean)
-                ? '当日已实质完成'
-                : (/cooldown|冷却/.test(reasonKey + ' ' + clean)
-                    ? '冷却跳过'
-                    : (/night|非夜间窗口|待开窗/.test(reasonKey + ' ' + clean)
-                        ? '等待夜间窗口'
-                        : (/quota|次数已用完/.test(reasonKey + ' ' + clean)
-                            ? '今日次数已用完'
-                            : compactTaskDescription(clean || '已跳过', 'skipped'))));
+            const signal = reasonKey + ' ' + clean;
+            let reasonLabel;
+            if (/night|非夜间窗口|待开窗/.test(signal)) {
+                reasonLabel = '夜间窗口未开';
+            } else if (/quota|次数已用完|今日已用完/.test(signal)) {
+                reasonLabel = '今日已用完';
+            } else if (/cooldown|冷却/.test(signal)) {
+                reasonLabel = '冷却跳过';
+            } else if (/daily|dedup|自然日|当日已确认|去重/.test(signal)) {
+                reasonLabel = stepKey === 'activity' ? '今日已上报' : (stepKey === 'checkin' ? '已签到' : '当日已实质完成');
+            } else {
+                reasonLabel = compactTaskDescription(clean || '已跳过', 'skipped');
+            }
             const hasNext = Boolean(item?.next_available_at || item?.nextAvailableAt || item?.next_available_text || item?.nextAvailableText);
             if (hasNext || /自然日|当日已确认|去重|冷却|次数已用完|非夜间窗口|待开窗/.test(clean)) {
                 const next = formatNextAvailableCST(item);
@@ -2753,9 +3202,9 @@ export function accountImportNotice(result, baseMessage) {
             if (n <= 0) return '已到期';
             const days = Math.floor(n / 86400);
             const hours = Math.floor((n % 86400) / 3600);
-            if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
-            if (hours > 0) return `${hours} 小时`;
-            return `${Math.max(1, Math.floor(n / 60))} 分钟`;
+            if (days > 0) return hours > 0 ? days + '天' + hours + '小时' : days + '天';
+            if (hours > 0) return hours + '小时';
+            return Math.max(1, Math.floor(n / 60)) + '分';
         }
 
         function tokenValidityDetail(item) {
@@ -2766,23 +3215,59 @@ export function accountImportNotice(result, baseMessage) {
                 ? rawRemain
                 : Math.max(0, exp - Math.floor(Date.now() / 1000));
             const d = new Date((exp * 1000) + 8 * 3600000);
-            const expiresAt = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
-            return `令牌剩余 ${formatTokenRemaining(remain)} · 到期 ${expiresAt}`;
+            const expiresAt = String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
+            return '剩 ' + formatTokenRemaining(remain) + ' · ' + expiresAt + '到期';
         }
 
         function withTokenValidity(item, text) {
             const tokenText = tokenValidityDetail(item);
-            return tokenText ? `${text || '—'} · ${tokenText}` : (text || '—');
+            const clean = String(text || '').replace(/[，,。.!！\s]+$/g, '').trim();
+            const compact = (!clean || clean === '—' || /有效期充足|令牌剩余|有效期剩余|到期/.test(clean)) && !/失效|过期需|重登/.test(clean)
+                ? 'Token已刷新'
+                : (/^Token已刷新|^令牌已刷新/.test(clean) ? 'Token已刷新' : clean);
+            return [compact, tokenText].filter(Boolean).join(' · ') || '—';
+        }
+
+        function failureKindLabel(item) {
+            const kind = String(item?.failureKind || item?.failure_kind || item?.failureKind || '').toLowerCase();
+            if (item?.expired === true || kind === 'expired') return '超时';
+            if (kind === 'banned') return '封号';
+            if (kind === 'isolated') return '令牌隔离';
+            const msg = String(item?.reason || item?.message || '');
+            if (/account banned by upstream|封号|永久停用/i.test(msg)) return '封号';
+            if (/12153|refresh token is invalid|invalid refresh token|re-login required|unauthorized|令牌隔离|令牌已隔离|401|刷新令牌已失效|需要重新授权|令牌失效/i.test(msg)) return '令牌隔离';
+            return '报错';
+        }
+
+        function isPausedDetailItem(item) {
+            return Boolean(item?.disabledSkipped || item?.disabled_skipped)
+                || String(item?.skipReason || item?.skip_reason || '').toLowerCase() === 'disabled'
+                || /停用跳过|手动停用|用户手动禁用/.test(String(item?.reason || item?.message || ''));
+        }
+
+        function taskDetailRank(item, state) {
+            if (state === 'failed') {
+                const label = failureKindLabel(item);
+                if (label === '超时') return 10;
+                if (label === '封号') return 11;
+                if (label === '令牌隔离') return 12;
+                return 13;
+            }
+            if (state === 'done') return 20;
+            if (state === 'skipped') return isPausedDetailItem(item) ? 40 : 30;
+            return 50;
         }
 
         function mapMaintenanceAccountDetails(rawAccounts) {
-            const accounts = Array.isArray(rawAccounts) ? rawAccounts : [];
+            const accounts = typeof filterDeletedAccountResults === 'function'
+                ? filterDeletedAccountResults(rawAccounts)
+                : (Array.isArray(rawAccounts) ? rawAccounts : []);
             const doneAccounts = accounts.filter(item => item.state === 'done').map(item => {
                 const account = WBState.accounts.find(entry => entry.uid === item.uid);
                 return {
                     state: 'done',
                     uid: item.uid,
-                    name: account?.name || item.uid,
+                    name: item.name || account?.name || item.uid,
                     region: account?.region || '—',
                     message: String(item.message || ''),
                     nextAvailableAt: String(item.next_available_at || ''),
@@ -2798,7 +3283,7 @@ export function accountImportNotice(result, baseMessage) {
                 return {
                     state: 'skipped',
                     uid: item.uid,
-                    name: account?.name || item.uid,
+                    name: item.name || account?.name || item.uid,
                     region: account?.region || '—',
                     skipReason: String(item.skip_reason || ''),
                     disabledSkipped: Boolean(item.disabled_skipped || item.skip_reason === 'disabled'),
@@ -2814,12 +3299,16 @@ export function accountImportNotice(result, baseMessage) {
             const failures = accounts.filter(item => item.state === 'failed').map(item => {
                 const account = WBState.accounts.find(entry => entry.uid === item.uid);
                 const message = String(item.message || '未提供失败原因');
+                const rawFailureKind = String(item.failure_kind || item.failureKind || '');
+                const expired = Boolean(item.expired || rawFailureKind === 'expired');
                 return {
                     state: 'failed',
                     uid: item.uid,
-                    name: account?.name || item.uid,
+                    name: item.name || account?.name || item.uid,
                     region: account?.region || '—',
                     message,
+                    expired,
+                    failureKind: rawFailureKind || (expired ? 'expired' : ''),
                     reason: /12153|refresh token is invalid/i.test(message) ? '刷新令牌已失效，需要重新授权' : message,
                     time: '—',
                     creditsDelta: maintenanceCreditsDelta(item),
@@ -2831,14 +3320,15 @@ export function accountImportNotice(result, baseMessage) {
                 doneAccounts,
                 skips,
                 failures,
-                disabledSkippedCount: accounts.filter(item => item.state === 'skipped' && item.skip_reason === 'disabled').length
+                disabledSkippedCount: accounts.filter(item => item.state === 'skipped'
+                    && (item.disabled_skipped === true || item.skip_reason === 'disabled')).length
             };
         }
 
         function formatTaskDuration(step) {
             const backendState = String(step?.state || '');
-            if (backendState === 'pending' || backendState === 'dormant') return '—';
-            const rawDuration = step?.duration_ms;
+            const hasManualDuration = step?.manual_duration_ms !== undefined && step?.manual_duration_ms !== null && step?.manual_duration_ms !== '';
+            const rawDuration = hasManualDuration ? step.manual_duration_ms : step?.duration_ms;
             let ms = null;
             if (rawDuration !== undefined && rawDuration !== null && rawDuration !== '' && Number.isFinite(Number(rawDuration))) {
                 ms = Math.max(0, Number(rawDuration));
@@ -2854,7 +3344,7 @@ export function accountImportNotice(result, baseMessage) {
                 }
             }
             if (ms === null || !Number.isFinite(ms)) return '—';
-            if (ms === 0) return '0s';
+            if (ms === 0) return '—';
             if (ms < 1000) return '<1s';
             const seconds = ms / 1000;
             if (ms < 10000) {
@@ -2865,26 +3355,170 @@ export function accountImportNotice(result, baseMessage) {
             return `${Math.round(seconds)}s`;
         }
 
+        function taskEligibleAccountCount() {
+            const list = Array.isArray(WBState.accounts) ? WBState.accounts : [];
+            return list.filter(account => account
+                && !account.deletionPending
+                && !account.deleted
+                && !account.blocked
+                && !account.banned
+                && !(account.state === 'DISABLED' && account.manualOn !== false)
+                && !['BANNED', 'BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED'].includes(account.state)).length;
+        }
+
+        function taskRunnableAccountCount() {
+            const list = Array.isArray(WBState.accounts) ? WBState.accounts : [];
+            return list.filter(account => account
+                && !account.deletionPending
+                && !account.deleted
+                && !account.blocked
+                && !account.banned
+                && account.manualOn !== false
+                && account.paused !== true
+                && !['BANNED', 'BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED', 'DISABLED', 'PAUSED'].includes(account.state)).length;
+        }
+
         function buildTaskViewModel(step, index) {
             const accounts = Array.isArray(step?.accounts) ? step.accounts : [];
+            const seenAccountUIDs = new Set(accounts.map(item => String(item?.uid || '')).filter(Boolean));
+            const rawPreAccounts = (Array.isArray(step?.pre_accounts) ? step.pre_accounts : [])
+                .filter(item => item && !seenAccountUIDs.has(String(item.uid || '')));
+            const preDetails = mapMaintenanceAccountDetails(rawPreAccounts);
             const details = mapMaintenanceAccountDetails(accounts);
             const backendState = String(step?.state || 'pending');
             const okCount = Math.max(0, Number(step?.completed || 0));
             const skippedCount = Math.max(0, Number(step?.skipped || 0));
             const failures = details.failures;
             const failedCount = Math.max(0, Number(step?.failed || 0), failures.length);
-            const totalCount = Math.max(0, Number(step?.total || 0));
+            const expiredCount = Math.max(0, Number(step?.expired || 0), failures.filter(item => item.expired).length);
+            const nonTokenNonDormant = step?.name !== 'token' && backendState !== 'no_permission' && backendState !== 'dormant';
             const processedCount = Math.max(0, okCount + skippedCount + failedCount);
+            const pausedAccounts = Math.max(0, Number(step?.paused_accounts || 0));
+            const isolatedAccounts = Math.max(0, Number(step?.isolated_accounts || 0));
+            const bannedAccounts = Math.max(0, Number(step?.banned_accounts || 0));
+            const poolTotal = Math.max(0, Number(step?.pool_total || 0));
+            const rawTotal = Math.max(0, Number(step?.total || 0));
+            const eligibleTotal = Math.max(0, Number(step?.eligible_total || 0));
+            const tokenActive = step?.name === 'token' && (
+                processedCount > 0
+                || rawTotal > 0
+                || poolTotal > 0
+                || eligibleTotal > 0
+                || accounts.length > 0
+                || rawPreAccounts.length > 0
+                || pausedAccounts > 0
+                || isolatedAccounts > 0
+                || bannedAccounts > 0
+            );
+            let totalCount = rawTotal;
+            if (nonTokenNonDormant) {
+                // 本轮已产生结果时，分母只认本轮自身账号集合，避免实时池增删导致永久「待完成」。
+                if (processedCount > 0) {
+                    totalCount = Math.max(totalCount, processedCount, accounts.length + rawPreAccounts.length);
+                } else {
+                    totalCount = Math.max(
+                        totalCount,
+                        eligibleTotal,
+                        taskEligibleAccountCount() + isolatedAccounts + bannedAccounts,
+                        poolTotal,
+                        processedCount,
+                    );
+                }
+            } else if (tokenActive) {
+                totalCount = Math.max(totalCount, processedCount, eligibleTotal, poolTotal, pausedAccounts + isolatedAccounts + bannedAccounts);
+            }
+            const liveAccounts = Array.isArray(WBState.accounts) ? WBState.accounts : [];
+            const knownNonRunnableUIDs = new Set(liveAccounts
+                .filter(account => account && (
+                    account.deletionPending
+                    || account.deleted
+                    || account.blocked
+                    || account.banned
+                    || account.manualOn === false
+                    || account.paused === true
+                    || ['BANNED', 'BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED', 'DISABLED', 'PAUSED'].includes(account.state)))
+                .map(account => String(account.uid)));
+            const liveAccountUIDs = new Set(liveAccounts.filter(Boolean).map(account => String(account.uid)));
+            let extraNonRunnableResults = 0;
+            for (const item of accounts) {
+                if (!item) continue;
+                const uid = String(item.uid);
+                const nonRunnableResult = item.disabled_skipped
+                    || item.skip_reason === 'disabled'
+                    || item.manual_disabled === true
+                    || item.paused === true
+                    || item.blocked === true
+                    || item.banned === true
+                    || ['BANNED', 'BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED', 'DISABLED', 'PAUSED'].includes(String(item.state || ''));
+                if (!nonRunnableResult) continue;
+                if (liveAccountUIDs.has(uid) && !knownNonRunnableUIDs.has(uid)) extraNonRunnableResults++;
+                knownNonRunnableUIDs.add(uid);
+            }
+            const liveRunnableTotal = taskRunnableAccountCount();
+            const runnableTotal = liveRunnableTotal > 0
+                ? Math.max(0, liveRunnableTotal - extraNonRunnableResults)
+                : Math.max(0, totalCount - isolatedAccounts - bannedAccounts - pausedAccounts);
+            let runnableCompleted = 0;
+            let runnableSkipped = 0;
+            let runnableFailed = 0;
+            let runnableExpired = 0;
+            let sawAccountResult = false;
+            for (const item of accounts) {
+                if (!item) continue;
+                sawAccountResult = true;
+                if (knownNonRunnableUIDs.has(String(item.uid))) continue;
+                const itemState = String(item.state || '');
+                if (itemState === 'skipped' && (item.disabled_skipped || item.skip_reason === 'disabled')) continue;
+                if (itemState === 'done') runnableCompleted++;
+                else if (itemState === 'failed') {
+                    runnableFailed++;
+                    if (item.expired) runnableExpired++;
+                } else if (itemState === 'skipped') runnableSkipped++;
+            }
+            if (!sawAccountResult) {
+                runnableCompleted = Math.min(runnableTotal, okCount);
+                runnableFailed = failedCount;
+                runnableSkipped = Math.max(0, skippedCount - details.disabledSkippedCount);
+                runnableExpired = expiredCount;
+            }
             const directCredits = Number(step?.credits_gained);
             const creditsGained = Number.isFinite(directCredits) && directCredits > 0
                 ? directCredits
                 : accounts.reduce((sum, item) => sum + maintenanceCreditsDelta(item), 0);
-            const progress = (backendState === 'pending' || backendState === 'dormant')
+            const progress = ((backendState === 'pending' && processedCount === 0) || backendState === 'dormant')
                 ? 0
-                : (totalCount > 0 ? Math.min(100, Math.round(processedCount * 100 / totalCount)) : 0);
+                : (totalCount > 0 ? Math.min(100, processedCount * 100 / totalCount) : 0);
+            const rawPrev = step?.prev_execution;
+            let prevExecution = null;
+            if (rawPrev && typeof rawPrev === 'object') {
+                const prevAccounts = Array.isArray(rawPrev.accounts) ? rawPrev.accounts : [];
+                const prevDetails = mapMaintenanceAccountDetails(prevAccounts);
+                const prevOk = Math.max(0, Number(rawPrev.completed || 0));
+                const prevSkipped = Math.max(0, Number(rawPrev.skipped || 0));
+                const prevFailed = Math.max(0, Number(rawPrev.failed || 0), prevDetails.failures.length);
+                prevExecution = {
+                    state: String(rawPrev.state || ''),
+                    finishedAt: String(rawPrev.finished_at || ''),
+                    durationMs: Math.max(0, Number(rawPrev.duration_ms || 0)),
+                    completed: prevOk,
+                    skipped: prevSkipped,
+                    failed: prevFailed,
+                    expired: Math.max(0, Number(rawPrev.expired || 0), prevDetails.failures.filter(item => item.expired).length),
+                    total: Math.max(0, Number(rawPrev.total || 0)),
+                    creditsGained: Number(rawPrev.credits_gained || rawPrev.credits || 0),
+                    doneAccounts: prevDetails.doneAccounts,
+                    skips: prevDetails.skips,
+                    failures: prevDetails.failures
+                };
+            }
             return {
                 code: String(index + 1).padStart(2, '0'), key: step?.name,
-                name: ({token: '访问令牌续期', checkin: '每日定时签到', activity: '每日活跃上报', travel: '猫猫旅行状态', blackcat: '夜猫子对话'})[step?.name] || step?.name,
+                displayState: String(step?.display_state || ''),
+                runSource: String(step?.run_source || '').toLowerCase(),
+                plannedAt: Math.max(0, Number(step?.planned_at || 0)),
+                pendingAccounts: Math.max(0, Number(step?.pending_accounts || 0)),
+                inWindow: !!step?.in_window,
+                name: ({token: '访问令牌续期', checkin: '每日定时签到', activity: '每日活跃上报', travel: '猫猫旅行状态', blackcat: '夜猫子对话', growth: '成长任务'})[step?.name] || step?.name,
                 backendState,
                 prevSummary: String(step?.prev_summary || ''),
                 dur: formatTaskDuration(step),
@@ -2895,18 +3529,41 @@ export function accountImportNotice(result, baseMessage) {
                 disabledSkippedCount: details.disabledSkippedCount,
                 doneAccounts: details.doneAccounts,
                 skips: details.skips,
+                preFailures: preDetails.failures,
+                preSkips: preDetails.skips,
+                preAccountsCount: rawPreAccounts.length,
                 totalCount,
+                eligibleTotal: Math.max(0, Number(step?.eligible_total || 0)),
+                poolTotal,
+                pausedAccounts,
+                isolatedAccounts,
+                bannedAccounts,
+                runnableTotal,
+                runnableCompleted,
+                runnableSkipped,
+                runnableFailed,
+                runnableExpired,
                 failures,
                 failedCount,
-                creditsGained
+                expiredCount,
+                tokenActive,
+                creditsGained,
+                prevExecution
             };
         }
 
         function syncMaintenanceData(maintenance) {
             if (!maintenance || typeof maintenance !== 'object') return false;
+            if (typeof sanitizeMaintenancePayloadForDeletion === 'function') {
+                maintenance = sanitizeMaintenancePayloadForDeletion(maintenance);
+            }
             const steps = Array.isArray(maintenance.steps) ? maintenance.steps : [];
             const taskViewSteps = steps.map((step, index) => buildTaskViewModel(step, index));
-            const fingerprint = JSON.stringify({ ...maintenance, steps });
+            // 账号池签名参与指纹：导入/增删账号后即使 maintenance 载荷未变，也必须重建任务行，
+            // 否则「待执行 0/N」会停留在旧池口径（前端不及时更新）。
+            const poolSignature = JSON.stringify((Array.isArray(WBState.accounts) ? WBState.accounts : [])
+                .map(account => [String(account?.uid || ''), String(account?.state || ''), account?.manualOn, account?.paused, account?.banned, account?.blocked, account?.deletionPending]));
+            const fingerprint = JSON.stringify({ ...maintenance, steps, pool: poolSignature });
             if (maintenanceFingerprint === fingerprint) return false;
             maintenanceFingerprint = fingerprint;
             const wasRunning = WBState.tasks.running;
@@ -2924,7 +3581,7 @@ export function accountImportNotice(result, baseMessage) {
             if (typeof maintenance.server_cst_date === 'string') {
                 WBState.tasks.serverCstDate = maintenance.server_cst_date;
             }
-            const rawLastExec = maintenance.last_executed_at || maintenance.last_finished_at || maintenance.last_auto_run_at || maintenance.last_run_at || '';
+            const rawLastExec = maintenance.last_manual_run_at || maintenance.last_executed_at || maintenance.last_finished_at || '';
             const prevLastExec = WBState.tasks.lastExecutedAt || '';
             if (rawLastExec) {
                 WBState.tasks.lastExecutedAt = String(rawLastExec);
@@ -2954,7 +3611,7 @@ export function accountImportNotice(result, baseMessage) {
                 Promise.all([
                     safeApiFetch('/panel/api/overview', {}, 10000).catch(() => null),
                     safeApiFetch('/panel/api/packages', {}, 10000).catch(() => null),
-                    safeApiFetch('/panel/api/request_logs?summary=1&limit=50', {}, 10000).catch(() => null),
+                    safeApiFetch('/panel/api/request_logs?summary=1&limit=500', {}, 10000).catch(() => null),
                     safeApiFetch('/panel/api/maintenance/status', {}, 10000).catch(() => null)
                 ]).then(([ov, pkgs, logs, latestMaint]) => {
                     let changed = false;
@@ -3012,74 +3669,37 @@ export function accountImportNotice(result, baseMessage) {
         // already-running maintenance batch. Starting enables future daily
         // executions and then runs one batch immediately.
         function syncTaskScheduleData(schedule) {
-            if (!schedule || typeof schedule.enabled !== 'boolean') return false;
-            const changed = WBState.tasks.scheduleEnabled !== schedule.enabled;
-            WBState.tasks.scheduleEnabled = schedule.enabled;
+            if (!schedule) return false;
+            const enabled = typeof schedule.all_enabled === 'boolean' ? schedule.all_enabled : schedule.enabled;
+            if (typeof enabled !== 'boolean') return false;
+            const changed = WBState.tasks.scheduleEnabled !== enabled;
+            WBState.tasks.scheduleEnabled = enabled;
+            schedule.enabled = enabled;
             return changed;
         }
 
         function updateTaskScheduleVisual(enabled, animate = true) {
             WBState.tasks.scheduleEnabled = !!enabled;
-            const isPaused = WBState.tasks.pausedAll || WBState.tasks.scheduleEnabled === false;
             const rows = document.querySelectorAll('#editorial-stage-body .editorial-row');
             rows.forEach((rowEl, idx) => {
                 const shell = rowEl.querySelector('.task-line-shell');
                 if (!shell) return;
-                const isEmptyTrack = shell.getAttribute('data-empty-track') === '1';
-                const activeTrack = shell.querySelector('.task-active-track');
-                const grayTrack = shell.querySelector('.task-gray-track');
                 const step = WBState.tasks.steps[idx];
-                const metrics = step ? computeTaskTrackMetrics(step) : null;
-                if (activeTrack) {
-                    activeTrack.style.transition = animate ? 'width 0.55s cubic-bezier(0, 0, 0.2, 1)' : 'none';
-                    activeTrack.style.width = (isPaused || isEmptyTrack || !metrics || metrics.isEmpty) ? '0%' : '100%';
-                }
-                if (!isPaused && activeTrack) {
-                    const targetWhitePct = (isEmptyTrack || !metrics || metrics.isEmpty) ? 0 : metrics.doneTargetPct;
-                    const targetSkipPct = (!isEmptyTrack && metrics) ? metrics.skipTargetPct : 0;
-                    const targetRedPct = (!isEmptyTrack && metrics) ? metrics.redTargetPct : 0;
-                    const segOk = shell.querySelector('.task-seg-ok');
-                    const segSkip = shell.querySelector('.task-seg-skip');
-                    const segFault = shell.querySelector('.task-seg-fault');
-                    [segOk, segSkip, segFault].forEach(seg => { if (seg) seg.style.transition = 'none'; });
-                    if (segOk) segOk.style.width = `${targetWhitePct}%`;
-                    if (segSkip) {
-                        segSkip.style.left = `${metrics?.doneTargetPct || 0}%`;
-                        segSkip.style.width = `${targetSkipPct}%`;
-                        segSkip.style.opacity = targetSkipPct > 0 ? '1' : '0';
-                    }
-                    if (segFault) {
-                        segFault.style.left = `${(metrics?.doneTargetPct || 0) + (metrics?.skipTargetPct || 0)}%`;
-                        segFault.style.width = `${targetRedPct}%`;
-                        segFault.style.opacity = targetRedPct > 0 ? '1' : '0';
-                    }
-                }
-                if (grayTrack) {
-                    grayTrack.style.right = '0';
-                    grayTrack.style.boxShadow = isPaused ? '-2.5px 0 0 0 #050605' : 'none';
-                    if (animate) {
-                        grayTrack.style.transition = 'none';
-                        grayTrack.style.width = isPaused ? '0%' : '100%';
-                        if ('offsetWidth' in grayTrack) void grayTrack.offsetWidth;
-                        grayTrack.style.transition = 'width 0.55s cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease';
-                        grayTrack.style.width = isPaused ? '100%' : '0%';
-                    } else {
-                        grayTrack.style.transition = 'none';
-                        grayTrack.style.width = isPaused ? '100%' : '0%';
-                    }
-                }
-                const stateSpan = rowEl.children?.[5];
+                if (step) applyTaskTrackVisual(shell, step, { animate });
+                const stateSpan = rowEl.querySelector?.('[data-task-state]');
                 if (stateSpan && step) {
                     const presentation = resolveTaskStatePresentation(step, idx);
                     stateSpan.textContent = presentation.stateLabel;
+                    stateSpan.title = presentation.stateHint || presentation.stateLabel;
                     stateSpan.className = `text-[11px] ${presentation.stateCls} text-left transition-colors duration-300`;
+                    rowEl.dataset.hoverLabel = `STEP ${step.code} // ${step.processedCount ?? step.okCount ?? 0}/${step.totalCount}`;
                 }
             });
             updateEditorialKeyFigures(false);
             syncDynamicBottomButtons();
         }
 
-        const DAILY_TASK_STEPS = ['checkin', 'activity', 'travel', 'blackcat'];
+        const DAILY_TASK_STEPS = ['checkin', 'activity', 'travel', 'growth', 'blackcat'];
         let taskActionPending = false;
         async function setDailyTasksEnabled(enabled, silent = false) {
             // 底部任务按钮始终保持默认白框，传入 null 避免按钮本身闪黄/闪绿，仅保留实体级锁与右侧圆环反馈
@@ -3122,6 +3742,11 @@ export function accountImportNotice(result, baseMessage) {
             taskActionPending = true;
             try {
                 if (!await setDailyTasksEnabled(true, true)) return;
+                if (WBState.tasks.pausedAll) {
+                    const resumed = await safeApiFetch('/panel/api/maintenance/pause', {method:'POST', body:JSON.stringify({paused:false})}, 10000);
+                    if (!resumed) { setPreviewFrameState('error', 800); notifyEditorialStatus('任务恢复失败'); return; }
+                    syncMaintenanceData(resumed);
+                }
                 if (WBState.tasks.running) {
                     if (WBState.tasks.pausedAll) {
                         const status = await safeApiFetch('/panel/api/maintenance/pause', {method:'POST', body:JSON.stringify({paused:false})}, 10000);
@@ -3131,7 +3756,7 @@ export function accountImportNotice(result, baseMessage) {
                     renderEditorialStage(false);
                     return;
                 }
-                await runFourStepPipeline(DAILY_TASK_STEPS);
+                await runFourStepPipeline();
             } finally { taskActionPending = false; }
         }
 
@@ -3165,6 +3790,7 @@ export function accountImportNotice(result, baseMessage) {
                 memoryEncryptedBundle = bundle;
                 backendPreloadFinished = true;
                 backendPreloadSuccess = true;
+                backendRetryDelayMs = BACKEND_RETRY_INITIAL_MS;
 
                 // 若当前浏览器已具备有效登录态（例如刷新页面），开屏期并行预热拉取错误日志与用量
                 safeApiFetch('/auth/session', {}, 1500).then(sess => {
@@ -3172,7 +3798,7 @@ export function accountImportNotice(result, baseMessage) {
                         csrfToken = sess.csrf_token || csrfToken;
                         serverSession = sess;
                         Promise.all([
-                            safeApiFetch('/panel/api/request_logs?summary=1&limit=50', {}, 2500),
+                            safeApiFetch('/panel/api/request_logs?summary=1&limit=500', {}, 2500),
                             safeApiFetch('/panel/api/usage?hours=24', {}, 2500),
                             WBState.usageRange === '6H' ? safeApiFetch('/panel/api/usage?hours=6', {}, 2500) : null
                         ]).then(([logs, usage, usage6]) => {
@@ -3218,20 +3844,20 @@ export function accountImportNotice(result, baseMessage) {
             if (!IS_PROD_ENV) return;
             const epoch = authTransitionEpoch;
             try {
-                if (!csrfToken) {
+                const sessionReady = Boolean(csrfToken) || Boolean(serverSession && serverSession.authenticated);
+                if (!sessionReady) {
                     const sessionRes = await safeApiFetch('/auth/session', {}, 2000);
                     if (epoch !== authTransitionEpoch) return;
-                    if (sessionRes && sessionRes.csrf_token) {
-                        csrfToken = sessionRes.csrf_token;
-                        serverSession = sessionRes;
-                    }
+                    if (!sessionRes || sessionRes.authenticated !== true) return;
+                    csrfToken = sessionRes.csrf_token || csrfToken;
+                    serverSession = sessionRes;
                 }
-                const [ovRes, egressRes, egressMatrixRes, pkgRes, logsRes, usageRes, customRes, modelsRes, defEgressRes, preferences, maintenance, schedule, subscriptions, usage6Res] = await Promise.all([
+                const [ovRes, egressRes, egressMatrixRes, pkgRes, logsRes, usageRes, customRes, modelsRes, defEgressRes, preferences, maintenance, schedule, subscriptions, usage6Res, mobileStatusRes] = await Promise.all([
                     safeApiFetch('/panel/api/overview', {}, 3500),
                     safeApiFetch('/panel/api/meta/nodes', {}, 3500),
                     safeApiFetch('/panel/api/egress', {}, 3500),
                     safeApiFetch('/panel/api/packages', {}, 3500),
-                    safeApiFetch('/panel/api/request_logs?summary=1&limit=50', {}, 3500),
+                    safeApiFetch('/panel/api/request_logs?summary=1&limit=500', {}, 3500),
                     safeApiFetch('/panel/api/usage?hours=24', {}, 3500),
                     safeApiFetch('/panel/api/customization', {}, 3500),
                     safeApiFetch('/panel/api/models', {}, 10000),
@@ -3240,7 +3866,8 @@ export function accountImportNotice(result, baseMessage) {
                     safeApiFetch('/panel/api/maintenance/status', {}, 10000),
                     safeApiFetch('/panel/api/tasks/schedule', {}, 10000),
                     safeApiFetch('/panel/api/meta/subscriptions', {}, 10000),
-                    WBState.usageRange === '6H' ? safeApiFetch('/panel/api/usage?hours=6', {}, 3500) : null
+                    WBState.usageRange === '6H' ? safeApiFetch('/panel/api/usage?hours=6', {}, 3500) : null,
+                    safeApiFetch('/panel/api/mobile/status', {}, 3500)
                 ]);
                 if (epoch !== authTransitionEpoch) return;
                 if (ovRes) syncOverviewData(ovRes);
@@ -3262,6 +3889,8 @@ export function accountImportNotice(result, baseMessage) {
                 syncSubscriptionsData(subscriptions);
                 syncModelsData(modelsRes);
                 applyCustomizationSnapshot(customRes);
+                if (mobileStatusRes) syncMobileData(mobileStatusRes);
+                if (typeof sampleTelemetryNow === 'function') void sampleTelemetryNow();
             } catch (e) {
                 console.warn('Authenticated panel preload failed:', e);
             }
@@ -3423,6 +4052,8 @@ export function accountImportNotice(result, baseMessage) {
             let burstFromVal = 69;
             let rewindStartTime = 0;
             let retryStartTime = 0;
+            const maxRetryDelayMs = typeof BACKEND_RETRY_MAX_MS === 'number' ? BACKEND_RETRY_MAX_MS : 30000;
+            let retryDelayMs = typeof backendRetryDelayMs === 'number' ? backendRetryDelayMs : 1200;
 
             const FAST_RISE_MS = 450;
             const BURST_MS = 260;
@@ -3496,11 +4127,15 @@ export function accountImportNotice(result, baseMessage) {
                         lastDisplayedInt = retryVal;
                         renderCounterValue(retryVal, 160);
                     }
-                    if (retryElapsed >= 1200) {
+                    if (retryElapsed >= retryDelayMs) {
                         backendPreloadFinished = false;
                         backendPreloadSuccess = false;
                         triggerBackendPreload();
                         awaitStartTime = now;
+                        retryDelayMs = Math.min(maxRetryDelayMs, retryDelayMs * 2);
+                        if (typeof backendRetryDelayMs === 'number') {
+                            backendRetryDelayMs = retryDelayMs;
+                        }
                         phase = 'SYNC_WAIT_BACKEND';
                         currentStatusText = '[ ALMOST THERE... ]';
                         if (statusEl) scrambleText(statusEl, currentStatusText, 260);
@@ -5514,6 +6149,7 @@ export function accountImportNotice(result, baseMessage) {
                 if (u >= 1) {
                     pageTransition.state = 'IN_PAGE';
                     pageTransition.progress = 1;
+                    if (typeof syncTelemetryPolling === 'function') syncTelemetryPolling();
                 }
             } else if (pageTransition.state === 'CONVERGING_TO_GRID') {
                 const u = Math.min(1, (now - pageTransition.startTime) / pageTransition.durationIn);
@@ -5524,6 +6160,7 @@ export function accountImportNotice(result, baseMessage) {
                     pageTransition.state = 'IDLE';
                     pageTransition.progress = 0;
                     labelsLayer.style.opacity = '1';
+                    if (typeof syncTelemetryPolling === 'function') syncTelemetryPolling();
                 }
             }
 
@@ -6250,7 +6887,7 @@ export function accountImportNotice(result, baseMessage) {
             usage:      { num: '06', navKey: 'usage',      geoId: 'usage',      geoLabel: 'ZIGGURAT',       title: 'TELEMETRY USAGE',    cn: '积分用量', role: 'DUAL-TRACK TOKEN TIMESERIES',         desc: '追踪 24H 周期内分时段 Token 吞吐趋势，支持 6H/24H 时序跨度与按模型排行视图。', btn1: '[ MODEL RANK ]',     btn2: '[ TIME: 6H ]' },
             packages:   { num: '07', navKey: 'packages',   geoId: 'packages',   geoLabel: 'BALANCE STAR',   title: 'BALANCE ALLOCATION', cn: '积分构成', role: 'PER-ACCOUNT PACKAGES & FIFO DECAY',   desc: '按账号独立归档多笔生效积分包，支持逐号翻页检视消耗顺位与全局临期分布。', btn1: '[ EXPIRY MODEL ]',   btn2: '[ SORT: USAGE ]' },
             logs:       { num: '08', navKey: 'logs',       geoId: 'logs',       geoLabel: 'SHEARED CUBE',   title: 'LOG ARCHIVE',        cn: '日志记录', role: 'RUNTIME AUDIT & EVENT LOGS',          desc: '分页归档任务执行、订阅刷新、账号变更与网关报错日志，支持查看详情与报错趋势模型。', btn1: '[ ERROR MODEL ]',    btn2: '[ EXPORT LOGS ]' },
-            encryption: { num: '09', navKey: 'encryption', geoId: 'encryption', geoLabel: 'TESSERACT',    title: 'SYSTEM CONFIG',      cn: '系统设置', role: 'ACCESS CIPHER & MEMORY POLICY',    desc: '维护工作台访问密码、基础设置以及请求体限制、并发数与磁盘保底等流式内存调优参数。', btn1: '[ √ SAVE CONFIG ]',    btn2: '[ LOG OUT ]' },
+            encryption: { num: '09', navKey: 'encryption', geoId: 'encryption', geoLabel: 'TESSERACT',    title: 'SYSTEM CONFIG',      cn: '系统设置', role: 'ACCESS CIPHER & MEMORY POLICY',    desc: '维护工作台访问密码、基础设置、内存调优以及纯 6 位码安卓控制端移动配对。', btn1: '[ √ SAVE CONFIG ]',    btn2: '[ LOG OUT ]' },
             gateway:    { num: '01', navKey: 'overview',   geoId: 'overview',   geoLabel: 'OBELISK',        title: 'SERVICE DISPATCH',   cn: '网关通道', role: 'LOOPBACK COMPATIBILITY ENDPOINT',     desc: '对外提供标准兼容接口 /v1/chat/completions 与 /v1/responses，支持客户端直连。', btn1: '[ RESOURCE CURVE ]', btn2: '[ COPY ENDPOINT ]' },
             customization: { num: '10', navKey: 'customization', geoId: 'customization', geoLabel: 'PRISM CHORD', title: 'PERSONALIZATION', cn: '个性化', role: 'THEME & ACOUSTIC ENVIRONMENT', desc: '定制工作台环境主题、动态壁纸、专属标语与声景系统。', btn1: '[ RANDOM THEME ]', btn2: '[ RANDOM ASSIGN ]' },
             sphere:     { num: '00', navKey: 'sphere',     geoId: 'sphere',     geoLabel: 'CLASSIC SPHERE', title: 'CLASSIC SPHERE',     cn: '谐振核心', role: 'ORIGINAL GEODESIC HARMONIC CORE',     desc: '保留初始三层经纬空间网格环与 20 枚交接锚定节点，同步反映本地网关运行声光状态。', btn1: '[ ^ CHECK UPDATE ]', btn2: '[ RETURN MATRIX ]' },
@@ -6274,6 +6911,7 @@ export function accountImportNotice(result, baseMessage) {
 
         const WBState = {
             currentChapter: 'overview',
+            deletedUIDs: new Set(),
             overrideSphere: false,
             isGlobalSpinning: false,
             spinTimer: null,
@@ -6294,9 +6932,15 @@ export function accountImportNotice(result, baseMessage) {
                 accounts: {}
             },
 
-            overviewMode: (typeof localStorage !== 'undefined' && localStorage.getItem('wb_overview_mode')) || 'TRAFFIC', // 'TRAFFIC' | 'RESOURCE'
+            overviewMode: (() => {
+                try {
+                    const saved = typeof localStorage !== 'undefined' && localStorage.getItem('wb_overview_mode');
+                    if (saved === 'TRAFFIC' || saved === 'RESOURCE') return saved;
+                } catch (_) {}
+                return 'RESOURCE';
+            })(), // 'TRAFFIC' | 'RESOURCE'
             uptimeSec: 412929,
-coreVersion: '3.1.1',
+    coreVersion: '3.2.0',
             goroutines: 34,
             memMb: 48.2,
             cpuPct: 14.6,
@@ -6308,6 +6952,8 @@ coreVersion: '3.1.1',
             accountFilter: (typeof localStorage !== 'undefined' && localStorage.getItem('wb_account_filter')) || 'ALL',
             accountPage: 0,
             selectedAccountUid: null,
+            cooldownInspectUid: null,
+            cooldownInspectPage: 0,
             accountNodePage: 0,
             accountSubmode: null, // null | 'LOGIN' | 'IMPORT'
             loginRealm: 'CN',
@@ -6391,6 +7037,7 @@ coreVersion: '3.1.1',
             configCacheHours: 12,
             configTransition: 'AUTO',
             systemSettingsTab: (typeof localStorage !== 'undefined' && localStorage.getItem('wb_system_settings_tab')) || 'base',
+            mobileView: 'pairing',
             configMemory: (() => {
                 const def = { maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1.5, queueTimeoutSec: 60 };
                 try {
@@ -6437,6 +7084,24 @@ coreVersion: '3.1.1',
                     { id: 'dusk',     name: 'DUSK // 黄昏微光' },
                     { id: 'night',    name: 'NIGHT // 深邃极夜' }
                 ]
+            },
+
+            mobile: {
+                enabled: false,
+                running: false,
+                listen: '',
+                endpointUrl: '',
+                autoEndpointUrl: '',
+                publicEndpoint: '',
+                spki: '',
+                devicePage: 0,
+                devicePageSize: 4,
+                endpointEditing: false,
+                endpointDraft: '',
+                tlsConfirm: false,
+                countdownTimer: null,
+                window: { open: false, remaining_sec: 0, code: '', reason: 'disabled' },
+                devices: []
             },
 
             // 12 个账号严格遵循 1 账号独占绑定 1 出口节点
@@ -6638,7 +7303,8 @@ coreVersion: '3.1.1',
                     { code: '04', key: 'travel',   name: '猫猫旅行状态', backendState: 'failed',  dur: '306 ms', progress: 100, okCount: 9,  totalCount: 10, failures: [
                         { uid: '#84e510', name: 'Audit-Hold', region: 'GLOBAL', time: '17:15:30', reason: 'HTTP 401 刷新令牌失效，猫猫旅行状态巡检被上游拒绝' }
                     ] },
-                    { code: '05', key: 'blackcat', name: '夜猫子对话',   backendState: 'dormant', prevSummary: '昨夜 10/10', dur: '—', progress: 0, okCount: 0, totalCount: 0, failures: [] }
+                    { code: '05', key: 'growth',   name: '成长任务',     backendState: 'done',    dur: '128 ms', progress: 100, okCount: 10, totalCount: 10, failures: [] },
+                    { code: '06', key: 'blackcat', name: '夜猫子对话',   backendState: 'dormant', prevSummary: '昨夜 10/10', dur: '—', progress: 0, okCount: 0, totalCount: 0, failures: [] }
                 ]
             },
 
@@ -6796,8 +7462,60 @@ coreVersion: '3.1.1',
             return acc.manualOn && isRawLowBalance(acc) && !acc.forceOverride;
         }
 
+        function importCooldownUntilMs(acc) {
+            const raw = acc?.importCooldownUntilMs ?? acc?.importCooldownUntil ?? 0;
+            const parsed = typeof raw === 'number' ? raw : Date.parse(raw);
+            return Number.isFinite(parsed) ? parsed : 0;
+        }
+
+        function isImportCooldownActive(acc, nowMs = Date.now()) {
+            if (!acc || acc.importCooldown !== true) return false;
+            const untilMs = importCooldownUntilMs(acc);
+            return untilMs <= 0 || nowMs < untilMs;
+        }
+
+        function effectiveAccountState(acc) {
+            if (!acc) return 'HEALTHY';
+            if (acc.state !== 'IMPORT_COOLDOWN' || isImportCooldownActive(acc)) return acc.state || 'HEALTHY';
+            if (acc.banned) return 'BANNED';
+            if (acc.blocked) return 'BLOCKED';
+            if (acc.deletionPending) return 'DELETING';
+            if (acc.disabled || acc.manualOn === false) return 'DISABLED';
+            if (acc.paused) return 'PAUSED';
+            if (acc.cooling) return 'COOLING';
+            return 'HEALTHY';
+        }
+
         function isAccountRoutable(acc) {
-            return acc.manualOn && acc.state === 'HEALTHY' && (!isRawLowBalance(acc) || acc.forceOverride);
+            return acc.manualOn && effectiveAccountState(acc) === 'HEALTHY' && !isImportCooldownActive(acc) && (!isRawLowBalance(acc) || acc.forceOverride);
+        }
+
+        let importCooldownOverviewTimer = null;
+        let importCooldownOverviewAt = 0;
+        function scheduleImportCooldownOverviewRefresh() {
+            if (typeof setTimeout !== 'function' || typeof safeApiFetch !== 'function') return;
+            const nowMs = Date.now();
+            let untilMs = 0;
+            for (const acc of (WBState.accounts || [])) {
+                if (!isImportCooldownActive(acc, nowMs)) continue;
+                const candidate = importCooldownUntilMs(acc);
+                if (candidate > nowMs && (!untilMs || candidate < untilMs)) untilMs = candidate;
+            }
+            if (!untilMs) {
+                if (importCooldownOverviewTimer) clearTimeout(importCooldownOverviewTimer);
+                importCooldownOverviewTimer = null;
+                importCooldownOverviewAt = 0;
+                return;
+            }
+            if (importCooldownOverviewTimer && importCooldownOverviewAt === untilMs) return;
+            if (importCooldownOverviewTimer) clearTimeout(importCooldownOverviewTimer);
+            importCooldownOverviewAt = untilMs;
+            importCooldownOverviewTimer = setTimeout(async () => {
+                importCooldownOverviewTimer = null;
+                importCooldownOverviewAt = 0;
+                const overview = await safeApiFetch('/panel/api/overview', {}, 10000).catch(() => null);
+                if (overview) syncOverviewData(overview);
+            }, Math.max(250, untilMs - nowMs + 250));
         }
 
         function getAccountNameByUid(uid) {
@@ -6883,93 +7601,253 @@ coreVersion: '3.1.1',
 
         function isTaskStepEmptyTrack(step) {
             if (!step) return true;
-            const failedCount = Math.max(0, Number(step.failedCount || 0), step.failures ? step.failures.length : 0);
-            if (step.backendState === 'dormant') {
-                return failedCount === 0;
+            const failedCount = Math.max(0, Number(step.failedCount || 0), step.failures ? step.failures.length : 0, getTaskStepExpiredCount(step));
+            if (step.key === 'token') {
+                const hasAccounts = Number(step.totalCount || 0) > 0 || Number(step.preAccountsCount || 0) > 0;
+                return !hasAccounts;
             }
-            if (step.backendState === 'pending') {
+            if (step.backendState === 'no_permission') return true;
+            if (step.backendState === 'dormant') {
                 return (step.totalCount || 0) === 0 && (step.okCount || 0) === 0 && (step.skippedCount || 0) === 0 && failedCount === 0;
             }
-            return (step.totalCount || 0) === 0 && (step.okCount || 0) === 0 && (step.skippedCount || 0) === 0 && failedCount === 0;
+            return false;
+        }
+
+        function getTaskStepExpiredCount(step) {
+            if (!step) return 0;
+            const failureExpired = Array.isArray(step.failures) ? step.failures.filter(item => item.expired).length : 0;
+            return Math.max(0, Number(step.expiredCount || 0), Number(step.expired || 0), failureExpired);
         }
 
         function computeTaskTrackMetrics(step) {
             const isEmpty = isTaskStepEmptyTrack(step);
             const total = Math.max(1, Number(step.totalCount || 0));
-            const failed = Math.max(0, Number(step.failedCount || 0), step.failures ? step.failures.length : 0);
+            const expired = getTaskStepExpiredCount(step);
+            const failed = Math.max(0, Number(step.failedCount || 0), step.failures ? step.failures.length : 0, expired);
             const skipped = Math.max(0, Number(step.skippedCount || 0));
+            const disabledSkipped = Math.min(skipped, Math.max(0, Number(step.disabledSkippedCount || 0)));
+            const activeSkipped = Math.max(0, skipped - disabledSkipped);
+            const prePaused = Math.max(0, Number(step.pausedAccounts || 0));
+            const preIsolated = Math.max(0, Number(step.isolatedAccounts || 0));
+            const preBanned = Math.max(0, Number(step.bannedAccounts || 0));
             const prog = isEmpty ? 0 : Math.max(0, Math.min(100, step.progress ?? 100));
             const isPaused = !!WBState.tasks?.pausedAll || WBState.tasks?.scheduleEnabled === false;
-
-            const doneCount = step.okCount !== undefined
+            const processed = Math.max(0, Number(step.processedCount ?? ((step.okCount || 0) + skipped + failed)));
+            let doneCount = step.okCount !== undefined
                 ? Math.min(total, Math.max(0, Number(step.okCount)))
                 : Math.max(0, total - failed - skipped);
-            const skipTargetPct = skipped > 0 ? Math.min(100, Math.round((skipped / total) * 100)) : 0;
-            const redTargetPct = failed > 0 ? Math.min(100, Math.round((failed / total) * 100)) : 0;
-            const doneTargetPct = Math.max(0, Math.min(Math.round((doneCount / total) * 100), 100 - skipTargetPct - redTargetPct));
+            let skipCount = Math.min(activeSkipped, Math.max(0, total - doneCount));
+            let pausedCount = Math.min(Math.max(prePaused, disabledSkipped), Math.max(0, total - doneCount - skipCount));
+            const faultCount = Math.min(failed + preIsolated + preBanned, Math.max(0, total - doneCount - skipCount - pausedCount));
+            const skipTargetPct = skipCount > 0 ? (skipCount / total) * 100 : 0;
+            const pausedTargetPct = pausedCount > 0 ? (pausedCount / total) * 100 : 0;
+            const redTargetPct = faultCount > 0 ? (faultCount / total) * 100 : 0;
+            const doneTargetPct = Math.max(0, Math.min((doneCount / total) * 100, 100 - skipTargetPct - pausedTargetPct - redTargetPct));
+            const grayTargetPct = Math.max(0, 100 - doneTargetPct - skipTargetPct - pausedTargetPct - redTargetPct);
 
             const currentWhitePct = isEmpty ? 0 : Math.min(doneTargetPct, prog);
             const skipPct = (!isEmpty && skipped > 0 && prog > doneTargetPct) ? Math.min(skipTargetPct, prog - doneTargetPct) : 0;
-            const redStartPct = doneTargetPct + skipTargetPct;
-            const redPct = (!isEmpty && failed > 0 && prog > redStartPct) ? Math.min(redTargetPct, prog - redStartPct) : 0;
-            return { isEmpty, isPaused, doneTargetPct, skipTargetPct, redTargetPct, currentWhitePct, skipPct, redStartPct, redPct };
+            const pausedStartPct = doneTargetPct + skipPct;
+            const pausedPct = isEmpty ? 0 : pausedTargetPct;
+            const redStartPct = pausedStartPct + pausedPct;
+            const redPct = isEmpty ? 0 : redTargetPct;
+            return { isEmpty, isPaused, doneTargetPct, skipTargetPct, pausedTargetPct, redTargetPct, grayTargetPct, currentWhitePct, skipPct, pausedStartPct, pausedPct, redStartPct, redPct };
         }
 
         // 任务页进度条：保持三段固定子节点（ok/skip/fault）以支持原位宽过渡，避免重渲染重建 DOM 产生频闪
         function renderTaskStatusLine(step, widthPx = 108, animateBars = false) {
-            const { isEmpty, isPaused, doneTargetPct, currentWhitePct, skipPct, redStartPct, redPct } = computeTaskTrackMetrics(step);
-            const initActiveWidth = (animateBars || isEmpty || isPaused) ? '0%' : '100%';
-            const initGrayWidth   = animateBars ? '0%' : (isPaused ? '100%' : '0%');
+            const { isEmpty, isPaused, doneTargetPct, grayTargetPct, currentWhitePct, skipPct, pausedStartPct, pausedPct, redStartPct, redPct } = computeTaskTrackMetrics(step);
+            const unifiedGray = isEmpty || isPaused;
+            const initGrayWidth = (animateBars && unifiedGray) ? '0%' : (unifiedGray ? '100%' : '0%');
             const trackDuration   = animateBars ? '0.55s' : '0.45s';
             const skipOpacity = skipPct > 0 ? '1' : '0';
+            const pausedOpacity = pausedPct > 0 ? '1' : '0';
             const redOpacity = redPct > 0 ? '1' : '0';
             const skipShadow = skipPct > 0 ? 'box-shadow:0 0 6px rgba(240,201,135,0.52);' : 'box-shadow:none;';
+            const pausedShadow = pausedPct > 0 ? 'box-shadow:0 0 5px rgba(91,100,114,0.55);' : 'box-shadow:none;';
             const redShadow = redPct > 0 ? 'box-shadow:0 0 6px rgba(255,92,116,0.65);' : 'box-shadow:none;';
+            const remainingWidth = isEmpty ? 0 : grayTargetPct;
 
             return `<span class="task-line-shell inline-block relative bg-white/12 align-middle shrink-0 overflow-hidden" data-empty-track="${isEmpty ? '1' : '0'}" style="width:${widthPx}px;height:1.8px;">
-                <span class="task-active-track absolute left-0 top-0 bottom-0 overflow-hidden" style="left:0;width:${initActiveWidth};transition:width ${trackDuration} cubic-bezier(0, 0, 0.2, 1);">
+                <span class="task-active-track absolute left-0 top-0 bottom-0 overflow-hidden" style="left:0;width:100%;transition:width ${trackDuration} cubic-bezier(0, 0, 0.2, 1);">
+                    <span class="task-seg-remaining absolute top-0 bottom-0" style="right:0;width:${remainingWidth}%;background-color:#9ca3af;box-shadow:none;transition:width ${trackDuration} cubic-bezier(0, 0, 0.2, 1);"></span>
                     <span class="task-seg-ok absolute left-0 top-0 bottom-0 bg-white/90" style="width:${currentWhitePct}%;transition:width 0.45s cubic-bezier(0.16, 1, 0.3, 1);"></span>
                     <span class="task-seg-skip absolute top-0 bottom-0 task-skip-pop" style="left:${doneTargetPct}%;width:${skipPct}%;opacity:${skipOpacity};background-color:#f0c987;${skipShadow}transition:left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;"></span>
+                    <span class="task-seg-paused absolute top-0 bottom-0" style="left:${pausedStartPct}%;width:${pausedPct}%;opacity:${pausedOpacity};background-color:#5b6472;${pausedShadow}transition:left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;"></span>
                     <span class="task-seg-fault absolute top-0 bottom-0 bg-[#ff5c74] task-fault-pop" style="left:${redStartPct}%;width:${redPct}%;opacity:${redOpacity};${redShadow}transition:left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;"></span>
                 </span>
                 <span class="task-gray-track absolute top-0 bottom-0" style="background-color:#9ca3af;right:0;width:${initGrayWidth};box-shadow:${isPaused ? '-2.5px 0 0 0 #050605' : 'none'};transition:width ${trackDuration} cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease;"></span>
             </span>`;
         }
 
+        function applyTaskTrackVisual(shell, step, options = {}) {
+            if (!shell || !step) return;
+            const animate = options.animate === true;
+            const instant = options.instant === true || options.forceZero === true;
+            const zeroed = options.forceZero === true;
+            const metrics = computeTaskTrackMetrics(step);
+            const trackDuration = animate ? '0.55s' : '0.45s';
+            const activeTrack = shell.querySelector('.task-active-track');
+            const grayTrack = shell.querySelector('.task-gray-track');
+            const segOk = shell.querySelector('.task-seg-ok');
+            const segSkip = shell.querySelector('.task-seg-skip');
+            const segPaused = shell.querySelector('.task-seg-paused');
+            const segFault = shell.querySelector('.task-seg-fault');
+            const segRemaining = shell.querySelector('.task-seg-remaining');
+            const segmentTransition = instant
+                ? 'none'
+                : `left ${trackDuration} cubic-bezier(0.16, 1, 0.3, 1), width ${trackDuration} cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease`;
+            const staticEmptyToken = step.key === 'token' && metrics.isEmpty;
+
+            shell.setAttribute('data-empty-track', metrics.isEmpty ? '1' : '0');
+            if (activeTrack) {
+                activeTrack.style.transition = (instant || staticEmptyToken) ? 'none' : `width ${trackDuration} cubic-bezier(0, 0, 0.2, 1)`;
+                activeTrack.style.width = '100%';
+            }
+            if (segRemaining) {
+                segRemaining.style.transition = (instant || staticEmptyToken) ? 'none' : `width ${trackDuration} cubic-bezier(0, 0, 0.2, 1)`;
+                segRemaining.style.width = (zeroed || metrics.isEmpty) ? '0%' : `${metrics.grayTargetPct}%`;
+                segRemaining.style.opacity = (!zeroed && !metrics.isEmpty && metrics.grayTargetPct > 0) ? '1' : '0';
+                segRemaining.style.boxShadow = 'none';
+            }
+            if (segOk) {
+                segOk.style.transition = (instant || staticEmptyToken) ? 'none' : `width ${trackDuration} cubic-bezier(0.16, 1, 0.3, 1)`;
+                segOk.style.width = zeroed ? '0%' : `${metrics.currentWhitePct}%`;
+            }
+            if (segSkip) {
+                segSkip.style.transition = (instant || staticEmptyToken) ? 'none' : segmentTransition;
+                segSkip.style.left = `${metrics.doneTargetPct}%`;
+                segSkip.style.width = zeroed ? '0%' : `${metrics.skipPct}%`;
+                segSkip.style.opacity = (!zeroed && metrics.skipPct > 0) ? '1' : '0';
+                segSkip.style.boxShadow = (!zeroed && metrics.skipPct > 0) ? '0 0 6px rgba(240,201,135,0.52)' : 'none';
+            }
+            if (segPaused) {
+                segPaused.style.transition = (instant || staticEmptyToken) ? 'none' : segmentTransition;
+                segPaused.style.left = `${metrics.pausedStartPct}%`;
+                segPaused.style.width = zeroed ? '0%' : `${metrics.pausedPct}%`;
+                segPaused.style.opacity = (!zeroed && metrics.pausedPct > 0) ? '1' : '0';
+                segPaused.style.boxShadow = (!zeroed && metrics.pausedPct > 0) ? '0 0 5px rgba(91,100,114,0.55)' : 'none';
+            }
+            if (segFault) {
+                segFault.style.transition = (instant || staticEmptyToken) ? 'none' : segmentTransition;
+                segFault.style.left = `${metrics.redStartPct}%`;
+                segFault.style.width = zeroed ? '0%' : `${metrics.redPct}%`;
+                segFault.style.opacity = (!zeroed && metrics.redPct > 0) ? '1' : '0';
+                segFault.style.boxShadow = (!zeroed && metrics.redPct > 0) ? '0 0 6px rgba(255,92,116,0.65)' : 'none';
+            }
+            if (grayTrack) {
+                grayTrack.style.right = '0';
+                grayTrack.style.transition = (instant || staticEmptyToken) ? 'none' : `width ${trackDuration} cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease`;
+                grayTrack.style.width = (metrics.isPaused || metrics.isEmpty) ? '100%' : '0%';
+                grayTrack.style.boxShadow = metrics.isPaused ? '-2.5px 0 0 0 #050605' : 'none';
+            }
+        }
+
         function resolveTaskStatePresentation(st, idx) {
             const isEmpty = isTaskStepEmptyTrack(st);
-            const failCnt = Math.max(0, Number(st.failedCount || 0), st.failures ? st.failures.length : 0);
+            const expiredCnt = getTaskStepExpiredCount(st);
+            const baseFailCnt = Math.max(0, Number(st.failedCount || 0), st.failures ? st.failures.length : 0, expiredCnt);
+            const failCnt = baseFailCnt + Math.max(0, Number(st.isolatedAccounts || 0)) + Math.max(0, Number(st.bannedAccounts || 0));
             const skippedCnt = Math.max(0, Number(st.skippedCount || 0));
             const processedCount = Math.max(0, Number(st.processedCount || 0));
+            const runnableTotal = Math.max(0, Number(st.runnableTotal || 0));
+            const runnableCompleted = Math.max(0, Number(st.runnableCompleted || 0));
+            const runnableFailed = Math.max(0, Number(st.runnableFailed || 0));
+            const runnableExpired = Math.max(0, Number(st.runnableExpired || 0));
+            const runnableSkipped = Math.max(0, Number(st.runnableSkipped || 0));
+            const processedRunnable = runnableCompleted + runnableSkipped;
+            const allRunnableSkipped = runnableTotal > 0
+                && runnableCompleted === 0
+                && runnableFailed === 0
+                && runnableSkipped >= runnableTotal
+                || runnableTotal === 0
+                    && st.backendState === 'skipped'
+                    && Math.max(0, Number(st.okCount || 0)) === 0
+                    && failCnt === 0
+                    && skippedCnt > 0;
 
             let stateLabel = '正常';
             let stateCls = 'tone-normal';
-            if (WBState.tasks.pausedAll || WBState.tasks.scheduleEnabled === false) {
+            let stateHint = '';
+            if (st.key === 'token') {
+                stateHint = '访问令牌续期仅允许系统自动执行，无手动执行权限';
+            }
+            const displayState = String(st.displayState || '');
+            const displayRunSource = String(st.runSource || '');
+            if (displayState) {
+                const displayMap = {
+                    error: ['报错', 'tone-fault'],
+                    cooldown: ['冷却', 'tone-guard'],
+                    disabled: ['停用', 'tone-paused'],
+                    skipped: ['跳过', 'tone-guard'],
+                    done: ['正常', 'tone-normal'],
+                    pending_run: ['待完成', 'tone-guard'],
+                    waiting: ['待执行', 'text-white/48'],
+                    paused: ['已暂停', 'tone-paused'],
+                    cancelled: ['已取消', 'text-white/48'],
+                    dormant: ['休眠', 'text-white/48'],
+                    no_permission: ['无权限', 'text-white/48'],
+                };
+                if (displayState === 'running') {
+                    stateLabel = displayRunSource === 'auto' ? '系统执行中' : '手动执行中';
+                    stateCls = 'text-white';
+                } else if (displayMap[displayState]) {
+                    stateLabel = displayMap[displayState][0];
+                    stateCls = displayMap[displayState][1];
+                }
+                if (displayState === 'error' && st.backendState === 'running') {
+                    stateHint = '本轮仍在执行，报错账号不会中断任务';
+                }
+                if (displayState === 'pending_run' && st.plannedAt > 0) {
+                    stateHint = `排程时间 ${new Date(st.plannedAt * 1000).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'})} 已到，等待执行`;
+                }
+                return { stateLabel, stateCls, isEmpty, failCnt, stateHint };
+            }
+            if (isEmpty && st.key === 'token') {
+                stateLabel = '无权限';
+                stateCls = 'text-white/48';
+            } else if (WBState.tasks.pausedAll || WBState.tasks.scheduleEnabled === false) {
                 stateLabel = WBState.tasks.pausedAll ? '已暂停' : '排程停用';
                 stateCls = 'tone-paused';
             } else if (st.backendState === 'running') {
                 stateLabel = '执行中';
                 stateCls = 'text-white';
-            } else if (st.backendState === 'failed' || failCnt > 0) {
-                stateLabel = '报错';
-                stateCls = 'tone-fault';
-            } else if (st.backendState === 'skipped' || ((st.okCount || 0) === 0 && failCnt === 0 && skippedCnt > 0)) {
-                stateLabel = '已跳过';
-                stateCls = 'tone-guard';
             } else if (st.backendState === 'dormant') {
                 stateLabel = '休眠';
                 stateCls = 'text-white/48';
-            } else if (st.key === 'token' && (st.totalCount || 0) === 0) {
+            } else if (runnableExpired > 0 || ((expiredCnt > 0) && (runnableTotal === 0 || processedRunnable >= runnableTotal))) {
+                stateLabel = '超时';
+                stateCls = 'tone-fault';
+            } else if (runnableFailed > 0
+                || (st.key === 'token' && !isEmpty && baseFailCnt > 0)
+                || (failCnt > 0 && (runnableTotal === 0 || processedRunnable >= runnableTotal || st.backendState === 'failed'))) {
+                stateLabel = '报错';
+                stateCls = 'tone-fault';
+            } else if (st.key === 'token' && Number(st.totalCount || 0) > 0
+                && processedRunnable === 0 && baseFailCnt === 0
+                && Math.max(0, Number(st.okCount || 0)) === 0 && skippedCnt === 0) {
                 stateLabel = '无权限';
                 stateCls = 'text-white/48';
-            } else if (st.backendState === 'pending' && processedCount === 0) {
+            } else if (allRunnableSkipped) {
+                stateLabel = '已跳过';
+                stateCls = 'tone-guard';
+            } else if (processedRunnable === 0 && runnableFailed === 0) {
                 stateLabel = '待执行';
                 stateCls = 'text-white/48';
             } else if (st.backendState === 'cancelled') {
                 stateLabel = '已取消';
                 stateCls = 'text-white/48';
+            } else if (runnableCompleted < runnableTotal
+                && runnableFailed === 0
+                && !['running', 'dormant'].includes(st.backendState)
+                && !(st.backendState === 'no_permission' && isEmpty)) {
+                stateLabel = '待完成';
+                stateCls = 'tone-guard';
+            } else if (st.key === 'token') {
+                stateLabel = '正常';
+                stateCls = 'tone-normal';
             }
-            return { stateLabel, stateCls, isEmpty, failCnt };
+            return { stateLabel, stateCls, isEmpty, failCnt, stateHint };
         }
 
         function buildTaskRowRatioHtml(st, isEmpty) {
@@ -6980,88 +7858,69 @@ coreVersion: '3.1.1',
         }
 
         function getTaskRowAttemptCounts(st, fallbackFailCnt) {
+            const expiredCnt = getTaskStepExpiredCount(st);
+            const activeSkipped = Math.max(0, Number(st.skippedCount || 0) - Math.max(0, Number(st.disabledSkippedCount || 0)));
+            const hasStepBreakdown = st.failedCount !== undefined || st.failures !== undefined || st.isolatedAccounts !== undefined || st.bannedAccounts !== undefined;
+            const baseFailCnt = Math.max(0, Number(st.failures?.length || 0), Number(st.failedCount || 0), expiredCnt);
+            const preFailCnt = Math.max(0, Number(st.isolatedAccounts || 0)) + Math.max(0, Number(st.bannedAccounts || 0));
+            const faultCnt = hasStepBreakdown
+                ? (baseFailCnt + preFailCnt)
+                : Math.max(0, Number(fallbackFailCnt || 0), expiredCnt);
             return {
-                skipCnt: Math.max(0, Number(st.skippedCount || 0)),
-                failCnt: Math.max(0, Number(st.failures?.length || 0), Number(st.failedCount || fallbackFailCnt || 0))
+                skipCnt: activeSkipped,
+                failCnt: faultCnt,
+                expiredCnt
             };
         }
 
         function buildTaskRowSkipFailHtml(st, isEmpty, failCnt) {
             if (isEmpty) return `<span style="color:rgba(255,255,255,.32)">—</span>`;
-            const { skipCnt, failCnt: displayFailCnt } = getTaskRowAttemptCounts(st, failCnt);
+            const { skipCnt, failCnt: displayFailCnt, expiredCnt } = getTaskRowAttemptCounts(st, failCnt);
+            const failTitle = expiredCnt > 0
+                ? `跳过 ${skipCnt} / 报错 ${displayFailCnt}（含超时 ${expiredCnt}）`
+                : `跳过 ${skipCnt} / 报错 ${displayFailCnt}`;
             const skipPart = skipCnt > 0
                 ? `<span style="color:#f0c987;font-weight:500;">${skipCnt}</span>`
                 : `<span class="text-white/45">0</span>`;
             const failPart = displayFailCnt > 0
-                ? `<span class="tone-fault font-medium">${displayFailCnt}</span>`
+                ? `<span class="tone-fault font-medium"${expiredCnt > 0 ? ` title="${failTitle}"` : ''}>${displayFailCnt}</span>`
                 : `<span class="text-white/45">0</span>`;
             return `${skipPart}<span style="color:rgba(255,255,255,.32);margin:0 2px;">/</span>${failPart}`;
         }
 
         function updateTaskRowElementInPlace(rowEl, st, idx, forceZero = false) {
             if (!rowEl || !st) return;
-            const { stateLabel, stateCls, isEmpty, failCnt } = resolveTaskStatePresentation(st, idx);
+            const { stateLabel, stateCls, stateHint, isEmpty, failCnt } = resolveTaskStatePresentation(st, idx);
             const processed = st.processedCount ?? st.okCount ?? 0;
             const displayCounts = getTaskRowAttemptCounts(st, failCnt);
             const shell = rowEl.querySelector('.task-line-shell');
             if (shell) {
-                const metrics = computeTaskTrackMetrics(st);
-                const zeroed = forceZero || metrics.isEmpty;
-                const staticEmptyToken = st.key === 'token' && metrics.isEmpty;
-                shell.setAttribute('data-empty-track', zeroed ? '1' : '0');
-                const activeTrack = shell.querySelector('.task-active-track');
-                const grayTrack = shell.querySelector('.task-gray-track');
-                const segOk = shell.querySelector('.task-seg-ok');
-                const segSkip = shell.querySelector('.task-seg-skip');
-                const segFault = shell.querySelector('.task-seg-fault');
-                if (activeTrack) {
-                    activeTrack.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'width 0.45s cubic-bezier(0, 0, 0.2, 1)';
-                    activeTrack.style.width = (zeroed || metrics.isPaused) ? '0%' : '100%';
-                }
-                if (segOk) {
-                    segOk.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'width 0.45s cubic-bezier(0.16, 1, 0.3, 1)';
-                    segOk.style.width = zeroed ? '0%' : `${metrics.currentWhitePct}%`;
-                }
-                if (segSkip) {
-                    segSkip.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease';
-                    segSkip.style.left = `${metrics.doneTargetPct}%`;
-                    segSkip.style.width = zeroed ? '0%' : `${metrics.skipPct}%`;
-                    segSkip.style.opacity = (!zeroed && metrics.skipPct > 0) ? '1' : '0';
-                    segSkip.style.boxShadow = (!zeroed && metrics.skipPct > 0) ? '0 0 6px rgba(240,201,135,0.52)' : 'none';
-                }
-                if (segFault) {
-                    segFault.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease';
-                    segFault.style.left = `${metrics.redStartPct}%`;
-                    segFault.style.width = zeroed ? '0%' : `${metrics.redPct}%`;
-                    segFault.style.opacity = (!zeroed && metrics.redPct > 0) ? '1' : '0';
-                    segFault.style.boxShadow = (!zeroed && metrics.redPct > 0) ? '0 0 6px rgba(255,92,116,0.65)' : 'none';
-                }
-                if (grayTrack) {
-                    grayTrack.style.right = '0';
-                    grayTrack.style.transition = (forceZero || staticEmptyToken) ? 'none' : 'width 0.45s cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease';
-                    grayTrack.style.width = metrics.isPaused ? '100%' : '0%';
-                    grayTrack.style.boxShadow = metrics.isPaused ? '-2.5px 0 0 0 #050605' : 'none';
-                }
-            } else if (rowEl.children?.[1]) {
-                rowEl.children[1].innerHTML = renderTaskStatusLine(st, 108, false);
+                applyTaskTrackVisual(shell, st, { forceZero });
+            } else {
+                const statusCell = rowEl.querySelector('[data-task-status]');
+                if (statusCell) statusCell.innerHTML = renderTaskStatusLine(st, 104, false);
             }
-            const ratioCell = rowEl.children?.[2];
+            const ratioCell = rowEl.querySelector('[data-task-ratio]');
             if (ratioCell) {
                 ratioCell.title = isEmpty ? stateLabel : `已处理 ${processed}，成功 ${st.okCount}，跳过 ${st.skippedCount || 0}，失败 ${failCnt}`;
                 ratioCell.innerHTML = buildTaskRowRatioHtml(st, isEmpty);
             }
-            const skipFailCell = rowEl.children?.[3];
+            const skipFailCell = rowEl.querySelector('[data-task-attempts]');
             if (skipFailCell) {
-                skipFailCell.title = isEmpty ? stateLabel : `跳过 ${displayCounts.skipCnt} / 报错 ${displayCounts.failCnt}`;
+                skipFailCell.title = isEmpty
+                    ? stateLabel
+                    : `跳过 ${displayCounts.skipCnt} / 报错 ${displayCounts.failCnt}${displayCounts.expiredCnt > 0 ? `（含超时 ${displayCounts.expiredCnt}）` : ''}`;
                 skipFailCell.innerHTML = buildTaskRowSkipFailHtml(st, isEmpty, displayCounts.failCnt);
             }
-            const durSpan = rowEl.children?.[4];
+            const durSpan = rowEl.querySelector('[data-task-duration]');
             if (durSpan) durSpan.textContent = st.dur;
-            const stateSpan = rowEl.children?.[5];
+            const stateSpan = rowEl.querySelector('[data-task-state]');
             if (stateSpan) {
                 stateSpan.className = `text-[11px] ${stateCls} text-left transition-colors duration-300 truncate`;
                 stateSpan.textContent = stateLabel;
+                stateSpan.title = stateHint || stateLabel;
             }
+            rowEl.dataset.hoverLabel = `STEP ${st.code} // ${processed}/${st.totalCount}`;
         }
 
         function updateTaskRowInPlace(idx) {
@@ -7079,12 +7938,8 @@ coreVersion: '3.1.1',
             let resetAny = false;
             rows.forEach((rowEl, idx) => {
                 const st = WBState.tasks.steps[idx];
-                if (!st || st.backendState === 'dormant') return;
-                if (targetKeys) {
-                    if (!targetKeys.has(String(st.key))) return;
-                } else if (isTaskStepEmptyTrack(st) || (st.key === 'token' && (st.totalCount || 0) === 0)) {
-                    return;
-                }
+                if (!st) return;
+                if (targetKeys && !targetKeys.has(String(st.key))) return;
                 updateTaskRowElementInPlace(rowEl, st, idx, true);
                 resetAny = true;
             });
@@ -7095,7 +7950,7 @@ coreVersion: '3.1.1',
             const pagerEl = document.getElementById('editorial-pager');
             if (!pagerEl) return;
             if (!onPageFnName || (totalPages <= 1 && !forceShow)) {
-                pagerEl.innerHTML = `<span class="text-white/30">CHAPTER ${CHAPTER_META[WBState.currentChapter]?.num || '01'} / 09</span>`;
+                pagerEl.innerHTML = `<span class="text-white/30">CHAPTER ${CHAPTER_META[WBState.currentChapter]?.num || '01'} / 10</span>`;
                 return;
             }
             const safeTotal = Math.max(1, totalPages);
@@ -7108,8 +7963,9 @@ coreVersion: '3.1.1',
             `;
         }
 
-        window.changeAccountPage       = (p) => { WBState.accountPage = p;        renderEditorialStage(true); soundscape.triggerTileNote(4); };
-        window.changeAccountNodePage   = (p) => { WBState.accountNodePage = p;    renderEditorialStage(true); soundscape.triggerTileNote(5); };
+        window.changeAccountPage         = (p) => { WBState.accountPage = p;        renderEditorialStage(true); soundscape.triggerTileNote(4); };
+        window.changeCooldownInspectPage = (p) => { WBState.cooldownInspectPage = p; renderEditorialStage(true); soundscape.triggerTileNote(4); };
+        window.changeAccountNodePage     = (p) => { WBState.accountNodePage = p;    renderEditorialStage(true); soundscape.triggerTileNote(5); };
         window.changeEgressPage        = (p) => { WBState.egressPage = p;         renderEditorialStage(true); soundscape.triggerTileNote(5); };
         window.changeEgressSubPage     = (p) => { WBState.egressSubPage = p; try { if (typeof localStorage !== 'undefined') localStorage.setItem('wb_egress_sub_page', String(p)); } catch (_) {} renderEditorialStage(true); soundscape.triggerTileNote(5); };
         window.changeModelPage         = (p) => { WBState.modelPage = p;          renderEditorialStage(true); soundscape.triggerTileNote(6); };
@@ -7256,6 +8112,7 @@ coreVersion: '3.1.1',
                 elements.forEach(el => {
                     if (state !== 'busy' && el._actionFeedbackToken !== token) return;
                     if (state === 'busy') el._actionFeedbackToken = token;
+                    if (!el.classList) return;
                     el.classList.remove('action-feedback-busy', 'action-feedback-success', 'action-feedback-error');
                     if (state !== 'idle') el.classList.add('action-feedback-' + state);
                 });
@@ -7339,7 +8196,10 @@ coreVersion: '3.1.1',
             } else if (ch === 'overview' || ch === 'gateway') {
                 t1 = WBState.overviewMode === 'TRAFFIC' ? '[ RESOURCE CURVE ]' : '[ TRAFFIC CURVE ]';
             } else if (ch === 'accounts') {
-                if (WBState.selectedAccountUid || WBState.selectingSystemDefault) {
+                if (WBState.cooldownInspectUid) {
+                    t1 = '[ \u21BB REFRESH ACCOUNT ]';
+                    t2 = '[ <- RETURN ]';
+                } else if (WBState.selectedAccountUid || WBState.selectingSystemDefault) {
                     t1 = '[ <- POOL ]';
                     t2 = WBState.accountNodeSortMode === 'NAME' ? '[ SORT: PING ]' : '[ SORT: NAME ]';
                 } else if (WBState.accountSubmode === 'INGEST') {
@@ -7400,10 +8260,19 @@ coreVersion: '3.1.1',
                     ? (WBState.logModelMode === 'SEPARATE' ? '[ COMBINED ]' : '[ SEPARATE ]')
                     : '[ EXPORT LOGS ]';
             } else if (ch === 'encryption') {
-                t1 = '[ √ SAVE CONFIG ]';
-                if (WBState.systemSettingsTab === 'memory') {
+                if (WBState.systemSettingsTab === 'mobile') {
+                    if (WBState.mobileView === 'devices') {
+                        t1 = '[ \u21BB REFRESH ]';
+                        t2 = '[ <- PAIRING ]';
+                    } else {
+                        t1 = '[ GENERATE CODE ]';
+                        t2 = '[ UNBIND DEVICES ]';
+                    }
+                } else if (WBState.systemSettingsTab === 'memory') {
+                    t1 = '[ √ SAVE CONFIG ]';
                     t2 = '[ RESTORE DEFAULTS ]';
                 } else {
+                    t1 = '[ √ SAVE CONFIG ]';
                     t2 = '[ LOG OUT ]';
                 }
             }
@@ -7452,8 +8321,8 @@ coreVersion: '3.1.1',
             } else if (ch === 'sphere') {
                 const col2 = l2 ? (document.getElementById('kpi-col-2') || l2.parentElement) : null;
                 if (col2) col2.style.transform = 'translateX(-16px)';
-l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'; v1.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
-                l2.textContent = '网关端点'; v2.textContent = '127.0.0.1:7863'; v2.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
+            l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.2.0'; v1.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
+                l2.textContent = '网关端点'; v2.textContent = resolvePanelHost(); v2.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
                 l3.textContent = 'FPS'; v3.textContent = '60'; v3.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
                 return;
             } else {
@@ -7469,7 +8338,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
             const routableAcc = WBState.accounts.filter(isAccountRoutable).length;
             const lowAcc = WBState.accounts.filter(isLowBalanceProtected).length;
             const forcedAcc = WBState.accounts.filter(a => a.manualOn && isRawLowBalance(a) && a.forceOverride).length;
-            const coolingAcc = WBState.accounts.filter(a => a.state === 'COOLING').length;
+            const coolingAcc = WBState.accounts.filter(a => a.state === 'COOLING' || activeModelCooldowns(a).length > 0).length;
 
             if (ch === 'accounts') {
                 l1.textContent = '可用选号池'; v1.textContent = `${routableAcc} / ${totalAcc}`;
@@ -7481,20 +8350,26 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                 const expiredCnt = WBState.configCacheHours > 0 ? WBState.subscriptions.filter(s => s.ageHours > WBState.configCacheHours).length : 0;
                 l1.textContent = '下行速率'; v1.textContent = WBState.trafficAvailable ? `${WBState.downMbps.toFixed(1)} MB/s` : '—';
                 l2.textContent = '上行速率'; v2.textContent = WBState.trafficAvailable ? `${WBState.upMbps.toFixed(2)} MB/s` : '—';
-                l3.textContent = '当前启用订阅'; v3.textContent = activeSub ? activeSub.name : (expiredCnt ? `${expiredCnt} 源待刷新` : '全部有效');
+                l3.textContent = '当前启用订阅';
+                const activeSubName = String(activeSub?.name || '').trim();
+                v3.textContent = activeSubName || '—';
             } else if (ch === 'models') {
                 const list = WBState.models.filter(m => modelMatchesFilter(m, WBState.modelRealmFilter));
                         const measured = list.filter(m => Number.isFinite(m.ttft));
                         const avgTtft = measured.length ? Math.round(measured.reduce((s, m) => s + m.ttft, 0) / measured.length) : null;
                 l1.textContent = WBState.modelRealmFilter === 'ALL' ? '可用模型' : `${WBState.modelRealmFilter} 模型`;
                 v1.textContent = `${list.length}`;
-                l2.textContent = '目录缓存'; v2.textContent = (WBState.modelsLastRefreshed && (Date.now() - WBState.modelsLastRefreshed < 86400000)) ? '已同步' : '热命中';
+                const modelCacheAgeMs = WBState.modelsLastRefreshed ? (Date.now() - WBState.modelsLastRefreshed) : Infinity;
+                const modelCacheLabel = WBState.models.length === 0
+                    ? '未同步'
+                    : (WBState.modelsStale || modelCacheAgeMs >= 86400000 ? '已过期' : '已同步');
+                l2.textContent = '目录缓存'; v2.textContent = modelCacheLabel;
                 l3.textContent = '平均首字延迟'; v3.textContent = avgTtft === null ? '—' : `${avgTtft} ms`;
             } else if (ch === 'tasks' || ch === 'scheduler') {
                 const todayCreds = Math.max(0, Number(WBState.tasks.todayCreditsGained || 0));
                 l1.textContent = '运行状态'; v1.textContent = (WBState.tasks.scheduleEnabled === false || WBState.tasks.pausedAll) ? '排程停用' : (WBState.tasks.running ? '执行锁定' : '空闲就绪');
                 l2.textContent = '今日积分'; v2.textContent = String(todayCreds); v2.style.color = '';
-                l3.textContent = '上次执行'; v3.textContent = WBState.tasks.lastExecutedText || '—';
+                l3.textContent = '上次手动执行'; v3.textContent = WBState.tasks.lastExecutedText || '—';
             } else if (ch === 'usage') {
                 const range = WBState.usageRange === '6H' ? '6H' : '24H';
                 const model = WBState.selectedUsageModel;
@@ -7543,7 +8418,12 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                 l2.textContent = '24H 报错率'; v2.textContent = `${errRate24h.toFixed(1)}%`;
                 l3.textContent = '隔离待授权'; v3.textContent = `${WBState.accounts.filter(a => a.state === 'BLOCKED').length}`;
             } else if (ch === 'encryption') {
-                if (WBState.systemSettingsTab === 'memory') {
+                if (WBState.systemSettingsTab === 'mobile') {
+                    const m = WBState.mobile || {};
+                    l1.textContent = '配对窗口'; v1.textContent = m.window && m.window.open ? (m.window.remaining_sec + 's') : '关闭';
+                    l2.textContent = '已配对设备'; v2.textContent = ((m.devices || []).filter(d => !d.revoked).length) + ' 台';
+                    l3.textContent = 'TLS / SPKI'; v3.textContent = m.enabled ? 'TLS 1.3' : '未启用';
+                } else if (WBState.systemSettingsTab === 'memory') {
                     l1.textContent = '流式请求体'; v1.textContent = WBState.configMemory.maxBodyMb < 0 ? '无上限' : `${WBState.configMemory.maxBodyMb} MB`;
                     l2.textContent = '并发流式数'; v2.textContent = WBState.configMemory.maxConcurrent < 0 ? '无上限' : `${WBState.configMemory.maxConcurrent} 路`;
                     l3.textContent = '磁盘保底空间'; v3.textContent = WBState.configMemory.minDiskFreeGb < 0 ? '无上限' : `${WBState.configMemory.minDiskFreeGb} GB`;
@@ -7999,7 +8879,13 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                             const delBtn = (s.id !== 's-1')
                     ? `<button data-action="delete-custom-slogan" data-slogan-id="${escapeDisplayText(s.id)}" class="editorial-text-btn w-[32px] text-left shrink-0 ml-2.5 text-white/35 tone-fault-hover transition-colors" title="删除该文案">删除</button>`
                                 : `<span class="w-[32px] shrink-0 ml-2.5 inline-block"></span>`;
-                            const previewText = `${s.name} // ${s.text.replace(/\n+/g, ' // ')}`;
+                            const sloganName = String(s.name || '').trim();
+                            const sloganText = String(s.text || '');
+                            const prefix = `${sloganName} // `;
+                            const sloganBody = sloganName && sloganText.toUpperCase().startsWith(prefix.toUpperCase())
+                                ? sloganText.slice(prefix.length)
+                                : sloganText;
+                            const previewText = `${sloganName} // ${sloganBody.replace(/\n+/g, ' // ')}`;
                             const isBuiltin = (s.id === 's-1' || s.id === 's-2' || s.id === 's-3');
                             const tag = isBuiltin
                                 ? `<span class="text-white/40 text-[10.5px] font-['Space_Grotesk'] tracking-wider text-left">经典</span>`
@@ -8056,7 +8942,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                         <div class="grid grid-cols-2 gap-4 border-b border-white/10 pb-2">
                             <div>
                                 <div class="text-[11px] tracking-[0.14em] text-white/40 uppercase mb-1">网关端点</div>
-                                <div class="text-xs text-white/85">127.0.0.1:7863 / V1</div>
+                                <div class="text-xs text-white/85">${resolvePanelHost()} / V1</div>
                             </div>
                             <div>
                                 <div class="text-[11px] tracking-[0.14em] text-white/40 uppercase mb-1">网关健康度</div>
@@ -8136,9 +9022,9 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                                 <div class="text-[9.5px] tracking-[0.14em] text-white/36 mb-1 whitespace-nowrap">启动时间</div>
                                 <div id="ov-val-uptime" class="text-white/88 tabular-nums-left whitespace-nowrap">${formatUptime(WBState.uptimeSec)}</div>
                             </div>
-                            <div data-hover-vertex="8" data-hover-label='PORT // 7863'>
+                                <div data-hover-vertex="8" data-hover-label="PORT // ${resolvePanelPort()}">
                                 <div class="text-[9.5px] tracking-[0.14em] text-white/36 mb-1 whitespace-nowrap">监听端点</div>
-                                <div class="text-white/88 tabular-nums-left whitespace-nowrap">127.0.0.1:7863</div>
+                                        <div class="text-white/88 tabular-nums-left whitespace-nowrap">${resolvePanelHost()}</div>
                             </div>
                             <div data-hover-vertex="12" data-hover-label="CACHE">
                                 <div class="text-[9.5px] tracking-[0.14em] text-white/36 mb-1 whitespace-nowrap">缓存命中</div>
@@ -8157,6 +9043,16 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
             // - 删除右上辅助提示字
             // - 独立出口节点选择页面重构（3列网格分页、1号1出口互斥变灰、<800绿色/>=800橙色、超时与不可选统一后置）
             if (ch === 'accounts') {
+                if (WBState.cooldownInspectUid) {
+                    const inspected = WBState.accounts.find(account => account.uid === WBState.cooldownInspectUid);
+                    if (inspected) {
+                        const view = cooldownInspectView(inspected);
+                        commitStageMarkup(container, view.html, animate);
+                        renderPagerControls(view.page, view.totalPages, 'changeCooldownInspectPage', true);
+                        return;
+                    }
+                    WBState.cooldownInspectUid = null;
+                }
                 if (WBState.selectedAccountUid || WBState.selectingSystemDefault) {
                     const isSystemDefault = Boolean(WBState.selectingSystemDefault);
                     let acc = null;
@@ -8287,7 +9183,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
 
                     const topActionHtml = isSystemDefault
                         ? `<button class="editorial-text-btn text-white" data-action="select-default-egress" data-node="">[恢复本机直连]</button>`
-                        : `<button class="editorial-text-btn text-white" data-action="toggle-account-manual" data-uid="${escapeDisplayText(acc.uid)}">[${curModeLabel}]</button>`;
+                        : '';
 
                     commitStageMarkup(container, `
                         <div class="space-y-3 text-left">
@@ -8385,7 +9281,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
 
                 const filtered = WBState.accounts.filter(a => {
                     if (WBState.accountFilter === 'ROUTABLE') return isAccountRoutable(a);
-                    if (WBState.accountFilter === 'GUARD') return isLowBalanceProtected(a) || a.state !== 'HEALTHY' || (a.manualOn && isRawLowBalance(a) && a.forceOverride);
+                    if (WBState.accountFilter === 'GUARD') return isImportCooldownActive(a) || isLowBalanceProtected(a) || effectiveAccountState(a) !== 'HEALTHY' || (a.manualOn && isRawLowBalance(a) && a.forceOverride);
                     if (WBState.accountFilter === 'OFF') return !a.manualOn;
                     return true;
                 });
@@ -8400,15 +9296,25 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                     const rawLow = isRawLowBalance(acc);
                     const lowProtected = isLowBalanceProtected(acc);
                     const forcedOn = acc.manualOn && rawLow && acc.forceOverride;
+                    const importCooling = isImportCooldownActive(acc);
+                    const hasModelCooldown = activeModelCooldowns(acc).length > 0;
                     const quotaStr = acc.unlimited ? 'UNLIMITED' : acc.balance.toLocaleString();
 
                     let statusText = '正常';
                     let statusCls = 'tone-normal';
                     let actionLabel = '停用';
 
-                    // 出现令牌隔离这种严重报错的时候，无论是否停用或启用，均显示令牌隔离
+                    // 明确封号优先于普通令牌隔离展示；封号账号不得被启用/切换。
+                    const isBanned = acc.banned === true || acc.state === 'BANNED';
                     const isTokenBlocked = (acc.state === 'BLOCKED' || acc.state === 'TOKEN_EXPIRED' || acc.state === 'UNAUTHORIZED');
-                    if (isTokenBlocked) {
+                    const isPaused = acc.paused === true || acc.state === 'PAUSED';
+                    const isSystemDisabled = acc.state === 'DISABLED' && acc.manualOn !== false;
+                    const actionLocked = isBanned || isTokenBlocked || isSystemDisabled || acc.blocked === true;
+                    if (isBanned) {
+                        statusText = acc.deletionPending ? '封号·删除挂起' : '封号';
+                        statusCls = 'tone-fault';
+                        actionLabel = acc.deletionPending ? '重试' : '启用';
+                    } else if (isTokenBlocked) {
                         statusText = acc.deletionPending ? '隔离·删除挂起' : '令牌隔离';
                         statusCls = 'tone-fault';
                         actionLabel = acc.deletionPending ? '重试' : '启用';
@@ -8416,10 +9322,22 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                         statusText = '删除挂起';
                         statusCls = 'tone-fault';
                         actionLabel = '重试';
+                    } else if (isPaused) {
+                        statusText = '暂停选号';
+                        statusCls = 'tone-paused';
+                        actionLabel = '启用';
+                    } else if (isSystemDisabled) {
+                        statusText = '系统停用';
+                        statusCls = 'tone-paused';
+                        actionLabel = '启用';
                     } else if (!acc.manualOn) {
                         statusText = '已停用';
                         statusCls = 'tone-paused';
                         actionLabel = '启用';
+                    } else if (importCooling) {
+                        statusText = '冷却';
+                        statusCls = 'tone-forced';
+                        actionLabel = '停用';
                     } else if (lowProtected) {
                         statusText = '低额保护';
                         statusCls = 'tone-guard';
@@ -8428,15 +9346,20 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                         statusText = '强行启用';
                         statusCls = 'tone-forced';
                         actionLabel = '停用';
-                    } else if (acc.state === 'COOLING') {
+                    } else if (acc.state === 'COOLING' || hasModelCooldown) {
                         statusText = '限流冷却';
                         statusCls = 'tone-guard';
                         actionLabel = '停用';
                     }
 
+                    const statusCellHtml = statusText === '限流冷却'
+                        ? `<button type="button" class="wb-cooldown-trigger text-[11px] tone-guard text-left tracking-tight" data-action="view-account-cooldowns" data-uid="${escapeDisplayText(acc.uid)}" title="点击查看限流冷却模型与到期时间">限流冷却</button>`
+                        : `<span class="text-[11px] ${statusCls} text-left tracking-tight">${statusText}</span>`;
+
                     // 出口检测连通性着色：出口变色而非账号归属地变色 (通=绿色, 不通=红色, 相同地区=黄色)
                     let regionCls = 'text-white/45';
                     let egressCls = 'text-white/65 hover:text-white';
+                    if (acc.egressMissing) egressCls = 'tone-fault font-medium';
                     if (WBState.egressProbed) {
                         // 依规范：变色作用于出口节点而非国家分类。独占地区=绿色，同地区/未分配=黄色，超时=红色
                         if (acc._probeResult === 'FAIL') egressCls = 'tone-fault font-medium underline';
@@ -8459,13 +9382,15 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                                 <span class="text-white font-mono text-[11.5px] tracking-tight text-left truncate" title="${escapeDisplayText(acc.name)}">${escapeDisplayText(acc.name)}</span>
                                 <span class="${regionCls} text-[10.5px] font-['Space_Grotesk'] text-left tracking-wider" title="地区状态">${escapeDisplayText(acc.region)}</span>
                                 <span class="text-white/90 font-['Space_Grotesk'] tabular-nums text-left">${quotaStr}</span>
-                                <span class="text-[11px] ${statusCls} text-left tracking-tight">${statusText}</span>
+                                ${statusCellHtml}
                                 <span class="text-[11px] ${tokenExpiry.cls} font-['Space_Grotesk'] tabular-nums-left" title="访问令牌剩余有效期">${tokenExpiry.text}</span>
                             </div>
                             <div class="flex items-center shrink-0 ml-4">
-                                <button class="editorial-text-btn w-[86px] max-w-[86px] text-left truncate ${egressCls}" title="点击更换绑定出口"
+                                <button class="editorial-text-btn w-[86px] max-w-[86px] text-left truncate ${egressCls}" title="${acc.egressMissing ? '绑定节点已失联，当前路由 REJECT，点击更换出口' : '点击更换绑定出口'}"
                                         data-action="select-account-egress" data-uid="${escapeDisplayText(acc.uid)}" data-name="${escapeDisplayText(acc.name)}">${escapeDisplayText(acc.egress)}</button>
-                                <button class="editorial-text-btn w-[30px] text-left shrink-0 ml-5" data-action="toggle-account-manual" data-uid="${escapeDisplayText(acc.uid)}">${actionLabel}</button>
+                                ${actionLocked
+                                    ? `<button class="editorial-text-btn w-[30px] text-left shrink-0 ml-5 text-white/25 cursor-not-allowed" disabled aria-disabled="true" title="封号/令牌隔离账号需重新授权，不能直接启用">不可启用</button>`
+                                    : `<button class="editorial-text-btn w-[30px] text-left shrink-0 ml-5" data-action="toggle-account-manual" data-uid="${escapeDisplayText(acc.uid)}">${actionLabel}</button>`}
                                 <button class="editorial-text-btn w-[30px] text-left shrink-0 ml-2.5 text-white/35 tone-fault-hover transition-colors" title="永久删除该账号" data-action="delete-account" data-uid="${escapeDisplayText(acc.uid)}">删除</button>
                             </div>
                         </div>
@@ -8716,74 +9641,134 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                 if (WBState.tasks.selectedStepCode) {
                     const step = WBState.tasks.steps.find(s => s.code === WBState.tasks.selectedStepCode);
                     if (step) {
-                        const detailGrid = 'grid-template-columns: 112px 52px minmax(0, 1fr) 68px;';
+                        const detailGrid = 'grid-template-columns: minmax(84px, 100px) 34px minmax(0, 1fr) 62px;';
                         const detailRow = (item, state, description, title) => {
                             const credits = Number(item.creditsDelta) || 0;
-                            const isDisabledSkip = state === 'skipped' && (
-                                Boolean(item.disabledSkipped || item.disabled_skipped)
-                                || String(item.skipReason || item.skip_reason || '').toLowerCase() === 'disabled'
-                                || /停用跳过|手动停用|用户手动禁用/.test(String(item.reason || item.message || ''))
-                            );
+                            const isDisabledSkip = state === 'skipped' && isPausedDetailItem(item);
                             const result = state === 'failed'
-                                ? {text: '报错', cls: 'tone-fault'}
+                                ? {text: failureKindLabel(item), cls: 'tone-fault'}
                                 : state === 'skipped'
                                     ? (isDisabledSkip
                                         ? {text: '停用跳过', cls: 'text-white/45'}
                                         : {text: '跳过', cls: 'tone-guard'})
                                     : {text: credits > 0 ? `+${credits}` : '—', cls: 'tone-forced'};
                             return `
-                            <div class="editorial-row py-2 grid items-center gap-x-3 text-xs text-left" style="${detailGrid}">
+                            <div class="editorial-row py-1.5 grid items-center gap-x-2.5 text-xs text-left w-full min-w-0" style="${detailGrid}">
                                 <span class="text-white/88 font-medium truncate">${escapeDisplayText(item.name || item.uid || '—')}</span>
                                 <span class="text-white/42 text-[11px] font-['Space_Grotesk'] truncate">${escapeDisplayText(item.region || '—')}</span>
-                                <span class="text-white/68 text-[11px] truncate" title="${escapeDisplayText(title)}">${escapeDisplayText(description)}</span>
+                                <span class="text-white/68 text-[11px] leading-snug break-words" title="${escapeDisplayText(title)}">${escapeDisplayText(description)}</span>
                                 <span class="${result.cls} font-['Space_Grotesk'] tabular-nums-left text-[11px] text-right whitespace-nowrap">${escapeDisplayText(result.text)}</span>
                             </div>
                         `;
                         };
-                        const failRows = (step.failures || []).map(item => {
+                        const todaySeen = new Set([
+                            ...(step.failures || []),
+                            ...(step.doneAccounts || []),
+                            ...(step.skips || [])
+                        ].map(item => String(item?.uid || '')).filter(Boolean));
+                        const mergedFailures = [
+                            ...(step.failures || []),
+                            ...((step.preFailures || []).filter(item => !todaySeen.has(String(item?.uid || ''))))
+                        ];
+                        const mergedSkips = [
+                            ...(step.skips || []),
+                            ...((step.preSkips || []).filter(item => !todaySeen.has(String(item?.uid || ''))))
+                        ];
+                        const failRows = mergedFailures.map(item => {
                             const baseText = item.reason || item.message || '执行失败';
-                            const fullText = step.key === 'token' ? withTokenValidity(item, baseText) : baseText;
-                            return detailRow(item, 'failed', compactTaskDescription(fullText, 'failed'), fullText);
-                        }).join('');
+                            const titleText = step.key === 'token' ? withTokenValidity(item, baseText) : baseText;
+                            const description = step.key === 'token'
+                                ? withTokenValidity(item, compactTaskDescription(baseText, 'failed'))
+                                : compactTaskDescription(baseText, 'failed');
+                            return {rank: taskDetailRank(item, 'failed'), html: detailRow(item, 'failed', description, titleText)};
+                        });
                         const doneRows = (step.doneAccounts || []).map(item => {
                             const baseText = item.message || '已完成';
                             const fullText = step.key === 'token' ? withTokenValidity(item, baseText) : baseText;
-                            return detailRow(item, 'done', compactTaskDescription(fullText, 'done'), fullText);
-                        }).join('');
-                        const skipRows = (step.skips || []).map(item => {
+                            const description = step.key === 'token' ? fullText : compactTaskDescription(baseText, 'done');
+                            return {rank: taskDetailRank(item, 'done'), html: detailRow(item, 'done', description, fullText)};
+                        });
+                        const skipRows = mergedSkips.map(item => {
                             const baseText = item.reason || item.message || '已跳过';
-                            const fullText = step.key === 'token' ? withTokenValidity(item, baseText) : summarizeSkipDescription(item);
-                            return detailRow(item, 'skipped', compactTaskDescription(fullText, 'skipped'), fullText);
-                        }).join('');
-                        const sectionTitle = (text, first) => `<div class="${first ? 'pt-1 pb-1' : 'pt-2.5 mt-2.5 border-t border-white/10'} text-[10px] tracking-[0.12em] text-white/40 text-left">${text}</div>`;
-                        const detailGroups = [
-                            failRows ? { title: '失败账号及原因', rows: failRows } : null,
-                            doneRows ? { title: '已完成账号明细', rows: doneRows } : null,
-                            skipRows ? { title: '跳过账号明细', rows: skipRows } : null
-                        ].filter(Boolean);
-                        const detailBody = detailGroups.length
-                            ? detailGroups.map((group, idx) => `${sectionTitle(group.title, idx === 0)}${group.rows}`).join('')
-                            : '<div class="py-3 text-xs text-white/45 text-left">本轮暂无账号明细。</div>';
+                            const titleText = step.key === 'token' ? withTokenValidity(item, baseText) : baseText;
+                            const description = step.key === 'token'
+                                ? withTokenValidity(item, compactTaskDescription(baseText, 'skipped'))
+                                : summarizeSkipDescription(item, step.key);
+                            return {rank: taskDetailRank(item, 'skipped'), html: detailRow(item, 'skipped', description, titleText)};
+                        });
+                        const detailRows = [...failRows, ...doneRows, ...skipRows]
+                            .sort((a, b) => a.rank - b.rank)
+                            .map(item => item.html)
+                            .join('');
+                        const renderFlatRows = rows => `<div class="step-detail-group">${rows}</div>`;
+                        const currentEmptyText = step.key === 'blackcat' && step.backendState === 'dormant'
+                            ? '当前非夜间窗口（23:00-08:00），休眠中'
+                            : (step.key === 'token' && step.backendState === 'no_permission' ? '今日暂无自动执行记录' : '今日暂无执行记录');
+                        const detailBody = detailRows
+                            ? renderFlatRows(detailRows)
+                            : `<div class="py-3 text-xs text-white/45 text-left">${currentEmptyText}</div>`;
+                        const prev = step.prevExecution;
+                        const prevRows = prev ? [
+                            ...prev.failures.map(item => {
+                                const baseText = item.reason || item.message || '执行失败';
+                                const titleText = step.key === 'token' ? withTokenValidity(item, baseText) : baseText;
+                                const description = step.key === 'token'
+                                    ? withTokenValidity(item, compactTaskDescription(baseText, 'failed'))
+                                    : compactTaskDescription(baseText, 'failed');
+                                return {rank: taskDetailRank(item, 'failed'), html: detailRow(item, 'failed', description, titleText)};
+                            }),
+                            ...prev.doneAccounts.map(item => {
+                                const baseText = item.message || '已完成';
+                                const fullText = step.key === 'token' ? withTokenValidity(item, baseText) : baseText;
+                                const description = step.key === 'token' ? fullText : compactTaskDescription(baseText, 'done');
+                                return {rank: taskDetailRank(item, 'done'), html: detailRow(item, 'done', description, fullText)};
+                            }),
+                            ...prev.skips.map(item => {
+                                const baseText = item.reason || item.message || '已跳过';
+                                const titleText = step.key === 'token' ? withTokenValidity(item, baseText) : baseText;
+                                const description = step.key === 'token'
+                                    ? withTokenValidity(item, compactTaskDescription(baseText, 'skipped'))
+                                    : summarizeSkipDescription(item, step.key);
+                                return {rank: taskDetailRank(item, 'skipped'), html: detailRow(item, 'skipped', description, titleText)};
+                            })
+                        ].sort((a, b) => a.rank - b.rank).map(item => item.html).join('') : '';
+                        const prevBody = prev
+                            ? (prevRows ? renderFlatRows(prevRows) : '<div class="py-2 text-xs text-white/45 text-left">上一次执行暂无账号明细。</div>')
+                            : '';
+                        const prevHeader = prev
+                            ? `${formatMaintenanceExecutedAt(prev.finishedAt)} · 成 ${prev.completed} / 跳 ${prev.skipped} / 败 ${prev.failed} · ${prev.durationMs > 0 ? formatTaskDuration({duration_ms: prev.durationMs, state: 'done'}) : '—'}${prev.creditsGained > 0 ? ` · +${prev.creditsGained} 积分` : ''}`
+                            : '暂无上一次执行记录';
 
                         const detailTotal = step.totalCount || 0;
                         const detailOk = step.okCount || 0;
-                        const detailFail = step.failedCount || step.failures?.length || 0;
+                        const detailFail = Math.max(0, Number(step.failedCount || 0), Number(step.failures?.length || 0), Number(step.expiredCount || 0))
+                            + Math.max(0, Number(step.isolatedAccounts || 0))
+                            + Math.max(0, Number(step.bannedAccounts || 0));
                         const detailSkip = step.skippedCount || 0;
                         const detailProcessed = step.processedCount ?? detailOk;
 
                         commitStageMarkup(container, `
-                            <div class="space-y-3">
+                            <div class="space-y-2">
                                 <div class="flex justify-between items-center border-b border-white/10 pb-2.5">
                                     <div class="flex items-center space-x-3 text-left">
                                         <span class="text-white text-xs font-medium">${step.code} ${step.name}</span>
+                                        <span class="text-[10px] tracking-[0.12em] text-white/40">今日执行</span>
                                         <span class="text-[11px] ${detailFail > 0 ? 'tone-fault' : 'text-white/45'}">
                                             已处理 ${detailProcessed}/${detailTotal}，成功 ${detailOk}，失败 ${detailFail}，跳过 ${detailSkip}
                                         </span>
                                         ${Number(step.creditsGained) > 0 ? `<span class="font-['Space_Grotesk'] tabular-nums-left text-[11px]" style="color:#98dfc2">+${step.creditsGained} 积分</span>` : ''}
+                                        ${step.key !== 'token' ? `<button class="editorial-text-btn text-[11px] text-white/70 hover:text-white" data-action="run-task-step" data-step-key="${escapeDisplayText(step.key)}">[ 单步执行 ]</button>` : ''}
                                     </div>
                                 </div>
-                                <div style="max-height:168px;overflow-y:auto;padding-right:4px;">
+                                <div class="step-detail-scroll" style="max-height:184px;overflow-x:hidden;overflow-y:auto;padding-right:0;overscroll-behavior:contain;">
                                     ${detailBody}
+                                    <div class="pt-2.5 mt-1 border-t border-white/10 text-left">
+                                        <div class="flex items-center justify-between gap-3">
+                                            <span class="text-[10px] tracking-[0.12em] text-white/40">上一次执行</span>
+                                            <span class="text-[11px] text-white/55 font-['Space_Grotesk'] tabular-nums-left truncate">${escapeDisplayText(prevHeader)}</span>
+                                        </div>
+                                        ${prevBody ? `<div class="mt-1">${prevBody}</div>` : ''}
+                                    </div>
                                 </div>
                             </div>
                         `, animate);
@@ -8806,7 +9791,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                 }
 
                 const rowsHtml = WBState.tasks.steps.map((st, idx) => {
-                    const { stateLabel, stateCls, isEmpty, failCnt } = resolveTaskStatePresentation(st, idx);
+                    const { stateLabel, stateCls, stateHint, isEmpty, failCnt } = resolveTaskStatePresentation(st, idx);
 
                     const processed = st.processedCount ?? st.okCount ?? 0;
                     const displayCounts = getTaskRowAttemptCounts(st, failCnt);
@@ -8814,44 +9799,32 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                     const failedHtml = buildTaskRowSkipFailHtml(st, isEmpty, displayCounts.failCnt);
 
                     return `
-                        <div class="editorial-row py-2 grid items-center gap-x-4 text-xs text-left cursor-pointer"
-                             style="grid-template-columns: minmax(120px, 144px) 108px 54px 58px 52px minmax(118px, 1fr);"
+                        <div class="editorial-row py-2.5 grid items-center gap-x-3 text-xs text-left cursor-pointer w-full min-w-0"
+                             style="grid-template-columns: minmax(112px, 134px) 104px 48px 50px 44px minmax(88px, 1fr);"
                              data-action="set-task-step" data-step-code="${st.code}"
                              data-hover-vertex="${idx * 3}" data-hover-label='STEP ${st.code} // ${processed}/${st.totalCount}'>
-                            <div class="flex items-center space-x-3 min-w-0">
+                            <div class="flex items-center space-x-2.5 min-w-0">
                                 <span class="text-white/38 font-mono shrink-0">${st.code}</span>
-                                <span class="text-white font-medium max-w-[124px] whitespace-nowrap overflow-hidden">${st.name}</span>
+                                <span class="text-white font-medium max-w-[116px] whitespace-nowrap overflow-hidden truncate" title="${escapeDisplayText(st.name)}">${st.name}</span>
                             </div>
-                            <div class="flex items-center">${renderTaskStatusLine(st, 108, animate)}</div>
-                            <div class="font-['Space_Grotesk'] tabular-nums-left" title="${isEmpty ? stateLabel : `已处理 ${processed}，成功 ${st.okCount}，跳过 ${st.skippedCount || 0}，失败 ${failCnt}`}">${ratioHtml}</div>
-                            <div class="font-['Space_Grotesk'] tabular-nums-left" title="${isEmpty ? stateLabel : `跳过 ${displayCounts.skipCnt} / 报错 ${displayCounts.failCnt}`}">${failedHtml}</div>
-                            <span class="text-white/52 font-['Space_Grotesk'] tabular-nums-left">${st.dur}</span>
-                            <span class="text-[11px] ${stateCls} text-left truncate">${stateLabel}</span>
+                            <div data-task-status="1" class="flex items-center">${renderTaskStatusLine(st, 104, animate)}</div>
+                            <div data-task-ratio="1" class="font-['Space_Grotesk'] tabular-nums-left" title="${isEmpty ? stateLabel : `已处理 ${processed}，成功 ${st.okCount}，跳过 ${st.skippedCount || 0}，失败 ${failCnt}`}">${ratioHtml}</div>
+                            <div data-task-attempts="1" class="font-['Space_Grotesk'] tabular-nums-left" title="${isEmpty ? stateLabel : `跳过 ${displayCounts.skipCnt} / 报错 ${displayCounts.failCnt}${displayCounts.expiredCnt > 0 ? `（含超时 ${displayCounts.expiredCnt}）` : ''}`}">${failedHtml}</div>
+                            <span data-task-duration="1" class="text-white/52 font-['Space_Grotesk'] tabular-nums-left">${st.dur}</span>
+                            <span data-task-state="1" title="${escapeDisplayText(stateHint || stateLabel)}" class="text-[11px] ${stateCls} text-left truncate">${stateLabel}</span>
                         </div>
                     `;
                 }).join('');
 
-                commitStageMarkup(container, `<div data-task-list="1">${rowsHtml}</div>`, animate);
+                commitStageMarkup(container, `<div data-task-list="1" class="task-list-scroll space-y-1.5" style="max-height:224px;overflow-x:hidden;overflow-y:auto;padding-right:0;overscroll-behavior:contain;">${rowsHtml}</div>`, animate);
                 if (animate) {
                     requestAnimationFrame(() => {
                         const rows = container.querySelectorAll('.editorial-row');
-                        rows.forEach((rowEl) => {
+                        rows.forEach((rowEl, idx) => {
                             const shell = rowEl.querySelector('.task-line-shell');
                             if (!shell) return;
-                            const isEmptyTrack = shell.getAttribute('data-empty-track') === '1';
-                            const activeTrack = shell.querySelector('.task-active-track');
-                            const grayTrack = shell.querySelector('.task-gray-track');
-                            const isP = !!WBState.tasks?.pausedAll || WBState.tasks?.scheduleEnabled === false;
-                            if (activeTrack) {
-                                activeTrack.style.transition = 'width 0.55s cubic-bezier(0, 0, 0.2, 1)';
-                                activeTrack.style.width = (isP || isEmptyTrack) ? '0%' : '100%';
-                            }
-                            if (grayTrack) {
-                                grayTrack.style.right = '0';
-                                grayTrack.style.transition = 'width 0.55s cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease';
-                                grayTrack.style.width = isP ? '100%' : '0%';
-                                grayTrack.style.boxShadow = isP ? '-2.5px 0 0 0 #050605' : 'none';
-                            }
+                            const step = WBState.tasks.steps[idx];
+                            if (step) applyTaskTrackVisual(shell, step, { animate: true });
                         });
                     });
                 }
@@ -9424,23 +10397,37 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                     const item = WBState.logs.find(x => x.id === WBState.selectedLogId);
                     if (item) {
                         const stKey = resolveLogStatusKey(item);
-                        const statusText = stKey === 'ok' ? '正常' : (stKey === 'warn' ? '警告' : '报错');
+                        const statusText = isTaskRoundExpired(item) ? '超时' : (stKey === 'ok' ? '正常' : (stKey === 'warn' ? '警告' : '报错'));
                         const statusColor = stKey === 'ok' ? '#98dfc2' : (stKey === 'warn' ? '#f0c987' : '#ff5c74');
-                        const sourceLabel = ({auto: '自动排程', manual: '手动触发', recovery: '断点续跑', system: '系统运行', api: '模型接口'})[item.source] || item.source || '系统';
+                        const sourceLabel = item.source_label || ({auto: '自动排程', manual: 'VPS / 运维', mobile: '移动设备（APP）', recovery: '断点续跑', system: '系统运行', api: '模型接口'})[item.source] || item.source || '系统';
                         let extraDetailHtml = '';
 
                         if (item.kind === 'task_round') {
                             // 失败账号直接取自 failedAccounts（或 accountReturns 中 failed 状态）；只展示失败与跳过明细，隐藏冗长正常账号列表
+                            const failedTotal = Math.max(Number(item.failed || 0), Number(item.expired || 0));
                             const failItems = (item.failedAccounts && item.failedAccounts.length > 0)
                                 ? item.failedAccounts
-                                : (item.accountReturns || []).filter(r => r.status === 'failed').map(r => ({ name: r.name, uid8: r.uid8, step: r.step, reason: r.message }));
+                                : (item.accountReturns || []).filter(r => r.status === 'failed').map(r => ({
+                                    name: r.name,
+                                    uid8: r.uid8,
+                                    step: r.step,
+                                    reason: r.message,
+                                    expired: r.expired,
+                                    failure_kind: r.failure_kind || r.failureKind
+                                }));
                             const skipItems = (item.accountReturns || []).filter(r => r.status === 'skipped');
-                            const failList = failItems.map(f => buildLogCalloutCard('#ff5c74', `
+                            const failList = failItems.map(f => {
+                                const failLabel = failureKindLabel(f);
+                                return buildLogCalloutCard('#ff5c74', `
                                 <div class="text-[11px] flex justify-between gap-3">
                                     <span class="text-white/90 shrink-0">${escapeDisplayText(f.name || f.uid8 || '—')}${f.step ? ` · ${escapeDisplayText(f.step)}` : ''}</span>
-                                    <span class="tone-fault text-right break-all">${escapeDisplayText(f.reason || '执行失败')}</span>
+                                    <span class="flex items-center justify-end gap-2 min-w-0">
+                                        <span class="tone-fault font-medium shrink-0">${escapeDisplayText(failLabel)}</span>
+                                        <span class="tone-fault text-right break-all">${escapeDisplayText(f.reason || '执行失败')}</span>
+                                    </span>
                                 </div>
-                            `)).join('');
+                            `);
+                            }).join('');
                             const skipList = skipItems.map(r => {
                                 const msgText = String(r.message || '');
                                 const rStatus = r.disabled_skipped
@@ -9469,7 +10456,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                                     <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">获得积分</span><div style="color:#98dfc2;font-weight:600;margin-top:2px;">+${escapeDisplayText(item.creditsGained || 0)}</div></div>
                                     <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">成功数</span><div class="text-white" style="margin-top:2px;">${escapeDisplayText(item.succeeded || 0)}</div></div>
                                     <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">跳过数</span><div style="color:${(item.skipped || 0) > 0 ? '#f0c987' : 'rgba(255,255,255,0.75)'};margin-top:2px;">${escapeDisplayText(item.skipped || 0)}</div></div>
-                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">失败数</span><div style="color:${(item.failed || 0) > 0 ? '#ff5c74' : '#ffffff'};margin-top:2px;">${escapeDisplayText(item.failed || 0)}</div></div>
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">失败数</span><div style="color:${failedTotal > 0 ? '#ff5c74' : '#ffffff'};margin-top:2px;">${escapeDisplayText(failedTotal)}</div></div>
                                 </div>
                                 <div style="max-height:106px;overflow-y:auto;padding-top:6px;padding-right:4px;overscroll-behavior:contain;">${exceptionBody}</div>
                             `;
@@ -9505,7 +10492,10 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                             const failList = (item.failedAccounts || []).map(f => buildLogCalloutCard('#ff5c74', `
                                 <div class="text-[11px] flex justify-between gap-2">
                                     <span class="text-white/90">${escapeDisplayText(f.name || f.uid8 || '—')}</span>
-                                    <span class="tone-fault text-right break-all">${escapeDisplayText(f.reason || '失败')}</span>
+                                    <span class="flex items-center justify-end gap-2 min-w-0">
+                                        <span class="tone-fault font-medium shrink-0">${escapeDisplayText(failureKindLabel(f))}</span>
+                                        <span class="tone-fault text-right break-all">${escapeDisplayText(f.reason || '失败')}</span>
+                                    </span>
                                 </div>
                             `)).join('');
                             extraDetailHtml = `
@@ -9573,13 +10563,19 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
 
                 const rowsHtml = slice.map((item, idx) => {
                     const stKey = resolveLogStatusKey(item);
+                    const timeLabel = item.pinned ? '置顶' : item.time;
+                    const timeStyle = item.pinned ? 'color:#f0c987;' : '';
                     let badgeText = stKey === 'ok' ? '正常' : (stKey === 'warn' ? '警告' : (item.kind === 'http_error' && item.code ? `HTTP ${item.code}` : '报错'));
                     if (item.kind === 'task_round') {
                         const creditSuffix = (item.creditsGained || 0) > 0 ? ` · +${item.creditsGained}分` : '';
-                        if (stKey === 'error') {
-                            badgeText = `失败 ${item.failed || 0}${creditSuffix}`;
+                        const expiredCnt = Number(item.expired || 0);
+                        const failedTotal = Math.max(Number(item.failed || 0), expiredCnt);
+                        if (isTaskRoundExpired(item)) {
+                            badgeText = `超时 ${expiredCnt || failedTotal}${creditSuffix}`;
+                        } else if (stKey === 'error') {
+                            badgeText = `报错 ${failedTotal}${creditSuffix}`;
                         } else if (stKey === 'warn') {
-                            badgeText = `警告 · 跳 ${item.skipped || 0}${creditSuffix}`;
+                            badgeText = `跳过 ${item.skipped || 0}${creditSuffix}`;
                         } else {
                             badgeText = `正常${creditSuffix}`;
                         }
@@ -9609,7 +10605,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                              data-action="select-log" data-id="${escapeDisplayText(item.id)}"
                              data-hover-vertex="${idx * 3 + 2}" data-hover-label="${escapeDisplayText(item.kindLabel || 'LOG')} // ${escapeDisplayText(badgeText)}"
                              >
-                            <span class="text-white/42 font-mono text-[11px] tabular-nums-left">${escapeDisplayText(item.time)}</span>
+                            <span class="text-white/42 font-mono text-[11px] tabular-nums-left" style="${timeStyle}">${escapeDisplayText(timeLabel)}</span>
                             <span class="text-white/62 text-[11px] truncate">${escapeDisplayText(item.kindLabel || '事件')}</span>
                             <span class="text-white/82 fade-truncate text-left">${escapeDisplayText(item.summary)}</span>
                             <span class="text-[11px] font-['Space_Grotesk'] tabular-nums-left truncate text-right" style="${badgeStyle}">${escapeDisplayText(badgeText)}</span>
@@ -9634,17 +10630,102 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
 
             // 9. 系统设置 (encryption / config)：
             // - 提供二级菜单栏：基础设置 / 内存设置
+            // 9. SYSTEM CONFIG
             if (ch === 'encryption') {
                 const activeTab = WBState.systemSettingsTab || 'base';
+                if (activeTab !== 'mobile') stopMobileCountdown();
                 const tabHeader = `
                     <div class="flex items-center space-x-6 mb-5 shrink-0 text-left" style="margin-bottom: 24px;">
                         <button data-action="switch-system-settings-tab" data-tab="base" class="editorial-tab ${activeTab === 'base' ? 'active' : ''}">基础设置</button>
                         <button data-action="switch-system-settings-tab" data-tab="memory" class="editorial-tab ${activeTab === 'memory' ? 'active' : ''}">内存设置</button>
+                        <button data-action="switch-system-settings-tab" data-tab="mobile" class="editorial-tab ${activeTab === 'mobile' ? 'active' : ''}">配对设置</button>
                     </div>
                 `;
 
                 let innerContent = '';
-                if (activeTab === 'memory') {
+                if (activeTab === 'mobile') {
+                    const m = WBState.mobile || (WBState.mobile = {});
+                    const win = m.window || {};
+                    const devices = (m.devices || []).filter(d => !d.revoked);
+                    const codeText = win.open ? (win.code || '------') : '------';
+                    if (WBState.mobileView === 'devices') {
+                        const pageSize = Number(m.devicePageSize) > 0 ? Number(m.devicePageSize) : 4;
+                        const totalPages = Math.max(1, Math.ceil(devices.length / pageSize));
+                        const page = Math.min(Math.max(0, Number(m.devicePage) || 0), totalPages - 1);
+                        m.devicePage = page;
+                        const pageDevices = devices.slice(page * pageSize, page * pageSize + pageSize);
+                        const rows = pageDevices.length ? pageDevices.map(d => {
+                            const seenDate = d.last_seen ? new Date(Number(d.last_seen) * 1000) : null;
+                            const seen = seenDate && Number.isFinite(seenDate.getTime())
+                                ? `${String(seenDate.getMonth() + 1).padStart(2, '0')}-${String(seenDate.getDate()).padStart(2, '0')} ${String(seenDate.getHours()).padStart(2, '0')}:${String(seenDate.getMinutes()).padStart(2, '0')}`
+                                : '—';
+                            const deviceName = escapeDisplayText(d.name || '未命名设备');
+                            const platform = escapeDisplayText(d.platform || 'Android');
+                            const maskedIp = escapeDisplayText(d.masked_ip || '—');
+                            return `<div class="editorial-row mobile-device-row flex flex-col gap-1 py-2.5 text-xs transition-colors md:grid md:items-center md:gap-x-3" style="grid-template-columns:minmax(0,1.35fr) minmax(0,0.85fr) minmax(0,1fr) minmax(0,0.9fr) auto">
+                                <div class="flex items-center justify-between gap-2 md:contents">
+                                    <div class="min-w-0 text-[13px] text-white/85 truncate selectable-text" title="${deviceName}">${deviceName}</div>
+                                    <span class="hidden md:block min-w-0 text-[11.5px] text-white/65 truncate">${platform}</span>
+                                    <span class="hidden md:block min-w-0 text-[11.5px] text-white/55 font-mono truncate">${maskedIp}</span>
+                                    <span class="hidden md:block text-[11px] text-white/40 font-mono whitespace-nowrap">${seen}</span>
+                                    <button class="editorial-text-btn shrink-0 whitespace-nowrap text-[11px] tone-fault-hover md:hidden" data-action="revoke-mobile-device" data-device-id="${escapeDisplayText(d.id || '')}">[ 吊销 ]</button>
+                                </div>
+                                <div class="min-w-0 truncate text-[11.5px] text-white/45 font-mono md:hidden"><span>${platform}</span> · <span>${maskedIp}</span> · <span class="text-[11px]">${seen}</span></div>
+                                <button class="editorial-text-btn hidden md:block text-right text-[11px] tone-fault-hover whitespace-nowrap shrink-0" data-action="revoke-mobile-device" data-device-id="${escapeDisplayText(d.id || '')}">[ 吊销 ]</button>
+                            </div>`;
+                        }).join('') : '<div class="py-8 text-xs text-white/35 text-left">尚未配对任何安卓设备</div>';
+                        innerContent = `<div class="w-full text-left">${rows}</div>`;
+                    } else {
+                        const endpoint = m.endpointUrl || m.autoEndpointUrl || '—';
+                        const endpointEditing = Boolean(m.endpointEditing);
+                        innerContent = `
+                            <div class="w-full text-left">
+                                <div class="space-y-6 pt-1 text-left">
+                                    <div class="grid grid-cols-1 md:grid-cols-3 gap-6 items-start">
+                                        <div class="min-w-0 md:col-span-1">
+                                            <div class="text-[9.5px] tracking-[0.14em] text-white/38 mb-2 whitespace-nowrap">6 位数字配对码</div>
+                                            <div class="h-9 flex items-center">
+                                                <div id="mobile-pair-code" class="text-[36px] leading-none font-['Space_Grotesk'] tracking-[0.16em] selectable-text ${win.open ? 'text-white' : 'text-white/30'}">${escapeDisplayText(codeText)}</div>
+                                            </div>
+                                        </div>
+                                        <div class="min-w-0 md:col-span-2">
+                                            <div class="flex items-center justify-between gap-3 h-5 mb-2 whitespace-nowrap">
+                                                <span class="text-[9.5px] tracking-[0.14em] text-white/38">安卓端接入地址</span>
+                                                <div class="flex items-center gap-3 shrink-0 whitespace-nowrap">
+                                                    ${endpointEditing ? `
+                                                        <button class="editorial-text-btn text-[10px] text-white/75 hover:text-white" data-action="save-mobile-endpoint">[ 保存 ]</button>
+                                                        <button class="editorial-text-btn text-[10px] text-white/55 hover:text-white" data-action="restore-mobile-endpoint">[ 自动 ]</button>
+                                                        <button class="editorial-text-btn text-[10px] text-white/45 hover:text-white" data-action="cancel-mobile-endpoint">[ 取消 ]</button>
+                                                    ` : '<button class="editorial-text-btn text-[10px] text-white/60 hover:text-white" data-action="edit-mobile-endpoint">[ 自定义 ]</button>'}
+                                                </div>
+                                            </div>
+                                            <div class="h-9 flex items-center">
+                                                ${endpointEditing ? `
+                                                    <input id="mobile-public-endpoint" class="editorial-input w-full h-8 text-[13px] font-mono py-0" value="${escapeDisplayText(m.endpointDraft || '')}" placeholder="https://host:port" spellcheck="false" />
+                                                ` : `<div id="mobile-endpoint-text" class="w-full text-[14px] font-['Space_Grotesk'] tracking-wide text-white/85 truncate selectable-text" title="${escapeDisplayText(endpoint)}">${escapeDisplayText(endpoint)}</div>`}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="pt-4 border-t border-white/10">
+                                        <div class="flex items-center justify-between gap-4 h-5 mb-2 whitespace-nowrap">
+                                            <span class="text-[9.5px] tracking-[0.14em] text-white/38">SPKI SHA-256 (Base64Url)</span>
+                                            <div class="flex items-center gap-3 shrink-0 whitespace-nowrap">
+                                                ${m.tlsConfirm ? `
+                                                    <span class="text-[10px] text-white/50">确认轮换？</span>
+                                                    <button class="editorial-text-btn text-[10px] text-amber-300 hover:text-amber-200" data-action="confirm-mobile-tls-rotate">[ 确认 ]</button>
+                                                    <button class="editorial-text-btn text-[10px] text-white/45 hover:text-white" data-action="cancel-mobile-tls-rotate">[ 取消 ]</button>
+                                                ` : '<button class="editorial-text-btn text-[10px] text-white/60 hover:text-white" data-action="begin-mobile-tls-rotate">[ 轮换证书 ]</button>'}
+                                            </div>
+                                        </div>
+                                        <div class="min-h-[2rem] flex items-center">
+                                            <div id="mobile-spki-text" class="w-full text-[13.5px] font-mono tracking-wide text-white/80 break-all md:break-normal md:truncate selectable-text" title="${escapeDisplayText(m.spki || '—')}">${escapeDisplayText(m.spki || '—')}</div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        `;
+                    }
+                } else if (activeTab === 'memory') {
                     innerContent = `
                         <div class="space-y-6 pt-1 text-left">
                             <div class="grid grid-cols-3 gap-6">
@@ -9730,23 +10811,273 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                         ${innerContent}
                     </div>
                 `, animate);
-                renderPagerControls(0, 1, '');
+                if (activeTab === 'mobile') {
+                    if (WBState.mobile?.window?.open) startMobileCountdown();
+                    else updateMobileCountdownText();
+                    if (WBState.mobileView === 'devices') {
+                        const totalDevices = (WBState.mobile.devices || []).filter(d => !d.revoked).length;
+                        const pageSize = Number(WBState.mobile.devicePageSize) || 4;
+                        const totalPages = Math.max(1, Math.ceil(totalDevices / pageSize));
+                        renderPagerControls(WBState.mobile.devicePage || 0, totalPages, 'changeMobileDevicePage', totalPages > 1);
+                    } else {
+                        renderPagerControls(0, 1, '');
+                    }
+                } else {
+                    renderPagerControls(0, 1, '');
+                }
                 return;
             }
         }
 
+        function stopMobileCountdown() {
+            if (WBState.mobile && WBState.mobile.countdownTimer) {
+                clearInterval(WBState.mobile.countdownTimer);
+                WBState.mobile.countdownTimer = null;
+            }
+        }
+
+        function syncMobileData(status) {
+            const m = WBState.mobile || (WBState.mobile = {});
+            m.enabled = status?.enabled !== false;
+            m.running = Boolean(status?.running);
+            m.listen = typeof status?.listen === 'string' ? status.listen : '';
+            m.endpointUrl = typeof status?.endpoint_url === 'string' ? status.endpoint_url : '';
+            m.autoEndpointUrl = typeof status?.auto_endpoint_url === 'string' ? status.auto_endpoint_url : '';
+            m.publicEndpoint = typeof status?.public_endpoint === 'string' ? status.public_endpoint : '';
+            m.spki = typeof status?.spki_sha256 === 'string' ? status.spki_sha256 : '';
+            m.window = status?.window && typeof status.window === 'object'
+                ? status.window
+                : { open: false, remaining_sec: 0, code: '', reason: m.enabled ? 'closed' : 'disabled' };
+            m.devices = Array.isArray(status?.devices) ? status.devices : [];
+            const totalPages = Math.max(1, Math.ceil(m.devices.filter(d => !d.revoked).length / (Number(m.devicePageSize) || 4)));
+            m.devicePage = Math.min(Math.max(0, Number(m.devicePage) || 0), totalPages - 1);
+        }
+
+        function updateMobilePairingKPI(open, left) {
+            const label = document.getElementById('spec-label-1');
+            const value = document.getElementById('page-spec-1');
+            if (label) label.textContent = '配对窗口';
+            if (value) value.textContent = open && left > 0 ? `${left}s` : '关闭';
+        }
+
+        function updateMobileCountdownText() {
+            const m = WBState.mobile || {};
+            const win = m.window || {};
+            const codeEl = document.getElementById('mobile-pair-code');
+            if (!win.open) {
+                if (codeEl) { codeEl.textContent = '------'; codeEl.classList.add('text-white/30'); codeEl.classList.remove('text-white'); }
+                updateMobilePairingKPI(false, 0);
+                return;
+            }
+            const left = Math.max(0, Math.ceil(Number(win.expires_at || 0) - Date.now() / 1000));
+            win.remaining_sec = left;
+            if (codeEl) codeEl.textContent = win.code || '------';
+            updateMobilePairingKPI(true, left);
+        }
+
+        function startMobileCountdown() {
+            stopMobileCountdown();
+            const m = WBState.mobile || {};
+            updateMobileCountdownText();
+            if (!m.window || !m.window.open) return;
+            m.countdownTimer = setInterval(() => {
+                const win = WBState.mobile?.window;
+                if (!win || !win.open) { stopMobileCountdown(); return; }
+                if (Number(win.expires_at || 0) <= Date.now() / 1000) {
+                    win.open = false;
+                    win.reason = 'expired';
+                    win.code = '';
+                    win.remaining_sec = 0;
+                    updateMobileCountdownText();
+                    stopMobileCountdown();
+                    notifyEditorialStatus('MOBILE PAIRING WINDOW EXPIRED');
+                    return;
+                }
+                updateMobileCountdownText();
+            }, 1000);
+        }
+
+        async function refreshMobilePairingStatus(options = {}) {
+            const animate = Boolean(options?.animate);
+            const notify = Boolean(options?.notify);
+            if (options?.triggerNote && typeof soundscape !== 'undefined' && soundscape && typeof soundscape.triggerTileNote === 'function') {
+                soundscape.triggerTileNote(6);
+            }
+            if (!IS_PROD_ENV) {
+                if (animate) {
+                    requestStageTransition('tab-swap');
+                    renderEditorialStage(true);
+                }
+                if (notify) notifyEditorialStatus('MOBILE DEVICES -> REFRESHED');
+                return null;
+            }
+            const finish = animate ? beginActionFeedback(null, null, 'mobile:refresh') : null;
+            if (finish?.locked) return null;
+            let result = null;
+            try {
+                result = await safeApiFetch('/panel/api/mobile/status', {}, 3500);
+            } finally {
+                finish?.(result ? 'success' : 'error');
+            }
+            if (result) {
+                syncMobileData(result);
+                if (animate) requestStageTransition('tab-swap');
+                renderEditorialStage(animate);
+                if (notify) notifyEditorialStatus('MOBILE DEVICES -> REFRESHED');
+            } else if (notify) {
+                notifyEditorialStatus('MOBILE DEVICES REFRESH FAILED');
+            }
+            return result;
+        }
+
+        window.changeMobileDevicePage = function(page) {
+            const m = WBState.mobile || (WBState.mobile = {});
+            m.devicePage = Math.max(0, Number(page) || 0);
+            requestStageTransition('tab-swap');
+            renderEditorialStage(true);
+        };
+
+        window.beginMobileEndpointEdit = function() {
+            const m = WBState.mobile || (WBState.mobile = {});
+            m.endpointDraft = m.publicEndpoint || '';
+            m.endpointEditing = true;
+            m.tlsConfirm = false;
+            renderEditorialStage(false);
+        };
+
+        window.cancelMobileEndpointEdit = function() {
+            const m = WBState.mobile || (WBState.mobile = {});
+            m.endpointEditing = false;
+            m.endpointDraft = '';
+            renderEditorialStage(false);
+        };
+
+        window.saveMobileEndpoint = async function(value) {
+            if (!IS_PROD_ENV) { notifyEditorialStatus('MOBILE ENDPOINT // PROD ONLY'); return; }
+            const expectedRevision = apiRevisions.config || normalizeRevision(WBState.revisions?.config) || 0;
+            const body = { mobile: { public_endpoint: String(value || '').trim() }, expected_revision: expectedRevision };
+            const result = await safeApiFetch('/panel/api/config', {
+                method: 'POST',
+                body: JSON.stringify(body)
+            }, 10000);
+            if (!result?.ok) {
+                notifyEditorialStatus('MOBILE ENDPOINT SAVE FAILED');
+                return;
+            }
+            const m = WBState.mobile || (WBState.mobile = {});
+            m.endpointEditing = false;
+            m.endpointDraft = '';
+            await refreshMobilePairingStatus();
+            notifyEditorialStatus(value ? 'MOBILE ENDPOINT SAVED' : 'MOBILE ENDPOINT RESTORED TO AUTO');
+        };
+
+        window.restoreMobileEndpoint = function() {
+            return window.saveMobileEndpoint('');
+        };
+
+        window.beginMobileTlsRotate = function() {
+            const m = WBState.mobile || (WBState.mobile = {});
+            m.tlsConfirm = true;
+            m.endpointEditing = false;
+            renderEditorialStage(false);
+        };
+
+        window.cancelMobileTlsRotate = function() {
+            const m = WBState.mobile || (WBState.mobile = {});
+            m.tlsConfirm = false;
+            renderEditorialStage(false);
+        };
+
+        window.confirmMobileTlsRotate = async function() {
+            if (!IS_PROD_ENV) { notifyEditorialStatus('MOBILE TLS ROTATE // PROD ONLY'); return; }
+            const result = await safeApiFetch('/panel/api/mobile/tls/rotate', { method: 'POST', body: '{}' }, 10000);
+            if (!result?.ok || !result.spki_sha256) {
+                notifyEditorialStatus(result?.error || 'MOBILE TLS ROTATE FAILED');
+                return;
+            }
+            const m = WBState.mobile || (WBState.mobile = {});
+            m.tlsConfirm = false;
+            m.spki = result.spki_sha256;
+            m.endpointUrl = result.endpoint_url || m.endpointUrl;
+            m.autoEndpointUrl = result.auto_endpoint_url || m.autoEndpointUrl;
+            m.publicEndpoint = typeof result.public_endpoint === 'string' ? result.public_endpoint : m.publicEndpoint;
+            await refreshMobilePairingStatus();
+            notifyEditorialStatus('MOBILE TLS CERTIFICATE ROTATED');
+        };
+
+        document.addEventListener('keydown', (event) => {
+            const input = event.target;
+            if (!input || input.id !== 'mobile-public-endpoint') return;
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                if (typeof window.saveMobileEndpoint === 'function') window.saveMobileEndpoint(input.value || '');
+            } else if (event.key === 'Escape') {
+                event.preventDefault();
+                if (typeof window.cancelMobileEndpointEdit === 'function') window.cancelMobileEndpointEdit();
+            }
+        });
+
+        window.refreshMobilePairingStatus = refreshMobilePairingStatus;
+        window.generateMobilePairingCode = async function() {
+            if (!IS_PROD_ENV) { notifyEditorialStatus('MOBILE PAIRING // PROD ONLY'); return; }
+            try {
+                const result = await safeApiFetch('/panel/api/mobile/pair/code', { method: 'POST', body: '{}' }, 5000);
+                if (!result?.ok || !result.code) {
+                    notifyEditorialStatus(result?.error || 'MOBILE PAIRING CODE FAILED');
+                    return;
+                }
+                syncMobileData({ ...WBState.mobile, window: {
+                    open: true,
+                    code: result.code,
+                    expires_at: result.expires_at,
+                    remaining_sec: result.expires_in,
+                    reason: 'open'
+                }, endpoint_url: result.endpoint_url || WBState.mobile.endpointUrl,
+                    auto_endpoint_url: result.auto_endpoint_url || WBState.mobile.autoEndpointUrl,
+                    public_endpoint: typeof result.public_endpoint === 'string' ? result.public_endpoint : WBState.mobile.publicEndpoint,
+                    spki_sha256: result.spki_sha256 || WBState.mobile.spki });
+                renderEditorialStage(true);
+                notifyEditorialStatus('MOBILE PAIRING CODE GENERATED // 60S');
+                soundscape.triggerTileNote(6);
+            } catch (_) {
+                notifyEditorialStatus('MOBILE PAIRING CODE FAILED');
+            }
+        };
+
+        window.revokeMobileDevice = async function(id) {
+            if (!id || !IS_PROD_ENV) return;
+            try {
+                const result = await safeApiFetch('/panel/api/mobile/devices/revoke', {
+                    method: 'POST',
+                    body: JSON.stringify({ id })
+                }, 5000);
+                if (!result?.ok) {
+                    notifyEditorialStatus(result?.error || 'DEVICE REVOKE FAILED');
+                    return;
+                }
+                WBState.mobile.devices = (WBState.mobile.devices || []).filter(d => d.id !== id);
+                renderEditorialStage(false);
+                notifyEditorialStatus('MOBILE DEVICE REVOKED // SSE CLOSED');
+            } catch (_) {
+                notifyEditorialStatus('DEVICE REVOKE FAILED');
+            }
+        };
+
         window.switchSystemSettingsTab = function(tab) {
-            if (tab !== 'base' && tab !== 'memory') return;
+            if (tab !== 'base' && tab !== 'memory' && tab !== 'mobile') return;
             WBState.systemSettingsTab = tab;
+            if (tab !== 'mobile') stopMobileCountdown();
             try {
                 if (typeof localStorage !== 'undefined') localStorage.setItem('wb_system_settings_tab', tab);
             } catch (_) {}
             if (typeof soundscape !== 'undefined' && soundscape && typeof soundscape.triggerTileNote === 'function') {
                 soundscape.triggerTileNote(6);
             }
-            notifyEditorialStatus('SYSTEM CONFIG -> ' + (tab === 'memory' ? 'MEMORY SETTINGS' : 'BASE SETTINGS'));
+            const tabLabel = tab === 'memory' ? 'MEMORY SETTINGS' : (tab === 'mobile' ? 'MOBILE PAIRING' : 'BASE SETTINGS');
+            notifyEditorialStatus('SYSTEM CONFIG -> ' + tabLabel);
             requestStageTransition('tab-swap');
             renderEditorialStage(true);
+            if (tab === 'mobile') refreshMobilePairingStatus();
         };
 
         window.restoreMemorySettingsDefaults = function() {
@@ -10753,6 +12084,44 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
 
         let maintenanceFastPollTimer = null;
         let maintenanceFastPollInFlight = false;
+        let maintenanceIdlePollTimer = null;
+        let maintenanceIdlePollInFlight = false;
+
+        function ensureMaintenanceIdlePolling() {
+            if (maintenanceIdlePollTimer) return;
+            const poll = async () => {
+                if (maintenanceFastPollTimer || maintenanceIdlePollInFlight) return;
+                if (!['tasks', 'scheduler'].includes(WBState.currentChapter)) {
+                    stopMaintenanceIdlePolling();
+                    return;
+                }
+                maintenanceIdlePollInFlight = true;
+                try {
+                    const status = await safeApiFetch('/panel/api/maintenance/status', {}, 5000);
+                    if (status) {
+                        const changed = syncMaintenanceData(status);
+                        if (changed && ['tasks', 'scheduler'].includes(WBState.currentChapter)) {
+                            renderEditorialStage(false, true);
+                        }
+                        if (status.running) ensureMaintenanceFastPolling();
+                    }
+                } catch (_) {
+                    // The interval remains armed; the next tick recovers naturally.
+                } finally {
+                    maintenanceIdlePollInFlight = false;
+                }
+            };
+            maintenanceIdlePollTimer = setInterval(poll, 5000);
+            if (maintenanceIdlePollTimer && typeof maintenanceIdlePollTimer.unref === 'function') maintenanceIdlePollTimer.unref();
+        }
+
+        function stopMaintenanceIdlePolling() {
+            if (maintenanceIdlePollTimer) {
+                clearInterval(maintenanceIdlePollTimer);
+                maintenanceIdlePollTimer = null;
+            }
+            maintenanceIdlePollInFlight = false;
+        }
 
         function ensureMaintenanceFastPolling() {
             if (maintenanceFastPollTimer) return;
@@ -10777,6 +12146,14 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                     }
                     if (!WBState.tasks.running) {
                         stopMaintenanceFastPolling();
+                        // 任务刚结束：当前 status 已是收尾快照，再补一次排程并只渲染一次。
+                        const schedule = await safeApiFetch('/panel/api/tasks/schedule', {}, 4000);
+                        if (schedule && syncTaskScheduleData(schedule)) updateTaskScheduleVisual(schedule.enabled, true);
+                        if (isChapterEpochCurrent(pollChapterEpoch, pollChapter)
+                            && ['tasks', 'scheduler'].includes(WBState.currentChapter)) {
+                            renderEditorialStage(false, true);
+                            ensureMaintenanceIdlePolling();
+                        }
                     }
                 } catch (_) {}
                 finally {
@@ -10808,7 +12185,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                 ? steps.filter(step => !['token', 'keepalive'].includes(String(step || '').trim().toLowerCase()))
                 : [];
             if (Array.isArray(steps) && steps.length > 0 && requestedSteps.length === 0) {
-                notifyEditorialStatus('访问令牌续期仅由系统 22:00 自动执行，无手动执行权限');
+                notifyEditorialStatus('访问令牌续期由系统每日抽签及 24 小时到期兜底自动执行，无手动执行权限');
                 finishFeedback('error');
                 maintenanceStarting = false;
                 return;
@@ -10866,7 +12243,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
         function runFourStepPipeline() {
             const steps = DAILY_TASK_STEPS;
             if (IS_PROD_ENV) {
-                return startMaintenance(steps);
+                return startMaintenance();
             }
             if (WBState.tasks.running) return;
             clearPipelineTimers();
@@ -10994,21 +12371,17 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
             WBState.tasks.steps.forEach((st, idx) => {
                 const rows = document.querySelectorAll("#editorial-stage-body .editorial-row");
                 const rowEl = rows[idx];
-                const stateSpan = rowEl?.children?.[5];
+                const stateSpan = rowEl?.querySelector?.('[data-task-state]');
                 if (stateSpan) {
-                    scrambleText(stateSpan, resolveTaskStatePresentation(st, idx).stateLabel, 360);
+                    const presentation = resolveTaskStatePresentation(st, idx);
+                    scrambleText(stateSpan, presentation.stateLabel, 360);
+                    stateSpan.title = presentation.stateHint || presentation.stateLabel;
                 }
                 // 切换时不通过 innerHTML 销毁重建 DOM，保持 DOM 节点持久，实现平滑反向 transition
                 const shell = rowEl?.querySelector(".task-line-shell");
                 if (shell) {
-                    const activeTrack = shell.querySelector(".task-active-track");
-                    const grayTrack = shell.querySelector(".task-gray-track");
-                    if (activeTrack) activeTrack.style.width = isP ? '0%' : '100%';
-                    if (grayTrack) {
-                        grayTrack.style.width = isP ? '100%' : '0%';
-                        grayTrack.style.boxShadow = isP ? '-2.5px 0 0 0 #050605' : 'none';
-                    }
-                    const durSpan = rowEl.children[4];
+                    applyTaskTrackVisual(shell, st, { animate: true });
+                    const durSpan = rowEl.querySelector?.('[data-task-duration]');
                     if (durSpan) durSpan.textContent = st.dur;
                 } else {
                     updateTaskRowInPlace(idx);
@@ -11057,6 +12430,7 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
         }
 
         function clearLocalSession() {
+            if (typeof stopTelemetryPolling === 'function') stopTelemetryPolling();
             csrfToken = '';
             window.csrfToken = '';
             localStorage.removeItem('wb_csrf_token');
@@ -11645,6 +13019,60 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
             }
         }
 
+        function cooldownInspectView(acc) {
+            const nowMs = Date.now();
+            const breakerMs = parseCooldownEpoch(acc?.breakerUntil);
+            const untilMs = parseCooldownEpoch(acc?.coolUntil);
+            const coolSec = Math.max(0, Number(acc?.coolSec) || 0);
+            const tableRows = activeModelCooldowns(acc).map(row => ({
+                label: row.model || '—',
+                expiryMs: row.expiryMs
+            }));
+            if (tableRows.length === 0) {
+                if (breakerMs > nowMs) {
+                    tableRows.push({ label: '全账号熔断', expiryMs: breakerMs });
+                } else if (untilMs > nowMs) {
+                    tableRows.push({ label: '全账号限流', expiryMs: untilMs });
+                } else if (coolSec > 0) {
+                    tableRows.push({
+                        label: String(acc.coolKind || '').toLowerCase() === 'breaker' ? '全账号熔断' : '全账号限流',
+                        expiryMs: nowMs + coolSec * 1000
+                    });
+                }
+            }
+            const pageSize = 4;
+            const totalPages = Math.max(1, Math.ceil(tableRows.length / pageSize));
+            const safeCur = Math.min(Math.max(0, Number(WBState.cooldownInspectPage) || 0), totalPages - 1);
+            WBState.cooldownInspectPage = safeCur;
+            const slice = tableRows.slice(safeCur * pageSize, (safeCur + 1) * pageSize);
+            const rowHtml = slice.map((row, idx) => `
+                <div class="editorial-row py-2.5 grid items-center text-xs text-left w-full"
+                     style="grid-template-columns: minmax(240px, 1fr) 156px 96px; column-gap: 24px;"
+                     data-hover-vertex="${(safeCur * pageSize + idx) * 2}" data-hover-label="COOL // ${escapeDisplayText(String(row.label || '').toUpperCase())}">
+                    <span class="text-white font-mono text-[11.5px] tracking-tight text-left truncate" title="${escapeDisplayText(row.label)}">${escapeDisplayText(row.label)}</span>
+                    <span class="text-white/75 font-['Space_Grotesk'] tabular-nums text-left">${formatCooldownStamp(row.expiryMs, nowMs, true)}</span>
+                    <span class="tone-guard font-['Space_Grotesk'] tabular-nums text-left" data-cooldown-remaining="${row.expiryMs}">${formatCooldownHms(row.expiryMs, nowMs)}</span>
+                </div>
+            `).join('');
+            return {
+                page: safeCur,
+                totalPages,
+                html: `
+                    <div class="text-left">
+                        <div class="flex items-center space-x-4 mb-2 text-left">
+                            <span class="text-white text-xs font-medium truncate">${escapeDisplayText(acc.name || acc.uid)}</span>
+                            <span class="text-white/40 text-[10.5px] font-['Space_Grotesk'] tracking-wider shrink-0">${escapeDisplayText(acc.region || '—')}</span>
+                        </div>
+                        <div>${rowHtml || '<div class="py-6 text-xs text-white/35 text-left">当前无生效的限流冷却</div>'}</div>
+                    </div>
+                `
+            };
+        }
+
+        function cooldownInspectMarkup(acc) {
+            return cooldownInspectView(acc).html;
+        }
+
         // ==================== 章节填充、柔和过渡动画与底部功能按钮联动 ====================
         function populateProjectPageContent(rawId, animateContent = true) {
             let resolvedId = rawId;
@@ -11655,9 +13083,11 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
             const meta = CHAPTER_META[resolvedId] || CHAPTER_META.overview;
             const previousChapter = WBState.currentChapter;
             WBState.currentChapter = resolvedId;
+            if (resolvedId !== 'encryption' || WBState.systemSettingsTab !== 'mobile') stopMobileCountdown();
             if (previousChapter !== resolvedId) advanceChapterEpoch();
             WBState.overrideSphere = false;
             WBState.selectedAccountUid = null;
+            WBState.cooldownInspectUid = null;
             WBState.accountNodePage = 0;
             WBState.accountSubmode = null;
             WBState.importingSub = false;
@@ -11720,6 +13150,11 @@ l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.1.1'
                 suppressStageChromeSync = false;
             }
             triggerInFrameGeometryMorph(meta.geoId);
+            if (typeof syncSphereToggleLabel === 'function') syncSphereToggleLabel();
+            if (typeof syncTelemetryPolling === 'function') syncTelemetryPolling();
+            if (['overview', 'gateway', 'sphere'].includes(resolvedId) && typeof sampleTelemetryNow === 'function' && typeof canPollTelemetry === 'function' && canPollTelemetry()) {
+                void sampleTelemetryNow();
+            }
         }
 
         
@@ -12704,6 +14139,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 
         function triggerReturnToMatrix() {
             setPreviewFrameState('idle');
+            if (typeof stopTelemetryPolling === 'function') stopTelemetryPolling();
             WBState.egressProbed = false;
             if (WBState.tasks) WBState.tasks.twoStageTokenArmed = false;
             if (pageTransition.state !== 'IN_PAGE' && pageTransition.state !== 'EXPANDING_TO_PAGE') return;
@@ -12788,51 +14224,46 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             if (uptimeValEl) uptimeValEl.textContent = formatUptime(WBState.uptimeSec);
         }
 
-        let statusPollRunning = false;
-        setInterval(async () => {
-            if (!IS_PROD_ENV || !mainSceneActive || statusPollRunning) return;
-            statusPollRunning = true;
-            const statusChapterEpoch = chapterEpoch;
-            const statusChapter = WBState.currentChapter;
-            try {
-                const overview = await safeApiFetch('/panel/api/overview', {}, 10000);
-                if (overview) {
-                    WBState.cpuAvailable = overview.service_cpu_available === true;
-                    if (WBState.cpuAvailable) { WBState.cpuPct = overview.service_cpu_percent; WBState.cpuHistory.shift(); WBState.cpuHistory.push(WBState.cpuPct); }
-                    WBState.serviceMemoryAvailable = overview.service_memory_available === true;
-                    if (WBState.serviceMemoryAvailable) WBState.memMb = overview.service_memory_bytes / 1048576;
-                }
-                if (typeof overview?.uptime_sec === 'number') WBState.uptimeSec = overview.uptime_sec;
-                const traffic = await safeApiFetch('/panel/api/meta/stats', {}, 10000);
-                WBState.trafficAvailable = !!traffic && !traffic.demo && (!traffic.running || !!traffic.sampled_at);
-                if (WBState.trafficAvailable) {
-                    WBState.downMbps = traffic.download_speed / 1048576;
-                    WBState.upMbps = traffic.upload_speed / 1048576;
-                    WBState.downHistory.shift(); WBState.downHistory.push(WBState.downMbps);
-                    WBState.upHistory.shift(); WBState.upHistory.push(WBState.upMbps);
-                }
-                if (WBState.serviceMemoryAvailable) {
-                    WBState.memHistory.shift(); WBState.memHistory.push(WBState.memMb);
-                }
-                if (!isChapterEpochCurrent(statusChapterEpoch, statusChapter)) return;
-                if (pageTransition.state === 'IN_PAGE' && ['tasks', 'scheduler'].includes(WBState.currentChapter)) {
-                    const status = await safeApiFetch('/panel/api/maintenance/status', {}, 10000);
-                    if (status && syncMaintenanceData(status)) renderEditorialStage(false, true);
-                    const schedule = await safeApiFetch('/panel/api/tasks/schedule', {}, 10000);
-                    if (schedule && syncTaskScheduleData(schedule)) updateTaskScheduleVisual(schedule.enabled, true);
-                }
-            } finally { statusPollRunning = false; }
-        }, 10000);
-
         let isEmailCopying = false;
         let emailCopyTimer = null;
         function updateBottomRightUptime() {
+            if (WBState.currentChapter === 'overview' && pageTransition.state === 'IN_PAGE') {
+                const overviewUptime = document.getElementById('ov-val-uptime');
+                if (overviewUptime) overviewUptime.textContent = formatUptime(WBState.uptimeSec);
+            }
             if (isEmailCopying) return;
             const el = document.getElementById('email-text');
             if (el) el.textContent = `[ UPTIME // ${formatUptime(WBState.uptimeSec)} ]`;
         }
 
         let telemetryPollRunning = false;
+        let telemetryPollTimer = null;
+        const TELEMETRY_POLL_CHAPTERS = new Set(['overview', 'gateway', 'sphere']);
+        function canPollTelemetry() {
+            if (typeof document !== 'undefined' && document.hidden) return false;
+            if (pageTransition.state !== 'IN_PAGE' && pageTransition.state !== 'EXPANDING_TO_PAGE') return false;
+            if (!TELEMETRY_POLL_CHAPTERS.has(WBState.currentChapter)) return false;
+            return Boolean(csrfToken) || serverSession?.authenticated === true;
+        }
+        function stopTelemetryPolling() {
+            if (telemetryPollTimer) clearInterval(telemetryPollTimer);
+            telemetryPollTimer = null;
+        }
+        function startTelemetryPolling() {
+            if (telemetryPollTimer || !canPollTelemetry()) return;
+            void sampleTelemetryNow();
+            telemetryPollTimer = setInterval(() => {
+                if (!canPollTelemetry()) {
+                    stopTelemetryPolling();
+                    return;
+                }
+                void sampleTelemetryNow();
+            }, 1000);
+        }
+        function syncTelemetryPolling() {
+            if (canPollTelemetry()) startTelemetryPolling();
+            else stopTelemetryPolling();
+        }
         async function sampleTelemetryNow() {
             if (!IS_PROD_ENV || telemetryPollRunning) return;
             telemetryPollRunning = true;
@@ -12854,6 +14285,8 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     if (WBState.trafficAvailable) {
                         WBState.upMbps = (Number(data.upload_speed) || 0) / 1048576;
                         WBState.downMbps = (Number(data.download_speed) || 0) / 1048576;
+                    } else if (!hasStoredOverviewMode()) {
+                        WBState.overviewMode = 'RESOURCE';
                     }
                     if (typeof data.uptime_sec === 'number') {
                         WBState.uptimeSec = data.uptime_sec;
@@ -12876,47 +14309,17 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 }
             }
         }
-        // 开屏立即进行首拍采样，无需等待1秒
-        sampleTelemetryNow();
+        // 用户登录/进入面板后由 loadAuthenticatedPanelData 首拍采样；秒级心跳不再联网。
+        // 仅概览/网关/球体页启用 1 秒本机遥测轮询；离开页面或隐藏时立即停表。
 
-        // 秒级实时心跳：静默更新数值（animate=false，绝不重播入场动画或产生抖动）
+        // 秒级 UPTIME 心跳：只做本地时间跳动，不发起任何网络请求。
         setInterval(() => {
             WBState.uptimeSec++;
             updateBottomRightUptime();
-            if (IS_PROD_ENV) {
-                sampleTelemetryNow();
-                return;
-            }
-            let coolingChanged = false;
-            WBState.accounts.forEach(acc => {
-                if (acc.state === 'COOLING' && acc.coolSec > 0) {
-                    acc.coolSec--;
-                    if (acc.coolSec <= 0) {
-                        acc.state = 'HEALTHY';
-                        coolingChanged = true;
-                    }
-                }
-            });
-
-            WBState.downMbps = +(23.5 + Math.sin(Date.now() * 0.0013) * 3.8 + (Math.random() - 0.5) * 1.4).toFixed(2);
-            WBState.upMbps   = +(1.35 + Math.cos(Date.now() * 0.0017) * 0.28 + (Math.random() - 0.5) * 0.12).toFixed(2);
-            WBState.cpuPct   = +(14.5 + Math.sin(Date.now() * 0.0011) * 4.2 + (Math.random() - 0.5) * 1.6).toFixed(1);
-            WBState.memMb    = +(48.2 + Math.cos(Date.now() * 0.0009) * 1.4 + (Math.random() - 0.5) * 0.4).toFixed(1);
-            WBState.downHistory.shift(); WBState.downHistory.push(WBState.downMbps);
-            WBState.upHistory.shift();   WBState.upHistory.push(WBState.upMbps);
-            WBState.cpuHistory.shift();  WBState.cpuHistory.push(WBState.cpuPct);
-            WBState.memHistory.shift();  WBState.memHistory.push(WBState.memMb);
-
-            if (pageTransition.state === 'IN_PAGE') {
-                updateEditorialKeyFigures(false);
-                if (WBState.currentChapter === 'overview' || WBState.currentChapter === 'gateway' || WBState.currentChapter === 'sphere') {
-                    // 心跳刷新：采用就地静默更新 (In-Place)，彻底杜绝清空重建 DOM 导致的字体乱跳
-                    updateOverviewStageInPlace();
-                } else if (WBState.currentChapter === 'accounts' && coolingChanged && !WBState.accountSubmode && !WBState.selectedAccountUid) {
-                    renderEditorialStage(false, true);
-                }
-            }
         }, 1000);
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', syncTelemetryPolling);
+        }
 
         // ==================== 主场景与内页全量事件绑定 ====================
         worldCanvas.addEventListener('click', (e) => {
@@ -13020,16 +14423,27 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             notifyEditorialStatus('3D HARMONIC RESONANCE SWEEP');
         });
 
+        function syncSphereToggleLabel() {
+            const toggle = document.getElementById('btn-toggle-sphere');
+            if (toggle) toggle.textContent = WBState.overrideSphere ? '[ OBELISK ]' : '[ SPHERE ]';
+        }
+
         document.getElementById('btn-toggle-sphere')?.addEventListener('click', () => {
             WBState.overrideSphere = !WBState.overrideSphere;
             const targetGeo = WBState.overrideSphere ? 'sphere' : (CHAPTER_META[WBState.currentChapter]?.geoId || 'overview');
             triggerInFrameGeometryMorph(targetGeo);
+            syncSphereToggleLabel();
             soundscape.triggerTileNote(9);
         });
 
         // 底部按钮 1：高价值视角切换与核心写操作（含拉取模型与时间-错误量数学模型切换）
         document.getElementById('btn-page-chord').addEventListener('click', () => {
             const ch = WBState.currentChapter;
+            if (['tasks', 'scheduler'].includes(ch)) {
+                if (typeof ensureMaintenanceIdlePolling === 'function') ensureMaintenanceIdlePolling();
+            } else if (typeof stopMaintenanceIdlePolling === 'function') {
+                stopMaintenanceIdlePolling();
+            }
             if (ch === 'sphere') {
                 const btn1 = document.getElementById('btn-page-chord');
                 const clearBtnUpdateClasses = () => {
@@ -13217,7 +14631,13 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 try { if (typeof localStorage !== 'undefined') localStorage.setItem('wb_overview_mode', WBState.overviewMode); } catch (_) {}
                 notifyEditorialStatus(WBState.overviewMode === 'RESOURCE' ? 'VIEW -> CPU & MEMORY CURVE' : 'VIEW -> NETWORK THROUGHPUT CURVE');
                 renderEditorialStage(true);
+                if (typeof syncTelemetryPolling === 'function') syncTelemetryPolling();
+                if (typeof sampleTelemetryNow === 'function' && typeof canPollTelemetry === 'function' && canPollTelemetry()) void sampleTelemetryNow();
             } else if (ch === 'accounts') {
+                if (WBState.cooldownInspectUid) {
+                    void refreshCooldownInspectedAccount(WBState.cooldownInspectUid);
+                    return;
+                }
                 if (WBState.selectedAccountUid || WBState.selectingSystemDefault) {
                     WBState.selectedAccountUid = null;
                     WBState.selectingSystemDefault = false;
@@ -13362,6 +14782,16 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     renderEditorialStage(true);
                 }
             } else if (ch === 'encryption') {
+                if (WBState.systemSettingsTab === 'mobile') {
+                    if (WBState.mobileView === 'devices') {
+                        if (typeof window.refreshMobilePairingStatus === 'function') {
+                            window.refreshMobilePairingStatus({ animate: true, notify: true, triggerNote: true });
+                        }
+                        return;
+                    }
+                    if (typeof window.generateMobilePairingCode === 'function') window.generateMobilePairingCode();
+                    return;
+                }
                 if (WBState.systemSettingsTab === 'memory') {
                     const elMb = document.getElementById('cfg-max-body-mb');
                     const elConc = document.getElementById('cfg-max-concurrent');
@@ -13861,9 +15291,17 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             }
             soundscape.triggerTileNote(5);
             if (ch === 'overview' || ch === 'gateway') {
-                navigator.clipboard?.writeText('http://127.0.0.1:7863/v1');
-                notifyEditorialStatus('COPIED // HTTP://127.0.0.1:7863/V1');
+                const endpoint = `${resolvePanelOrigin()}/v1`;
+                navigator.clipboard?.writeText(endpoint);
+                notifyEditorialStatus(`COPIED // ${endpoint.toUpperCase()}`);
             } else if (ch === 'accounts') {
+                if (WBState.cooldownInspectUid) {
+                    WBState.cooldownInspectUid = null;
+                    soundscape.triggerTileNote(4);
+                    updateEditorialKeyFigures(true);
+                    renderEditorialStage(true);
+                    return;
+                }
                 if (WBState.selectedAccountUid || WBState.selectingSystemDefault) {
                     WBState.accountNodeSortMode = WBState.accountNodeSortMode === 'NAME' ? 'LATENCY' : 'NAME';
                     WBState.accountNodePage = 0;
@@ -13922,6 +15360,28 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     exportIncidentLogsJson();
                 }
             } else if (ch === 'encryption') {
+                if (WBState.systemSettingsTab === 'mobile') {
+                    const m = WBState.mobile || (WBState.mobile = {});
+                    if (WBState.mobileView === 'devices') {
+                        WBState.mobileView = 'pairing';
+                        m.devicePage = 0;
+                        m.endpointEditing = false;
+                        m.tlsConfirm = false;
+                        requestStageTransition('tab-swap');
+                        notifyEditorialStatus('MOBILE PAIRING -> PAIRING VIEW');
+                        renderEditorialStage(true);
+                    } else {
+                        WBState.mobileView = 'devices';
+                        m.devicePage = 0;
+                        m.endpointEditing = false;
+                        m.tlsConfirm = false;
+                        requestStageTransition('tab-swap');
+                        notifyEditorialStatus('MOBILE PAIRING -> DEVICE MANAGEMENT');
+                        renderEditorialStage(true);
+                        if (typeof window.refreshMobilePairingStatus === 'function') window.refreshMobilePairingStatus();
+                    }
+                    return;
+                }
                 if (WBState.systemSettingsTab === 'memory') {
                     if (typeof window.restoreMemorySettingsDefaults === 'function') {
                         window.restoreMemorySettingsDefaults();
@@ -14181,14 +15641,22 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         // 顶栏全局数据刷新（刷新账号池、用量、积分构成、错误记录）
         // 顶栏轻量快速刷新：仅刷新账号池额度、用量积分、构成和错误记录（不测速出口、不全量重置）
         async function triggerGlobalDataRefresh() {
-            const finishFeedback = beginActionFeedback(feedbackTarget, null, 'global:refresh');
+            if (triggerGlobalDataRefresh._inflight) return;
+            const finishFeedback = beginActionFeedback(null, null, 'global:refresh');
             if (finishFeedback.locked) return;
+            triggerGlobalDataRefresh._inflight = true;
+            try {
             soundscape.triggerTileNote(7);
             if (!IS_PROD_ENV) { finishFeedback('error'); notifyEditorialStatus('REFRESH UNAVAILABLE // DEMO DATA IS READ-ONLY'); return; }
             const result = await safeApiFetch('/panel/api/refresh', { method: 'POST', body: '{}' }, 30000, true);
             if (!result || typeof result !== 'object') {
                 finishFeedback('error');
                 notifyEditorialStatus('刷新失败 // 服务连接异常');
+                return;
+            }
+            if (result.error === 'refresh_in_flight') {
+                finishFeedback('idle');
+                notifyEditorialStatus(result.message || '全局刷新正在进行中，请稍候');
                 return;
             }
             const snapshot = result.snapshot && typeof result.snapshot === 'object' && Object.keys(result.snapshot).length > 0
@@ -14212,7 +15680,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     safeApiFetch('/panel/api/overview', {}, 10000),
                     safeApiFetch('/panel/api/meta/nodes', {}, 10000),
                     safeApiFetch('/panel/api/packages', {}, 10000),
-                    safeApiFetch('/panel/api/request_logs?summary=1&limit=50', {}, 10000),
+                    safeApiFetch('/panel/api/request_logs?summary=1&limit=500', {}, 10000),
                     safeApiFetch('/panel/api/usage?hours=24', {}, 10000)
                 ]);
             }
@@ -14245,9 +15713,51 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 notifyEditorialStatus('REFRESHED // QUOTA, TELEMETRY & LOGS SYNCED');
             }
             if (pageTransition.state === 'IN_PAGE') renderEditorialStage(false, true);
+            if (typeof sampleTelemetryNow === 'function') void sampleTelemetryNow();
             finishFeedback(partial || failedNames.length || missing ? 'error' : 'success');
+            } finally {
+                triggerGlobalDataRefresh._inflight = false;
+            }
         }
         document.getElementById('btn-refresh-all')?.addEventListener('click', triggerGlobalDataRefresh);
+
+        async function refreshCooldownInspectedAccount(uid) {
+            const targetUid = String(uid || '').trim();
+            if (!targetUid) return;
+            const finishFeedback = beginActionFeedback(null, null, `account:${targetUid}:cooldown_refresh`);
+            if (finishFeedback.locked) return;
+            soundscape.triggerTileNote(7);
+            const acc = WBState.accounts.find(item => item.uid === targetUid);
+            const label = (acc?.name || targetUid).toUpperCase();
+            if (!IS_PROD_ENV) {
+                finishFeedback('success');
+                notifyEditorialStatus(`REFRESHED ACCOUNT // ${label}`);
+                updateEditorialKeyFigures(false);
+                renderEditorialStage(false, true);
+                return;
+            }
+            try {
+                await safeApiFetch('/panel/api/accounts/' + encodeURIComponent(targetUid) + '/balance', {
+                    method: 'POST',
+                    body: '{}'
+                }, 15000).catch(() => null);
+                const overview = await safeApiFetch('/panel/api/overview', {}, 10000).catch(() => null);
+                if (overview) {
+                    syncOverviewData(overview);
+                    finishFeedback('success');
+                    notifyEditorialStatus(`REFRESHED ACCOUNT // ${label}`);
+                } else {
+                    finishFeedback('error');
+                    notifyEditorialStatus(`REFRESH FAILED // ${label}`);
+                }
+                updateEditorialKeyFigures(false);
+                renderEditorialStage(false, true);
+            } catch (_) {
+                finishFeedback('error');
+                notifyEditorialStatus(`REFRESH FAILED // ${label}`);
+            }
+        }
+        window.refreshCooldownInspectedAccount = refreshCooldownInspectedAccount;
 
         // 单账号删除功能
         window.deleteAccountItem = async function(uid) {
@@ -14278,9 +15788,13 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                     }
                 }
                 soundscape.triggerTileNote(2);
+                if (typeof rememberDeletedAccountUID === 'function') rememberDeletedAccountUID(uid);
+                if (typeof purgeDeletedUIDFromWBState === 'function') purgeDeletedUIDFromWBState(uid);
                 WBState.accounts = WBState.accounts.filter(a => a.uid !== uid);
                 clearAccountNodeOrderCache();
                 if (IS_PROD_ENV) {
+                    const latestMaintenance = await safeApiFetch('/panel/api/maintenance/status', {}, 10000).catch(() => null);
+                    if (latestMaintenance && typeof syncMaintenanceData === 'function') syncMaintenanceData(latestMaintenance);
                     const nodes = await safeApiFetch('/panel/api/meta/nodes', {}, 3500);
                     if (nodes && Array.isArray(nodes.nodes)) syncEgressData(nodes);
                 }
@@ -14350,7 +15864,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         const btnCopyEmail = document.getElementById('btn-copy-email');
         if (btnCopyEmail) {
             btnCopyEmail.addEventListener('click', () => {
-                const endpoint = 'http://127.0.0.1:7863/v1';
+                const endpoint = `${resolvePanelOrigin()}/v1`;
                 navigator.clipboard?.writeText(endpoint);
                 const emailText = document.getElementById('email-text');
                 isEmailCopying = true;
@@ -14374,7 +15888,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             // 大按钮始终保留原样；批量操作只驱动右侧圆环。
             const finishFeedback = !nodeID
                 ? Object.assign((state, ringState = state) => setPreviewFrameState(ringState, 1500), { rebind: () => {} })
-                : beginActionFeedback();
+                : beginActionFeedback(null, null, `egress:refresh:${nodeID}`);
             if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
             try {
                 if (!nodeID && WBState.egressTab === 'SUBS') {
@@ -14493,6 +16007,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 const account = WBState.accounts.find(item => item.uid === uid);
                 if (!account) return;
                 if (account.deletionPending) { return window.deleteAccountItem(uid); }
+                if (account.banned || account.state === 'BANNED') { beginActionFeedback()('error'); notifyEditorialStatus('账号已封号，无法启用'); return; }
                 if (account.state === 'BLOCKED') { beginActionFeedback()('error'); notifyEditorialStatus('令牌已隔离，请重新授权'); return; }
                 const finishFeedback = beginActionFeedback(feedbackTarget, null, `account:${uid}:toggle`);
                 if (finishFeedback.locked) return;
@@ -15062,11 +16577,17 @@ function bootGeometricRuntime() {
         handleCustomMusicFileSelected, openCustomMusicPicker, setPreviewFrameState, switchChapterInPlace, probeAllAccountEgress, triggerReturnToMatrix,
         updateResponsiveScale, updateChartHoverFromClientX, switchSystemSettingsTab, restoreMemorySettingsDefaults,
         probeAccountPickerNodes, refreshAccountPickerSubs, handleTimedOutEgressClick, syncMaintenanceData, syncUsageData, syncOverviewData,
-        syncPackagesData, formatNextAvailableCST, compactTaskDescription });
+        syncPackagesData, formatNextAvailableCST, compactTaskDescription, mapMaintenanceAccountDetails,
+        resolveTaskStatePresentation, buildTaskRowSkipFailHtml, computeTaskTrackMetrics, getTaskStepExpiredCount,
+        resolveLogStatusKey, isTaskRoundExpired });
     Object.assign(window, {
         setUsageRange, openUsageModel, closeUsageModel, resetRenderedTaskTracksToZero, updateTaskScheduleVisual,
-        tokenExpiryPresentation, accountImportNotice, syncEgressData
+        tokenExpiryPresentation, accountImportNotice, syncEgressData, startMaintenance,
+        rememberDeletedAccountUID, purgeDeletedUIDFromWBState, isDeletedAccountUID,
+        sanitizeOverviewPayloadForDeletion, sanitizeMaintenancePayloadForDeletion
     });
+    syncRuntimeEndpointLabels();
+    syncSphereToggleLabel();
     initEditorialEventDelegation(document);
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (typeof window !== 'undefined' && window.requestAnimationFrame ? window.requestAnimationFrame : (cb => setTimeout(cb, 16)));
     if (typeof updateResponsiveScale === 'function') updateResponsiveScale();
@@ -15130,7 +16651,7 @@ window.resetOAuthLoginLink = () => {
                 renderEditorialStage(false);
                 return;
             }
-            const finishFeedback = beginActionFeedback();
+            const finishFeedback = beginActionFeedback(null, null, 'egress:picker-refresh');
             WBState.nodes.forEach(n => {
                 if (!n.timeout) {
                     n.ping = Math.max(16, (n.ping || 120) + Math.floor((Math.random() - 0.5) * 12));
@@ -15149,7 +16670,7 @@ window.resetOAuthLoginLink = () => {
                 notifyEditorialStatus('测速或订阅刷新进行中，请稍候');
                 return;
             }
-            const finishFeedback = beginActionFeedback(feedbackTarget, null, 'subscription:refresh_all');
+            const finishFeedback = beginActionFeedback(null, null, 'subscription:refresh_all');
             if (finishFeedback.locked) return;
             if (!IS_PROD_ENV) {
                 WBState.subscriptions.forEach(sub => { sub.ageHours = 0.1; });

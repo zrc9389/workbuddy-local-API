@@ -32,15 +32,19 @@ type Options struct {
 	TTL                                   time.Duration
 }
 type Result struct {
-	UID       string    `json:"uid"`
-	Mode      string    `json:"mode"`
-	Proxy     string    `json:"proxy,omitempty"`
-	ConfigKey string    `json:"config_key"`
-	IP        string    `json:"ip,omitempty"`
-	Subnet    string    `json:"subnet,omitempty"`
-	Status    string    `json:"status"`
-	Error     string    `json:"error,omitempty"`
-	CheckedAt time.Time `json:"checked_at,omitempty"`
+	UID             string    `json:"uid"`
+	Mode            string    `json:"mode"`
+	Proxy           string    `json:"proxy,omitempty"`
+	ConfigKey       string    `json:"config_key"`
+	IP              string    `json:"ip,omitempty"`
+	Subnet          string    `json:"subnet,omitempty"`
+	Status          string    `json:"status"`
+	Error           string    `json:"error,omitempty"`
+	CheckedAt       time.Time `json:"checked_at,omitempty"`
+	BindingName     string    `json:"binding_name,omitempty"`
+	BindingProvider string    `json:"binding_provider,omitempty"`
+	BindingMissing  bool      `json:"binding_missing,omitempty"`
+	BindingWarning  string    `json:"binding_warning,omitempty"`
 }
 type Group struct {
 	Key   string   `json:"key"`

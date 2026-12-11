@@ -150,12 +150,12 @@ test('authenticated bootstrap skips session and starts all panel reads concurren
         syncOverviewData() {}, syncPreferencesData() {}, syncEgressData() {}, syncEgressMatrixData() {},
         syncPackagesData() {}, syncLogsData() {}, syncUsageData() {}, syncMaintenanceData() {},
         syncTaskScheduleData() {}, syncSubscriptionsData() {}, syncModelsData() {},
-        rememberApiRevision() {}, applyCustomizationSnapshot() {}
+        rememberApiRevision() {}, applyCustomizationSnapshot() {}, syncMobileData() {}
     });
     const pending = load();
-    assert.equal(calls.length, 13, 'all panel reads should be issued before waiting');
+    assert.equal(calls.length, 14, 'all panel reads should be issued before waiting');
     assert.ok(!calls.includes('/auth/session'), 'login CSRF must not trigger a redundant session request');
-    for (const path of ['/panel/api/preferences', '/panel/api/maintenance/status', '/panel/api/tasks/schedule', '/panel/api/meta/subscriptions']) {
+    for (const path of ['/panel/api/preferences', '/panel/api/maintenance/status', '/panel/api/tasks/schedule', '/panel/api/meta/subscriptions', '/panel/api/mobile/status']) {
         assert.ok(calls.includes(path), 'missing concurrent read: ' + path);
     }
     resolvers.forEach(resolve => resolve());

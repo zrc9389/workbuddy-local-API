@@ -22,10 +22,9 @@ const (
 	// token 按有效期判定；这两个常量不再直接决定上述主任务的实际冷却。
 	CooldownMultiDaily       = 11 * time.Hour
 	CooldownSingleDaily      = 23 * time.Hour
-	TokenCooldownWindow      = 10 * 24 * time.Hour
 	TokenExpiryRefreshWindow = 3 * 24 * time.Hour
-	// TokenForcedRefreshLead token 距到期不足 48 小时（或已到期）时允许单次强刷。
-	TokenForcedRefreshLead = 48 * time.Hour
+	// TokenForcedRefreshLead token 距到期严格不足 24 小时（或已到期）时允许单次强刷。
+	TokenForcedRefreshLead = 24 * time.Hour
 
 	cooldownEntryRetention = 14 * 24 * time.Hour
 	checkpointMaxAge       = 24 * time.Hour
@@ -163,14 +162,17 @@ type cooldownSnapshot struct {
 	Entries       map[string]CooldownEntry `json:"entries,omitempty"`
 	Checkpoints   map[string]Checkpoint    `json:"checkpoints,omitempty"`
 	ScheduleSkips map[string]time.Time     `json:"schedule_skips,omitempty"`
+	Scans         map[string]ScanRecord    `json:"scans,omitempty"`
 }
 
 // FailedAccountSummary 记录单轮维护中失败的账号及原因。
 type FailedAccountSummary struct {
-	UID    string `json:"uid"`
-	Name   string `json:"name,omitempty"`
-	Step   string `json:"step,omitempty"`
-	Reason string `json:"reason"`
+	UID         string `json:"uid"`
+	Name        string `json:"name,omitempty"`
+	Step        string `json:"step,omitempty"`
+	Reason      string `json:"reason"`
+	Expired     bool   `json:"expired,omitempty"`
+	FailureKind string `json:"failure_kind,omitempty"`
 }
 
 // AccountReturnSummary 记录点击详情时查看的各账号真实维护返回值。
@@ -187,6 +189,10 @@ type AccountReturnSummary struct {
 	NextAvailableText string    `json:"next_available_text,omitempty"`
 	TokenExpiresAt    int64     `json:"token_expires_at,omitempty"`
 	TokenRemainingSec int64     `json:"token_remaining_sec,omitempty"`
+	Expired           bool      `json:"expired,omitempty"`
+	FailureKind       string    `json:"failure_kind,omitempty"`
+	StartedAt         time.Time `json:"started_at,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at,omitempty"`
 }
 
 // skipDecision 是冷却判定唯一结果，Reason/Tag/NextAt 与 Skip 同步产生，避免调用方二次推导。
@@ -208,6 +214,7 @@ type RoundSummary struct {
 	Succeeded      int                    `json:"succeeded"`
 	Skipped        int                    `json:"skipped"`
 	Failed         int                    `json:"failed"`
+	Expired        int                    `json:"expired,omitempty"`
 	FailedAccounts []FailedAccountSummary `json:"failed_accounts,omitempty"`
 	AccountReturns []AccountReturnSummary `json:"account_returns,omitempty"`
 	Recovered      bool                   `json:"recovered,omitempty"`
@@ -221,6 +228,7 @@ type CooldownStore struct {
 	checkpoints    map[string]Checkpoint
 	scheduleCounts map[string]int
 	scheduleSkips  map[string]time.Time
+	scans          map[string]ScanRecord
 	inFlight       map[string]time.Time
 	nowFn          func() time.Time
 }
@@ -240,6 +248,7 @@ func NewCooldownStoreWithNow(path string, nowFn func() time.Time) (*CooldownStor
 		entries:       make(map[string]CooldownEntry),
 		checkpoints:   make(map[string]Checkpoint),
 		scheduleSkips: make(map[string]time.Time),
+		scans:         make(map[string]ScanRecord),
 		inFlight:      make(map[string]time.Time),
 		scheduleCounts: map[string]int{
 			"token":    1,
@@ -347,16 +356,6 @@ func (s *CooldownStore) MarkScheduleSkip(key string, at time.Time) bool {
 	return true
 }
 
-// WindowFor 返回某步骤当前生效的冷却时长。
-func (s *CooldownStore) WindowFor(step string) time.Duration {
-	if s == nil {
-		return CooldownSingleDaily
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.windowLocked(step)
-}
-
 func (s *CooldownStore) windowLocked(step string) time.Duration {
 	key := CanonicalStep(step)
 	if cnt, ok := s.scheduleCounts[key]; ok {
@@ -426,6 +425,12 @@ func (s *CooldownStore) ShouldSkipWithNext(step, uid string, a *auth.Auth, disab
 	return d.Skip, d.Reason, d.Tag, d.NextAt
 }
 
+// ShouldSkipWithNextPreview 与 ShouldSkipWithNext 判定一致，但不写入冷却或强刷状态。
+func (s *CooldownStore) ShouldSkipWithNextPreview(step, uid string, a *auth.Auth, disabled bool, now time.Time) (bool, string, string, time.Time) {
+	d := s.shouldSkip(step, uid, a, disabled, now, false)
+	return d.Skip, d.Reason, d.Tag, d.NextAt
+}
+
 func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool, now time.Time, recordForced bool) skipDecision {
 	if disabled {
 		return skipDecision{Skip: true, Reason: "停用跳过 (手动停用)", Tag: "disabled"}
@@ -451,16 +456,16 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 	if cStep == "token" && a != nil {
 		// 有效 ExpiresAt 优先决定是否刷新；历史冷却记录只用于同到期版本的强刷去重。
 		if exp := a.ExpiresAtValue(); exp > 0 {
-			needs48h, exp := a.NeedsRefreshWithinAt(now, TokenForcedRefreshLead)
-			if exp > 0 && !needs48h {
+			needsRefresh, exp := a.NeedsRefreshWithinAt(now, TokenForcedRefreshLead)
+			if exp > 0 && !needsRefresh {
 				next := time.Unix(exp, 0).Add(-TokenForcedRefreshLead)
-				reason := "Token 有效期充足（剩余 >= 48 小时，无需刷新）"
+				reason := "Token 有效期充足（剩余 >= 24 小时，无需刷新）"
 				if text := nextAvailableText(now, next); text != "" {
 					reason += "，" + text
 				}
 				return skipDecision{Skip: true, Reason: reason, Tag: "cooldown", NextAt: next}
 			}
-			if needs48h && exp > 0 {
+			if needsRefresh && exp > 0 {
 				if ok && entry.ForcedSucceededExp == exp {
 					return skipDecision{Skip: true, Reason: "Token 本周期已刷新成功（到期前不重复）", Tag: "cooldown"}
 				}
@@ -477,7 +482,7 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 				}
 				if !recordForced {
 					if count == 0 {
-						return skipDecision{Reason: "Token 距过期不足 48 小时，触发强刷", Tag: "forced_refresh"}
+						return skipDecision{Reason: "Token 距过期不足 24 小时，触发强刷", Tag: "forced_refresh"}
 					}
 					return skipDecision{Reason: "Token 临期强刷失败，触发系统重试一次", Tag: "forced_refresh_retry"}
 				}
@@ -489,10 +494,13 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 				s.entries[key] = entry
 				_ = s.persistLocked(now)
 				if count == 0 {
-					return skipDecision{Reason: "Token 距过期不足 48 小时，触发强刷", Tag: "forced_refresh"}
+					return skipDecision{Reason: "Token 距过期不足 24 小时，触发强刷", Tag: "forced_refresh"}
 				}
 				return skipDecision{Reason: "Token 临期强刷失败，触发系统重试一次", Tag: "forced_refresh_retry"}
 			}
+		}
+		if a.ExpiresAtValue() <= 0 {
+			return skipDecision{Skip: true, Reason: "Token 到期时间未知，等待 401 被动刷新", Tag: "cooldown"}
 		}
 	}
 	if !ok || entry.LastOutputAt.IsZero() {
@@ -502,15 +510,6 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 	switch cStep {
 	case "token":
 		if a != nil {
-			// ExpiresAt 无效时沿用 10 天保活冷却
-			if now.Sub(entry.LastOutputAt) < TokenCooldownWindow {
-				next := entry.LastOutputAt.Add(TokenCooldownWindow)
-				reason := "Token 10 天内已保活"
-				if text := nextAvailableText(now, next); text != "" {
-					reason += "，" + text
-				}
-				return skipDecision{Skip: true, Reason: reason, Tag: "cooldown", NextAt: next}
-			}
 			return skipDecision{}
 		}
 		if CSTDate(entry.LastOutputAt) == CSTDate(now) {
@@ -519,7 +518,7 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 		}
 		return skipDecision{}
 
-	case "checkin", "activity":
+	case "checkin", "activity", "growth":
 		if CSTDate(entry.LastOutputAt) == CSTDate(now) {
 			next := nextCSTDayStart(now)
 			return skipDecision{Skip: true, Reason: nextAvailableText(now, next), Tag: "cooldown", NextAt: next}
@@ -858,6 +857,11 @@ func (s *CooldownStore) load() error {
 			s.scheduleSkips[key] = at
 		}
 	}
+	for step, record := range snap.Scans {
+		if scanRecordRetained(record, now) {
+			s.scans[CanonicalStep(step)] = record
+		}
+	}
 	return nil
 }
 
@@ -874,6 +878,7 @@ func (s *CooldownStore) persistLocked(now time.Time) error {
 		Entries:       s.entries,
 		Checkpoints:   s.checkpoints,
 		ScheduleSkips: s.scheduleSkips,
+		Scans:         s.scans,
 	})
 	if err != nil {
 		return err

@@ -1,5 +1,10 @@
 import {readFileSync} from 'node:fs';
+import {beforeEach} from 'node:test';
 export function setupDOM() {
+ if (globalThis.__wbSharedFrontendDOM) {
+  globalThis.document = globalThis.__wbSharedFrontendDOM.document;
+  return globalThis.__wbSharedFrontendDOM;
+ }
  const html=readFileSync(new URL('index.html',import.meta.url),'utf8'), nodes=new Map(), events=new Map(), globalEvents=new Map(), intervals=new Map(), storage=new Map();
  class Element {
   constructor(id=''){this.id=id;this.value='';this.innerHTML='';this.textContent='';this.hidden=false;this.disabled=false;this.checked=false;this.inert=false;this.dataset={};this.attributes=new Map();this.listeners=new Map();this.controls=[];this.children=[];this.files=[];this.classes=new Set();this.classList={add:(...v)=>v.forEach(x=>this.classes.add(x)),remove:(...v)=>v.forEach(x=>this.classes.delete(x)),contains:x=>this.classes.has(x),toggle:(x,on)=>{const yes=on??!this.classes.has(x);yes?this.classes.add(x):this.classes.delete(x);return yes;}};this.style={properties:new Map(),setProperty(name,value){this.properties.set(name,String(value));},getPropertyValue(name){return this.properties.get(name)||'';},removeProperty(name){this.properties.delete(name);}};}
@@ -34,8 +39,35 @@ export function setupDOM() {
  const target=dataset=>({dataset,disabled:false,closest(){return this;}});
  async function emit(type,detail){for(const fn of events.get(type)||[])await fn({type,detail});}
  async function click(id,dataset){const el=find(id);if(dataset)await el.fire('click',{target:target(dataset),preventDefault(){}});else await el.onclick?.({target:el,preventDefault(){}});}
- return {$:find,nodes,events,intervals,storage,links,views,shell,root,Element,observers,mutation,emit,click,target};
+ const dom = {$:find,nodes,events,intervals,storage,links,views,shell,root,Element,observers,mutation,emit,click,target};
+ dom.document = document;
+ const snapshots = new Map();
+ for (const [id, node] of nodes) snapshots.set(id, {
+  innerHTML: node.innerHTML, textContent: node.textContent, value: node.value,
+  hidden: node.hidden, disabled: node.disabled, checked: node.checked, inert: node.inert,
+  dataset: {...node.dataset}, attributes: new Map(node.attributes), classes: [...node.classes],
+  styles: new Map(node.style.properties),
+ });
+ globalThis.__wbResetFrontendDOM = () => {
+  for (const [id, node] of nodes) {
+   const snap = snapshots.get(id);
+   if (!snap) continue;
+   node.innerHTML = snap.innerHTML; node.textContent = snap.textContent; node.value = snap.value;
+   node.hidden = snap.hidden; node.disabled = snap.disabled; node.checked = snap.checked; node.inert = snap.inert;
+   node.dataset = {...snap.dataset}; node.attributes = new Map(snap.attributes);
+   node.classes.clear(); for (const cls of snap.classes) node.classes.add(cls);
+   node.style.properties = new Map(snap.styles);
+  }
+  intervals.clear();
+  document.hidden = false;
+  document.activeElement = root;
+  globalThis.document = document;
+  globalThis.window = globalThis;
+ };
+ globalThis.__wbSharedFrontendDOM = dom;
+ return dom;
 }
+beforeEach(() => globalThis.__wbResetFrontendDOM?.());
 export function mockAPI(handler) {
  const calls=[];
  globalThis.fetch=async(url,opts={})=>{const call={url,opts};calls.push(call);const result=await handler(url,opts,call);const status=result?.status??200;return{status,ok:status>=200&&status<300,json:async()=>result?.body??result??{}};};

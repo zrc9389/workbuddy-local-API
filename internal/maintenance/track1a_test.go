@@ -189,7 +189,8 @@ func TestStatusPersistsSkippedStateWithoutSubstantive(t *testing.T) {
 	if err := svc.SetStorage(path); err != nil {
 		t.Fatal(err)
 	}
-	svc.state.Steps = []Step{{Name: "checkin", State: "skipped", Skipped: 1, Total: 1, Accounts: []AccountResult{{UID: "u1", State: "skipped", Message: "skip"}}}}
+	now := time.Now()
+	svc.state.Steps = []Step{{Name: "checkin", State: "skipped", StartedAt: now.Add(-time.Second), FinishedAt: now, Skipped: 1, Total: 1, Accounts: []AccountResult{{UID: "u1", State: "skipped", Message: "skip"}}}}
 	svc.mu.Lock()
 	if err := svc.saveLocked(); err != nil {
 		svc.mu.Unlock()

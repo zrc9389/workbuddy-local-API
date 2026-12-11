@@ -17,8 +17,8 @@ func TestPersistedModelsRestartAndPartialFailure(t *testing.T) {
 	fetch := func(id string) func() ([]upstream.ModelInfo, error) {
 		return func() ([]upstream.ModelInfo, error) { return []upstream.ModelInfo{{ID: id}}, nil }
 	}
-	p.modelsDomain("cn", false, fetch("cn-old"))
-	p.modelsDomain("global", false, fetch("global-old"))
+	p.modelsDomain("cn", true, fetch("cn-old"))
+	p.modelsDomain("global", true, fetch("global-old"))
 	p.modelsDomain("cn", true, fetch("cn-new"))
 	failed := p.modelsDomain("global", true, func() ([]upstream.ModelInfo, error) { return nil, errors.New("secret-token-fixture") })
 	if !failed.stale {
@@ -36,7 +36,7 @@ func TestPersistedModelsRestartAndPartialFailure(t *testing.T) {
 	noFetch := func() ([]upstream.ModelInfo, error) { hits++; return nil, errors.New("unexpected fetch") }
 	cn := p2.modelsDomain("cn", false, noFetch)
 	global := p2.modelsDomain("global", false, noFetch)
-	if hits != 0 || len(cn.infos) != 1 || cn.infos[0].ID != "cn-new" || cn.stale || len(global.infos) != 1 || global.infos[0].ID != "global-old" || !global.stale {
+	if hits != 0 || len(cn.infos) != 1 || cn.infos[0].ID != "cn-new" || cn.stale || len(global.infos) != 1 || global.infos[0].ID != "global-old" || global.stale {
 		t.Fatalf("hits=%d cn=%+v global=%+v", hits, cn, global)
 	}
 }
@@ -44,27 +44,24 @@ func TestPersistedModelsRestartAndPartialFailure(t *testing.T) {
 func TestPersistedModelsExpiredAndInvalid(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.json")
 	p := New(Config{ModelsCachePath: path})
-	p.modelsDomain("cn", false, func() ([]upstream.ModelInfo, error) { return []upstream.ModelInfo{{ID: "old"}}, nil })
+	p.modelsDomain("cn", true, func() ([]upstream.ModelInfo, error) { return []upstream.ModelInfo{{ID: "old"}}, nil })
 	p.modelsMu.Lock()
 	p.modelsCache["cn"].fetched = time.Now().Add(-panelModelsTTL - time.Second)
 	p.persistModelsCacheLocked()
 	p.modelsMu.Unlock()
 	p2 := New(Config{ModelsCachePath: path})
 	calls := 0
-	failed := p2.modelsDomain("cn", false, func() ([]upstream.ModelInfo, error) { calls++; return nil, errors.New("down") })
-	if calls != 1 || !failed.stale || len(failed.infos) != 1 {
-		t.Fatalf("calls=%d result=%+v", calls, failed)
+	expired := p2.modelsDomain("cn", false, func() ([]upstream.ModelInfo, error) { calls++; return nil, errors.New("unexpected fetch") })
+	if calls != 0 || !expired.stale || len(expired.infos) != 1 {
+		t.Fatalf("calls=%d result=%+v", calls, expired)
 	}
 	p3 := New(Config{ModelsCachePath: path})
 	again := p3.modelsDomain("cn", false, func() ([]upstream.ModelInfo, error) { calls++; return nil, nil })
-	if calls != 1 || !again.stale {
-		t.Fatalf("negative cache not restored: calls=%d result=%+v", calls, again)
+	if calls != 0 || !again.stale {
+		t.Fatalf("expired snapshot was not read locally: calls=%d result=%+v", calls, again)
 	}
-	p3.modelsMu.Lock()
-	p3.modelsCache["cn"].lastFail = time.Now().Add(-panelModelsFailCooldown - time.Second)
-	p3.modelsMu.Unlock()
-	recovered := p3.modelsDomain("cn", false, func() ([]upstream.ModelInfo, error) { calls++; return []upstream.ModelInfo{{ID: "new"}}, nil })
-	if calls != 2 || recovered.stale || recovered.infos[0].ID != "new" {
+	recovered := p3.modelsDomain("cn", true, func() ([]upstream.ModelInfo, error) { calls++; return []upstream.ModelInfo{{ID: "new"}}, nil })
+	if calls != 1 || recovered.stale || recovered.infos[0].ID != "new" {
 		t.Fatalf("recovery: calls=%d result=%+v", calls, recovered)
 	}
 	p5 := New(Config{ModelsCachePath: path})
@@ -87,7 +84,7 @@ func TestModelCacheWriteFailureKeepsMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := New(Config{ModelsCachePath: filepath.Join(blocker, "cache.json")})
-	result := p.modelsDomain("cn", false, func() ([]upstream.ModelInfo, error) { return []upstream.ModelInfo{{ID: "live"}}, nil })
+	result := p.modelsDomain("cn", true, func() ([]upstream.ModelInfo, error) { return []upstream.ModelInfo{{ID: "live"}}, nil })
 	if result.err != nil || len(result.infos) != 1 || result.infos[0].ID != "live" {
 		t.Fatalf("result=%+v", result)
 	}

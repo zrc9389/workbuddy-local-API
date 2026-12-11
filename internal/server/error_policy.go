@@ -31,6 +31,20 @@ func promptTooLongMessage(body string) string {
 	return body
 }
 
+// upstreamBanSummary keeps an operator-readable, bounded excerpt of the
+// upstream ban response without changing the routing/error kind.
+func upstreamBanSummary(body string) string {
+	summary := strings.Join(strings.Fields(strings.TrimSpace(body)), " ")
+	if summary == "" {
+		return "explicit ban message"
+	}
+	const max = 160
+	if len(summary) > max {
+		summary = summary[:max] + "…"
+	}
+	return summary
+}
+
 // rotateBackoff 轮转间指数退避 + 抖动（WAF 403 修复 P0-2）：第 i 次轮转失败
 // （continue 换号前）等待 backoffAfter(i)（500ms·2^i 封顶 8s，±25% 抖动），
 // ctx 取消（客户端断连/优雅停机）返回 false——调用方立即终止轮转（客户端已走，
@@ -183,8 +197,16 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 	case upstream.ErrNotFound:
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, notFoundCooldown, "upstream 404")
 	case upstream.ErrAccountFault:
-		if upstream.IsRestricted(body) {
-			h.cfg.Pool.Disable(uid, "account banned by upstream (11140 request illegal), re-login required")
+		detail := body
+		if uerr != nil && strings.TrimSpace(uerr.Msg) != "" {
+			detail = uerr.Msg
+		}
+		if upstream.IsExplicitBan(detail) {
+			h.cfg.Pool.DisableBanned(uid, "account banned by upstream: "+upstreamBanSummary(detail))
+			return true
+		}
+		if upstream.IsRestricted(detail) {
+			h.cfg.Pool.Disable(uid, "auth forbidden (11140 request illegal), re-login required")
 			return true
 		}
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.softCooldown(), "account fault (14017)")

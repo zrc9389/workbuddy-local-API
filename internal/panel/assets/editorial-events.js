@@ -14,6 +14,39 @@ export function handleDataAction(el, ev) {
     };
 
     switch (action) {
+        case 'generate-mobile-code':
+            if (typeof globalObj.generateMobilePairingCode === 'function') globalObj.generateMobilePairingCode();
+            return true;
+        case 'refresh-mobile-pairing':
+            if (typeof globalObj.refreshMobilePairingStatus === 'function') globalObj.refreshMobilePairingStatus();
+            return true;
+        case 'revoke-mobile-device':
+            if (typeof globalObj.revokeMobileDevice === 'function') globalObj.revokeMobileDevice(el.dataset.deviceId);
+            return true;
+        case 'edit-mobile-endpoint':
+            if (typeof globalObj.beginMobileEndpointEdit === 'function') globalObj.beginMobileEndpointEdit();
+            return true;
+        case 'save-mobile-endpoint':
+            if (typeof globalObj.saveMobileEndpoint === 'function') {
+                const input = document.getElementById('mobile-public-endpoint');
+                globalObj.saveMobileEndpoint(input ? input.value : '');
+            }
+            return true;
+        case 'restore-mobile-endpoint':
+            if (typeof globalObj.restoreMobileEndpoint === 'function') globalObj.restoreMobileEndpoint();
+            return true;
+        case 'cancel-mobile-endpoint':
+            if (typeof globalObj.cancelMobileEndpointEdit === 'function') globalObj.cancelMobileEndpointEdit();
+            return true;
+        case 'begin-mobile-tls-rotate':
+            if (typeof globalObj.beginMobileTlsRotate === 'function') globalObj.beginMobileTlsRotate();
+            return true;
+        case 'confirm-mobile-tls-rotate':
+            if (typeof globalObj.confirmMobileTlsRotate === 'function') globalObj.confirmMobileTlsRotate();
+            return true;
+        case 'cancel-mobile-tls-rotate':
+            if (typeof globalObj.cancelMobileTlsRotate === 'function') globalObj.cancelMobileTlsRotate();
+            return true;
         case 'switch-system-settings-tab':
             hintStageTransition('tab-swap');
             if (typeof globalObj.switchSystemSettingsTab === 'function') globalObj.switchSystemSettingsTab(el.dataset.tab);
@@ -89,6 +122,21 @@ export function handleDataAction(el, ev) {
             if (wb) { wb.selectedAccountUid = null; wb.frozenAccountNodeIds = null; wb.frozenAccountNodesUid = null; }
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;
+        case 'view-account-cooldowns':
+            hintStageTransition('drill-in');
+            if (wb) {
+                wb.cooldownInspectUid = el.dataset.uid || '';
+                wb.cooldownInspectPage = 0;
+                wb.selectedAccountUid = null;
+            }
+            if (typeof globalObj.notifyEditorialStatus === 'function') globalObj.notifyEditorialStatus('COOLDOWN INSPECT // ACC: ' + (el.dataset.uid || '').toUpperCase());
+            if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
+            return true;
+        case 'close-account-cooldowns':
+            hintStageTransition('drill-out');
+            if (wb) wb.cooldownInspectUid = null;
+            if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
+            return true;
         case 'select-account-egress':
             hintStageTransition('drill-in');
             if (wb) {
@@ -139,6 +187,12 @@ export function handleDataAction(el, ev) {
             hintStageTransition(el.dataset.stepCode ? 'drill-in' : 'drill-out');
             if (wb && wb.tasks) wb.tasks.selectedStepCode = el.dataset.stepCode || null;
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
+            return true;
+        case 'run-task-step':
+            if (typeof globalObj.startMaintenance === 'function') {
+                const step = String(el.dataset.stepKey || '').trim().toLowerCase();
+                if (step && step !== 'token') void globalObj.startMaintenance([step]);
+            }
             return true;
         case 'set-usage-range':
             hintStageTransition('tab-swap');

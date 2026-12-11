@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -21,15 +22,18 @@ func (f maintenanceTransport) RoundTrip(r *http.Request) (*http.Response, error)
 func TestRealUpstreamActionsCoverAllAccounts(t *testing.T) {
 	p := pool.New("")
 	calls := map[string]map[string]int{}
+	var callsMu sync.Mutex
 	transport := maintenanceTransport(func(r *http.Request) (*http.Response, error) {
 		uid := r.Header.Get("X-User-Id")
 		if uid == "" {
 			uid = r.Header.Get("X-Refresh-Token")
 		}
+		callsMu.Lock()
 		if calls[uid] == nil {
 			calls[uid] = map[string]int{}
 		}
 		calls[uid][r.URL.Path]++
+		callsMu.Unlock()
 		status, body := 200, `{"code":0,"data":{}}`
 		if strings.HasPrefix(uid, "isolated") {
 			status, body = 401, `{"code":12153,"msg":"Offline user session not found"}`
@@ -66,27 +70,33 @@ func TestRealUpstreamActionsCoverAllAccounts(t *testing.T) {
 	svc := New(p, UpstreamAction(p, up))
 	defer svc.Close()
 	svc.SetPolicy(Policy{SkipDisabled: true})
-	if !svc.Start() {
+	if !svc.StartSteps([]string{"checkin", "activity", "travel", "blackcat"}) {
 		t.Fatal("start failed")
 	}
 	st := waitFinished(t, svc)
 	for idx, step := range st.Steps {
 		if idx == 0 {
-			if step.Name != "token" || step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0 {
-				t.Fatalf("step[0]=%+v want system-only token pending", step)
+			if step.Name != "token" || step.State != "no_permission" || step.Total != 0 || len(step.Accounts) != 0 {
+				t.Fatalf("step[0]=%+v want system-only token no_permission", step)
 			}
 			continue
 		}
-		if idx == 4 {
+		if idx == 5 {
 			if step.Name != "blackcat" {
-				t.Fatalf("step[4]=%+v want blackcat", step)
+				t.Fatalf("step[5]=%+v want blackcat", step)
 			}
 			if !InNightWindowCST(time.Now()) {
-				if step.State != "failed" || step.Total != 16 || step.Completed != 0 || step.Skipped != 8 || step.Failed != 8 || len(step.Accounts) != 16 {
-					t.Fatalf("daytime blackcat step=%+v want healthy outside_window skips + isolated failures", step)
+				if step.State != "dormant" || step.Total != 0 || len(step.Accounts) != 0 || step.PrevExecution == nil || step.PrevExecution.Skipped != 8 || step.PrevExecution.Failed != 8 {
+					t.Fatalf("daytime blackcat step=%+v want dormant current and archived skips/failures", step)
 				}
 				continue
 			}
+		}
+		if step.Name == "growth" {
+			if step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0 {
+				t.Fatalf("unselected growth step=%+v want retained pending", step)
+			}
+			continue
 		}
 		wantFailed := 8
 		wantCompleted := 7

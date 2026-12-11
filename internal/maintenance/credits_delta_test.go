@@ -17,16 +17,16 @@ func TestPerStepCreditsDeltaPersistsAndAvoidsDoubleCounting(t *testing.T) {
 	p.Add(&auth.Auth{UID: "u-1", Nickname: "One"})
 	p.SetCredits("u-1", 100, 0)
 
-	targets := map[string]int64{
-		"checkin":  150,
-		"activity": 175,
-		"travel":   200,
-		"blackcat": 225,
+	increments := map[string]int64{
+		"checkin":  50,
+		"activity": 25,
+		"travel":   25,
+		"blackcat": 0,
 	}
 	var summaries []RoundSummary
 	svc := New(p, func(_ context.Context, step, uid string) (string, error) {
-		if target, ok := targets[step]; ok {
-			p.SetCredits(uid, target, 0)
+		if inc, ok := increments[step]; ok {
+			p.SetCredits(uid, AccountCredits(p, uid)+inc, 0)
 		}
 		return "ok", nil
 	})
@@ -53,12 +53,16 @@ func TestPerStepCreditsDeltaPersistsAndAvoidsDoubleCounting(t *testing.T) {
 		"checkin":  50,
 		"activity": 25,
 		"travel":   25,
-		"blackcat": 25,
+		"blackcat": 0,
 	}
 	for _, step := range st.Steps {
 		if step.Name == "token" {
-			if step.State != "pending" || len(step.Accounts) != 0 {
-				t.Fatalf("token must stay pending for system-only execution: %+v", step)
+			allowed := step.State == "pending" || step.State == "dormant"
+			if step.Name == "token" {
+				allowed = step.State == "no_permission"
+			}
+			if !allowed || len(step.Accounts) != 0 {
+				t.Fatalf("%s must stay untouched by the default manual bundle: %+v", step.Name, step)
 			}
 			continue
 		}
@@ -79,8 +83,8 @@ func TestPerStepCreditsDeltaPersistsAndAvoidsDoubleCounting(t *testing.T) {
 			t.Fatalf("%s summary credits_delta=%d want %d", ret.Step, got, want[ret.Step])
 		}
 	}
-	if total != 125 || summaries[0].CreditsGained != 125 {
-		t.Fatalf("total per-step=%d summary=%d want 125 (no cross-step double count)", total, summaries[0].CreditsGained)
+	if total != 100 || summaries[0].CreditsGained != 100 {
+		t.Fatalf("total per-step=%d summary=%d want 100 (no cross-step double count)", total, summaries[0].CreditsGained)
 	}
 
 	raw, err := os.ReadFile(storage)
@@ -93,8 +97,8 @@ func TestPerStepCreditsDeltaPersistsAndAvoidsDoubleCounting(t *testing.T) {
 	}
 	for _, step := range saved.Steps {
 		if step.Name == "token" {
-			if step.State != "pending" || len(step.Accounts) != 0 {
-				t.Fatalf("persisted token must stay pending: %+v", step)
+			if step.State != "no_permission" || len(step.Accounts) != 0 {
+				t.Fatalf("persisted %s must stay untouched: %+v", step.Name, step)
 			}
 			continue
 		}

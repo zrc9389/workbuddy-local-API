@@ -106,6 +106,51 @@ type modelsDevFetcher struct {
 // modelsDev 包级拉取器实例（单例：全进程共享一份文档索引与节流状态）。
 var modelsDev = &modelsDevFetcher{}
 
+// modelsDevOwners 把生产 *http.Client 映射回其所属 upstream.Client。
+// ContextWindowListingV4 的跨包签名只暴露 *http.Client；该映射用于在 fetchDoc 内
+// 复用账号默认代理 + Chrome 133 指纹传输层，防止 models.dev 绕过代理直连。
+var modelsDevOwners sync.Map // map[*http.Client]*Client
+
+func registerModelsDevOwner(c *Client) {
+	if c == nil {
+		return
+	}
+	if c.HTTP != nil {
+		modelsDevOwners.Store(c.HTTP, c)
+	}
+	if c.ChatHTTP != nil {
+		modelsDevOwners.Store(c.ChatHTTP, c)
+	}
+}
+
+func modelsDevOwner(client *http.Client) *Client {
+	if client == nil {
+		return nil
+	}
+	if v, ok := modelsDevOwners.Load(client); ok {
+		if c, ok := v.(*Client); ok {
+			return c
+		}
+	}
+	return nil
+}
+
+// modelsDevHTTPClient 返回复用 Client 默认代理与 Chrome 133 uTLS/H2 指纹的克隆客户端。
+// 未注册的客户端（单测 mock / httptest.Client）原样返回，避免改变测试语义。
+func modelsDevHTTPClient(client *http.Client) *http.Client {
+	owner := modelsDevOwner(client)
+	if owner == nil {
+		return client
+	}
+	rt := owner.accountTransport(client, nil)
+	if rt == nil {
+		return client
+	}
+	cp := *client
+	cp.Transport = rt
+	return &cp
+}
+
 // resetModelsDev 测试隔离：清空单例状态（doc/fetched/lastFetch/negatives）。
 func resetModelsDev() {
 	modelsDev.mu.Lock()
@@ -218,6 +263,7 @@ func (f *modelsDevFetcher) fetchDoc(client *http.Client, baseOverride string) {
 		log.Printf("WARN: [upstream] models.dev fetch: nil client rejected (no DefaultClient fallback, silent fallback to 1M)")
 		return
 	}
+	client = modelsDevHTTPClient(client)
 	url := ModelsDevURL
 	if baseOverride != "" {
 		url = baseOverride
@@ -229,6 +275,8 @@ func (f *modelsDevFetcher) fetchDoc(client *http.Client, baseOverride string) {
 		log.Printf("WARN: [upstream] models.dev fetch: build request: %v", err)
 		return
 	}
+	req.Header.Set("User-Agent", chromeAutoWebUA)
+	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("WARN: [upstream] models.dev fetch failed (silent fallback to 1M): %v", err)

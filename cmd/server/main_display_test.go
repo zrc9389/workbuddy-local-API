@@ -3,8 +3,8 @@ package main
 import "testing"
 
 func TestBuiltInVersion(t *testing.T) {
-	if appVersion != "3.1.1" {
-		t.Fatalf("appVersion=%q want 3.1.1", appVersion)
+	if appVersion != "3.2.0" {
+		t.Fatalf("appVersion=%q want 3.2.0", appVersion)
 	}
 }
 

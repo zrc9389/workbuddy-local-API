@@ -240,6 +240,7 @@ func (p *Panel) RestoreDefaultEgress(ctx context.Context) {
 	// 在后台异步以有界退避重试恢复绑定，等待 Meta 节点列表就绪且不覆盖人工新配置。
 	go func() {
 		m := p.cfg.Meta
+		lastIssue := ""
 		for attempt, wait := range restoreDefaultEgressBackoffs {
 			if wait > 0 {
 				timer := time.NewTimer(wait)
@@ -266,6 +267,11 @@ func (p *Panel) RestoreDefaultEgress(ctx context.Context) {
 				}
 			}
 			if matched == nil || matched.Status == "timeout" || matched.Status == "error" {
+				if matched == nil {
+					lastIssue = "节点不在当前订阅目录中"
+				} else {
+					lastIssue = "节点状态为 " + matched.Status
+				}
 				continue
 			}
 			c, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -284,9 +290,21 @@ func (p *Panel) RestoreDefaultEgress(ctx context.Context) {
 			if bindErr == nil {
 				return
 			}
+			lastIssue = bindErr.Error()
 			if attempt == len(restoreDefaultEgressBackoffs)-1 {
 				log.Printf("WARN: [panel] restore default egress node=%s exhausted retries: %v", cfg.LoginDefaultNode, bindErr)
 			}
+		}
+		if lastIssue != "" {
+			log.Printf("WARN: [panel] default egress node=%s remains unavailable: %s; direct egress is disabled", cfg.LoginDefaultNode, lastIssue)
+			p.recordOps(opslog.Event{
+				Time:    time.Now(),
+				Kind:    opslog.KindEgressRefresh,
+				Status:  opslog.StatusWarn,
+				Source:  "auto",
+				Summary: "默认出口恢复失败",
+				Detail:  fmt.Sprintf("默认节点 %s 仍不可用（%s）；系统未回退到直接出口，等待节点恢复后重试。", cfg.LoginDefaultNode, lastIssue),
+			})
 		}
 	}()
 }

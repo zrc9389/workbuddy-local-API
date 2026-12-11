@@ -37,6 +37,9 @@ func (s *Scheduler) RunBlackcatAccount(ctx context.Context, uid string) (string,
 	if a == nil || a.AccessTokenValue() == "" || a.IsGlobal() || a.IsEnterprise() {
 		return "账号不适用夜猫子", nil
 	}
+	if st, ok := s.cfg.Pool.Status(uid); ok && st.ImportCooldown {
+		return "导入冷却跳过", nil
+	}
 	need, err := s.cfg.Upstream.BlackcatNeed(a)
 	if err != nil {
 		return "", err
@@ -62,9 +65,22 @@ func blackcatNextAvailableText(now time.Time) string {
 }
 
 func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
-	if !upstream.InNightWindow(nowForNightWindow()) {
+	now := nowForNightWindow()
+	if !upstream.InNightWindow(now) {
 		log.Printf("blackcat: 当前不在 23:00–08:00 计数窗口，跳过")
 		return
+	}
+	scanWindowKind, scanWindowKey := "", ""
+	if auto && s.cfg.Cooldown != nil {
+		scanWindowKind = maintenance.ScanWindowCSTNight
+		scanWindowKey = maintenance.CSTNightSessionKey(now)
+		if scanWindowKey == "" {
+			return
+		}
+		if _, ok := s.cfg.Cooldown.BeginScan("blackcat", scanWindowKind, scanWindowKey, now); !ok {
+			log.Printf("blackcat: CST night session %s already claimed, skip duplicate", scanWindowKey)
+			return
+		}
 	}
 	all := s.cfg.Pool.List()
 	candidates := make([]pool.Status, 0, len(all))
@@ -82,10 +98,15 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 		candidates = append(candidates, st)
 	}
 	rt := s.newRoundTracker("blackcat", auto, candidates)
+	rt.scanWindowKind = scanWindowKind
+	rt.scanWindowKey = scanWindowKey
 	ranAny := false
 	for _, st := range candidates {
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil {
+			continue
+		}
+		if st.ImportCooldown {
 			continue
 		}
 		if rt.checkSkip(st, a) || rt.checkBlocked(st) {

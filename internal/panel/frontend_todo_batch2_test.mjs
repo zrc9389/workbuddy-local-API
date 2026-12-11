@@ -215,7 +215,7 @@ test('Todo #12: tasks KPI slots order and Beijing absolute last-executed timesta
     globalThis.renderEditorialStage(false);
     assert.equal(dom.$('spec-label-1').textContent, '运行状态');
     assert.equal(dom.$('spec-label-2').textContent, '今日积分');
-    assert.equal(dom.$('spec-label-3').textContent, '上次执行');
+    assert.equal(dom.$('spec-label-3').textContent, '上次手动执行');
     assert.equal(dom.$('page-spec-3').textContent, '—');
 
     // UTC timestamp 2026-11-25T10:07:15Z -> Beijing time 11-25 18:07:15
@@ -245,7 +245,6 @@ test('Todo #12: tasks KPI slots order and Beijing absolute last-executed timesta
     assert.match(taskBodyHtml, /夜猫子对话/);
     assert.match(taskBodyHtml, />休眠</);
     assert.doesNotMatch(taskBodyHtml, /23:00/);
-    assert.match(taskBodyHtml, /data-empty-track="0"/);
     assert.match(taskBodyHtml, /data-empty-track="1"/);
 
     // Midnight crossing UTC 2026-11-25T16:05:09Z -> Beijing time 11-26 00:05:09 (h23, not 24)
@@ -258,12 +257,12 @@ test('Todo #12: tasks KPI slots order and Beijing absolute last-executed timesta
         steps: []
     });
     assert.equal(changed2, true);
-    assert.equal(globalThis.WBState.tasks.lastExecutedText, '11-26 00:05:09');
+    assert.equal(globalThis.WBState.tasks.lastExecutedText, '11-25 18:07:15');
     assert.equal(dom.$('spec-label-1').textContent, '运行状态');
     assert.equal(dom.$('spec-label-2').textContent, '今日积分');
     assert.equal(dom.$('page-spec-2').textContent, '0');
-    assert.equal(dom.$('spec-label-3').textContent, '上次执行');
-    assert.equal(dom.$('page-spec-3').textContent, '11-26 00:05:09');
+    assert.equal(dom.$('spec-label-3').textContent, '上次手动执行');
+    assert.equal(dom.$('page-spec-3').textContent, '11-25 18:07:15');
 
     // Invalid timestamp gracefully falls back to dash
     globalThis.syncMaintenanceData({
@@ -395,6 +394,11 @@ test('Todo #17: bottom action buttons use concise non-emoji symbol prefixes and 
     checkButtons('encryption', '√ SAVE CONFIG', 'LOG OUT');
     globalThis.WBState.systemSettingsTab = 'memory';
     checkButtons('encryption', '√ SAVE CONFIG', 'RESTORE DEFAULTS');
+    globalThis.WBState.systemSettingsTab = 'mobile';
+    globalThis.WBState.mobileView = 'pairing';
+    checkButtons('encryption', 'GENERATE CODE', 'UNBIND DEVICES');
+    globalThis.WBState.mobileView = 'devices';
+    checkButtons('encryption', '\u21BB REFRESH', '<- PAIRING');
 
     // Zero emoji check across all bottom buttons, tasks KPI, usage stage, CHAPTER_META, and this test file
     const geoSrc = readFileSync(new URL('./assets/geometric.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -414,6 +418,27 @@ test('Todo #17: bottom action buttons use concise non-emoji symbol prefixes and 
         assert.equal(emojiRe.test(dom.$('btn-page-chord').getAttribute('data-scramble') || ''), false, `${ch} chord button must have zero emojis`);
         assert.equal(emojiRe.test(dom.$('btn-page-ripple').getAttribute('data-scramble') || ''), false, `${ch} ripple button must have zero emojis`);
     }
+});
+
+test('Todo #17: pairing right bottom action toggles pairing and devices in place', async () => {
+    globalThis.WBState.currentChapter = 'encryption';
+    globalThis.WBState.systemSettingsTab = 'mobile';
+    globalThis.WBState.mobileView = 'pairing';
+    globalThis.WBState.mobile = {
+        ...(globalThis.WBState.mobile || {}),
+        devices: [],
+        devicePage: 0,
+        endpointEditing: false,
+        tlsConfirm: false
+    };
+    const right = dom.$('btn-page-ripple');
+    await right.fire('click', { target: right, preventDefault() {} });
+    assert.equal(globalThis.WBState.mobileView, 'devices');
+    const devicesHtml = dom.$('editorial-stage-body').innerHTML;
+    assert.match(devicesHtml, /尚未配对任何安卓设备/);
+    assert.doesNotMatch(devicesHtml, /已配对设备|仅活动设备|设备名称|最近 IP|最近活跃|>操作</);
+    await right.fire('click', { target: right, preventDefault() {} });
+    assert.equal(globalThis.WBState.mobileView, 'pairing');
 });
 
 test('Todo #19: health tier colors follow >=93% green HEALTHY, 85-92.9% yellow WARNING, <85% red CRITICAL and 0-request 100%', () => {
@@ -671,7 +696,7 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
     const taskListHtml = dom.$('editorial-stage-body').innerHTML;
     assert.match(taskListHtml, /<span style="color:#fff">4<\/span><span[^>]*>\/4<\/span>/);
     assert.doesNotMatch(taskListHtml, /跳1/);
-    assert.match(taskListHtml, /style="color:#f0c987;font-weight:500;">1<\/span><span[^>]*>\/<\/span><span class="tone-fault font-medium">1<\/span>/);
+    assert.match(taskListHtml, /<span class="text-white\/45">0<\/span><span[^>]*>\/<\/span><span class="tone-fault font-medium">1<\/span>/);
     assert.match(taskListHtml, /data-task-list="1"/);
     assert.match(taskListHtml, /task-skip-pop"[^>]*background-color:#f0c987/);
     assert.match(taskListHtml, /bg-\[#ff5c74\] task-fault-pop/);
@@ -684,7 +709,23 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
             return ({ '.task-active-track': this._active, '.task-gray-track': this._gray, '.task-seg-ok': this._ok, '.task-seg-skip': this._skip, '.task-seg-fault': this._fault })[sel] || null;
         }
     });
-    const fakeRow = { children: [mkSpan(), mkSpan(), mkSpan(), mkSpan(), mkSpan(), mkSpan()], querySelector(sel) { return sel === '.task-line-shell' ? fakeShell : null; } };
+    const fakeState = mkSpan();
+    const fakeAttempts = mkSpan();
+    const fakeRatio = mkSpan();
+    const fakeDuration = mkSpan();
+    const fakeRow = {
+        dataset: {},
+        children: [mkSpan(), mkSpan(), mkSpan(), mkSpan(), mkSpan(), mkSpan()],
+        querySelector(sel) {
+            return ({
+                '.task-line-shell': fakeShell,
+                '[data-task-state]': fakeState,
+                '[data-task-attempts]': fakeAttempts,
+                '[data-task-ratio]': fakeRatio,
+                '[data-task-duration]': fakeDuration
+            })[sel] || null;
+        }
+    };
     const origQS = bodyEl.querySelector;
     bodyEl.querySelector = (sel) => sel === '[data-task-list="1"]' ? { querySelectorAll: () => [fakeRow] } : origQS.call(bodyEl, sel);
     bodyEl.innerHTML = 'SENTINEL_PRESERVED';
@@ -702,7 +743,8 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
     });
     globalThis.renderEditorialStage(false);
     assert.equal(bodyEl.innerHTML, 'SENTINEL_PRESERVED', 'tasks update must preserve DOM instead of overwriting innerHTML');
-    assert.equal(fakeRow.children[5].textContent, '报错');
+    assert.equal(fakeState.textContent, '报错');
+    assert.match(fakeAttempts.innerHTML, /<span style="color:#f0c987;font-weight:500;">1<\/span><span[^>]*>\/<\/span><span class="tone-fault font-medium">1<\/span>/);
     assert.equal(fakeShell._skip.style.opacity, '1');
     bodyEl.querySelector = origQS;
 
@@ -710,10 +752,14 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
     globalThis.WBState.tasks.selectedStepCode = '01';
     globalThis.renderEditorialStage(false);
     const taskDetHtml = dom.$('editorial-stage-body').innerHTML;
-    assert.match(taskDetHtml, /grid-template-columns: 112px 52px minmax\(0, 1fr\) 68px;/);
+    assert.match(taskDetHtml, /grid-template-columns: minmax\(84px, 100px\) 34px minmax\(0, 1fr\) 62px;/);
     assert.doesNotMatch(taskDetHtml, /grid-template-columns: 112px 58px 64px minmax\(0, 1fr\) 72px;/);
-    assert.ok(taskDetHtml.indexOf('失败账号及原因') < taskDetHtml.indexOf('已完成账号明细'));
-    assert.ok(taskDetHtml.indexOf('已完成账号明细') < taskDetHtml.indexOf('跳过账号明细'));
+    assert.doesNotMatch(taskDetHtml, /失败账号及原因|已完成账号明细|跳过账号明细/);
+    const u3Idx = taskDetHtml.indexOf('u3');
+    const u1Idx = taskDetHtml.indexOf('u1');
+    const u4Idx = taskDetHtml.indexOf('u4');
+    const u2Idx = taskDetHtml.indexOf('u2');
+    assert.ok(u3Idx >= 0 && u3Idx < u1Idx && u1Idx < u4Idx && u4Idx < u2Idx, 'detail rows must be flat sorted: failure > done > active skip > paused');
     assert.match(taskDetHtml, /u3[\s\S]*?触发限流[\s\S]*?tone-fault[^>]*>报错<\/span>/);
     assert.match(taskDetHtml, /u1[\s\S]*?title="已领取旅行奖励 \(\+5\)">已领奖<\/span>[\s\S]*?tone-forced[^>]*>\+5<\/span>/);
     assert.match(taskDetHtml, /u2[\s\S]*?停用跳过[\s\S]*?text-white\/45[^>]*>停用跳过<\/span>/);
@@ -875,7 +921,7 @@ test('03 activity detail shows streak bonus +N credits and keeps four columns', 
     globalThis.renderEditorialStage(false);
     const html = dom.$('editorial-stage-body').innerHTML;
     assert.match(html, /03 每日活跃上报/);
-    assert.match(html, /grid-template-columns: 112px 52px minmax\(0, 1fr\) 68px;/);
-    assert.match(html, /title="活跃已上报 · 连登 7 天 · 礼包\+100 · 兑换 7d \(\+250\)">连登 7 天 · 礼包\+100 · 兑换 7d<\/span>/);
+    assert.match(html, /grid-template-columns: minmax\(84px, 100px\) 34px minmax\(0, 1fr\) 62px;/);
+    assert.match(html, /title="活跃已上报 · 连登 7 天 · 礼包\+100 · 兑换 7d \(\+250\)">已上报 · 连登 7 天 · 礼包\+100 · 兑换 7d<\/span>/);
     assert.match(html, /tone-forced[^>]*>\+250<\/span>/);
 });

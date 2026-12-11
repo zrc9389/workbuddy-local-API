@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -50,6 +51,17 @@ func newDeletionCoordinator(path string) (*deletionCoordinator, error) {
 }
 
 func (c *deletionCoordinator) lockFor(uid string) func() {
+	unlock, _ := c.lockForContext(context.Background(), uid)
+	return unlock
+}
+
+// lockForContext acquires the per-UID deletion lock without waiting forever.
+// The context cancellation path still collects the late lock and releases it,
+// so a timed-out HTTP request cannot strand the UID lock.
+func (c *deletionCoordinator) lockForContext(ctx context.Context, uid string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.locksMu.Lock()
 	lock := c.locks[uid]
 	if lock == nil {
@@ -57,8 +69,21 @@ func (c *deletionCoordinator) lockFor(uid string) func() {
 		c.locks[uid] = lock
 	}
 	c.locksMu.Unlock()
-	lock.Lock()
-	return lock.Unlock
+	acquired := make(chan struct{})
+	go func() {
+		lock.Lock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+		return lock.Unlock, nil
+	case <-ctx.Done():
+		go func() {
+			<-acquired
+			lock.Unlock()
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 func (c *deletionCoordinator) pending() []deletionRecord {

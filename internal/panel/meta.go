@@ -513,7 +513,7 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 		Time:    time.Now(),
 		Kind:    opslog.KindEgressBinding,
 		Status:  opslog.StatusOK,
-		Source:  "manual",
+		Source:  requestOpsSource(r),
 		Summary: fmt.Sprintf("绑定账号出口: %s -> %s", name, nodeName),
 		Detail:  fmt.Sprintf("账号 %s 已绑定出口节点 %s；代理凭据已脱敏不记录", name, nodeName),
 	})

@@ -601,8 +601,8 @@ func TestRunKeepaliveIncludesDisabledRenewsToken(t *testing.T) {
 	s := New(Config{Pool: p, Upstream: up, IncludeDisabledInTasks: true})
 
 	s.RunKeepaliveNow()
-	if got := f.refreshCalls.Load(); got != 1 {
-		t.Errorf("refresh calls=%d want 1（系统禁用号不续期 token）", got)
+	if got := f.refreshCalls.Load(); got != 0 {
+		t.Errorf("refresh calls=%d want 0（有效期 >=24h 不主动续期）", got)
 	}
 }
 
@@ -659,8 +659,8 @@ func TestPausedAccountStillRunsKeepaliveTasks(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()})
+	p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()})
 	if !p.Pause("u2") {
 		t.Fatal("Pause 失败")
 	}
@@ -856,7 +856,7 @@ func TestKeepaliveSessionDeadUsesThreeStrikeThreshold(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "dead", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{UID: "dead", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()})
 	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
 	for i := 0; i < 2; i++ {
 		s.RunKeepaliveNow()

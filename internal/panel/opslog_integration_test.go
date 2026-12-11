@@ -108,6 +108,18 @@ func TestMergedRequestLogsSummaryFilterAndDetail(t *testing.T) {
 		ImportedCount: 1,
 		Succeeded:     1,
 	})
+	RecordDailyAutoTaskOps(ops, maintenance.RoundSummary{
+		Source:     "auto",
+		Task:       "checkin",
+		StartedAt:  time.Now().Add(-2 * time.Second),
+		FinishedAt: time.Now(),
+		Succeeded:  3,
+		Skipped:    1,
+		AccountReturns: []maintenance.AccountReturnSummary{
+			{UID: "uid-ok-1111", Name: "OkUser", Step: "checkin", State: "done", Message: "余额已回读"},
+			{UID: "uid-dis-2222", Name: "DisUser", Step: "checkin", State: "skipped", SkipReason: "disabled", Message: "停用跳过 (已停用)"},
+		},
+	})
 
 	usageRec := usage.New("")
 	now := time.Now()
@@ -166,8 +178,8 @@ func TestMergedRequestLogsSummaryFilterAndDetail(t *testing.T) {
 		t.Fatalf("accounts import code=%d body=%s", impRec.Code, impRec.Body.String())
 	}
 
-	// Verify ALL merged feed via ?summary=1&limit=50.
-	allReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50", nil)
+	// Verify ALL merged feed via ?summary=1&limit=500.
+	allReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=500", nil)
 	allReq.Header.Set("Authorization", "Bearer k")
 	allRec := httptest.NewRecorder()
 	p.ServeHTTP(allRec, allReq)
@@ -189,6 +201,9 @@ func TestMergedRequestLogsSummaryFilterAndDetail(t *testing.T) {
 	}
 	if len(listResp.Entries) < 6 {
 		t.Fatalf("expected >=6 merged entries (B1+B2+B3+B4+B5+B7), got %d", len(listResp.Entries))
+	}
+	if !listResp.Entries[0].Pinned || !strings.HasPrefix(listResp.Entries[0].ID, "auto-daily-") {
+		t.Fatalf("pinned daily auto summary must lead the list: %+v", listResp.Entries[0])
 	}
 
 	// Refresh snapshots must reuse the same summary feed, never raw console lines.
@@ -225,9 +240,12 @@ func TestMergedRequestLogsSummaryFilterAndDetail(t *testing.T) {
 	if opsInSnapshot == 0 {
 		t.Fatalf("refresh snapshot missing real ops-* entries: %+v", snapshotEntries)
 	}
+	if !snapshotEntries[0].Pinned || !strings.HasPrefix(snapshotEntries[0].ID, "auto-daily-") {
+		t.Fatalf("refresh snapshot must preserve pinned first row: %+v", snapshotEntries[0])
+	}
 
 	// Verify status=ok filter excludes error entries (B1, failed B2/B5, B7).
-	okReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50&status=ok", nil)
+	okReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=500&status=ok", nil)
 	okReq.Header.Set("Authorization", "Bearer k")
 	okRec := httptest.NewRecorder()
 	p.ServeHTTP(okRec, okReq)
@@ -247,7 +265,7 @@ func TestMergedRequestLogsSummaryFilterAndDetail(t *testing.T) {
 	}
 
 	// Verify status=error filter excludes ok entries.
-	errReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50&status=error", nil)
+	errReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=500&status=error", nil)
 	errReq.Header.Set("Authorization", "Bearer k")
 	errRec := httptest.NewRecorder()
 	p.ServeHTTP(errRec, errReq)
@@ -292,7 +310,7 @@ func TestMergedRequestLogsSummaryFilterAndDetail(t *testing.T) {
 	}
 
 	// Verify status=warn filter returns ONLY StatusWarn items.
-	warnReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50&status=warn", nil)
+	warnReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=500&status=warn", nil)
 	warnReq.Header.Set("Authorization", "Bearer k")
 	warnRec := httptest.NewRecorder()
 	p.ServeHTTP(warnRec, warnReq)
@@ -315,7 +333,7 @@ func TestMergedRequestLogsSummaryFilterAndDetail(t *testing.T) {
 	}
 
 	// Verify B4 malformed import and B5 subscription import (with redacted token) exist in error list.
-	errAfterReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50&status=error", nil)
+	errAfterReq := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=500&status=error", nil)
 	errAfterReq.Header.Set("Authorization", "Bearer k")
 	errAfterRec := httptest.NewRecorder()
 	p.ServeHTTP(errAfterRec, errAfterReq)
@@ -379,10 +397,11 @@ func TestOpslogAndMaintenanceCarryPerAccountCreditsDelta(t *testing.T) {
 		}},
 	})
 	events := ops.Read(10, "")
-	if len(events) != 1 || len(events[0].AccountReturns) != 1 {
+	ev := nonAutoDailyEvent(t, events)
+	if len(ev.AccountReturns) != 1 {
 		t.Fatalf("events=%+v", events)
 	}
-	if got := events[0].AccountReturns[0].CreditsDelta; got != 37 {
+	if got := ev.AccountReturns[0].CreditsDelta; got != 37 {
 		t.Fatalf("opslog credits_delta=%d want 37", got)
 	}
 
@@ -423,10 +442,7 @@ func TestTaskRoundOpsCarryDurationAndPureSkipResultType(t *testing.T) {
 		Skipped:    5,
 	})
 	events := ops.Read(10, "")
-	if len(events) != 1 {
-		t.Fatalf("events=%d want 1", len(events))
-	}
-	ev := events[0]
+	ev := nonAutoDailyEvent(t, events)
 	if ev.Status != opslog.StatusOK || ev.ResultType != "skipped" || ev.Skipped != 5 || ev.Succeeded != 0 || ev.Failed != 0 || ev.DurationMS != 240 {
 		t.Fatalf("pure-skip task round audit mismatch: %+v", ev)
 	}
@@ -496,11 +512,12 @@ func TestActivityRoundCreditsFeedTodayTaskPanel(t *testing.T) {
 		}},
 	})
 	events := ops.Read(10, "")
-	if len(events) != 1 || events[0].Kind != opslog.KindTaskRound || events[0].CreditsGained != 250 {
+	ev := nonAutoDailyEvent(t, events)
+	if ev.Kind != opslog.KindTaskRound || ev.CreditsGained != 250 {
 		t.Fatalf("events=%+v want one activity task_round credits=250", events)
 	}
-	if len(events[0].AccountReturns) != 1 || events[0].AccountReturns[0].CreditsDelta != 250 {
-		t.Fatalf("account returns=%+v want credits_delta=250", events[0].AccountReturns)
+	if len(ev.AccountReturns) != 1 || ev.AccountReturns[0].CreditsDelta != 250 {
+		t.Fatalf("account returns=%+v want credits_delta=250", ev.AccountReturns)
 	}
 
 	panel := New(Config{Pool: pool.New(""), OpsLog: ops})
@@ -613,4 +630,57 @@ func TestOpsLogAccountStateAndSingleTasks(t *testing.T) {
 	if !hasPause || !hasAutoIso || !hasCheckinOK || !hasBalanceErr {
 		t.Fatalf("missing expected opslog events: pause=%v autoIso=%v checkinOK=%v balanceErr=%v; events=%+v", hasPause, hasAutoIso, hasCheckinOK, hasBalanceErr, all)
 	}
+}
+
+func TestTaskRoundResultTypeStrictPriority(t *testing.T) {
+	cases := []struct {
+		name                       string
+		succeeded, skipped, failed int
+		expired                    int
+		want                       string
+	}{
+		{name: "expired wins", succeeded: 1, skipped: 1, failed: 2, expired: 1, want: "expired"},
+		{name: "all failed", succeeded: 0, skipped: 0, failed: 2, expired: 0, want: "failed"},
+		{name: "mixed partial", succeeded: 1, skipped: 1, failed: 1, expired: 0, want: "partial"},
+		{name: "skip only", succeeded: 0, skipped: 2, failed: 0, expired: 0, want: "skipped"},
+		{name: "success and skip", succeeded: 1, skipped: 1, failed: 0, expired: 0, want: "partial"},
+		{name: "done", succeeded: 2, skipped: 0, failed: 0, expired: 0, want: "done"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := taskRoundResultType(tc.succeeded, tc.skipped, tc.failed, tc.expired); got != tc.want {
+				t.Fatalf("taskRoundResultType(%d,%d,%d,%d)=%q want %q", tc.succeeded, tc.skipped, tc.failed, tc.expired, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTaskRoundOpsExpiredNeverBelowFailedTotal(t *testing.T) {
+	store := opslog.New("")
+	RecordTaskRoundOps(store, maintenance.RoundSummary{
+		Source:     "auto",
+		Task:       "checkin",
+		FinishedAt: time.Now(),
+		Failed:     0,
+		Expired:    1,
+		FailedAccounts: []maintenance.FailedAccountSummary{
+			{UID: "u-expired", Step: "checkin", Reason: "任务超时", Expired: true, FailureKind: "expired"},
+		},
+	})
+	events := store.Read(10, "")
+	ev := nonAutoDailyEvent(t, events)
+	if ev.Failed != 1 || ev.Expired != 1 || ev.ResultType != "expired" {
+		t.Fatalf("event=%+v want failed=1 expired=1 result=expired", ev)
+	}
+}
+
+func nonAutoDailyEvent(t *testing.T, events []opslog.Event) opslog.Event {
+	t.Helper()
+	for _, ev := range events {
+		if !strings.HasPrefix(ev.ID, "auto-daily-") {
+			return ev
+		}
+	}
+	t.Fatalf("no non-auto-daily event in %+v", events)
+	return opslog.Event{}
 }

@@ -66,12 +66,12 @@ test('chapter metadata maps gateway and scheduler to canonical geometry ids', ()
   assert.doesNotMatch(html, /KEPLER STAR|STELLATED DODECAHEDRON|32-VERTEX|小星状十二面体|CONDUIT SLAB/);
 });
 
-test('step detail title bar keeps one divider and the first group has no border-t', () => {
-  const detail = functionSource('const sectionTitle = (text, first) =>', 'const detailGroups =');
+test('step detail keeps one title divider and one flat priority-sorted group', () => {
+  const detail = functionSource('const detailRows = [...failRows, ...doneRows, ...skipRows]', 'const renderFlatRows =');
   assert.match(html, /justify-between items-center border-b border-white\/10 pb-2\.5/);
-  assert.match(detail, /first \? 'pt-1 pb-1' : '[^']*border-t border-white\/10[^']*'/);
-  assert.doesNotMatch(detail, /grid-template[^\n]*border-t/);
-  assert.match(html, /detailGroups\.map\(\(group, idx\) => `\$\{sectionTitle\(group\.title, idx === 0\)\}/);
+  assert.match(detail, /sort\(\(a, b\) => a\.rank - b\.rank\)/);
+  assert.doesNotMatch(detail, /失败账号及原因|已完成账号明细|跳过账号明细/);
+  assert.match(html, /const renderFlatRows = rows => `<div class="step-detail-group">/);
 });
 
 test('expiry cursor keeps its last selected point on mouseout and redraw', () => {

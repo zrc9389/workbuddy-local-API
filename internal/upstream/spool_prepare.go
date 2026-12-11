@@ -40,18 +40,21 @@ type SpoolMeta struct {
 
 // SpoolPrepareOptions 落盘大请求的流式改写选项（与小请求 prepareBody/handler 管线对齐）。
 type SpoolPrepareOptions struct {
-	TempDir        string
-	Sanitize       bool
-	Efforts        map[string][]string
-	DefaultEfforts map[string]string
-	MaxOut         map[string]int64
-	EnsureSystem   bool
-	InjectCacheKey bool
-	CacheUID       string
-	CacheConvID    string
-	StripConvID    bool
-	ApplyPrompt    string
-	PromptText     string
+	TempDir           string
+	Sanitize          bool
+	Efforts           map[string][]string
+	DefaultEfforts    map[string]string
+	MaxOut            map[string]int64
+	CliVersion        string
+	HarnessStep       int
+	PreviousMessageID string
+	EnsureSystem      bool
+	InjectCacheKey    bool
+	CacheUID          string
+	CacheConvID       string
+	StripConvID       bool
+	ApplyPrompt       string
+	PromptText        string
 }
 
 // ExtractSpoolMeta 从已落盘的大请求中提取路由/粘性/轮次/图片判定所需的全部元信息，
@@ -243,7 +246,9 @@ func PrepareSpoolFile(ra io.ReaderAt, size int64, opts SpoolPrepareOptions) (io.
 			toolsSpan = sp
 			hasTools = true
 		default:
-			if sp.End-sp.Start > spoolInlineItemLimit {
+			// extra_vars 必须常驻控制字段：官方字段注入需要读取/合并既有键，
+			// 不能把它当 giantExtra 原样二次输出，否则会与注入后的同名键重复。
+			if sp.End-sp.Start > spoolInlineItemLimit && sp.Key != "extra_vars" {
 				giantExtra[sp.Key] = sp
 				delete(ctrl, sp.Key)
 				continue
@@ -291,6 +296,7 @@ func PrepareSpoolFile(ra io.ReaderAt, size int64, opts SpoolPrepareOptions) (io.
 	}
 
 	modelName, _ := ctrl["model"].(string)
+	sanitizeReasoningEffort(ctrl)
 	injectThinking(ctrl, lookupDefaultEffort(opts.DefaultEfforts, modelName))
 	effort := normalizeReasoningEffort(ctrl, opts.Efforts)
 	if opts.MaxOut != nil {
@@ -550,6 +556,17 @@ func PrepareSpoolFile(ra io.ReaderAt, size int64, opts SpoolPrepareOptions) (io.
 		}
 	}
 
+	trailingRole := ""
+	if msgsIsArray && len(metas) > 0 {
+		trailingRole = metas[len(metas)-1].role
+	}
+	applyOfficialChatFieldsShape(ctrl, OfficialChatFieldOptions{
+		Enabled:           true,
+		CliVersion:        opts.CliVersion,
+		StepIndex:         opts.HarnessStep,
+		PreviousMessageID: opts.PreviousMessageID,
+	}, msgsIsArray, trailingRole)
+
 	outFile, err := os.CreateTemp(opts.TempDir, "wb_spool_prep_*.tmp")
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("create prepared spool file: %w", err)
@@ -594,7 +611,7 @@ func PrepareSpoolFile(ra io.ReaderAt, size int64, opts SpoolPrepareOptions) (io.
 		if err := writeFieldPrefix(k); err != nil {
 			return writeFailed(err)
 		}
-		vb, err := json.Marshal(ctrl[k])
+		vb, err := marshalNoEscape(ctrl[k])
 		if err != nil {
 			return writeFailed(err)
 		}

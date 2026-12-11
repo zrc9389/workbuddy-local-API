@@ -322,6 +322,8 @@ func startSOCKS5TunnelProxy(t *testing.T, ts *testTLSServer, expectedHost, expec
 
 func newTestClientWithRoots(roots *x509.CertPool) *Client {
 	c := New()
+	// 本 helper 服务于既有 Chrome H2 回归；Node 默认档位由独立测试显式构造。
+	c.TLSProfile = TLSProfileChromeAuto
 	tr := c.HTTP.Transport.(*http.Transport)
 	tr.TLSClientConfig = &tls.Config{RootCAs: roots}
 	return c
@@ -561,7 +563,7 @@ func TestUTLSSOCKS5ProxyNegotiatesH2RemoteDNS(t *testing.T) {
 }
 
 func TestUTLSTLSProfileGoH1FallbackAndHotSwitch(t *testing.T) {
-	if got := NormalizeTLSProfile(""); got != TLSProfileChromeAuto {
+	if got := NormalizeTLSProfile(""); got != TLSProfileNodeOfficial {
 		t.Fatalf("NormalizeTLSProfile(\"\") = %q", got)
 	}
 	if got := NormalizeTLSProfile("CHROME_AUTO"); got != TLSProfileChromeAuto {
@@ -570,7 +572,7 @@ func TestUTLSTLSProfileGoH1FallbackAndHotSwitch(t *testing.T) {
 	if got := NormalizeTLSProfile(" go_h1 "); got != TLSProfileGoH1 {
 		t.Fatalf("NormalizeTLSProfile(\" go_h1 \") = %q", got)
 	}
-	if got := NormalizeTLSProfile("unknown"); got != TLSProfileChromeAuto {
+	if got := NormalizeTLSProfile("unknown"); got != TLSProfileNodeOfficial {
 		t.Fatalf("NormalizeTLSProfile(\"unknown\") = %q", got)
 	}
 
@@ -581,15 +583,16 @@ func TestUTLSTLSProfileGoH1FallbackAndHotSwitch(t *testing.T) {
 	proxy := startHTTPConnectProxy(t, ts, "profile-switch.test:443", "", "", nil)
 
 	c := newTestClientWithRoots(roots)
+	c.TLSProfile = TLSProfileChromeAuto
 	a := &auth.Auth{UID: "utls-profile-switch", ProxyURL: "http://" + proxy.addr}
 	defer c.ForgetTransport(a.UID)
 
-	// 1. 默认 "" -> chrome_auto -> HTTP/2.0
+	// 1. 显式 chrome_auto -> HTTP/2.0
 	t1 := c.transportFor(a)
 	req, _ := http.NewRequest(http.MethodGet, "https://profile-switch.test/1", nil)
 	resp, err := c.DoAccount(req, a)
 	if err != nil {
-		t.Fatalf("default chrome_auto failed: %v", err)
+		t.Fatalf("chrome_auto failed: %v", err)
 	}
 	resp.Body.Close()
 	if resp.Proto != "HTTP/2.0" {
@@ -735,7 +738,7 @@ func TestUTLSPerAccountPoolIsolation(t *testing.T) {
 }
 
 func TestUTLSFailClosedNoProxyAndRejectsCustomDialTLS(t *testing.T) {
-	c := New() // 默认 chrome_auto，无代理
+	c := New() // 默认 node_official，无代理
 	a := &auth.Auth{UID: "no-proxy-utls", ProxyURL: ""}
 
 	for _, target := range []string{
@@ -750,7 +753,7 @@ func TestUTLSFailClosedNoProxyAndRejectsCustomDialTLS(t *testing.T) {
 		}
 	}
 
-	// 验证自定义 DialTLSContext 在默认 chrome_auto 下仍被严格拒绝，不会绕过代理检查
+	// 验证自定义 DialTLSContext 在默认 node_official 下仍被严格拒绝，不会绕过代理检查
 	c2 := New()
 	tr := c2.HTTP.Transport.(*http.Transport)
 	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {

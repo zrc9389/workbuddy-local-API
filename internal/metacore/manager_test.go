@@ -76,6 +76,18 @@ func (f *fakeCore) Apply(ctx context.Context, b []byte) error {
 	return nil
 }
 func (f *fakeCore) Stop() error { f.mu.Lock(); defer f.mu.Unlock(); f.live = false; return nil }
+func (f *fakeCore) BuildProviderCatalog(providerID string, raw []byte) (builtProviderCatalog, error) {
+	f.mu.Lock()
+	nodes := append([]coreNode(nil), f.nodes...)
+	f.mu.Unlock()
+	result := builtProviderCatalog{YAML: true, Raw: map[string][]byte{}}
+	for _, item := range nodes {
+		id := shortHash(providerID + "\x00" + item.Name)
+		result.Nodes = append(result.Nodes, catalogNode{ID: id, Name: item.Name, Type: item.Type, Provider: providerID})
+		result.Raw[id] = []byte("- name: " + item.Name + "\n  type: " + strings.ToLower(item.Type))
+	}
+	return result, nil
+}
 func (f *fakeCore) Request(ctx context.Context, method, path string, in, out any) error {
 	f.mu.Lock()
 	if method == "PUT" && strings.HasPrefix(path, "/proxies/") && f.reject {

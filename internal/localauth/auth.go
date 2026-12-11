@@ -60,6 +60,7 @@ type Auth struct {
 	preload           *PreloadManager
 	telemetryProvider func() map[string]any
 	onCooldownLock    func(stage int, until time.Time)
+	onLoginSuccess    func()
 }
 
 // SetOnCooldownLock registers an audit callback triggered when wrong-password brute-force cooldown activates.
@@ -70,6 +71,28 @@ func (a *Auth) SetOnCooldownLock(fn func(stage int, until time.Time)) {
 	a.mu.Lock()
 	a.onCooldownLock = fn
 	a.mu.Unlock()
+}
+
+// SetOnLoginSuccess registers an optional hook invoked asynchronously after a password login or preload unlock succeeds.
+func (a *Auth) SetOnLoginSuccess(fn func()) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onLoginSuccess = fn
+	a.mu.Unlock()
+}
+
+func (a *Auth) triggerLoginSuccess() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	fn := a.onLoginSuccess
+	a.mu.Unlock()
+	if fn != nil {
+		go fn()
+	}
 }
 
 func ValidateListen(addr string) error {
@@ -495,7 +518,11 @@ func (a *Auth) serveLogin(w http.ResponseWriter, r *http.Request, input authInpu
 	token := randomToken()
 	s := session{randomToken(), now.Add(sessionLifetime)}
 	a.sessions[token] = s
+	loginCb := a.onLoginSuccess
 	a.mu.Unlock()
+	if loginCb != nil {
+		go loginCb()
+	}
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLifetime.Seconds())})
 	jsonReply(w, 200, map[string]any{"authenticated": true, "csrf_token": s.CSRF, "default_password": false})
 }

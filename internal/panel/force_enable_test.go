@@ -18,7 +18,7 @@ import (
 
 func requestLogsByStatus(t *testing.T, panel *Panel, status string) []requestLogSummary {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50&status="+status, nil)
+	req := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=500&status="+status, nil)
 	req.Header.Set("Authorization", "Bearer k")
 	rec := httptest.NewRecorder()
 	panel.ServeHTTP(rec, req)
@@ -87,7 +87,7 @@ func TestForceEnableThreeStateAPIAndAuditLogs(t *testing.T) {
 	}
 	warnEntries := func() []requestLogSummary {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50&status=warn", nil)
+		req := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=500&status=warn", nil)
 		req.Header.Set("Authorization", "Bearer k")
 		rec := httptest.NewRecorder()
 		panel.ServeHTTP(rec, req)
@@ -104,7 +104,7 @@ func TestForceEnableThreeStateAPIAndAuditLogs(t *testing.T) {
 	}
 	okEntries := func() []requestLogSummary {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50&status=ok", nil)
+		req := httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=500&status=ok", nil)
 		req.Header.Set("Authorization", "Bearer k")
 		rec := httptest.NewRecorder()
 		panel.ServeHTTP(rec, req)
@@ -253,8 +253,7 @@ func TestScheduleToggleAuditAndNeverRunsToken(t *testing.T) {
 	entries := store.Read(50, opslog.StatusOK)
 	found := false
 	for _, entry := range entries {
-		if entry.Kind == opslog.KindConfigChange && strings.Contains(entry.Summary, "排程开关已切换") &&
-			strings.Contains(entry.Detail, "令牌续期=启用") {
+		if entry.Kind == opslog.KindConfigChange && entry.Summary == "自动任务开关开启" && entry.Detail == "" {
 			found = true
 			break
 		}

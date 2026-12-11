@@ -54,8 +54,11 @@ func TestStartStepsResetsStaleUnselectedSnapshotWhileRunning(t *testing.T) {
 	token := s.state.Steps[0]
 	checkin := s.state.Steps[1]
 	s.mu.Unlock()
-	if token.State != "pending" || token.Total != 0 || token.Completed != 0 || token.Skipped != 0 || token.Failed != 0 || len(token.Accounts) != 0 {
+	if token.State != "no_permission" || token.Total != 0 || token.Completed != 0 || token.Skipped != 0 || token.Failed != 0 || len(token.Accounts) != 0 {
 		t.Fatalf("stale token snapshot leaked into running status: %+v", token)
+	}
+	if token.PrevExecution == nil || token.PrevExecution.Skipped != 2 {
+		t.Fatalf("stale token snapshot was not archived: %+v", token)
 	}
 	if token.PrevSummary != "昨日 全跳过 2/2" {
 		t.Fatalf("token prev summary = %q, want 昨日 全跳过 2/2", token.PrevSummary)

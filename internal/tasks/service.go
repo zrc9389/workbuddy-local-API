@@ -9,6 +9,7 @@ import (
 	"errors"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 	"log"
@@ -24,6 +25,7 @@ type Config struct {
 	MaxActiveAccounts int           // default 4; hard maximum 8 across manual and queued execution
 	AccountStaggerMin time.Duration // 账号间随机错峰下界（0=关闭，供单测零耗时）
 	AccountStaggerMax time.Duration // 账号间随机错峰上界
+	Coordinator       *maintenance.AccountTaskCoordinator
 }
 type Service struct {
 	cfg              Config
@@ -35,6 +37,7 @@ type Service struct {
 	generation       map[string]uint64
 	queueOnce        sync.Once
 	q                *queueState
+	coordinator      *maintenance.AccountTaskCoordinator
 }
 
 func New(cfg Config) *Service {
@@ -50,7 +53,91 @@ func New(cfg Config) *Service {
 	if cfg.MaxActiveAccounts > 8 {
 		cfg.MaxActiveAccounts = 8
 	}
-	return &Service{cfg: cfg, scanSlots: make(chan struct{}, cfg.ScanConcurrency), activeAccounts: make(map[string]struct{}), deletingAccounts: make(map[string]struct{}), activeScans: make(map[string]int), generation: make(map[string]uint64)}
+	if cfg.Coordinator == nil {
+		cfg.Coordinator = maintenance.NewAccountTaskCoordinator()
+	}
+	return &Service{cfg: cfg, scanSlots: make(chan struct{}, cfg.ScanConcurrency), activeAccounts: make(map[string]struct{}), deletingAccounts: make(map[string]struct{}), activeScans: make(map[string]int), generation: make(map[string]uint64), coordinator: cfg.Coordinator}
+}
+
+// SetCoordinator injects the shared per-UID coordinator.
+func (p *Service) SetCoordinator(c *maintenance.AccountTaskCoordinator) {
+	if p == nil || c == nil {
+		return
+	}
+	p.taskMu.Lock()
+	p.coordinator = c
+	p.cfg.Coordinator = c
+	p.taskMu.Unlock()
+}
+
+var taskSubCallPause = func(ctx context.Context) bool {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ctx == nil || ctx.Err() == nil
+	}
+	span := int64(3500 - 800)
+	d := 800*time.Millisecond + time.Duration(binary.LittleEndian.Uint64(b[:])%uint64(span+1))*time.Millisecond
+	if ctx == nil {
+		time.Sleep(d)
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// SetTaskSubCallPauseForTesting keeps behavioral tests fast.
+func SetTaskSubCallPauseForTesting(fn func(context.Context) bool) {
+	if fn != nil {
+		taskSubCallPause = fn
+	}
+}
+
+func (p *Service) pauseSubCall(ctx context.Context) bool {
+	if taskSubCallPause == nil {
+		return ctx == nil || ctx.Err() == nil
+	}
+	return taskSubCallPause(ctx)
+}
+
+func (p *Service) coordinatorSnapshot() *maintenance.AccountTaskCoordinator {
+	p.taskMu.Lock()
+	c := p.coordinator
+	p.taskMu.Unlock()
+	if c != nil {
+		return c
+	}
+	c = maintenance.NewAccountTaskCoordinator()
+	p.taskMu.Lock()
+	if p.coordinator == nil {
+		p.coordinator = c
+	}
+	c = p.coordinator
+	p.taskMu.Unlock()
+	return c
+}
+
+func shuffleStates(states []pool.Status) []pool.Status {
+	uids := make([]string, 0, len(states))
+	byUID := make(map[string]pool.Status, len(states))
+	for _, st := range states {
+		if st.UID == "" {
+			continue
+		}
+		uids = append(uids, st.UID)
+		byUID[st.UID] = st
+	}
+	uids = maintenance.ShuffleStrings(uids)
+	out := make([]pool.Status, 0, len(uids))
+	for _, uid := range uids {
+		out = append(out, byUID[uid])
+	}
+	return out
 }
 func (p *Service) waitAccountStagger(ctx context.Context) bool {
 	if p == nil {

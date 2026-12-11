@@ -31,8 +31,8 @@ func TestLastExecutedComparesManualVsAuto(t *testing.T) {
 	if st.LastAutoRunAt != tPastAuto.Format(time.RFC3339) || st.LastAutoTask != "checkin" {
 		t.Fatalf("auto fields mismatch: %+v", st)
 	}
-	if st.LastExecutedAt != st.LastAutoRunAt || st.LastExecutedSource != "auto" {
-		t.Fatalf("expected auto as initial LastExecuted, got %+v", st)
+	if st.LastExecutedAt != "" || st.LastExecutedSource != "" || st.LastManualRunAt != "" {
+		t.Fatalf("auto execution must not populate manual execution labels, got %+v", st)
 	}
 
 	// Manual run completes after tPastAuto -> manual wins, while LastAutoRunAt/Task are preserved.
@@ -43,17 +43,17 @@ func TestLastExecutedComparesManualVsAuto(t *testing.T) {
 	if st.LastAutoRunAt != tPastAuto.Format(time.RFC3339) || st.LastAutoTask != "checkin" {
 		t.Fatalf("manual Start/run should preserve auto fields, got %+v", st)
 	}
-	if st.LastExecutedAt != st.LastFinishedAt || st.LastExecutedSource != "manual" {
+	if st.LastExecutedAt != st.LastManualRunAt || st.LastExecutedSource != "manual" {
 		t.Fatalf("expected manual to win when newer, got executed=%q source=%q finished=%q auto=%q",
 			st.LastExecutedAt, st.LastExecutedSource, st.LastFinishedAt, st.LastAutoRunAt)
 	}
 
-	// Subsequent newer auto execution -> auto wins.
+	// Subsequent newer auto execution never overwrites the manual label.
 	tNewerAuto := time.Now().Add(5 * time.Minute).UTC()
 	s.RecordAutoExecution("keepalive", tNewerAuto)
 	st = s.Status()
-	if st.LastAutoTask != "keepalive" || st.LastExecutedAt != tNewerAuto.Format(time.RFC3339) || st.LastExecutedSource != "auto" {
-		t.Fatalf("expected newer auto to win, got %+v", st)
+	if st.LastAutoTask != "keepalive" || st.LastExecutedSource != "manual" || st.LastExecutedAt != st.LastManualRunAt {
+		t.Fatalf("expected auto to leave manual label untouched, got %+v", st)
 	}
 
 	raw, err := json.Marshal(st)
@@ -64,7 +64,7 @@ func TestLastExecutedComparesManualVsAuto(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("unmarshal status: %v", err)
 	}
-	for _, key := range []string{"last_auto_run_at", "last_auto_task", "last_executed_at", "last_executed_source"} {
+	for _, key := range []string{"last_auto_run_at", "last_auto_task", "last_manual_run_at", "last_executed_at", "last_executed_source"} {
 		if decoded[key] == "" || decoded[key] == nil {
 			t.Fatalf("missing JSON key %q in %s", key, string(raw))
 		}
@@ -99,7 +99,8 @@ func TestLastExecutedPersistsAcrossSetStorage(t *testing.T) {
 	if st.LastAutoRunAt != wantAuto || st.LastAutoTask != "travel" {
 		t.Fatalf("restored auto fields mismatch: %+v", st)
 	}
-	if st.LastExecutedAt != wantAuto || st.LastExecutedSource != "auto" {
+	wantManual := st.LastManualRunAt
+	if wantManual == "" || st.LastExecutedAt != wantManual || st.LastExecutedSource != "manual" {
 		t.Fatalf("restored last_executed mismatch: %+v", st)
 	}
 
@@ -156,7 +157,7 @@ func TestLastExecutedSurvives24hStepPrune(t *testing.T) {
 	s.mu.Unlock()
 
 	st := s.Status()
-	if st.LastResult != "" || st.LastFailed != 0 || len(st.Steps) != 0 {
+	if st.LastResult != "" || st.LastFailed != 0 || len(st.Steps) != 1 || st.Steps[0].State != "no_permission" || st.Steps[0].PrevExecution == nil || st.Steps[0].PrevExecution.Failed != 2 {
 		t.Fatalf("expected >24h step failure details to be cleared, got %+v", st)
 	}
 	if st.LastAutoRunAt != autoOlder || st.LastAutoTask != "activity" {
@@ -169,7 +170,7 @@ func TestLastExecutedSurvives24hStepPrune(t *testing.T) {
 	autoRecent := time.Now().Add(-2 * time.Hour).UTC()
 	s.RecordAutoExecution("growth", autoRecent)
 	st = s.Status()
-	if st.LastExecutedAt != autoRecent.Format(time.RFC3339) || st.LastExecutedSource != "auto" || st.LastAutoTask != "growth" {
-		t.Fatalf("expected recent auto execution to survive and win after >24h manual prune, got %+v", st)
+	if st.LastExecutedAt != finishedOld || st.LastExecutedSource != "manual" || st.LastAutoTask != "growth" || st.LastAutoRunAt != autoRecent.Format(time.RFC3339) {
+		t.Fatalf("expected recent auto execution to keep manual label after >24h prune, got %+v", st)
 	}
 }

@@ -33,6 +33,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logservice"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/mobile"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -47,7 +48,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-var appVersion = "3.1.1"
+var appVersion = "3.2.0"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -61,6 +62,17 @@ func optionalBodyLimit(megabytes int) int64 {
 		return 0
 	}
 	return int64(megabytes) << 20
+}
+
+func dailyPlanRolloverEvent(planDate, planNonce string, accounts int, now time.Time) opslog.Event {
+	return opslog.Event{
+		Time:    now,
+		Kind:    opslog.KindSystemUpdate,
+		Status:  opslog.StatusOK,
+		Source:  "system",
+		Summary: "已生成今日单账号随机排程计划",
+		Detail:  fmt.Sprintf("plan_date=%s plan_nonce=%s accounts=%d", planDate, planNonce, accounts),
+	}
 }
 
 func diskBytesFromGB(gb float64) uint64 {
@@ -245,8 +257,17 @@ func run() error {
 		_ = store.Close()
 	}()
 	p.SetStore(store)
-	p.RestoreFromSnapshot() // 择新恢复：Redis 快照比本地新才采用，否则本地优先
-	p.SyncToDir(auths)      // 与 auths 目录对齐：新账号加入、已删除文件账号剔除（状态保留）
+	p.RestoreFromSnapshot()                  // 择新恢复：Redis 快照比本地新才采用，否则本地优先
+	startupRemovedUIDs := p.SyncToDir(auths) // 与 auths 目录对齐：新账号加入、已删除文件账号剔除（状态保留）
+	deletedBlacklist, blacklistErr := panel.NewDeletionBlacklistStore(stateSibling(cfg.StateFile, "deleted-accounts-blacklist.json"))
+	if blacklistErr != nil {
+		log.Printf("panel: account deletion blacklist unavailable: %v", blacklistErr)
+	}
+	if deletedBlacklist != nil {
+		if seedErr := deletedBlacklist.SeedFromQuarantineDir(stateSibling(cfg.StateFile, "deleted-accounts")); seedErr != nil {
+			log.Printf("panel: seed account deletion blacklist: %v", seedErr)
+		}
+	}
 
 	// 熔断器 + 在途上限（含 global 分档）+ 连败降权 + 闲置补偿调优（从 config 注入，
 	// 非正值回退默认）。
@@ -256,7 +277,6 @@ func run() error {
 	p.SetDegrade(cfg.Pool.DegradeThreshold, cfg.DegradeCooldownDur, cfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(cfg.SoftRateMaxDur)                 // 软冷却指数退避封顶（soft_rate_max，默认 2h）
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
-	p.SetCreditFloor(0)
 	p.SetBalanceGuard(cfg.Pool.CreditFloor) // 积分保底（默认 0 = 关闭）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
@@ -371,6 +391,7 @@ func run() error {
 	// 数据目录与 state.json 同风格（Docker volume 持久化路径）。首次缺失/损坏自动
 	// 回落仓库内嵌种子；models.dev 按需拉取成功后原子写回。
 	upstream.SetModelCatalogPath(stateSibling(cfg.StateFile, "model.json"))
+	coordinator := maintenance.NewAccountTaskCoordinator()
 
 	sch := scheduler.New(scheduler.Config{
 		Pool:           p,
@@ -399,9 +420,8 @@ func run() error {
 		Cooldown:               cooldownStore,
 		SkipDisabledInTasks:    true,
 		SignedWakeupOffsetMax:  5 * time.Minute,
-		OnRoundComplete: func(sum maintenance.RoundSummary) {
-			panel.RecordTaskRoundOps(opsLog, sum)
-		},
+		DailyPlanPath:          stateSibling(cfg.StateFile, "scheduler-daily-plan.json"),
+		Coordinator:            coordinator,
 		OnScheduleSkipped: func(kind string, slot time.Time, pending int) {
 			cstSlot := slot.In(maintenance.CSTZone)
 			opsLog.Record(opslog.Event{
@@ -432,9 +452,14 @@ func run() error {
 			}
 			panel.RecordAccountStateOps(opsLog, opslog.StatusWarn, "system",
 				fmt.Sprintf("令牌临近过期，已触发强制续期: %s（%s）", label, remainText),
-				fmt.Sprintf("到期时间 %s；已进入 48 小时强制续期窗口", time.Unix(expiresAt, 0).In(maintenance.CSTZone).Format("2006-01-02 15:04")),
+				fmt.Sprintf("到期时间 %s；已进入 24 小时强制续期窗口", time.Unix(expiresAt, 0).In(maintenance.CSTZone).Format("2006-01-02 15:04")),
 				uid, label, "")
 		},
+	})
+	sch.SetOnDailyPlanRollover(func(planDate, planNonce string, accounts int) {
+		log.Printf("scheduler: daily plan rollover plan_date=%s plan_nonce=%s accounts=%d", planDate, planNonce, accounts)
+		panel.EnsureDailyAutoTaskOps(opsLog, time.Now())
+		opsLog.Record(dailyPlanRolloverEvent(planDate, planNonce, accounts, time.Now()))
 	})
 	log.Print("维护任务按 schedule 配置定时执行；余额刷新按配置间隔运行")
 
@@ -473,24 +498,26 @@ func run() error {
 		Upstream:          up,
 		AccountStaggerMin: 800 * time.Millisecond,
 		AccountStaggerMax: 2200 * time.Millisecond,
+		Coordinator:       coordinator,
 	})
-	maintenanceAction := maintenance.UpstreamAction(p, up)
 	maintenanceResultAction := maintenance.UpstreamResultAction(p, up)
-	maint := maintenance.New(p, func(ctx context.Context, step, uid string) (string, error) {
-		message, err := maintenanceAction(ctx, step, uid)
-		if err != nil && step == "token" {
-			if status, ok := p.Status(uid); ok && status.Blocked {
-				requestLog.Begin()
-				requestLog.Record(telemetry.Event{Time: time.Now(), RequestID: fmt.Sprintf("maintenance-token-%d", time.Now().UnixNano()), Path: "maintenance/token", AccountRef: telemetry.AccountReference(uid), Status: 401, Outcome: "token_isolated"})
-			}
-		}
-		return message, err
-	})
+	maint := maintenance.New(p, nil)
+	if deletedBlacklist != nil {
+		maint.SetDeletedLookup(deletedBlacklist.Contains)
+	}
+	maint.SetCoordinator(coordinator)
 	maint.SetAccountStagger(1*time.Second, 3*time.Second)
 	maint.SetPolicy(maintenance.Policy{
 		Cooldown:     cooldownStore,
 		SkipDisabled: true,
 		ResultAction: func(ctx context.Context, step, uid string) (maintenance.StepResult, error) {
+			if step == "growth" {
+				return taskService.RunGrowthAccount(ctx, uid)
+			}
+			if step == "blackcat" {
+				msg, err := sch.RunBlackcatAccount(ctx, uid)
+				return maintenance.StepResult{Message: msg}, err
+			}
 			result, err := maintenanceResultAction(ctx, step, uid)
 			if err != nil && step == "token" {
 				if status, ok := p.Status(uid); ok && status.Blocked {
@@ -506,20 +533,28 @@ func run() error {
 		OnRoundComplete: func(sum maintenance.RoundSummary) {
 			panel.RecordTaskRoundOps(opsLog, sum)
 		},
-		ExtraAction: func(ctx context.Context, step, uid string) (string, error) {
-			if step == "blackcat" {
-				return sch.RunBlackcatAccount(ctx, uid)
-			}
-			return maintenanceAction(ctx, step, uid)
+		OnTravelArrive: func(uid string, arriveAt time.Time) {
+			sch.ScheduleTravelSecond(uid, arriveAt)
 		},
 	})
 	sch.SetOnRoundComplete(func(sum maintenance.RoundSummary) {
-		panel.RecordTaskRoundOps(opsLog, sum)
+		if sum.Source == "auto" {
+			panel.RecordDailyAutoTaskOps(opsLog, sum)
+		} else {
+			panel.RecordTaskRoundOps(opsLog, sum)
+		}
 		maint.SyncExternalStep(sum)
 	})
 	if err := maint.SetStorage(stateSibling(cfg.StateFile, "maintenance-status.json")); err != nil {
 		log.Printf("maintenance: restore failed: %v", err)
 	}
+	for _, uid := range startupRemovedUIDs {
+		if err := maint.DeleteAccount(uid); err != nil {
+			log.Printf("maintenance: cleanup startup-removed account failed uid=%s: %v", uid, err)
+		}
+	}
+	sch.SetPausedSource(maint.Paused)
+	maint.SetOnPauseChange(func(bool) { sch.NotifyPauseChanged() })
 	accountActive := func(uid string) bool {
 		st, ok := p.Status(uid)
 		return ok && !st.Disabled && !st.ManualDisabled && !st.Paused && !st.DeletionPending
@@ -529,6 +564,32 @@ func run() error {
 		Demo:            *demoMode,
 		DisableIdleStop: true,
 		AccountActive:   accountActive,
+		OnUnbind: func(uid string) error {
+			a := p.AuthByUID(uid)
+			if a == nil {
+				return nil
+			}
+			if err := a.SetProxyAndSave(""); err != nil {
+				return err
+			}
+			up.ForgetTransport(uid)
+			return nil
+		},
+		OnBindingMissing: func(rep metacore.BindingMissingReport) {
+			name := strings.TrimSpace(rep.Name)
+			if name == "" {
+				name = rep.Node
+			}
+			log.Printf("WARN: [meta] 账号绑定节点失联 uid=%s provider=%s node=%s name=%s; 已切换 REJECT 并保留账号槽位", rep.UID, rep.Provider, rep.Node, name)
+			opsLog.Record(opslog.Event{
+				Time:    time.Now(),
+				Kind:    opslog.KindEgressRefresh,
+				Status:  opslog.StatusWarn,
+				Source:  "auto",
+				Summary: fmt.Sprintf("账号绑定节点失联: %s", name),
+				Detail:  fmt.Sprintf("账号 %s 的原绑定节点 %s（订阅 %s）已从刷新结果中消失；已保留账号槽位并路由到 REJECT，节点恢复后会自动重绑。", rep.UID, name, rep.Provider),
+			})
+		},
 		OnDrainIdle: func() {
 			up.CloseAllIdleProxyConnections()
 			panel.CloseIdleEgressConnections()
@@ -645,6 +706,7 @@ func run() error {
 	defer cancel()
 	var restartRequested atomic.Bool
 	var configSaveMu sync.Mutex
+	var mobileServer *mobile.Server
 	pn := panel.New(panel.Config{
 		ModelPolicy: modelPolicy,
 		Meta:        metaManager,
@@ -659,19 +721,30 @@ func run() error {
 			}
 			return nil
 		},
-		DeletionJournalPath:     stateSibling(cfg.StateFile, "account-deletions.json"),
-		ModelsCachePath:         stateSibling(cfg.StateFile, "panel-models-cache.json"),
-		RequestLog:              requestLog,
-		OpsLog:                  opsLog,
-		Cooldown:                cooldownStore,
-		Spool:                   diskQueue,
-		Upstream:                up,
+		DeletionJournalPath: stateSibling(cfg.StateFile, "account-deletions.json"),
+		ModelsCachePath:     stateSibling(cfg.StateFile, "panel-models-cache.json"),
+		RequestLog:          requestLog,
+		OpsLog:              opsLog,
+		Cooldown:            cooldownStore,
+		Spool:               diskQueue,
+		Upstream:            up,
+		ModelsSynced: func(realm string, infos []upstream.ModelInfo, fetched time.Time) {
+			if up == nil {
+				return
+			}
+			up.PrimeModelCatalog(realm, infos, fetched)
+			if realm == "cn" {
+				server.PrimeDynamicModels(infos, fetched)
+			}
+		},
 		Scheduler:               sch,
 		AuthDir:                 cfg.AuthDir,
 		CredentialQuarantineDir: stateSibling(cfg.StateFile, "deleted-accounts"),
+		DeletionBlacklist:       deletedBlacklist,
 		RedisMode:               redisMode,
 		StickyCount:             sessCount,
 		Version:                 appVersion,
+		Listen:                  cfg.Listen,
 		UpdateChecker:           panel.NewUpdateChecker(panel.UpdateSource{GitHubOwner: cfg.Update.GitHubOwner, GitHubRepo: cfg.Update.GitHubRepo, Channel: cfg.Update.Channel}, appVersion),
 		UpdateApplier:           panel.NewUpdateInstaller("", nil),
 		RestartService:          newRestartTrigger(&restartRequested, cancel, 250*time.Millisecond),
@@ -693,18 +766,46 @@ func run() error {
 				if loadErr != nil {
 					return restart, loadErr
 				}
+				if mobileServer != nil {
+					mobileServer.SetPublicEndpoint(updated.Mobile.PublicEndpoint)
+				}
 				metaManager.SetSubscriptionRefreshInterval(time.Duration(updated.Panel.SubscriptionRefreshHours) * time.Hour)
 			}
 			return restart, err
 		},
 	})
+	if strings.TrimSpace(cfg.Mobile.Listen) != "" {
+		var mobileErr error
+		mobileServer, mobileErr = mobile.New(mobile.Config{
+			StateDir:       filepath.Dir(cfg.StateFile),
+			Listen:         cfg.Mobile.Listen,
+			PublicEndpoint: cfg.Mobile.PublicEndpoint,
+			Version:        appVersion,
+			Backend:        pn.MobileBackend(),
+			Logger:         log.Default(),
+		})
+		if mobileErr != nil {
+			log.Printf("mobile: initialization failed: %v", mobileErr)
+		} else {
+			pn.SetMobile(mobileServer)
+			if err := mobileServer.Start(); err != nil {
+				log.Printf("mobile: listen %s failed: %v", cfg.Mobile.Listen, err)
+			} else {
+				log.Printf("mobile: TLS 1.3 listening on %s; SPKI %s", mobileServer.Addr(), mobileServer.SPKIBase64URL())
+			}
+			defer func() {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer closeCancel()
+				_ = mobileServer.Close(closeCtx)
+			}()
+		}
+	}
 	if err := pn.PruneCredentialQuarantine(time.Now()); err != nil {
 		log.Printf("panel: credential quarantine cleanup: %v", err)
 	}
 	pn.ResumePendingDeletions()
-	// 成长任务队列每日自动执行（与「执行全部待办」同管线）：Sequential 族零点解锁后
-	// 无需手动扫描；hook 返回即启动（异步执行），已在跑时内部跳过。
-	sch.SetGrowthHook(taskService.RunGrowthQueueOnce)
+	// 成长任务由单账号每日排程统一执行。
+	sch.SetGrowthAccountAction(taskService.RunGrowthAccount)
 	sch.SetOnAutoTaskExecuted(maint.RecordAutoExecution)
 	if cfg.Logging.Enabled && logservice.Available {
 		log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
@@ -822,13 +923,12 @@ func run() error {
 	}
 	// 后台维护任务由 scheduler 统一按配置时点执行；余额刷新独立按分钟间隔运行。
 	// 两个循环都绑定服务 ctx，收到 SIGTERM 时会及时退出。
+	go watchImportCooldowns(ctx, p, sch, maint)
 	go sch.Run(ctx)
 	// 无条件启动余额刷新协程：初始间隔 <= 0 时内部会安全阻塞等待 rearmBalance，
 	// 解决开机关闭、运行期热开启 balance_refresh_enabled 后无法激活的冷启动死锁。
 	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
 
-	// 绑定开机真预加载：当用户访问首页加载动画（69%~100%）时，
-	// 后台并发刷新所有可用账号的最新余额并落盘，用优雅的动画掩盖上游网络耗时
 	// 绑定轻量只读遥测快照数据源：供未登录开屏阶段高频（1秒）滑动采样
 	if localAuth != nil && pn != nil {
 		localAuth.SetTelemetryProvider(pn.TelemetrySnapshot)
@@ -838,7 +938,7 @@ func run() error {
 	// 后台并发刷新所有可用账号的最新余额并落盘，用优雅的动画掩盖上游网络耗时，
 	// 并提前预热用量聚合与错误日志快照
 	if up != nil && sch != nil && localAuth != nil && localAuth.Preload() != nil {
-		localAuth.Preload().SetProvider(func() ([]byte, error) {
+		localAuth.SetOnLoginSuccess(func() {
 			sch.RunBalanceRefreshNow()
 			if rec != nil {
 				rec.Rollup(time.Now())
@@ -846,17 +946,9 @@ func run() error {
 			if requestLog != nil {
 				_ = requestLog.Snapshot()
 			}
-			return localAuth.Preload().DefaultSensitiveData()
 		})
+		installPreloadProvider(localAuth.Preload())
 	}
-
-	// 启动即预热模型积分倍率表：倍率只在 FetchModels/FetchGlobalModelInfos 成功时
-	// 填充（两者均懒触发），重启后到首次 /v1/models 或面板模型页被访问之前，
-	// ModelRate 恒返回空串——积分保底的目录兜底在这段空窗期内形同虚设，触底号
-	// 会被当成「收费未知」放行并打穿（实测：重启后 2 分钟，97 分的账号打收费
-	// 模型归零；倍率表当时尚未建立）。
-	// 异步执行：不阻塞监听启动；失败仅记日志（下一轮懒触发或本轮重试仍可补上）。
-	go warmModelRates(ctx, up, p)
 
 	// 使用统一加固的安全服务器工厂构造实例（配置防 Slowloris、MaxHeaderBytes、IdleTimeout）
 	// 保持前文 MultiWriter 面板日志镜像
@@ -879,6 +971,56 @@ func run() error {
 	return nil
 }
 
+// installPreloadProvider keeps the unauthenticated bootstrap strictly read-only:
+// it must never trigger telemetry rollups or request-log scans. Those warmups
+// belong to authenticated flows (SetOnLoginSuccess / protected handlers).
+func installPreloadProvider(pm *localauth.PreloadManager) {
+	if pm == nil {
+		return
+	}
+	pm.SetProvider(func() ([]byte, error) {
+		return pm.DefaultSensitiveData()
+	})
+}
+
+// watchImportCooldowns 用绑定服务 ctx 的轻量轮询发现导入冷却到期，唤醒调度器与
+// 维护服务刷新计划/状态。它不发起上游请求，避免 90 秒结束时形成额外流量。
+func watchImportCooldowns(ctx context.Context, p *pool.Pool, sch *scheduler.Scheduler, maint *maintenance.Service) {
+	if p == nil || sch == nil {
+		return
+	}
+	known := map[string]time.Time{}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		now := time.Now()
+		for _, st := range p.List() {
+			if st.UID != "" && st.ImportCooldown && !st.ImportCooldownUntil.IsZero() {
+				known[st.UID] = st.ImportCooldownUntil
+			}
+		}
+		expired := false
+		for uid, until := range known {
+			if !now.Before(until) {
+				delete(known, uid)
+				expired = true
+			}
+		}
+		if expired {
+			sch.NotifyPoolChanged()
+			if maint != nil {
+				maint.NotifyAccountsChanged()
+			}
+		}
+		timer.Reset(time.Second)
+	}
+}
+
 // scheduleCrashRecovery 检测上次异常中断遗留的断点任务：立即记录 B2 异常中断事件，延迟后自动补跑未执行项。
 func scheduleCrashRecovery(ctx context.Context, cd *maintenance.CooldownStore, maint *maintenance.Service, opsLog *opslog.Store, waitDelay time.Duration) {
 	if cd == nil || maint == nil {
@@ -889,21 +1031,24 @@ func scheduleCrashRecovery(ctx context.Context, cd *maintenance.CooldownStore, m
 		return
 	}
 	panel.RecordInterruptedRecoveryNotice(opsLog, pendingCPs)
-	seen := make(map[string]bool)
-	var items []maintenance.PendingItem
-	for _, cp := range pendingCPs {
-		for _, it := range cp.Items {
-			key := maintenance.CanonicalStep(it.Step) + "|" + it.UID
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			items = append(items, it)
-		}
-	}
+	items := filterCrashRecoveryItems(pendingCPs, time.Now())
 	if len(items) == 0 {
+		for _, cp := range pendingCPs {
+			cd.ClearCheckpoint(cp.RunID)
+		}
 		return
 	}
+	seen := make(map[string]bool)
+	filtered := make([]maintenance.PendingItem, 0, len(items))
+	for _, it := range items {
+		key := maintenance.CanonicalStep(it.Step) + "|" + it.UID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		filtered = append(filtered, it)
+	}
+	items = filtered
 	go func() {
 		if waitDelay > 0 {
 			timer := time.NewTimer(waitDelay)
@@ -921,11 +1066,52 @@ func scheduleCrashRecovery(ctx context.Context, cd *maintenance.CooldownStore, m
 			case <-time.After(time.Second):
 			}
 		}
+		if !maint.StartRecoveredItems(items) {
+			return
+		}
 		for _, cp := range pendingCPs {
 			cd.ClearCheckpoint(cp.RunID)
 		}
-		maint.StartRecoveredItems(items)
 	}()
+}
+
+func filterCrashRecoveryItems(checkpoints []maintenance.Checkpoint, now time.Time) []maintenance.PendingItem {
+	out := make([]maintenance.PendingItem, 0)
+	for _, cp := range checkpoints {
+		for _, item := range cp.Items {
+			if crashRecoveryItemCurrent(cp, item, now) {
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
+func crashRecoveryItemCurrent(cp maintenance.Checkpoint, item maintenance.PendingItem, now time.Time) bool {
+	step := maintenance.CanonicalStep(item.Step)
+	if strings.TrimSpace(item.UID) == "" || step == "token" {
+		return false
+	}
+	switch step {
+	case "blackcat":
+		if !maintenance.InNightWindowCST(now) {
+			return false
+		}
+		if !cp.CreatedAt.IsZero() && maintenance.CSTNightSessionKey(cp.CreatedAt) != maintenance.CSTNightSessionKey(now) {
+			return false
+		}
+	case "checkin", "activity", "travel", "growth":
+		if !cp.CreatedAt.IsZero() && maintenance.CSTDate(cp.CreatedAt) != maintenance.CSTDate(now) {
+			return false
+		}
+	default:
+		return false
+	}
+	deadline := maintenance.OfficialDeadline(step, now)
+	if !deadline.IsZero() && !now.Before(deadline) {
+		return false
+	}
+	return true
 }
 
 func taskDisplayName(kind string) string {
@@ -944,46 +1130,6 @@ func taskDisplayName(kind string) string {
 		return "成长任务"
 	default:
 		return kind
-	}
-}
-
-// warmModelRates 启动预热各域模型积分倍率表（供积分保底的目录兜底判定）。
-//
-// 为什么需要：倍率表只在 FetchModels（CN）/ FetchGlobalModelInfos（global）成功时
-// 填充，两者都是懒触发（被 /v1/models 或面板模型页访问才跑）。重启后到首次触发
-// 之间的空窗期里 ModelRate 恒返回空串，保底的目录兜底判不出收费，触底号会被
-// 当成「收费未知」放行并打穿（实测：重启后 2 分钟，97 分的账号打收费模型归零）。
-//
-// 失败处理：单域失败只记 WARN（不阻塞、不致命——后续懒触发仍会补上）；global 域
-// 仅在其路由开关开启时预热（逃生门关锁时按 CN 处理，无需探测）。
-func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
-	// 预热不得拖住进程退出：ctx 取消（SIGINT/SIGTERM）时立刻放弃剩余域。
-	if ctx.Err() != nil {
-		return
-	}
-	// CN：有可用 CN 账号才拉（与面板 models 同口径，避免无谓上游调用）。
-	if uids := p.AvailableUIDsForRealm("cn"); len(uids) > 0 {
-		if a := p.AuthByUID(uids[0]); a != nil {
-			if _, err := up.FetchModels(a); err != nil {
-				log.Printf("WARN: [upstream] warm model rates (cn): %v", err)
-			} else {
-				log.Printf("[upstream] warm model rates: cn ok")
-			}
-		}
-	}
-	// global：独立目录端点（workbuddy.ai），倍率按 "global" 域键存储。
-	if up.GlobalEnabled && ctx.Err() == nil {
-		if uids := p.AvailableUIDsForRealm("global"); len(uids) > 0 {
-			if a := p.AuthByUID(uids[0]); a != nil {
-				// FetchGlobalModelInfos 无错误返回（内部负缓存自行节流），
-				// 仅按结果条数判断是否拿到目录。
-				if infos := up.FetchGlobalModelInfos(a); len(infos) == 0 {
-					log.Printf("WARN: [upstream] warm model rates (global): empty model list")
-				} else {
-					log.Printf("[upstream] warm model rates: global ok (%d models)", len(infos))
-				}
-			}
-		}
 	}
 }
 
@@ -1031,6 +1177,14 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	newCfg, err := ParseConfig(mergedJSON(merged))
 	if err != nil {
 		return nil, err
+	}
+	if newCfg.Mobile.PublicEndpoint != "" {
+		mobileMap, _ := merged["mobile"].(map[string]any)
+		if mobileMap == nil {
+			mobileMap = map[string]any{}
+			merged["mobile"] = mobileMap
+		}
+		mobileMap["public_endpoint"] = newCfg.Mobile.PublicEndpoint
 	}
 
 	// 3) 落盘（原子替换）。
@@ -1088,7 +1242,6 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetDegrade(newCfg.Pool.DegradeThreshold, newCfg.DegradeCooldownDur, newCfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(newCfg.SoftRateMaxDur)
 	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
-	p.SetCreditFloor(0)
 	p.SetBalanceGuard(newCfg.Pool.CreditFloor) // 积分保底热生效（0 = 关闭）
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
@@ -1120,15 +1273,17 @@ func restartRequiredFields(c *Config) []string {
 	if c.StateFile != "" {
 		out = append(out, "state_file")
 	}
+	out = append(out, "mobile.listen")
 	out = append(out, "upstream.timeout_seconds", "upstream.header_timeout_seconds", "upstream.idle_timeout_seconds")
 	// upstream.user_agent 在装配期被写进出站 client（main.go 的 up.UserAgent = ...），
 	// 之后不再读取——不在 livecfg 热快照里，也无法热改。此前漏列，导致面板改完
 	// 显示"已保存"却不提示需要重启，用户以为没生效。
-	out = append(out, "upstream.user_agent")
+	out = append(out, "upstream.user_agent", "upstream.client_version", "upstream.cli_version", "upstream.client_name", "upstream.device_token", "upstream.device_token_file", "upstream.passthrough_ip", "upstream.tls_profile")
+	out = append(out, "global.enabled", "global.chat_base", "global.billing_base", "prompt.mode", "prompt.file")
 	if c.Upstash.URL != "" || c.Upstash.Token != "" {
 		out = append(out, "upstash")
 	}
-	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval", "memory", "resources.max_heap_mb", "logging.enabled", "logging.request_archive_enabled", "features.strict_context")
+	out = append(out, "session_sticky.enabled", "session_sticky.ttl", "session_sticky.gc_interval", "memory", "resources.max_heap_mb", "logging.enabled", "features.strict_context")
 	out = append(out, "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb", "logging.retention_window")
 	out = append(out, "server.read_timeout", "update")
 	return out

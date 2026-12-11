@@ -271,11 +271,20 @@ func TestReconcileBindingsTracksUniqueNodeRenameAndDropsAmbiguousMatch(t *testin
 		"candidate-b": {ID: "candidate-b", Provider: "sub-one", Name: "sub-one/Region-Old-200GB-B"},
 	}
 	updated, unbound := reconcileBindings(bindings, nodes)
-	if len(updated) != 1 || updated[0].UID != "user-one" || updated[0].Node != "renamed" || updated[0].Name != nodes["renamed"].Name {
+	if len(updated) != 2 || updated[0].UID != "user-one" || updated[0].Node != "renamed" || updated[0].Name != nodes["renamed"].Name || updated[0].Missing {
 		t.Fatalf("unique rename was not retained: %+v", updated)
 	}
-	if len(unbound) != 1 || unbound[0] != "user-two" {
-		t.Fatalf("ambiguous rename was not unbound: %+v", unbound)
+	if updated[1].UID != "user-two" || updated[1].Node != "gone" || !updated[1].Missing || updated[1].Name != "sub-one/Region-Old-200GB" {
+		t.Fatalf("ambiguous/missing binding was not preserved with Missing=true: %+v", updated[1])
+	}
+	if len(unbound) != 0 {
+		t.Fatalf("reconcileBindings must preserve missing bindings instead of unbinding: %+v", unbound)
+	}
+	// Once the previously missing node comes back under the provider, reconcileBindings recovers Missing=false.
+	nodes["gone"] = Node{ID: "gone", Provider: "sub-one", Name: "sub-one/Region-Old-200GB"}
+	recovered, _ := reconcileBindings(updated, nodes)
+	if len(recovered) != 2 || recovered[1].Missing || recovered[1].Node != "gone" {
+		t.Fatalf("reconcileBindings did not recover returning node: %+v", recovered)
 	}
 }
 

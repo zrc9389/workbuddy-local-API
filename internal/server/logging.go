@@ -139,6 +139,10 @@ func newChatStatsReaderSince(r io.Reader, since time.Time) *chatStatsReader {
 // TTFB 返回首个 data 帧到达耗时；无帧时为 0。
 func (s *chatStatsReader) TTFB() time.Duration { return s.ttfb }
 
+// Close 仅用于让 chatStatsReader 可被 resource.LimitResponse 包装；底层
+// ReadCloser 由调用方单独关闭。
+func (s *chatStatsReader) Close() error { return nil }
+
 // Tokens 返回末帧 usage.completion_tokens 与是否缺失；无 usage 时 ok=false。
 func (s *chatStatsReader) Tokens() (int, bool) { return s.completionTokens, s.hasCompletionTokens }
 

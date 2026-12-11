@@ -2,13 +2,34 @@ package tasks
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 )
+
+func TestQueueExpiredFailureSerializesAsError(t *testing.T) {
+	status, message, expired, failureKind := queueCoordFailure(maintenance.ErrTaskExpired)
+	if status != "error" || !expired || failureKind != "expired" || message == "" {
+		t.Fatalf("expired mapping = %q %q %v %q", status, message, expired, failureKind)
+	}
+	item := QueueItem{UID: "u1", Kind: "growth", Code: "task", Status: status, Message: message, Expired: expired, FailureKind: failureKind}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := string(raw)
+	for _, want := range []string{`"status":"error"`, `"expired":true`, `"failure_kind":"expired"`} {
+		if !strings.Contains(encoded, want) {
+			t.Fatalf("queue item json missing %s: %s", want, encoded)
+		}
+	}
+}
 
 func TestDeletionCancelsQueuedItemsWithoutInterruptingActiveAccount(t *testing.T) {
 	oldActions, oldGap, oldPoll := autoActions, reportGap, claimPollGap

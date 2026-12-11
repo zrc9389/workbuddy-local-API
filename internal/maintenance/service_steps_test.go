@@ -3,6 +3,7 @@ package maintenance
 import (
 	"context"
 	"path/filepath"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -47,7 +48,8 @@ func TestStartStepsPreservesUntouchedStepStates(t *testing.T) {
 	gotStage1 := append([]string(nil), calls...)
 	calls = nil
 	mu.Unlock()
-	wantStage1 := []string{"checkin:u1", "activity:u1", "travel:u1", "blackcat:u1"}
+	wantStage1 := []string{"activity:u1", "blackcat:u1", "checkin:u1", "travel:u1"}
+	sort.Strings(gotStage1)
 	if len(gotStage1) != len(wantStage1) {
 		t.Fatalf("stage 1 calls = %v want %v", gotStage1, wantStage1)
 	}
@@ -56,8 +58,8 @@ func TestStartStepsPreservesUntouchedStepStates(t *testing.T) {
 			t.Fatalf("stage 1 calls[%d] = %q want %q", i, gotStage1[i], wantStage1[i])
 		}
 	}
-	if st1.Steps[0].Name != "token" || st1.Steps[0].State != "pending" {
-		t.Fatalf("token step after stage 1 = %+v, want pending", st1.Steps[0])
+	if st1.Steps[0].Name != "token" || st1.Steps[0].State != "no_permission" {
+		t.Fatalf("token step after stage 1 = %+v, want no_permission", st1.Steps[0])
 	}
 
 	// Stage 2: token is system-only and must be rejected by the manual entry.
@@ -74,8 +76,8 @@ func TestStartStepsPreservesUntouchedStepStates(t *testing.T) {
 		t.Fatalf("token rejection must not run any step, calls = %v", gotStage2)
 	}
 	st2 := svc.Status()
-	if st2.Steps[0].Name != "token" || st2.Steps[0].State != "pending" || st2.Steps[0].Completed != 0 || len(st2.Steps[0].Accounts) != 0 {
-		t.Fatalf("token step after rejection = %+v, want untouched pending", st2.Steps[0])
+	if st2.Steps[0].Name != "token" || st2.Steps[0].State != "no_permission" || st2.Steps[0].Completed != 0 || len(st2.Steps[0].Accounts) != 0 {
+		t.Fatalf("token step after rejection = %+v, want no_permission", st2.Steps[0])
 	}
 	if st2.Steps[1].Name != "checkin" || st2.Steps[1].State != "done" || st2.Steps[1].Completed != 1 {
 		t.Fatalf("checkin step should be preserved after stage 2, got %+v", st2.Steps[1])

@@ -5,6 +5,12 @@ import { initEditorialEventDelegation, handleDataAction } from './assets/editori
 
 test('production geometric.js event delegation processes all actions without eval or inline handlers', async () => {
     const dom = setupDOM();
+    const environmentKeys = [
+        'WBState', 'notifyEditorialStatus', 'renderEditorialStage', 'setVertexHover', 'hoverUsagePoint',
+        'soundscape', 'switchCustomizationTab', 'selectCustomMusic', 'deleteCustomMusic', 'syncDynamicBottomButtons', 'eval',
+    ];
+    const originalEnvironment = {};
+    for (const key of environmentKeys) originalEnvironment[key] = globalThis[key];
 
     // 禁用 eval，证明生产代理模块绝不依赖动态求值
     const originalEval = globalThis.eval;
@@ -81,7 +87,9 @@ test('production geometric.js event delegation processes all actions without eva
         let fileInputTriggered = false;
         const fakeFileInput = {
             id: 'custom-music-file-hidden',
-            click: () => { fileInputTriggered = true; }
+            click: () => { fileInputTriggered = true; },
+            addEventListener: () => {},
+            removeEventListener: () => {},
         };
 
         // 直接初始化生产导出的代理函数！
@@ -159,7 +167,10 @@ test('production geometric.js event delegation processes all actions without eva
         assert.equal(usagePointHovered, -1);
 
     } finally {
-        globalThis.eval = originalEval;
+        for (const key of environmentKeys) {
+            if (originalEnvironment[key] === undefined) delete globalThis[key];
+            else globalThis[key] = originalEnvironment[key];
+        }
     }
 });
 

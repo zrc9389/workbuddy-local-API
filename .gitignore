@@ -1,97 +1,29 @@
-# Auth & secrets
+# 服务端运行时数据（源码根目录）
+config.json
 auths/
 data/
 backups/
-config.json
-.env
-.env.*
-*.env
-*.key
-*.pem
-
-# Binaries (anchored to repo root only — bare "login"/"credit" would also ignore cmd/login/, cmd/credit/)
-/login
-/credit
-/wb2api
-/signin_bin
-/wb2api.exe
-/login.exe
-/credit.exe
-/server.exe
-/.d2b-check.exe
-/wb2api-stage
-/wb2api-linux-amd64-current
-/wb2api-linux-amd64-stage
-
-# Build artifacts
-*.tmp
-*.zip
+wb2api
+wb2api-linux*
+dist/
+build/
+release/*.log
 *.log
-__pycache__/
-/dist/
+
+# Android
+android/.toolchain/
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/**/build/
+android/*.jks
+android/*.keystore
+android/.idea/
+android/*.iml
+
+# 通用
 .DS_Store
-
-# IDE
-.idea/
-.vscode/
-LOOP.md
-PLAN.md
-SPEC.md
-
-# Docs: only README/PROJECT_STATE and docs/**/*.md are tracked; docs images stay local
-*.md
-!README.md
-!PROJECT_STATE.md
-!docs/**/*.md
-!internal/prompt/defaultprompt.md
-docs/**/*.png
-docs/**/*.jpg
-
-# Local verification tools (judgement reverse-engineering, results live in data/desktop-task-protocol.md)
-/cmd/desktopverify*/
-/.qa/
-/.qa-*/
-/.qa-linux/
-/release/
-/demo-data/
-/.deploy-verify/
-.d2b-data/
-.d2b-shots/
-.d2b-shots/profile*/
-
-# Vendored meta package binaries
-/third_party/meta/bin/
-
-# -----------------------------------------------------------------------------
-# Release hygiene & local scratch files
-# -----------------------------------------------------------------------------
-
-# Editor/tooling numeric backup files (e.g. *.go.<digits>, *.test.<digits>)
-*.[0-9][0-9][0-9]*
-*.go.[0-9]*
-*.test.[0-9]*
-*.json.[0-9]*
-*.js.[0-9]*
-*.mjs.[0-9]*
-*.html.[0-9]*
-*.css.[0-9]*
-*.cmd.[0-9]*
-*.sh.[0-9]*
-*.md.[0-9]*
-
-# Local dev scratch, bypass copies, and patches
-/work/
-/panel-assets/
-/logs/
-/spool/
-/state/
-/usage/
-*.patch
-.patch
-
-# Test binaries and profiles
-*.test
-*.test.exe
-*.prof
-*.out
-coverage.out
+Thumbs.db
+*.tmp
+__pycache__/
+*.pyc

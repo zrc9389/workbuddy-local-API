@@ -91,14 +91,18 @@ func TestAuthenticatedMaintenanceFlow(t *testing.T) {
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("start: %d %s", response.Code, response.Body.String())
 	}
-	for _, expected := range []string{"checkin", "activity", "travel", "blackcat"} {
+	seen := map[string]bool{}
+	for range []string{"checkin", "activity", "travel", "growth", "blackcat"} {
 		select {
 		case step := <-calls:
-			if step != expected {
-				t.Fatalf("got %s, want %s", step, expected)
-			}
+			seen[step] = true
 		case <-time.After(2 * time.Second):
-			t.Fatalf("step %s not called", expected)
+			t.Fatalf("parallel steps incomplete: %v", seen)
+		}
+	}
+	for _, expected := range []string{"checkin", "activity", "travel", "growth", "blackcat"} {
+		if !seen[expected] {
+			t.Fatalf("step %s not called: %v", expected, seen)
 		}
 	}
 }
@@ -183,6 +187,66 @@ func TestMaintenanceStatusExposesTimingFields(t *testing.T) {
 	}
 }
 
+func TestMaintenanceStatusExposesExpiredStateAndSnapshotJSON(t *testing.T) {
+	now := time.Now()
+	svc := maintenance.New(pool.New(""), nil)
+	defer svc.Close()
+	svc.SyncExternalStep(maintenance.RoundSummary{
+		Source:     "auto",
+		Task:       "checkin",
+		StartedAt:  now.Add(-time.Minute),
+		FinishedAt: now,
+		Succeeded:  1,
+		Skipped:    1,
+		Failed:     2,
+		Expired:    1,
+		FailedAccounts: []maintenance.FailedAccountSummary{
+			{UID: "u-fail", Step: "checkin", Reason: "upstream 502"},
+			{UID: "u-expired", Step: "checkin", Reason: "任务超时", Expired: true, FailureKind: "expired"},
+		},
+		AccountReturns: []maintenance.AccountReturnSummary{
+			{UID: "u-done", Step: "checkin", State: "done", Message: "ok"},
+			{UID: "u-skip", Step: "checkin", State: "skipped", SkipReason: "disabled", DisabledSkipped: true, Message: "disabled"},
+			{UID: "u-fail", Step: "checkin", State: "failed", Message: "upstream 502"},
+			{UID: "u-expired", Step: "checkin", State: "failed", Message: "任务超时", Expired: true, FailureKind: "expired"},
+		},
+	})
+	body := maintenanceStatusJSON(t, New(Config{Maintenance: svc}))
+	if body["last_result"] != "expired" || body["last_failed"] != float64(2) {
+		t.Fatalf("status summary=%v", body)
+	}
+	steps, _ := body["steps"].([]any)
+	var checkin map[string]any
+	for _, raw := range steps {
+		step, _ := raw.(map[string]any)
+		if step["name"] == "checkin" {
+			checkin = step
+			break
+		}
+	}
+	if checkin == nil {
+		t.Fatalf("checkin step missing: %v", steps)
+	}
+	if checkin["state"] != "expired" || checkin["failed"] != float64(2) || checkin["expired"] != float64(1) {
+		t.Fatalf("checkin state=%v", checkin)
+	}
+	lastAttempt, _ := checkin["last_attempt"].(map[string]any)
+	if lastAttempt == nil || lastAttempt["state"] != "expired" || lastAttempt["expired"] != float64(1) {
+		t.Fatalf("last_attempt snapshot=%v", checkin["last_attempt"])
+	}
+	accounts, _ := lastAttempt["accounts"].([]any)
+	foundExpired := false
+	for _, raw := range accounts {
+		account, _ := raw.(map[string]any)
+		if account["expired"] == true && account["failure_kind"] == "expired" {
+			foundExpired = true
+		}
+	}
+	if !foundExpired {
+		t.Fatalf("snapshot accounts missing expired/failure_kind: %v", accounts)
+	}
+}
+
 func TestOverviewReportsServiceMemoryAvailability(t *testing.T) {
 	p := New(Config{Pool: pool.New("")})
 	rec := httptest.NewRecorder()
@@ -222,23 +286,58 @@ func TestMaintenanceRunTargetedStepsAndValidation(t *testing.T) {
 	}
 
 	okRec := httptest.NewRecorder()
-	panel.ServeHTTP(okRec, httptest.NewRequest(http.MethodPost, "/panel/api/maintenance/run", strings.NewReader(`{"steps":["checkin","activity"]}`)))
+	panel.ServeHTTP(okRec, httptest.NewRequest(http.MethodPost, "/panel/api/maintenance/run", strings.NewReader(`{"steps":["checkin","activity","growth"]}`)))
 	if okRec.Code != http.StatusAccepted {
 		t.Fatalf("targeted steps status = %d body=%s", okRec.Code, okRec.Body.String())
 	}
-	for _, want := range []string{"checkin", "activity"} {
+	seen := map[string]bool{}
+	for range []string{"checkin", "activity", "growth"} {
 		select {
 		case got := <-calls:
-			if got != want {
-				t.Fatalf("step = %q want %q", got, want)
-			}
+			seen[got] = true
 		case <-time.After(2 * time.Second):
-			t.Fatalf("step %s not executed", want)
+			t.Fatalf("targeted steps incomplete: %v", seen)
+		}
+	}
+	for _, want := range []string{"checkin", "activity", "growth"} {
+		if !seen[want] {
+			t.Fatalf("step %s not executed: %v", want, seen)
 		}
 	}
 	select {
 	case extra := <-calls:
 		t.Fatalf("unexpected step executed: %s", extra)
 	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestMaintenanceRunRejectsBlackcatOutsideNightWindow(t *testing.T) {
+	oldNow := maintenanceWindowNow
+	maintenanceWindowNow = func() time.Time {
+		return time.Date(2026, 12, 9, 12, 0, 0, 0, maintenance.CSTZone)
+	}
+	defer func() { maintenanceWindowNow = oldNow }()
+
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u-day"})
+	calls := make(chan string, 4)
+	svc := maintenance.New(p, func(_ context.Context, step, _ string) (string, error) {
+		calls <- step
+		return "ok", nil
+	})
+	defer svc.Close()
+	panel := New(Config{Pool: p, Maintenance: svc})
+	rec := httptest.NewRecorder()
+	panel.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/maintenance/run", strings.NewReader(`{"steps":["blackcat"]}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("daytime blackcat status=%d want 409 body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "夜猫子对话仅限夜间窗口（23:00-08:00 CST）执行，当前休眠中") {
+		t.Fatalf("daytime blackcat body=%s", rec.Body.String())
+	}
+	select {
+	case step := <-calls:
+		t.Fatalf("rejected blackcat still ran %s", step)
+	default:
 	}
 }

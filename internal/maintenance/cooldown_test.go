@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,8 +71,8 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 		t.Fatalf("TokenExpiryRefreshWindow=%v want 72h", TokenExpiryRefreshWindow)
 	}
 
-	// Token: strict 48h boundary with one forced refresh plus one retry.
-	// Strict 48h boundary: old and new accounts both skip at 7d, 3d and exactly 48h.
+	// Token: strict 24h boundary with one forced refresh plus one retry.
+	// Strict 24h boundary: old and new accounts both skip at 7d, 3d and exactly 24h.
 	for _, tc := range []struct {
 		name        string
 		expiresAt   int64
@@ -80,28 +81,28 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	}{
 		{name: "7d", expiresAt: base.Add(7 * 24 * time.Hour).Unix(), existingUID: "u-tok-7d-old", freshUID: "u-tok-7d-new"},
 		{name: "3d", expiresAt: base.Add(3 * 24 * time.Hour).Unix(), existingUID: "u-tok-3d-old", freshUID: "u-tok-3d-new"},
-		{name: "exact-48h", expiresAt: base.Add(48 * time.Hour).Unix(), existingUID: "u-tok-48h-old", freshUID: "u-tok-48h-new"},
+		{name: "exact-24h", expiresAt: base.Add(24 * time.Hour).Unix(), existingUID: "u-tok-24h-old", freshUID: "u-tok-24h-new"},
 	} {
 		cs.RecordOutputConfirmed("token", tc.existingUID, "历史Token记录", base.Add(-time.Hour))
 		for _, uid := range []string{tc.existingUID, tc.freshUID} {
 			aTok := &auth.Auth{UID: uid, ExpiresAt: tc.expiresAt}
-			if skip, reason, tag := cs.ShouldSkip("token", uid, aTok, false, base); !skip || tag != "cooldown" || !strings.Contains(reason, "48 小时") {
-				t.Fatalf("%s token %s should skip at >=48h, got (%v,%q,%q)", tc.name, uid, skip, reason, tag)
+			if skip, reason, tag := cs.ShouldSkip("token", uid, aTok, false, base); !skip || tag != "cooldown" || !strings.Contains(reason, "24 小时") {
+				t.Fatalf("%s token %s should skip at >=24h, got (%v,%q,%q)", tc.name, uid, skip, reason, tag)
 			}
 		}
 	}
 
-	// <48h: preview is side-effect free; first attempt + one failed retry then exhausted.
-	forcedUID := "u-tok-under-48h"
-	forcedExp := base.Add(48*time.Hour - time.Second).Unix()
+	// <24h: preview is side-effect free; first attempt + one failed retry then exhausted.
+	forcedUID := "u-tok-under-24h"
+	forcedExp := base.Add(24*time.Hour - time.Second).Unix()
 	aForced := &auth.Auth{UID: forcedUID, ExpiresAt: forcedExp}
 	for i := 0; i < 2; i++ {
 		if skip, _, tag := cs.ShouldSkipPreview("token", forcedUID, aForced, false, base); skip || tag != "forced_refresh" {
 			t.Fatalf("preview %d consumed forced refresh: skip=%v tag=%q", i, skip, tag)
 		}
 	}
-	if skip, reason, tag := cs.ShouldSkip("token", forcedUID, aForced, false, base); skip || tag != "forced_refresh" || !strings.Contains(reason, "48 小时") {
-		t.Fatalf("48h-1s must trigger first forced refresh, got (%v,%q,%q)", skip, reason, tag)
+	if skip, reason, tag := cs.ShouldSkip("token", forcedUID, aForced, false, base); skip || tag != "forced_refresh" || !strings.Contains(reason, "24 小时") {
+		t.Fatalf("24h-1s must trigger first forced refresh, got (%v,%q,%q)", skip, reason, tag)
 	}
 	if skip, _, tag := cs.ShouldSkip("token", forcedUID, aForced, false, base.Add(time.Minute)); skip || tag != "forced_refresh_retry" {
 		t.Fatalf("failed forced refresh must allow exactly one retry, got skip=%v tag=%q", skip, tag)
@@ -132,7 +133,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 
 	// Legacy entry with ForcedAttemptExp but no count is treated as one attempt, allowing only the retry.
 	legacyUID := "u-tok-legacy-count"
-	legacyExp := base.Add(40 * time.Hour).Unix()
+	legacyExp := base.Add(20 * time.Hour).Unix()
 	aLegacy := &auth.Auth{UID: legacyUID, ExpiresAt: legacyExp}
 	cs.mu.Lock()
 	cs.entries[entryKey("token", legacyUID)] = CooldownEntry{Step: "token", UID: legacyUID, ForcedAttemptExp: legacyExp}
@@ -149,7 +150,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	successExp := base.Add(20 * time.Hour).Unix()
 	aSuccess := &auth.Auth{UID: successUID, ExpiresAt: successExp}
 	if skip, _, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base); skip || tag != "forced_refresh" {
-		t.Fatalf("expected initial <48h forced refresh, got skip=%v tag=%q", skip, tag)
+		t.Fatalf("expected initial <24h forced refresh, got skip=%v tag=%q", skip, tag)
 	}
 	cs.RecordOutputConfirmed("token", successUID, "刷新成功但有效期未变", base.Add(5*time.Minute))
 	if skip, reason, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base.Add(10*time.Minute)); !skip || tag != "cooldown" || !strings.Contains(reason, "已刷新成功") {
@@ -170,10 +171,10 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 		t.Fatalf("reloaded success marker must stay locked, got skip=%v tag=%q", skip, tag)
 	}
 
-	// A new <48h ExpiresAt resets the attempt budget: one forced refresh plus one retry.
-	aSuccess.ExpiresAt = base.Add(30 * time.Hour).Unix()
+	// A new <24h ExpiresAt resets the attempt budget: one forced refresh plus one retry.
+	aSuccess.ExpiresAt = base.Add(18 * time.Hour).Unix()
 	if skip, _, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base.Add(15*time.Minute)); skip || tag != "forced_refresh" {
-		t.Fatalf("new <48h ExpiresAt must allow another forced refresh, got skip=%v tag=%q", skip, tag)
+		t.Fatalf("new <24h ExpiresAt must allow another forced refresh, got skip=%v tag=%q", skip, tag)
 	}
 	if skip, _, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base.Add(16*time.Minute)); skip || tag != "forced_refresh_retry" {
 		t.Fatalf("new ExpiresAt must allow one failed retry, got skip=%v tag=%q", skip, tag)
@@ -203,7 +204,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	newNoOutputUID := "u-tok-new-no-output"
 	aNoOutput := &auth.Auth{UID: newNoOutputUID, ExpiresAt: base.Add(20 * time.Hour).Unix()}
 	if skip, _, tag := cs.ShouldSkip("token", newNoOutputUID, aNoOutput, false, base); skip || tag != "forced_refresh" {
-		t.Fatalf("expected new <48h account to force refresh, got skip=%v tag=%q", skip, tag)
+		t.Fatalf("expected new <24h account to force refresh, got skip=%v tag=%q", skip, tag)
 	}
 	cs.mu.Lock()
 	noOutput, ok := cs.entries[entryKey("token", newNoOutputUID)]
@@ -215,7 +216,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 		t.Fatalf("new forced token entry faked output metadata: %+v", noOutput)
 	}
 
-	// Invalid ExpiresAt falls back to the 10-day token cooldown; nil auth falls back to CST natural day.
+	// Invalid ExpiresAt must never trigger proactive refresh; nil auth falls back to CST natural day.
 	for _, tc := range []struct {
 		uid string
 		exp int64
@@ -223,13 +224,12 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 		{uid: "u-tok-zero-exp", exp: 0},
 		{uid: "u-tok-negative-exp", exp: -1},
 	} {
-		cs.RecordOutputConfirmed("token", tc.uid, "Token已刷新", base)
 		zeroAuth := &auth.Auth{UID: tc.uid, ExpiresAt: tc.exp}
-		if skip, reason, tag := cs.ShouldSkip("token", tc.uid, zeroAuth, false, base.Add(10*24*time.Hour-time.Second)); !skip || tag != "cooldown" || !strings.Contains(reason, "10 天") {
-			t.Fatalf("expected invalid ExpiresAt %d to use 10d cooldown, got (%v,%q,%q)", tc.exp, skip, reason, tag)
+		if skip, reason, tag := cs.ShouldSkip("token", tc.uid, zeroAuth, false, base); !skip || tag != "cooldown" || !strings.Contains(reason, "未知") {
+			t.Fatalf("expected invalid ExpiresAt %d to wait for reactive 401 refresh, got (%v,%q,%q)", tc.exp, skip, reason, tag)
 		}
-		if skip, _, _ := cs.ShouldSkip("token", tc.uid, zeroAuth, false, base.Add(10*24*time.Hour)); skip {
-			t.Fatalf("expected invalid ExpiresAt %d to unlock at 10d, got skip=true", tc.exp)
+		if skip, _, _ := cs.ShouldSkip("token", tc.uid, zeroAuth, false, base.Add(10*24*time.Hour)); !skip {
+			t.Fatalf("invalid ExpiresAt %d must not unlock proactive refresh after 10d", tc.exp)
 		}
 	}
 	nilAuthUID := "u-tok-nil-auth"
@@ -303,8 +303,11 @@ func TestServiceCooldownDisabledTagRoundSummaryAndRecovery(t *testing.T) {
 
 	var summaries []RoundSummary
 	calls := make(map[string]int)
+	var callsMu sync.Mutex
 	s := New(p, func(_ context.Context, step, uid string) (string, error) {
+		callsMu.Lock()
 		calls[step+"|"+uid]++
+		callsMu.Unlock()
 		if uid == "u-bad" && step == "checkin" {
 			return "", errors.New("upstream 502 error")
 		}
@@ -326,8 +329,8 @@ func TestServiceCooldownDisabledTagRoundSummaryAndRecovery(t *testing.T) {
 		t.Fatal("start failed")
 	}
 	st := waitFinished(t, s)
-	if step := st.Steps[0]; step.Name != "token" || step.State != "pending" || step.Total != 0 || step.Completed != 0 || step.Skipped != 0 || len(step.Accounts) != 0 {
-		t.Fatalf("manual Start must leave token pending, got %+v", step)
+	if step := st.Steps[0]; step.Name != "token" || step.State != "no_permission" || step.Total != 0 || step.Completed != 0 || step.Skipped != 0 || len(step.Accounts) != 0 {
+		t.Fatalf("manual Start must leave token no_permission, got %+v", step)
 	}
 	for _, step := range st.Steps {
 		for _, account := range step.Accounts {
@@ -351,8 +354,8 @@ func TestServiceCooldownDisabledTagRoundSummaryAndRecovery(t *testing.T) {
 	if sum.Failed != 1 || len(sum.FailedAccounts) != 1 || sum.FailedAccounts[0].UID != "u-bad" {
 		t.Fatalf("unexpected failed summary: %+v", sum)
 	}
-	if sum.Skipped != 6 {
-		t.Fatalf("Skipped=%d want 6 (3 manual-disabled skips + 3 outside-window skips)", sum.Skipped)
+	if sum.Skipped != 4 {
+		t.Fatalf("Skipped=%d want 4 (manual-disabled skips across checkin/activity/travel/growth)", sum.Skipped)
 	}
 	if len(cs.PendingCheckpoints(time.Hour)) != 0 {
 		t.Fatalf("expected checkpoint cleared on clean finish")
@@ -413,8 +416,11 @@ func TestManualDisabledSkipsWhileTokenIsolatedFails(t *testing.T) {
 
 	var summaries []RoundSummary
 	calls := make(map[string]int)
+	var callsMu sync.Mutex
 	s := New(p, func(_ context.Context, step, uid string) (string, error) {
+		callsMu.Lock()
 		calls[step+"|"+uid]++
+		callsMu.Unlock()
 		return "ok", nil
 	})
 	defer s.Close()
@@ -426,7 +432,7 @@ func TestManualDisabledSkipsWhileTokenIsolatedFails(t *testing.T) {
 		},
 	})
 
-	if !s.Start() {
+	if !s.StartSteps([]string{"checkin", "activity", "travel", "blackcat"}) {
 		t.Fatal("start failed")
 	}
 	st := waitFinished(t, s)
@@ -462,7 +468,7 @@ func TestManualDisabledSkipsWhileTokenIsolatedFails(t *testing.T) {
 	// Daytime blackcat still surfaces isolated failures; only skip-only history sleeps.
 	dayNow := time.Date(2026, 11, 27, 14, 0, 0, 0, CSTZone)
 	cs.SetNowFunc(func() time.Time { return dayNow })
-	if !s.Start() {
+	if !s.StartSteps([]string{"checkin", "activity", "travel", "blackcat"}) {
 		t.Fatal("daytime start failed")
 	}
 	_ = waitFinished(t, s)
@@ -481,16 +487,16 @@ func TestManualDisabledSkipsWhileTokenIsolatedFails(t *testing.T) {
 		}
 	}
 	for _, step := range waitFinished(t, s).Steps {
-		if step.Name == "blackcat" && (step.State != "failed" || step.Total != 3 || step.Skipped != 2 || step.Failed != 1 || len(step.Accounts) != 3) {
-			t.Fatalf("daytime blackcat must preserve isolated failure and healthy outside-window skips, got %+v", step)
+		if step.Name == "blackcat" && (step.State != "dormant" || step.Total != 0 || step.Skipped != 0 || step.Failed != 0 || len(step.Accounts) != 0 || step.PrevExecution == nil || step.PrevExecution.Failed != 1) {
+			t.Fatalf("daytime blackcat must sleep and archive the previous failure, got %+v prev=%+v", step, step.PrevExecution)
 		}
-		if step.Name == "token" && (step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0) {
-			t.Fatalf("manual Start must leave token pending, got %+v", step)
+		if step.Name == "token" && (step.State != "no_permission" || step.Total != 0 || len(step.Accounts) != 0) {
+			t.Fatalf("manual Start must leave token no_permission, got %+v", step)
 		}
 	}
 }
 
-func TestTokenStepSyncPreservedTodayAndResetsAcrossDay(t *testing.T) {
+func TestTokenStepSyncPreservedUntilRetention(t *testing.T) {
 	base := time.Date(2026, 11, 26, 9, 0, 0, 0, CSTZone)
 	cur := base
 	cs, err := NewCooldownStoreWithNow(filepath.Join(t.TempDir(), "token-status.json"), func() time.Time { return cur })
@@ -523,7 +529,7 @@ func TestTokenStepSyncPreservedTodayAndResetsAcrossDay(t *testing.T) {
 	})
 	for i := 0; i < 3; i++ {
 		step := s.Status().Steps[0]
-		if step.State != "skipped" || step.Total != 2 || step.Completed != 0 || step.Skipped != 2 || step.Failed != 0 || len(step.Accounts) != 2 {
+		if step.State != "no_permission" || step.Total != 2 || step.Completed != 0 || step.Skipped != 2 || step.Failed != 0 || len(step.Accounts) != 2 {
 			t.Fatalf("today's token result was not preserved on Status call %d: %+v", i+1, step)
 		}
 		if !step.StartedAt.Equal(startedAt) || !step.FinishedAt.Equal(finishedAt) {
@@ -535,8 +541,14 @@ func TestTokenStepSyncPreservedTodayAndResetsAcrossDay(t *testing.T) {
 	}
 
 	cur = time.Date(2026, 11, 27, 0, 5, 0, 0, CSTZone)
+	retained := s.Status().Steps[0]
+	if retained.State != "no_permission" || retained.Total != 0 || len(retained.Accounts) != 0 || retained.PrevExecution == nil || retained.PrevExecution.Skipped != 2 {
+		t.Fatalf("token must reset today while keeping yesterday in prev_execution, got %+v", retained)
+	}
+
+	cur = time.Date(2026, 11, 27, 9, 2, 0, 0, CSTZone)
 	step := s.Status().Steps[0]
-	if step.State != "pending" || step.Total != 0 || len(step.Accounts) != 0 || step.PrevSummary != "昨日 全跳过 2/2" {
-		t.Fatalf("token should reset after CST day change, got %+v", step)
+	if step.State != "no_permission" || step.Total != 0 || len(step.Accounts) != 0 || step.PrevExecution == nil || step.PrevExecution.Skipped != 2 {
+		t.Fatalf("token should stay no_permission with previous execution, got %+v", step)
 	}
 }

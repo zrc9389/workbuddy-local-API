@@ -18,7 +18,7 @@
 //   - thinking.type 已显式 enabled / disabled → 客户端显式控制，绝不覆盖；disabled 时照抄 case 行为
 //     删 reasoning_effort（snake/camel 双字段）。enabled 但缺 effort → 补默认档（官方 configure 行为）。
 //   - 无 thinking / thinking.type 空 / 已有 reasoning_effort → 注入 {type:"enabled"} + 补默认档。
-//   - 显式 reasoning_effort 一律不覆盖、不降级（降级交给 payload.go normalizeReasoningEffort）。
+//   - 显式 reasoning_effort 一律不覆盖（规范化与按模型取档交给 payload.go normalizeReasoningEffort）。
 //   - 非 deepseek 模型（glm/kimi/qwen 等）→ 零改动。
 package upstream
 
@@ -27,8 +27,8 @@ import (
 )
 
 // defaultDeepSeekEffort 官方客户端默认档兜底（configure thinking 无来源时 warn fallback to 'high'，
-// REASONING_SUPPLEMENTS.defaultEffort 亦为 "high"）。补入后走 normalizeReasoningEffort 降级管线，
-// 模型不支持 high 时自动落到 ≤high 的最高支持档。
+// REASONING_SUPPLEMENTS.defaultEffort 亦为 "high"）。补入后走 normalizeReasoningEffort 取档管线，
+// 模型不支持 high 时按支持集合向上取最近档或封顶到最高支持档。
 const defaultDeepSeekEffort = "high"
 
 // lookupDefaultEffort 从 FetchModels 缓存的 defaultEfforts 表按模型名查默认档。
@@ -186,7 +186,7 @@ func injectThinking(obj map[string]any, defaultEffort string) {
 }
 
 // ensureDeepSeekEffort 缺 effort 档位时补默认档（snake 优先，camel 兜底）。
-// 已有任一 effort → 不覆盖（显式档位不做任何改写，降级交给 normalizeReasoningEffort）。
+// 已有任一 effort → 不覆盖（显式档位不做任何改写，取档交给 normalizeReasoningEffort）。
 // defaultEffort 空串 → 回退 defaultDeepSeekEffort（硬编码 "high"）。
 func ensureDeepSeekEffort(obj map[string]any, defaultEffort string) {
 	_, hasSnake := obj["reasoning_effort"]

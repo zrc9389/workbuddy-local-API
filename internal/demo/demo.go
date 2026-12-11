@@ -65,12 +65,21 @@ func Seed(p *pool.Pool, dir string) error {
 			p.SetManualDisabled(uid, true)
 		} else if i == 8 {
 			p.Disable(uid, "refresh_failed: session dead (12153)")
-		} else if i%5 == 0 {
+		} else if i%5 == 0 && i != 10 {
 			p.Cooldown(uid, pool.CoolSoft, 20*time.Minute, "演示：模型限流冷却")
 		} else if i%7 == 0 {
 			p.SetCredits(uid, 42, 2000)
 		}
 	}
+	now := time.Now()
+	p.Cooldown("demo_05", pool.CoolSoft, 20*time.Minute, "演示：账号级限流冷却")
+	p.CooldownSoftForModel("demo_05", 14*time.Minute, now.Add(14*time.Minute), "deepseek-v4-pro", "演示：6004 模型限流")
+	p.CooldownSoftForModel("demo_05", 29*time.Minute, now.Add(29*time.Minute), "claude-sonnet-4-5", "演示：6004 模型限流")
+	for i := 0; i < 3; i++ {
+		p.NoteError("demo_04")
+	}
+	p.CooldownSoftForModel("demo_10", 18*time.Minute, now.Add(18*time.Minute), "glm-5.3", "演示：仅模型级限流")
+	p.CooldownSoftForModel("demo_10", 42*time.Minute, now.Add(42*time.Minute), "deepseek-v4-pro", "演示：仅模型级限流")
 	return nil
 }
 func Configure(up *upstream.Client, url string) {
@@ -106,7 +115,7 @@ func Feed(ctx context.Context, p *pool.Pool, u *usage.Recorder, logs telemetry.S
 		in := int64(1500 + (i%11)*397)
 		out := int64(120 + i%500)
 		p.RecordTokenUsage(uid, pool.TokenUsageDelta{Model: model, HasPromptTokens: true, PromptTokens: in, HasCompletionTokens: true, CompletionTokens: out, HasTotalTokens: true, TotalTokens: in + out})
-		if ok {
+		if ok && uid != "demo_04" && uid != "demo_05" && uid != "demo_06" && uid != "demo_08" && uid != "demo_10" && uid != "demo_15" {
 			p.NoteSuccess(uid)
 		}
 		u.Add(when, "cn", uid, model, usage.Delta{HasPromptTokens: true, PromptTokens: in, HasCompletion: true, CompletionTokens: out, HasTotal: true, TotalTokens: in + out, HasCredit: true, Credit: .2, HasLatency: true, LatencyMs: 800}, ok)

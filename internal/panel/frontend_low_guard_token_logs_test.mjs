@@ -147,8 +147,24 @@ test('token empty state stays permission-less while system results render and re
   globalThis.renderEditorialStage(false);
   let row = stepRow(dom.$('editorial-stage-body').innerHTML, '01');
   assert.match(row, /无权限/);
+  assert.match(row, /data-empty-track="1"/);
+  assert.match(plain(row), /—/);
   assert.match(row, /data-action="set-task-step"/);
   assert.doesNotMatch(row, /立即执行|全量维护|data-action="run/);
+
+  // With pool accounts present under daily lottery (0/4 before first slot runs),
+  // 01 shows 0/4 and 0/0 counts matching other tasks while keeping duration "—" and "无权限".
+  globalThis.syncMaintenanceData(maintenanceStatus({
+    name: 'token', state: 'no_permission', total: 0, pool_total: 4, eligible_total: 4,
+    completed: 0, skipped: 0, failed: 0, accounts: []
+  }));
+  globalThis.renderEditorialStage(false);
+  row = stepRow(dom.$('editorial-stage-body').innerHTML, '01');
+  assert.match(row, /data-empty-track="0"/);
+  assert.match(row, /无权限/);
+  assert.match(plain(row), /0\/4/);
+  assert.match(plain(row), /0\s*\/\s*0/);
+  assert.match(plain(row), /—/);
 
   const exp = 1900000000;
   const skipAccounts = Array.from({length: 5}, (_, idx) => ({
@@ -161,19 +177,21 @@ test('token empty state stays permission-less while system results render and re
   }));
   globalThis.renderEditorialStage(false);
   row = stepRow(dom.$('editorial-stage-body').innerHTML, '01');
+  assert.match(row, /data-empty-track="0"/);
   assert.match(row, /已跳过/);
-  assert.match(row, /task-seg-skip[^>]*width:100%/);
-  assert.match(row, /background-color:#f0c987/);
+  assert.match(row, /title="访问令牌续期仅允许系统自动执行，无手动执行权限"/);
   assert.match(plain(row), /5\/5/);
-  assert.match(plain(row), /5\/0/);
-  assert.match(plain(row), /3\.2s/);
+  assert.match(plain(row), /5\s*\/\s*0/);
 
   globalThis.WBState.tasks.selectedStepCode = '01';
   globalThis.renderEditorialStage(false);
   const tokenDetail = dom.$('editorial-stage-body').innerHTML;
-  assert.match(tokenDetail, /有效期充足，剩余 6 天/);
-  assert.match(tokenDetail, /令牌剩余 6 天/);
-  assert.match(tokenDetail, /到期 20\d{2}-\d{2}-\d{2}/);
+  assert.match(tokenDetail, /今日执行/);
+  assert.match(tokenDetail, /上一次执行/);
+  assert.match(tokenDetail, /Token已刷新 · 剩 6天/);
+  assert.match(tokenDetail, /· \d{2}-\d{2}到期/);
+  assert.doesNotMatch(tokenDetail, /令牌剩余|有效期充足/);
+  assert.doesNotMatch(tokenDetail, /失败账号及原因|已完成账号明细|跳过账号明细/);
   assert.doesNotMatch(tokenDetail, /立即执行|全量维护|data-action="run/);
   assert.doesNotMatch(tokenDetail, /data-action="set-task-step"/);
 
@@ -187,11 +205,11 @@ test('token empty state stays permission-less while system results render and re
   }));
   globalThis.renderEditorialStage(false);
   row = stepRow(dom.$('editorial-stage-body').innerHTML, '01');
-  assert.match(row, /正常/);
-  assert.match(row, /task-seg-ok[^>]*width:60%/);
-  assert.match(row, /task-seg-skip[^>]*width:40%/);
+  assert.match(row, /data-empty-track="0"/);
+  assert.doesNotMatch(row, /无权限/);
+  assert.match(row, /待完成|正常/);
   assert.match(plain(row), /5\/5/);
-  assert.match(plain(row), /2\/0/);
+  assert.match(plain(row), /2\s*\/\s*0/);
 
   globalThis.syncMaintenanceData(maintenanceStatus({
     name: 'token', state: 'failed', total: 5, completed: 3, skipped: 1, failed: 1,
@@ -203,11 +221,17 @@ test('token empty state stays permission-less while system results render and re
   }));
   globalThis.renderEditorialStage(false);
   row = stepRow(dom.$('editorial-stage-body').innerHTML, '01');
+  assert.match(row, /data-empty-track="0"/);
   assert.match(row, /报错/);
-  assert.match(row, /task-seg-ok[^>]*width:60%/);
-  assert.match(row, /task-seg-skip[^>]*width:20%/);
-  assert.match(row, /task-seg-fault[^>]*width:20%/);
-  assert.match(plain(row), /1\/1/);
+  assert.match(row, /tone-fault/);
+  assert.match(plain(row), /5\/5/);
+  assert.match(plain(row), /1\s*\/\s*1/);
+  globalThis.WBState.tasks.selectedStepCode = '01';
+  globalThis.renderEditorialStage(false);
+  const tokenFailDetail = dom.$('editorial-stage-body').innerHTML;
+  assert.doesNotMatch(tokenFailDetail, /失败账号及原因|已完成账号明细|跳过账号明细/);
+  assert.match(tokenFailDetail, /令牌隔离/);
+  assert.ok(tokenFailDetail.indexOf('令牌隔离') < tokenFailDetail.indexOf('Token已刷新'));
 });
 
 test('new WARN and OK events filter across all four tabs and render complete detail cards', async () => {

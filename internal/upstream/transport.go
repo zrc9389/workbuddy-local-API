@@ -1,5 +1,5 @@
 // transport.go 出站基础 Transport 与超时参数的单一事实来源：
-// 默认 tls_profile=chrome_auto 经 utls_transport 与代理链路协商 HTTP/2；
+// 默认 tls_profile=node_official 经 utls_transport 与代理链路协商 HTTP/1.1；
 // 仅在 go_h1 回退路径及此处基础 *http.Transport 上通过空 TLSNextProto 显式禁用 h2，
 // 并统一管理 TLS 握手超时、TCP keepalive 探测与响应头超时参数。
 package upstream
@@ -14,22 +14,27 @@ import (
 
 // TLSProfile 出站代理传输层的 TLS 指纹与 HTTP 协议协商策略常量。
 const (
-	// TLSProfileChromeAuto 默认拟态档位：经账号代理使用 uTLS HelloChrome_Auto + ALPN 自动协商 HTTP/2 或 HTTP/1.1。
+	// TLSProfileNodeOfficial 默认拟态档位：经账号代理复刻 Electron 37.10.3 / Node v22.21.1
+	// BoringSSL ClientHello，API/CLI 流量强制 HTTP/1.1；浏览器 Web 流量仍回落 Chrome 133。
+	TLSProfileNodeOfficial = "node_official"
+	// TLSProfileChromeAuto Chrome 拟态档位：经账号代理使用 uTLS HelloChrome_133 + ALPN 自动协商 HTTP/2 或 HTTP/1.1。
 	TLSProfileChromeAuto = "chrome_auto"
 	// TLSProfileGoH1 回退档位：使用 Go 标准库 http.Transport + HTTP/1.1。
 	TLSProfileGoH1 = "go_h1"
 )
 
-// NormalizeTLSProfile 规范化 TLSProfile 配置值：空串或 "chrome_auto" 归为 chrome_auto，
-// "go_h1" 归为 go_h1，其他未知值安全回落为 chrome_auto。
+// NormalizeTLSProfile 规范化 TLSProfile 配置值：空串或未知值安全回落为 node_official，
+// "chrome_auto"/"go_h1" 保持显式语义。
 func NormalizeTLSProfile(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", TLSProfileChromeAuto:
+	case TLSProfileNodeOfficial, "":
+		return TLSProfileNodeOfficial
+	case TLSProfileChromeAuto:
 		return TLSProfileChromeAuto
 	case TLSProfileGoH1:
 		return TLSProfileGoH1
 	default:
-		return TLSProfileChromeAuto
+		return TLSProfileNodeOfficial
 	}
 }
 
@@ -90,7 +95,7 @@ func newDialer() *net.Dialer {
 }
 
 // newTransport 构造基础共享出站 *http.Transport（供直连测试与 go_h1 回退复用；
-// 默认 chrome_auto 代理路径走 utls_transport 协商 HTTP/2）。
+// node_official/chrome_auto 代理路径走 utls_transport）。
 // 分两层防半死连接：
 //   - TLS 层：空 TLSNextProto（非 nil）在该基础 HTTP/1.1 Transport 上显式禁用 h2，避免标准库隐式回落未受控 h2 池。
 //   - TCP 层：DialContext 10s 建连上限 + 15s keepalive 探测，半开连接在建立期
@@ -100,7 +105,7 @@ func newTransport() *http.Transport {
 	return &http.Transport{
 		DialContext: dialer.DialContext,
 		// 空 TLSNextProto（非 nil）在基础 Transport 与 go_h1 回退路径上显式禁用 h2
-		// （默认 chrome_auto 路径由 utls_transport 接管 ALPN 与 HTTP/2 协商）。
+		// （node_official/chrome_auto 路径由 utls_transport 接管 ALPN 协商）。
 		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 		TLSHandshakeTimeout:   tlsHandshakeTimeout,
 		MaxIdleConns:          maxIdleConns,

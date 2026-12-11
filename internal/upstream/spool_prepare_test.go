@@ -189,6 +189,40 @@ func TestPrepareSpoolFileFullParityOver256KiB(t *testing.T) {
 	}
 }
 
+func TestPrepareSpoolReasoningEffortMatchesNormalPath(t *testing.T) {
+	padding := strings.Repeat("E", LargePayloadThreshold+2048)
+	raw := []byte(`{"model":"cn:new-model-x","reasoning_effort":"medium","messages":[{"role":"user","content":"` + padding + `"}]}`)
+	efforts, defaults := realmEffortMap("cn", nil, nil)
+
+	normal, normalEffort := prepareBodyOpt(raw, false, efforts, defaults, nil, OfficialChatFieldOptions{})
+	spooled, _, cleanup, err := PrepareSpoolFile(bytes.NewReader(raw), int64(len(raw)), SpoolPrepareOptions{
+		TempDir:        t.TempDir(),
+		Efforts:        efforts,
+		DefaultEfforts: defaults,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSpoolFile: %v", err)
+	}
+	defer cleanup()
+	spoolBytes, err := io.ReadAll(spooled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var normalObj, spoolObj map[string]any
+	if err := json.Unmarshal(normal, &normalObj); err != nil {
+		t.Fatalf("normal output: %v", err)
+	}
+	if err := json.Unmarshal(spoolBytes, &spoolObj); err != nil {
+		t.Fatalf("spool output: %v", err)
+	}
+	if normalEffort != "high" {
+		t.Fatalf("normal effective effort=%q want high", normalEffort)
+	}
+	if normalObj["reasoning_effort"] != "high" || spoolObj["reasoning_effort"] != "high" {
+		t.Fatalf("normal/spool effort mismatch: normal=%v spool=%v", normalObj["reasoning_effort"], spoolObj["reasoning_effort"])
+	}
+}
+
 func TestPrepareSpoolFileGiantMessageOver2MiBStreaming(t *testing.T) {
 	chunkPad := strings.Repeat("B", 70*1024)
 	// 把指纹恰好放在分窗边缘且伴随大量普通内容

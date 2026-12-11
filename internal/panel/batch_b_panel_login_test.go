@@ -19,6 +19,13 @@ func TestBatchBLoginProxyUsesUTLSWhenNotGoH1(t *testing.T) {
 		t.Fatalf("expected uTLS RoundTripper for chrome_auto, got plain *http.Transport")
 	}
 
+	if err := setLoginProxy("http://127.0.0.1:7890"); err != nil {
+		t.Fatalf("setLoginProxy(node_official default): %v", err)
+	}
+	if _, isPlainHTTP := getLoginHTTP().Transport.(*http.Transport); isPlainHTTP {
+		t.Fatalf("expected uTLS RoundTripper for node_official default")
+	}
+
 	if err := setLoginProxyWithProfile("http://127.0.0.1:7890", upstream.TLSProfileGoH1); err != nil {
 		t.Fatalf("setLoginProxyWithProfile(go_h1): %v", err)
 	}

@@ -31,3 +31,20 @@ func TestModelLatencyRetainsRecent20AndClears(t *testing.T) {
 		t.Fatal("expected empty samples after ClearModelLatency")
 	}
 }
+
+func TestModelTTFTLatestUsesNewestPositiveSample(t *testing.T) {
+	p := New("")
+	p.RecordModelLatency("model-a", 120)
+	p.RecordModelLatency("model-a", 0)
+	p.RecordModelLatency("model-b", 0)
+	p.RecordModelLatency("model-b", 90)
+	p.RecordModelLatency("model-b", 110)
+
+	latest := p.ModelTTFTLatest()
+	if latest["model-a"] != 120 || latest["model-b"] != 110 {
+		t.Fatalf("latest TTFT = %v", latest)
+	}
+	if _, ok := latest["missing"]; ok {
+		t.Fatalf("unexpected missing model in %v", latest)
+	}
+}

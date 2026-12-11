@@ -101,73 +101,76 @@ func doModelsRequest(t *testing.T, p *Panel, method, path string) (*httptest.Res
 	return rec, body
 }
 
-// a. 连续两次 GET 只触发 1 次上游拉取，第二次返回 cached:true。
-func TestPanelModelsCacheServesSecondRequestFromCache(t *testing.T) {
+// GET 永远只读缓存：无快照返回空列表且零上游请求；手动刷新后第二次 GET 复用快照。
+func TestPanelModelsGETIsReadOnlyCached(t *testing.T) {
 	hits := new(atomic.Int32)
 	p := newModelsCacheTestPanel(t, modelsTestUpstream(hits, true))
 
-	rec, first := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
-	if rec.Code != http.StatusOK || !first.OK || len(first.Models) == 0 {
-		t.Fatalf("first GET: status=%d ok=%v models=%d body=%s", rec.Code, first.OK, len(first.Models), rec.Body.String())
+	rec, empty := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
+	if rec.Code != http.StatusOK || !empty.OK || len(empty.Models) != 0 || empty.Cached || empty.Stale {
+		t.Fatalf("cold GET: status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if first.Cached {
-		t.Fatalf("first GET cached=true, want false")
-	}
-	afterFirst := hits.Load()
-	if afterFirst == 0 {
-		t.Fatal("first GET did not reach upstream")
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("cold GET reached upstream %d times, want 0", got)
 	}
 
-	rec, second := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
-	if rec.Code != http.StatusOK || !second.OK || len(second.Models) != len(first.Models) {
-		t.Fatalf("second GET: status=%d ok=%v models=%d body=%s", rec.Code, second.OK, len(second.Models), rec.Body.String())
+	syncedRealm := ""
+	p.cfg.ModelsSynced = func(realm string, infos []upstream.ModelInfo, fetched time.Time) {
+		if len(infos) > 0 && !fetched.IsZero() {
+			syncedRealm = realm
+		}
 	}
-	if !second.Cached {
-		t.Fatalf("second GET cached=false, want true")
+	rec, refreshed := doModelsRequest(t, p, http.MethodPost, "/panel/api/models/refresh")
+	if rec.Code != http.StatusOK || !refreshed.OK || len(refreshed.Models) == 0 || refreshed.Cached || refreshed.Stale {
+		t.Fatalf("refresh: status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if second.CacheAgeSeconds < 0 {
-		t.Fatalf("cache_age_seconds=%d, want >=0", second.CacheAgeSeconds)
+	if syncedRealm != "cn" {
+		t.Fatalf("manual refresh did not prime upstream catalog: realm=%q", syncedRealm)
 	}
-	if got := hits.Load(); got != afterFirst {
-		t.Fatalf("upstream hits after second GET=%d, want unchanged %d", got, afterFirst)
+	afterRefresh := hits.Load()
+	if afterRefresh == 0 {
+		t.Fatal("manual refresh did not reach upstream")
+	}
+
+	rec, cached := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
+	if rec.Code != http.StatusOK || !cached.OK || len(cached.Models) != len(refreshed.Models) {
+		t.Fatalf("cached GET: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !cached.Cached || cached.Stale || cached.CacheAgeSeconds < 0 {
+		t.Fatalf("cached GET cached=%v stale=%v age=%d", cached.Cached, cached.Stale, cached.CacheAgeSeconds)
+	}
+	if got := hits.Load(); got != afterRefresh {
+		t.Fatalf("GET after refresh hit upstream: got=%d want=%d", got, afterRefresh)
 	}
 }
 
-// b. 上游失败进入 60 秒负缓存：第二次 GET 仍失败但不再打上游。
-func TestPanelModelsFailureUsesNegativeCache(t *testing.T) {
+// GET 不因无缓存或刷新失败而探测上游；只有手动 POST 会返回上游错误。
+func TestPanelModelsGETNeverFetchesUpstream(t *testing.T) {
 	hits := new(atomic.Int32)
 	p := newModelsCacheTestPanel(t, modelsTestUpstream(hits, false))
 
-	rec, _ := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("first failed GET status=%d, want 502 (body=%s)", rec.Code, rec.Body.String())
-	}
-	afterFirst := hits.Load()
-	if afterFirst == 0 {
-		t.Fatal("first failed GET did not reach upstream")
-	}
-
 	rec, body := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("second failed GET status=%d, want 502 (body=%s)", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !body.OK || len(body.Models) != 0 {
+		t.Fatalf("cold GET status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(body.Error, "fetch models") {
-		t.Fatalf("second failed GET error=%q, want fetch models", body.Error)
-	}
-	if got := hits.Load(); got != afterFirst {
-		t.Fatalf("upstream hits inside negative cache=%d, want unchanged %d", got, afterFirst)
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("cold GET reached upstream %d times, want 0", got)
 	}
 
-	// 负缓存过期（60s）后应重新允许探测：把 lastFail 拨到窗口外，上游恢复即可成功。
-	p.modelsMu.Lock()
-	p.modelsCache["cn"].lastFail = time.Now().Add(-panelModelsFailCooldown - time.Second)
-	p.modelsMu.Unlock()
-	rec, _ = doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
+	rec, _ = doModelsRequest(t, p, http.MethodPost, "/panel/api/models/refresh")
 	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("post-cooldown failed GET status=%d, want 502", rec.Code)
+		t.Fatalf("failed refresh status=%d, want 502 (body=%s)", rec.Code, rec.Body.String())
 	}
-	if got := hits.Load(); got <= afterFirst {
-		t.Fatalf("upstream hits after negative cooldown=%d, want > %d", got, afterFirst)
+	afterRefresh := hits.Load()
+	if afterRefresh == 0 {
+		t.Fatal("manual refresh did not reach upstream")
+	}
+	rec, body = doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
+	if rec.Code != http.StatusOK || !body.OK || len(body.Models) != 0 {
+		t.Fatalf("GET after failed refresh status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := hits.Load(); got != afterRefresh {
+		t.Fatalf("GET after failed refresh hit upstream: got=%d want=%d", got, afterRefresh)
 	}
 }
 
@@ -178,12 +181,13 @@ func TestPanelModelsStaleKeepsOldListOnFailure(t *testing.T) {
 	ok.Store(true)
 	p := newModelsCacheTestPanel(t, modelsTestUpstreamToggle(hits, ok))
 
-	rec, first := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
+	rec, first := doModelsRequest(t, p, http.MethodPost, "/panel/api/models/refresh")
 	if rec.Code != http.StatusOK || len(first.Models) == 0 {
-		t.Fatalf("warm-up GET: status=%d models=%d body=%s", rec.Code, len(first.Models), rec.Body.String())
+		t.Fatalf("warm-up refresh: status=%d models=%d body=%s", rec.Code, len(first.Models), rec.Body.String())
 	}
+	afterWarm := hits.Load()
 
-	// 让成功快照过期，再让上游失败：应继续返回旧列表并标 stale/cached。
+	// 超过 24h 的旧快照只读返回 stale，GET 绝不补打上游。
 	p.modelsMu.Lock()
 	p.modelsCache["cn"].fetched = time.Now().Add(-panelModelsTTL - time.Second)
 	p.modelsMu.Unlock()
@@ -195,6 +199,42 @@ func TestPanelModelsStaleKeepsOldListOnFailure(t *testing.T) {
 	}
 	if !stale.Cached || !stale.Stale {
 		t.Fatalf("stale GET cached=%v stale=%v, want true/true", stale.Cached, stale.Stale)
+	}
+	if got := hits.Load(); got != afterWarm {
+		t.Fatalf("stale GET hit upstream: got=%d want=%d", got, afterWarm)
+	}
+}
+
+// 24 小时阈值生效：23h 仍 fresh，满 24h 后 stale，且两种 GET 都不打上游。
+func TestPanelModelsCacheTTLIs24Hours(t *testing.T) {
+	if panelModelsTTL != 24*time.Hour {
+		t.Fatalf("panelModelsTTL=%v, want 24h", panelModelsTTL)
+	}
+	hits := new(atomic.Int32)
+	p := newModelsCacheTestPanel(t, modelsTestUpstream(hits, true))
+	rec, refreshed := doModelsRequest(t, p, http.MethodPost, "/panel/api/models/refresh")
+	if rec.Code != http.StatusOK || len(refreshed.Models) == 0 {
+		t.Fatalf("refresh: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	afterRefresh := hits.Load()
+
+	p.modelsMu.Lock()
+	p.modelsCache["cn"].fetched = time.Now().Add(-23 * time.Hour)
+	p.modelsMu.Unlock()
+	rec, fresh := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
+	if rec.Code != http.StatusOK || fresh.Stale || !fresh.Cached {
+		t.Fatalf("23h cache: status=%d stale=%v cached=%v body=%s", rec.Code, fresh.Stale, fresh.Cached, rec.Body.String())
+	}
+
+	p.modelsMu.Lock()
+	p.modelsCache["cn"].fetched = time.Now().Add(-panelModelsTTL - time.Second)
+	p.modelsMu.Unlock()
+	rec, stale := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
+	if rec.Code != http.StatusOK || !stale.Stale || !stale.Cached || len(stale.Models) != len(refreshed.Models) {
+		t.Fatalf("24h cache: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := hits.Load(); got != afterRefresh {
+		t.Fatalf("GET hit upstream around TTL: got=%d want=%d", got, afterRefresh)
 	}
 }
 
@@ -260,11 +300,14 @@ func TestPanelModelsRefreshRemovesOldModelFromPersistedSnapshot(t *testing.T) {
 		}
 	})
 	p.cfg.ModelsCachePath = filepath.Join(t.TempDir(), "models.json")
-	_, first := doModelsRequest(t, p, http.MethodGet, "/panel/api/models")
-	if len(first.Models) != 2 {
-		t.Fatalf("initial: %v", first.Models)
+	_, first := doModelsRequest(t, p, http.MethodPost, "/panel/api/models/refresh")
+	if rec, _ := doModelsRequest(t, p, http.MethodGet, "/panel/api/models"); rec.Code != http.StatusOK || len(first.Models) != 2 {
+		t.Fatalf("initial refresh/get: status=%d models=%v", rec.Code, first.Models)
 	}
 	revision.Store(1)
+	p.modelsMu.Lock()
+	p.modelsRefreshedAt = time.Now().Add(-panelModelsRefreshCool - time.Second)
+	p.modelsMu.Unlock()
 	rec, fresh := doModelsRequest(t, p, http.MethodPost, "/panel/api/models/refresh")
 	if rec.Code != http.StatusOK || len(fresh.Models) != 1 || fresh.Models[0]["id"] != "cn:keep" {
 		t.Fatalf("refresh: %s", rec.Body.String())

@@ -5,18 +5,48 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelpolicy"
 )
+
+const globalRefreshDebounce = 2 * time.Second
+
+type refreshFlightGuard struct {
+	mu           sync.Mutex
+	inFlight     bool
+	lastFinished time.Time
+}
+
+func (g *refreshFlightGuard) tryAcquire(now time.Time, debounce time.Duration) (func(time.Time), bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inFlight {
+		return nil, false
+	}
+	if !g.lastFinished.IsZero() && now.Sub(g.lastFinished) < debounce {
+		return nil, false
+	}
+	g.inFlight = true
+	return func(finished time.Time) {
+		g.mu.Lock()
+		g.inFlight = false
+		g.lastFinished = finished
+		g.mu.Unlock()
+	}, true
+}
 
 // accountsList 返回当前账号池完整清单及按状态聚合统计
 func (p *Panel) accountsList(w http.ResponseWriter, r *http.Request) {
 	total, healthy, cooling, disabled, paused, inFlightFull := p.cfg.Pool.CountsDetailedWithPaused()
 	accts := p.cfg.Pool.List()
 	blocked := 0
+	banned := 0
 	for _, acc := range accts {
-		if acc.State == "BLOCKED" || acc.Blocked {
+		if acc.Banned {
+			banned++
+		} else if acc.State == "BLOCKED" || acc.Blocked {
 			blocked++
 		}
 	}
@@ -29,6 +59,7 @@ func (p *Panel) accountsList(w http.ResponseWriter, r *http.Request) {
 		"paused":         paused,
 		"in_flight_full": inFlightFull,
 		"blocked":        blocked,
+		"banned":         banned,
 		"isolated":       blocked,
 		"unauthorized":   blocked,
 	})
@@ -238,6 +269,18 @@ func (p *Panel) customizationSet(w http.ResponseWriter, r *http.Request) {
 
 // globalRefresh 通用全局刷新入口
 func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.Scheduler != nil {
+		release, ok := p.refreshGuard.tryAcquire(time.Now(), globalRefreshDebounce)
+		if !ok {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"ok":      false,
+				"error":   "refresh_in_flight",
+				"message": "全局刷新正在进行中，请稍候",
+			})
+			return
+		}
+		defer release(time.Now())
+	}
 	// This endpoint is intentionally limited to the four data families shown
 	// by the refresh control.  Each operation reports its own result so a
 	// failed upstream call cannot be presented as a successful full refresh.

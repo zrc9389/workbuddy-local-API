@@ -53,7 +53,7 @@ func jitterTestEnv(t *testing.T, uids ...string) (*pool.Pool, *upstream.Client, 
 			UID:          uid,
 			AccessToken:  "at-" + uid,
 			RefreshToken: "rt-" + uid,
-			ExpiresAt:    9999999999,
+			ExpiresAt:    time.Now().Add(20 * time.Hour).Unix(),
 		})
 	}
 	up := &upstream.Client{

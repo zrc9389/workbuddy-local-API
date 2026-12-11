@@ -166,3 +166,98 @@ func TestStoreCSTBucketsAndReadsLegacyUTCDateFile(t *testing.T) {
 		t.Fatalf("account return skip fields lost: %+v", got[0].AccountReturns[0])
 	}
 }
+
+func TestLegacyJSONWithoutExpiredFieldsUnmarshals(t *testing.T) {
+	legacy := `{"id":"ops-legacy","time":"2026-12-08T10:00:00Z","kind":"task_round","status":"error","summary":"legacy round","failed":1,"failed_accounts":[{"name":"A","reason":"boom"}],"account_returns":[{"name":"A","status":"failed","message":"boom"}]}`
+	var ev Event
+	if err := json.Unmarshal([]byte(legacy), &ev); err != nil {
+		t.Fatalf("legacy unmarshal: %v", err)
+	}
+	if ev.Failed != 1 || ev.Expired != 0 {
+		t.Fatalf("legacy event counts=%+v", ev)
+	}
+	if len(ev.FailedAccounts) != 1 || ev.FailedAccounts[0].Expired || ev.FailedAccounts[0].FailureKind != "" {
+		t.Fatalf("legacy failed account=%+v", ev.FailedAccounts)
+	}
+	if len(ev.AccountReturns) != 1 || ev.AccountReturns[0].Expired || ev.AccountReturns[0].FailureKind != "" {
+		t.Fatalf("legacy account return=%+v", ev.AccountReturns)
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"expired"`) || strings.Contains(string(raw), `"failure_kind"`) {
+		t.Fatalf("zero-value new fields must stay omitted: %s", raw)
+	}
+}
+
+func TestUpsertDedupesAndPinnedReadOrder(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, opslogCST)
+	st := New(dir)
+	st.SetNowFn(func() time.Time { return now })
+
+	st.Record(Event{
+		ID:      "normal",
+		Time:    now.Add(-time.Hour),
+		Kind:    KindSystemError,
+		Status:  StatusError,
+		Summary: "normal",
+	})
+	first := st.Upsert("auto-daily-2026-12-09", func(prev *Event) Event {
+		if prev != nil {
+			t.Fatalf("unexpected prev on first upsert: %+v", prev)
+		}
+		return Event{ID: "auto-daily-2026-12-09", Time: now.Add(-2 * time.Minute), Kind: KindTaskRound, Status: StatusOK, Summary: "成 1", Pinned: true, Succeeded: 1}
+	})
+	if !first.Pinned || first.Succeeded != 1 {
+		t.Fatalf("first upsert=%+v", first)
+	}
+	second := st.Upsert("auto-daily-2026-12-09", func(prev *Event) Event {
+		if prev == nil || prev.Succeeded != 1 {
+			t.Fatalf("upsert did not receive previous event: %+v", prev)
+		}
+		next := *prev
+		next.Time = now.Add(-time.Minute)
+		next.Summary = "成 2"
+		next.Succeeded = 2
+		return next
+	})
+	if second.Succeeded != 2 || second.Summary != "成 2" {
+		t.Fatalf("second upsert=%+v", second)
+	}
+	got := st.Read(10, "")
+	if len(got) != 2 {
+		t.Fatalf("Read len=%d want 2: %+v", len(got), got)
+	}
+	if got[0].ID != "auto-daily-2026-12-09" || !got[0].Pinned || got[0].Succeeded != 2 {
+		t.Fatalf("pinned latest event must be first: %+v", got)
+	}
+
+	// A pinned event from yesterday is no longer active and must not outrank today's rows.
+	st.Record(Event{ID: "old-pinned", Time: now.AddDate(0, 0, -1), Kind: KindTaskRound, Status: StatusOK, Summary: "old", Pinned: true})
+	got = st.Read(10, "")
+	if got[0].ID != "auto-daily-2026-12-09" {
+		t.Fatalf("yesterday pin must not stay first: %+v", got)
+	}
+}
+
+func TestReadSameIDNewerDiskRowWins(t *testing.T) {
+	dir := t.TempDir()
+	today := time.Now().In(opslogCST)
+	now := time.Date(today.Year(), today.Month(), today.Day(), 12, 0, 0, 0, opslogCST)
+	older := Event{ID: "dup", Time: now.Add(-2 * time.Minute), Kind: KindTaskRound, Status: StatusOK, Summary: "older", Succeeded: 1}
+	newer := Event{ID: "dup", Time: now.Add(-time.Minute), Kind: KindTaskRound, Status: StatusWarn, Summary: "newer", Succeeded: 2}
+	oldRaw, _ := json.Marshal(older)
+	newRaw, _ := json.Marshal(newer)
+	path := filepath.Join(dir, "ops-"+now.Format("2006-01-02")+".jsonl")
+	if err := os.WriteFile(path, append(append(oldRaw, '\n'), append(newRaw, '\n')...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	st := New(dir)
+	st.SetNowFn(func() time.Time { return now })
+	got := st.Read(10, "")
+	if len(got) != 1 || got[0].Summary != "newer" || got[0].Succeeded != 2 {
+		t.Fatalf("same-ID disk merge order wrong: %+v", got)
+	}
+}

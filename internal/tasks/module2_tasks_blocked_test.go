@@ -24,21 +24,34 @@ func TestTasksScanAndQueueSkipBlockedAccounts(t *testing.T) {
 
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "u-blocked-task", AccessToken: "tok-b1"})
+	p.Add(&auth.Auth{UID: "u-system-disabled-task", AccessToken: "tok-b2"})
 	p.Disable("u-blocked-task", "invalid token")
+	p.Disable("u-system-disabled-task", "quota exhausted")
 	st, ok := p.Status("u-blocked-task")
 	if !ok || !st.Blocked {
 		t.Fatalf("expected u-blocked-task to be marked Blocked, got %+v", st)
 	}
+	st, ok = p.Status("u-system-disabled-task")
+	if !ok || !st.Disabled || st.Blocked || st.ManualDisabled {
+		t.Fatalf("expected system-disabled account to be excluded without manual flag, got %+v", st)
+	}
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 
 	svc := New(Config{Pool: p, Upstream: up})
-	if _, err := svc.Scan(context.Background()); err != nil {
+	result, err := svc.Scan(context.Background())
+	if err != nil {
 		t.Fatalf("Scan failed: %v", err)
 	}
-	svc.RunGrowthQueueOnce()
+	if len(result.Accounts) != 0 || result.PendingCount != 0 {
+		t.Fatalf("blocked/system-disabled accounts leaked into scan result: %+v", result)
+	}
+	started, total, _, msg := svc.StartGrowthQueue(1, true)
+	if started || total != 0 {
+		t.Fatalf("blocked/system-disabled accounts started queue: started=%v total=%d msg=%s", started, total, msg)
+	}
 	time.Sleep(30 * time.Millisecond)
 
 	if got := hits.Load(); got != 0 {
-		t.Fatalf("expected blocked account to be skipped in Scan and StartQueue (0 upstream hits), got %d", got)
+		t.Fatalf("expected isolated accounts to be skipped in Scan and StartQueue (0 upstream hits), got %d", got)
 	}
 }

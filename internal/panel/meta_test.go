@@ -247,3 +247,38 @@ func TestMetaSingleHopInventorySnapshots(t *testing.T) {
 		t.Fatalf("meta bind missing snapshots: %v", bindBody)
 	}
 }
+
+func TestMetaNodesExposeFullDiskCatalogWhileCoreStopped(t *testing.T) {
+	dir := t.TempDir()
+	providers := filepath.Join(dir, "providers")
+	if err := os.MkdirAll(providers, 0700); err != nil {
+		t.Fatal(err)
+	}
+	state := `{"version":2,"providers":[{"id":"sub","file":"providers/sub.txt","name":"sub","enabled":true}],"bindings":[]}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(state), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := "proxies:\n  - name: one\n    type: http\n    server: 127.0.0.1\n    port: 18001\n  - name: two\n    type: http\n    server: 127.0.0.1\n    port: 18002\n  - name: three\n    type: http\n    server: 127.0.0.1\n    port: 18003\n"
+	if err := os.WriteFile(filepath.Join(providers, "sub.txt"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := metacore.New(metacore.Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	p := ioTestPanel(t)
+	p.cfg.Meta = m
+	w := httptest.NewRecorder()
+	p.MetaNodes(w, httptest.NewRequest(http.MethodGet, "/panel/api/meta/nodes", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("meta nodes: %d %s", w.Code, w.Body.String())
+	}
+	body := decodePanelJSON(t, w)
+	if got := int(body["total"].(float64)); got != 3 {
+		t.Fatalf("disk catalog total = %d, body=%v", got, body)
+	}
+	if nodes := body["nodes"].([]any); len(nodes) != 3 {
+		t.Fatalf("disk catalog nodes = %d", len(nodes))
+	}
+}

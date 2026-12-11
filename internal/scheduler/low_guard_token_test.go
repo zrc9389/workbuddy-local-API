@@ -86,7 +86,7 @@ func TestTokenSkipAndRefreshCarryReadableValidity(t *testing.T) {
 	}
 
 	a := &auth.Auth{UID: "u1", ExpiresAt: now.Add(6 * 24 * time.Hour).Unix()}
-	if msg := tokenRefreshMessage(a, now.Add(time.Hour).Unix(), now); msg != "有效期不足 48 小时，已刷新" {
+	if msg := tokenRefreshMessage(a, now.Add(time.Hour).Unix(), now); msg != "有效期不足 24 小时，已刷新" {
 		t.Fatalf("near-expiry refresh message=%q", msg)
 	}
 	if msg := tokenRefreshMessage(a, now.Add(6*24*time.Hour).Unix(), now); !strings.Contains(msg, "有效期剩余 6 天") {
@@ -96,7 +96,7 @@ func TestTokenSkipAndRefreshCarryReadableValidity(t *testing.T) {
 
 func TestTokenExpiringWarnDeduplicatesPerExpiry(t *testing.T) {
 	now := time.Date(2026, 12, 1, 22, 0, 0, 0, time.FixedZone("CST", 8*3600))
-	exp := now.Add(24 * time.Hour).Unix()
+	exp := now.Add(23 * time.Hour).Unix()
 	path := filepath.Join(t.TempDir(), "cooldown.json")
 	store, err := maintenance.NewCooldownStoreWithNow(path, func() time.Time { return now })
 	if err != nil {
@@ -128,7 +128,7 @@ func TestTokenExpiringWarnDeduplicatesPerExpiry(t *testing.T) {
 	if reloadCalls != 0 {
 		t.Fatalf("duplicate WARN after restart calls=%d want 0", reloadCalls)
 	}
-	newExp := now.Add(30 * time.Hour).Unix()
+	newExp := now.Add(22 * time.Hour).Unix()
 	p.AuthByUID("u1").ExpiresAt = newExp
 	reloadedScheduler.notifyTokenExpiring(st, now)
 	if reloadCalls != 1 {

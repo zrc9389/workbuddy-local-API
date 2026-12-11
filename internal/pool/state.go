@@ -33,6 +33,30 @@ func (p *Pool) Disable(uid, reason string) {
 	}
 }
 
+// DisableBanned marks an explicit upstream ban. Ordinary token isolation keeps
+// using Disable; only explicit ban/suspension messages may call this method.
+func (p *Pool) DisableBanned(uid, reason string) {
+	var (
+		cb         func(uid, name, reason string)
+		name       string
+		shouldEmit bool
+	)
+	p.mu.Lock()
+	if e, ok := p.byUID[uid]; ok {
+		shouldEmit = !e.disabled || !e.banned
+		e.banned = true
+		if e.a != nil {
+			name = e.a.NicknameValue()
+		}
+		cb = p.onAutoDisable
+		p.disableLocked(e, reason)
+	}
+	p.mu.Unlock()
+	if shouldEmit && cb != nil {
+		cb(uid, name, reason)
+	}
+}
+
 // NoteSessionDead 记录一次 ErrSessionDead（12153）——**不立即禁用**。
 // 旧行为一次 12153 即 Disable，但 12153 会被临时性触发（网络抖动/上游闪断/refresh
 // 竞态），一次失败就永久杀号会误杀健康账号（P0-1 侦察：13 个 disabled 号全部 refresh
@@ -106,6 +130,7 @@ func (p *Pool) ReviveDisabled(uid string) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok && e.disabled {
 		e.disabled = false
+		e.banned = false
 		e.reason = ""
 		e.sessionDeadFails = 0
 		p.dirty.Store(true)
@@ -124,6 +149,7 @@ func (p *Pool) Revive(uid string) bool {
 		return false
 	}
 	e.disabled = false
+	e.banned = false
 	e.paused = false // 解冻是全清：暂停选号一并解除
 	e.until = time.Time{}
 	e.coolKind = 0
@@ -351,9 +377,13 @@ func (p *Pool) RecordTokenUsage(uid string, delta TokenUsageDelta) {
 	}
 	if delta.HasLatencyMs && delta.LatencyMs >= 0 {
 		usage.LastLatencyMs = delta.LatencyMs
-		if delta.Model != "" {
-			p.recordModelLatencyLocked(delta.Model, delta.LatencyMs)
+	}
+	if delta.HasTTFBMs {
+		if delta.TTFBMs > 0 && delta.Model != "" {
+			p.recordModelLatencyLocked(delta.Model, delta.TTFBMs)
 		}
+	} else if delta.HasLatencyMs && delta.LatencyMs > 0 && delta.Model != "" {
+		p.recordModelLatencyLocked(delta.Model, delta.LatencyMs)
 	}
 	if delta.HasTokensPerSecond && delta.TokensPerSecond >= 0 {
 		speed := delta.TokensPerSecond
@@ -440,17 +470,6 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	}
 	now := time.Now()
 	if !e.healthyForModel(now, model) {
-		return nil
-	}
-	// 积分保底（粘性路径）：与 pick 的 floorBlocked 同判据——触底 + 收费即拦
-	// （判据含上游目录倍率兜底，realm 取账号所属域——粘性号已确定，无需外部传入）。
-	// 返回 nil 后 handler 侧解绑粘性（unbindSticky）走普通轮换换号，粘性号回血
-	// 后下次会话重新绑定。
-	// 日志频次：天然每请求至多一条——首次返回 nil 即解绑，后续轮转不再调入本路径
-	// （无需额外节流）；粘性续期中每个新请求一条，恰好是「余额仍在线下」的持续提醒。
-	if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
-		log.Printf("WARN: [pool] credit floor: sticky acct=%s model=%s credits=%d < floor=%d, unbind (paid model held out)",
-			logfmt.Label(e.a.UID, e.a.NicknameValue()), model, e.credits, p.creditFloor)
 		return nil
 	}
 	if p.inFlightFull(e) {
@@ -597,16 +616,22 @@ func (p *Pool) List() []Status {
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
 	isCooling := now.Before(e.until) || now.Before(e.breakerUntil)
+	isImportCooling := !e.importCooldownUntil.IsZero() && now.Before(e.importCooldownUntil)
 	isBlocked := e.isBlocked()
+	isBanned := e.isBanned()
 	var state string
-	if isBlocked {
+	if isBanned {
+		state = "BANNED"
+	} else if isBlocked {
 		state = "BLOCKED"
 	} else if e.deletionPending {
 		state = "DELETING"
-	} else if e.paused {
-		state = "PAUSED"
 	} else if e.disabled || e.manualDisabled {
 		state = "DISABLED"
+	} else if e.paused {
+		state = "PAUSED"
+	} else if isImportCooling {
+		state = "IMPORT_COOLDOWN"
 	} else if isCooling {
 		state = "COOLING"
 	} else {
@@ -615,7 +640,8 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 
 	st := Status{
 		State:           state,
-		Blocked:         isBlocked,
+		Blocked:         isBlocked || isBanned,
+		Banned:          isBanned,
 		DeletionPending: e.deletionPending,
 		UID:             uid,
 		// 限额台账：仅「带解析时间 6004 的模型级软冷却」仍在生效时非空，
@@ -632,11 +658,13 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CreditsEarliestExpiry:    e.creditsEarliestExpiry,
 		CreditsEarliestRemaining: e.creditsEarliestRemaining,
 		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil),
+		ImportCooldown:           isImportCooling,
+		ImportCooldownUntil:      importCooldownUntilStatusValue(e.importCooldownUntil, isImportCooling),
 		Reason:                   e.reason,
 		Disabled:                 e.disabled || e.manualDisabled,
 		ManualDisabled:           e.manualDisabled, ForceEnabled: e.forceEnabled, BalanceKnown: e.balanceKnown,
 		BalanceBlocked: e.balanceBlocked(), BalanceGuardLow: e.guardLow,
-		SystemBlocked:    e.disabled || e.balanceBlocked() || now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
+		SystemBlocked:    e.disabled || e.balanceBlocked() || isImportCooling || now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
 		Paused:           e.paused,
 		SuccessCount:     e.successCount,
 		ErrTotal:         e.errTotal,
@@ -681,7 +709,15 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 			st.CoolKind = e.coolKind.String()
 		}
 	}
+	st.CanonicalStatus = st.PrimaryStatus()
 	return st
+}
+
+func importCooldownUntilStatusValue(until time.Time, active bool) time.Time {
+	if !active {
+		return time.Time{}
+	}
+	return until
 }
 
 // modelCostsStatusLocked 收集账号的有效成本台账行（P1-anti-monopoly 可观测性）。
@@ -798,6 +834,7 @@ func (p *Pool) recordModelLatencyLocked(model string, latencyMs int64) {
 		samples = append([]int64{}, samples[len(samples)-20:]...)
 	}
 	p.modelLatencies[model] = samples
+	p.dirty.Store(true)
 }
 
 func (p *Pool) ModelLatencies(model string) []int64 {
@@ -815,6 +852,26 @@ func (p *Pool) ModelLatencies(model string) []int64 {
 	}
 	out := make([]int64, len(samples))
 	copy(out, samples)
+	return out
+}
+
+// ModelTTFTLatest returns the newest positive latency sample for each model key.
+// Zero/negative samples are ignored so callers can average only measured TTFTs.
+func (p *Pool) ModelTTFTLatest() map[string]int64 {
+	out := map[string]int64{}
+	if p == nil {
+		return out
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for model, samples := range p.modelLatencies {
+		for i := len(samples) - 1; i >= 0; i-- {
+			if samples[i] > 0 {
+				out[model] = samples[i]
+				break
+			}
+		}
+	}
 	return out
 }
 

@@ -322,6 +322,36 @@ func (m *Manager) importLocked(ctx context.Context, id string, b []byte, details
 	} else {
 		next.Providers = append(next.Providers, p)
 	}
+	built, buildErr := m.buildProviderCatalog(id, b)
+	if buildErr != nil {
+		m.recordProviderImportError(id, buildErr)
+		return SubscriptionResult{}, buildErr
+	}
+	if p.Enabled && index >= 0 && len(built.Nodes) == 0 {
+		hadCatalog := false
+		for _, node := range old.Nodes {
+			if node.Provider == id {
+				hadCatalog = true
+				break
+			}
+		}
+		for _, binding := range old.Bindings {
+			if binding.Provider == id {
+				hadCatalog = true
+				break
+			}
+		}
+		if hadCatalog {
+			err := errors.New("provider returned no usable nodes; existing nodes and account bindings preserved")
+			m.recordProviderImportError(id, err)
+			return SubscriptionResult{}, err
+		}
+	}
+	if p.Enabled {
+		next.Nodes = replaceProviderCatalog(next.Nodes, id, built.Nodes)
+	} else {
+		next.Nodes = removeProviderCatalog(next.Nodes, id)
+	}
 	if index >= 0 {
 		prev := old.Providers[index]
 		if prev.File == file && effectiveProviderEnabled(prev) == p.Enabled && prev.URL == p.URL {
@@ -340,6 +370,7 @@ func (m *Manager) importLocked(ctx context.Context, id string, b []byte, details
 				}
 				m.mu.Lock()
 				m.state = next
+				m.nodes = nodesFromState(next)
 				m.lastUse = time.Now()
 				m.mu.Unlock()
 				count := 0
@@ -355,6 +386,9 @@ func (m *Manager) importLocked(ctx context.Context, id string, b []byte, details
 	if err := m.apply(ctx, old, next); err != nil {
 		return SubscriptionResult{}, err
 	}
+	if !p.Enabled {
+		m.removeRuntimeProvider(id)
+	}
 	if contentChanged {
 		m.markProviderNodesUntested(id)
 	}
@@ -365,6 +399,25 @@ func (m *Manager) importLocked(ctx context.Context, id string, b []byte, details
 		}
 	}
 	return SubscriptionResult{OK: true, Provider: id, Nodes: count}, nil
+}
+
+func (m *Manager) recordProviderImportError(id string, failure error) {
+	if m == nil || failure == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	index := m.subscriptionIndexLocked(id)
+	if index < 0 {
+		return
+	}
+	updated := m.state
+	updated.Providers = append([]provider(nil), m.state.Providers...)
+	updated.Bindings = append([]bindingRecord(nil), m.state.Bindings...)
+	updated.Providers[index].LastError = failure.Error()
+	updated.Providers[index].UpdatedAt = time.Now().UTC()
+	_ = m.persist(updated)
+	m.state = updated
 }
 
 // markProviderNodesUntested clears live test verdicts after a subscription's
@@ -438,16 +491,6 @@ func (m *Manager) subscriptionIndexLocked(id string) int {
 	return -1
 }
 
-func (m *Manager) bindingCountLocked(providerID string) int {
-	count := 0
-	for _, b := range m.state.Bindings {
-		if b.Provider == providerID {
-			count++
-		}
-	}
-	return count
-}
-
 func (m *Manager) UpdateSubscription(ctx context.Context, id string, name *string, enabled *bool) (Subscription, error) {
 	if !safeID(id) || name == nil && enabled == nil {
 		return Subscription{}, ErrInvalid
@@ -510,11 +553,27 @@ func (m *Manager) UpdateSubscription(ctx context.Context, id string, name *strin
 	}
 	p.UpdatedAt = time.Now().UTC()
 	next.Providers[index] = p
+	if p.Enabled {
+		raw, readErr := readBoundedFile(filepath.Join(m.opts.Dir, filepath.FromSlash(p.File)), maxSubscriptionBytes)
+		if readErr != nil {
+			return Subscription{}, ErrApply
+		}
+		built, buildErr := m.buildProviderCatalog(id, raw)
+		if buildErr != nil {
+			return Subscription{}, ErrApply
+		}
+		next.Nodes = replaceProviderCatalog(next.Nodes, id, built.Nodes)
+	} else {
+		next.Nodes = removeProviderCatalog(next.Nodes, id)
+	}
 	if err := m.ensure(ctx); err != nil {
 		return Subscription{}, err
 	}
 	if err := m.apply(ctx, old, next); err != nil {
 		return Subscription{}, err
+	}
+	if !p.Enabled {
+		m.removeRuntimeProvider(id)
 	}
 	for _, uid := range unbindUIDs {
 		if m.opts.OnUnbind != nil {
@@ -640,6 +699,7 @@ func (m *Manager) RemoveSubscriptionAndUnbind(ctx context.Context, id string, se
 	next := m.snapshot()
 	next.PendingDelete = ""
 	next.Providers = append(next.Providers[:index], next.Providers[index+1:]...)
+	next.Nodes = removeProviderCatalog(next.Nodes, id)
 	next.Bindings = nil
 	var affected []bindingRecord
 	for _, b := range old.Bindings {
@@ -727,6 +787,7 @@ func (m *Manager) RemoveSubscriptionAndUnbind(ctx context.Context, id string, se
 		return err
 	}
 	m.removeProviderFile(old.Providers[index].File, id)
+	m.removeRuntimeProvider(id)
 	m.mu.Lock()
 	remaining := make(map[string]Node, len(m.nodes))
 	for nodeID, node := range m.nodes {

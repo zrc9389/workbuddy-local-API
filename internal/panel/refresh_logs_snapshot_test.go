@@ -66,7 +66,7 @@ func TestRefreshLogsSnapshotMatchesSummaryEndpointAndKeepsStableIDs(t *testing.T
 	}
 
 	summaryRec := httptest.NewRecorder()
-	p.requestLogs(summaryRec, httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=50", nil))
+	p.requestLogs(summaryRec, httptest.NewRequest(http.MethodGet, "/panel/api/request_logs?summary=1&limit=500", nil))
 	var summaryBody struct {
 		Entries []requestLogSummary `json:"entries"`
 	}

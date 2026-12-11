@@ -65,14 +65,17 @@ var globalEffortFallback = map[string]effortCap{
 	"kimi-k2.6":           {efforts: []string{"medium"}},
 }
 
-// staticEffortCap 按 realm 取静态兜底条目；未命中返回 zero effortCap（efforts=nil）。
-// realm 经 realmKey 归一化（空 → "cn"），与 efforts 缓存桶同口径。
-func staticEffortCap(realm, model string) effortCap {
-	table := cnEffortFallback
+// staticEffortTable 按 realm 选择静态兜底表（空 realm 归 CN），供模型列表与请求改写共用。
+func staticEffortTable(realm string) map[string]effortCap {
 	if realmKey(realm) == "global" {
-		table = globalEffortFallback
+		return globalEffortFallback
 	}
-	return table[model]
+	return cnEffortFallback
+}
+
+// staticEffortCap 按 realm 取静态兜底条目；未命中返回 zero effortCap（efforts=nil）。
+func staticEffortCap(realm, model string) effortCap {
+	return staticEffortTable(realm)[model]
 }
 
 // EffortListing 计算模型在 /v1/models 应暴露的 effort 能力（三级查找 + 默认档防御）。
@@ -113,18 +116,15 @@ func containsEffort(efforts []string, want string) bool {
 	return false
 }
 
-// globalEffortMap global 域降级用的 effort 能力表：静态兜底表为基，远端桶覆盖（权威优先）。
-//
-// prepareBody 对 global 请求调此函数（而非直接用远端桶），因为 global 上游可能不下发
-// supportedEfforts——此时也必须按产品静态表降级（deepseek-v4.1-flash 国际版
-// 只认 high，客户端传 low/max 必降级到 high，否则上游 400 毁掉请求）。
-// 语义对齐参考仓库 effortsFor（remoteMeta → productFallback → 静态表），只取前两级：
-// 远端桶（探测已解析）→ 本产品静态表（本文件），缺档位即无（不再到通用静态表）。
-func globalEffortMap(remoteEfforts map[string][]string, remoteDefaults map[string]string) (map[string][]string, map[string]string) {
-	efforts := make(map[string][]string, len(globalEffortFallback)+len(remoteEfforts))
-	defs := make(map[string]string, len(globalEffortFallback)+len(remoteDefaults))
+// realmEffortMap 合并指定 realm 的请求档位能力：本域静态兜底表为基，远端桶覆盖（权威优先）。
+// CN 与 global 共用同一套合并逻辑；远端某模型没有非空 supportedEfforts 时保留静态兜底，
+// 两者都缺失的模型由 normalizeReasoningEffort 统一收敛到安全三档。
+func realmEffortMap(realm string, remoteEfforts map[string][]string, remoteDefaults map[string]string) (map[string][]string, map[string]string) {
+	table := staticEffortTable(realm)
+	efforts := make(map[string][]string, len(table)+len(remoteEfforts))
+	defs := make(map[string]string, len(table)+len(remoteDefaults))
 	// 静态兜底为基。
-	for id, cap := range globalEffortFallback {
+	for id, cap := range table {
 		efforts[id] = append([]string(nil), cap.efforts...)
 		if cap.defaultEffort != "" {
 			defs[id] = cap.defaultEffort

@@ -34,14 +34,43 @@ func maintenanceCall(ctx context.Context, up *upstream.Client, a *auth.Auth, op 
 	return fn()
 }
 
+func taskBanSummary(body string) string {
+	summary := strings.Join(strings.Fields(strings.TrimSpace(body)), " ")
+	if summary == "" {
+		return "explicit ban message"
+	}
+	const max = 160
+	if len(summary) > max {
+		summary = summary[:max] + "…"
+	}
+	return summary
+}
+
+// noteExplicitBanError promotes only explicit upstream ban/suspension task
+// responses to BANNED. Plain 11140/auth failures stay on the re-login path.
+func noteExplicitBanError(p *pool.Pool, uid string, err error) {
+	if p == nil || err == nil {
+		return
+	}
+	msg := err.Error()
+	if !upstream.IsExplicitBan(msg) {
+		return
+	}
+	p.DisableBanned(uid, "account banned by upstream: "+taskBanSummary(msg))
+}
+
 // StepResult 是维护动作的结构化结果：Done / Skipped / Failed 与 outcome 分离，
 // 避免调用方再靠中文消息猜测是否应记成功或进入何种冷却。
 type StepResult struct {
-	State      string    `json:"state"`
-	Message    string    `json:"message,omitempty"`
-	Outcome    string    `json:"outcome,omitempty"`
-	SkipReason string    `json:"skip_reason,omitempty"`
-	NextAt     time.Time `json:"next_at,omitempty"`
+	State        string    `json:"state"`
+	Message      string    `json:"message,omitempty"`
+	Outcome      string    `json:"outcome,omitempty"`
+	SkipReason   string    `json:"skip_reason,omitempty"`
+	NextAt       time.Time `json:"next_at,omitempty"`
+	ArriveAt     time.Time `json:"arrive_at,omitempty"`
+	CreditsDelta int64     `json:"credits_delta,omitempty"`
+	Reported     bool      `json:"reported,omitempty"`
+	Confirmed    bool      `json:"confirmed,omitempty"`
 }
 
 type ResultAction func(context.Context, string, string) (StepResult, error)
@@ -63,15 +92,42 @@ func UpstreamResultAction(p *pool.Pool, up *upstream.Client) ResultAction {
 func upstreamResultActionAt(p *pool.Pool, up *upstream.Client, now func() time.Time) ResultAction {
 	legacy := upstreamActionAt(p, up, now)
 	return func(ctx context.Context, kind, uid string) (StepResult, error) {
+		if CanonicalStep(kind) == "activity" {
+			a := p.AuthByUID(uid)
+			if a == nil {
+				err := fmt.Errorf("account not found")
+				return StepResult{State: "failed", Message: err.Error()}, err
+			}
+			id := fmt.Sprintf("local-%d", now().UnixNano())
+			got, err := RunActivityAccount(ctx, p, up, a, id, id)
+			res := StepResult{
+				State:        "done",
+				Message:      got.Message,
+				CreditsDelta: got.CreditsDelta,
+				Reported:     got.Reported,
+				Confirmed:    got.Reported || got.Verified,
+			}
+			if res.Message == "" && err != nil {
+				res.Message = err.Error()
+			}
+			if err != nil && !got.Reported {
+				res.State = "failed"
+				noteExplicitBanError(p, uid, err)
+			}
+			return res, err
+		}
 		if CanonicalStep(kind) != "travel" {
 			msg, err := legacy(ctx, kind, uid)
 			res := StepResult{State: "done", Message: msg}
 			if err != nil {
 				res.State = "failed"
+				noteExplicitBanError(p, uid, err)
 			}
 			return res, err
 		}
-		return upstreamTravelResult(ctx, p, up, now, uid)
+		res, err := upstreamTravelResult(ctx, p, up, now, uid)
+		noteExplicitBanError(p, uid, err)
+		return res, err
 	}
 }
 
@@ -164,9 +220,9 @@ func upstreamTravelResult(ctx context.Context, p *pool.Pool, up *upstream.Client
 			if reward > 0 {
 				msg = fmt.Sprintf("已领奖 (+%d) 并已派出旅行", reward)
 			}
-			return StepResult{State: "done", Message: msg, Outcome: OutcomeDeparted}, nil
+			return StepResult{State: "done", Message: msg, Outcome: OutcomeDeparted, ArriveAt: activeTravelArriveAt(up, a)}, nil
 		}
-		return StepResult{State: "done", Message: base, Outcome: OutcomeClaimed}, nil
+		return StepResult{State: "done", Message: base, Outcome: OutcomeClaimed, ArriveAt: activeTravelArriveAt(up, a)}, nil
 	case "idle":
 		if st.DailyLimitReached {
 			return StepResult{
@@ -182,19 +238,38 @@ func upstreamTravelResult(ctx context.Context, p *pool.Pool, up *upstream.Client
 		}); e != nil {
 			return StepResult{State: "failed", Message: e.Error()}, e
 		}
-		return StepResult{State: "done", Message: "已派出旅行", Outcome: OutcomeDeparted}, nil
+		return StepResult{State: "done", Message: "已派出旅行", Outcome: OutcomeDeparted, ArriveAt: activeTravelArriveAt(up, a)}, nil
 	case "traveling":
+		arriveAt := time.Time{}
+		if st.ArriveAt > 0 {
+			arriveAt = time.Unix(st.ArriveAt, 0)
+		}
 		return StepResult{
 			State:      "skipped",
 			Message:    fmt.Sprintf("旅行中 (record=%d)", st.RecordID),
 			Outcome:    OutcomeTraveling,
 			SkipReason: OutcomeTraveling,
 			NextAt:     now().Add(45 * time.Minute),
+			ArriveAt:   arriveAt,
 		}, nil
 	default:
 		err := fmt.Errorf("unknown travel state %q", st.State)
 		return StepResult{State: "failed", Message: err.Error()}, err
 	}
+}
+
+func activeTravelArriveAt(up *upstream.Client, a *auth.Auth) time.Time {
+	if up == nil || a == nil {
+		return time.Time{}
+	}
+	st, err := up.TravelStatus(a)
+	if err != nil || st == nil || st.ArriveAt <= 0 {
+		return time.Time{}
+	}
+	if st.State != "traveling" && st.ArriveAt <= time.Now().Unix() {
+		return time.Time{}
+	}
+	return time.Unix(st.ArriveAt, 0)
 }
 
 func upstreamAdoptDepartResult(ctx context.Context, up *upstream.Client, a *auth.Auth, uid string) (StepResult, error) {
@@ -211,7 +286,7 @@ func upstreamAdoptDepartResult(ctx context.Context, up *upstream.Client, a *auth
 			return up.TravelDepart(a, 4)
 		}); depErr == nil {
 			log.Printf("[maintenance] account=%s travel adopt+depart ok location=4", logfmt.UID8(uid))
-			return StepResult{State: "done", Message: "已领养并已派出旅行", Outcome: OutcomeDeparted}, nil
+			return StepResult{State: "done", Message: "已领养并已派出旅行", Outcome: OutcomeDeparted, ArriveAt: activeTravelArriveAt(up, a)}, nil
 		}
 	}
 	return StepResult{State: "done", Message: "已提交领养", Outcome: OutcomeAdoptSubmitted}, nil

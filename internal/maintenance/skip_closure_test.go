@@ -152,7 +152,7 @@ func TestV1MigrationRestoresOnlineStepsAndClearsBlackcatGhost(t *testing.T) {
 			t.Fatalf("step[%d] migration mismatch: %+v", idx, step)
 		}
 	}
-	blackcat := status.Steps[4]
+	blackcat := status.Steps[5]
 	wantBlackcatState := "dormant"
 	if InNightWindowCST(current) {
 		wantBlackcatState = "pending"
@@ -224,7 +224,7 @@ func TestBlackcatBlockedAndSystemDisabledStayFailedAt0755(t *testing.T) {
 		t.Fatal("start failed")
 	}
 	st := waitFinished(t, svc)
-	step := st.Steps[4]
+	step := st.Steps[5]
 	if calls != 0 || step.State != "failed" || step.Failed != 2 || step.Skipped != 0 || len(step.Accounts) != 2 {
 		t.Fatalf("blackcat redline broken at 07:55: calls=%d step=%+v", calls, step)
 	}
@@ -235,7 +235,7 @@ func TestBlackcatBlockedAndSystemDisabledStayFailedAt0755(t *testing.T) {
 	}
 }
 
-func TestStatusCrossDayResetClearsCurrentAndHistory(t *testing.T) {
+func TestStatusCrossDayRetainsUntilRetention(t *testing.T) {
 	cur := time.Date(2026, 11, 30, 10, 0, 0, 0, CSTZone)
 	store, err := NewCooldownStoreWithNow("", func() time.Time { return cur })
 	if err != nil {
@@ -260,15 +260,24 @@ func TestStatusCrossDayResetClearsCurrentAndHistory(t *testing.T) {
 
 	cur = time.Date(2026, 12, 1, 0, 1, 0, 0, CSTZone)
 	after := svc.Status().Steps[1]
-	if after.State != "pending" || after.StartedAt != (time.Time{}) || after.FinishedAt != (time.Time{}) || after.DurationMS != 0 || after.Completed != 0 || after.Skipped != 0 || after.Failed != 0 || after.Total != 0 || after.CreditsGained != 0 || len(after.Accounts) != 0 {
-		t.Fatalf("cross-day reset left current fields dirty: %+v", after)
+	if after.State != "pending" || after.DurationMS != 0 || after.Completed != 0 || after.Total != 0 || len(after.Accounts) != 0 {
+		t.Fatalf("midnight cross-day must reset current fields: %+v", after)
 	}
-	if after.LastAttempt != nil || after.LastSubstantive != nil {
-		t.Fatalf("cross-day reset must clear history snapshots: %+v", after)
+	if after.PrevExecution == nil || after.PrevExecution.Completed != 1 || after.PrevExecution.DurationMS != 200 {
+		t.Fatalf("midnight cross-day must archive the prior result: %+v", after)
+	}
+
+	cur = time.Date(2026, 12, 1, 10, 0, 0, 0, CSTZone)
+	expired := svc.Status().Steps[1]
+	if expired.State != "pending" || expired.StartedAt != (time.Time{}) || expired.FinishedAt != (time.Time{}) || expired.DurationMS != 0 || expired.Completed != 0 || expired.Skipped != 0 || expired.Failed != 0 || expired.Total != 0 || expired.CreditsGained != 0 || len(expired.Accounts) != 0 {
+		t.Fatalf("cross-day reset left current fields dirty: %+v", expired)
+	}
+	if expired.PrevExecution == nil || expired.PrevExecution.Completed != 1 {
+		t.Fatalf("prev_execution must stay available for 48h: %+v", expired)
 	}
 }
 
-func TestStatusBlackcatWindowCloseClearsGhostHistory(t *testing.T) {
+func TestStatusBlackcatWindowCloseRetainsHistoryUntilRetention(t *testing.T) {
 	cur := time.Date(2026, 11, 30, 1, 0, 0, 0, CSTZone)
 	store, err := NewCooldownStoreWithNow("", func() time.Time { return cur })
 	if err != nil {
@@ -290,18 +299,24 @@ func TestStatusBlackcatWindowCloseClearsGhostHistory(t *testing.T) {
 		Skipped:        5,
 		AccountReturns: returns,
 	})
-	before := svc.Status().Steps[4]
+	before := svc.Status().Steps[5]
 	if before.LastAttempt == nil || before.LastAttempt.FinishedAt.IsZero() {
 		t.Fatalf("precondition blackcat history missing: %+v", before)
 	}
 
 	cur = time.Date(2026, 11, 30, 8, 1, 0, 0, CSTZone)
-	after := svc.Status().Steps[4]
+	after := svc.Status().Steps[5]
 	if after.State != "dormant" || after.Total != 0 || after.Skipped != 0 || after.DurationMS != 0 || len(after.Accounts) != 0 {
-		t.Fatalf("blackcat window close did not sleep: %+v", after)
+		t.Fatalf("blackcat window close must clear today's counters: %+v", after)
 	}
-	if after.LastAttempt != nil || after.LastSubstantive != nil {
-		t.Fatalf("blackcat window close must clear ghost history: %+v", after)
+	if after.PrevExecution == nil || after.PrevExecution.Skipped != 5 {
+		t.Fatalf("blackcat window close must archive attempt history: %+v", after)
+	}
+
+	cur = time.Date(2026, 12, 1, 10, 0, 0, 0, CSTZone)
+	expired := svc.Status().Steps[5]
+	if expired.State != "dormant" || expired.Total != 0 || expired.Skipped != 0 || expired.DurationMS != 0 || len(expired.Accounts) != 0 || expired.PrevExecution == nil || expired.PrevExecution.Skipped != 5 {
+		t.Fatalf("blackcat daytime must stay dormant with prev_execution: %+v", expired)
 	}
 }
 

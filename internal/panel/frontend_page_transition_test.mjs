@@ -15,6 +15,81 @@ const slice = (from, to) => {
     return source.slice(start, end);
 };
 
+test('panel has no automatic background refresh or per-second telemetry request', () => {
+    assert.doesNotMatch(source, /statusPollRunning/);
+    assert.doesNotMatch(source, /\/panel\/api\/overview[\s\S]{0,1200}\/panel\/api\/meta\/stats/);
+    const heartbeat = slice('        // 秒级 UPTIME 心跳：只做本地时间跳动，不发起任何网络请求。', '        }, 1000);');
+    assert.match(heartbeat, /WBState\.uptimeSec\+\+/);
+    assert.match(heartbeat, /updateBottomRightUptime\(\)/);
+    assert.doesNotMatch(heartbeat, /safeApiFetch|fetch\(|sampleTelemetryNow/);
+    assert.match(source, /loadAuthenticatedPanelData[\s\S]*?void sampleTelemetryNow\(\);/);
+    assert.match(source, /WBState\.modelsStale = result\.stale === true/);
+    assert.match(source, /modelCacheLabel[\s\S]*?'未同步'[\s\S]*?'已过期'[\s\S]*?'已同步'/);
+});
+
+test('overview telemetry polls every second immediately across page entry and stops on leave', () => {
+    const pollSource = slice('        let telemetryPollRunning = false;', '        async function sampleTelemetryNow(');
+    const code = `
+        let csrfToken = 'csrf';
+        let serverSession = {authenticated: false};
+        const WBState = {currentChapter: 'overview'};
+        const pageTransition = {state: 'IN_PAGE'};
+        const document = {hidden: false};
+        let intervals = [];
+        let cleared = 0;
+        let samples = 0;
+        function sampleTelemetryNow() { samples++; }
+        function setInterval(fn, ms) { intervals.push({fn, ms}); return 7; }
+        function clearInterval() { cleared++; }
+        ${pollSource}
+        ;({
+            canPollTelemetry, startTelemetryPolling, stopTelemetryPolling,
+            configure(next) {
+                if ('chapter' in next) WBState.currentChapter = next.chapter;
+                if ('state' in next) pageTransition.state = next.state;
+                if ('hidden' in next) document.hidden = next.hidden;
+                if ('csrf' in next) csrfToken = next.csrf;
+                if ('auth' in next) serverSession = next.auth ? {authenticated: true} : null;
+            },
+            state() { return {samples, cleared, intervals, timer: telemetryPollTimer}; },
+            fireInterval(index = intervals.length - 1) { intervals[index].fn(); }
+        })
+    `;
+    const telemetry = vm.runInContext(code, vm.createContext({}));
+    assert.equal(telemetry.canPollTelemetry(), true, 'IN_PAGE + authenticated + visible must poll');
+    telemetry.configure({state: 'EXPANDING_TO_PAGE'});
+    assert.equal(telemetry.canPollTelemetry(), true, 'EXPANDING_TO_PAGE must poll before the 600ms page settle');
+    telemetry.configure({state: 'IDLE'});
+    assert.equal(telemetry.canPollTelemetry(), false);
+    telemetry.configure({state: 'IN_PAGE', hidden: true});
+    assert.equal(telemetry.canPollTelemetry(), false);
+    telemetry.configure({hidden: false, csrf: '', auth: false});
+    assert.equal(telemetry.canPollTelemetry(), false);
+    telemetry.configure({csrf: 'csrf', auth: false, chapter: 'gateway'});
+    assert.equal(telemetry.canPollTelemetry(), true);
+    telemetry.configure({chapter: 'tasks'});
+    assert.equal(telemetry.canPollTelemetry(), false);
+
+    telemetry.configure({chapter: 'overview', state: 'EXPANDING_TO_PAGE'});
+    telemetry.startTelemetryPolling();
+    let state = telemetry.state();
+    assert.equal(state.samples, 1, 'startTelemetryPolling must sample immediately');
+    assert.equal(state.intervals.at(-1).ms, 1000);
+    assert.equal(state.timer, 7);
+    telemetry.configure({chapter: 'tasks'});
+    telemetry.fireInterval();
+    state = telemetry.state();
+    assert.equal(state.cleared, 1, 'leaving overview must stop the active interval immediately');
+    assert.equal(state.timer, null);
+    assert.equal(state.samples, 1, 'outside telemetry chapters must not sample again');
+
+    const populate = slice('        function populateProjectPageContent(', '        function switchCustomizationTab(');
+    assert.match(populate, /syncTelemetryPolling\(\)[\s\S]*?sampleTelemetryNow\(\)/);
+    const modeToggle = slice("            if (ch === 'overview' || ch === 'gateway') {", "            } else if (ch === 'accounts') {");
+    assert.match(modeToggle, /syncTelemetryPolling\(\)[\s\S]*?sampleTelemetryNow\(\)/);
+    assert.match(slice('        function triggerReturnToMatrix(', '        function updateOverviewStageInPlace('), /stopTelemetryPolling\(\)/);
+});
+
 class FakeNode {
     constructor(tag, doc) {
         this.tagName = tag.toUpperCase();
@@ -300,7 +375,7 @@ test('chapter epoch rejects stale async callbacks after leaving the chapter', ()
     assert.match(refresh, /const refreshChapterEpoch = WBState\.chapterEpoch/);
     assert.match(refresh, /refreshChapterEpoch === WBState\.chapterEpoch[\s\S]*?refreshChapter === WBState\.currentChapter/);
     assert.ok((refresh.match(/if \(!refreshChapterCurrent\(\)\)/g) || []).length >= 4);
-    const telemetry = slice('        async function sampleTelemetryNow(', '        // 开屏立即进行首拍采样');
+    const telemetry = slice('        async function sampleTelemetryNow(', '        // 用户登录/进入面板后由 loadAuthenticatedPanelData 首拍采样；秒级心跳不再联网。');
     assert.match(telemetry, /isChapterEpochCurrent\(telemetryChapterEpoch, telemetryChapter\)/);
     assert.match(slice('        function ensureMaintenanceFastPolling(', '        function stopMaintenanceFastPolling('), /isChapterEpochCurrent\(pollChapterEpoch, pollChapter\)/);
 });

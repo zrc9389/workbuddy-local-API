@@ -848,10 +848,6 @@ type anthropicBadRequestError struct {
 
 func (e anthropicBadRequestError) Error() string { return e.msg }
 
-func convertAnthropicSpoolPayload(in *RequestPayload) (model string, stream bool, convID string, out *RequestPayload, err error) {
-	return convertAnthropicSpoolPayloadTo(in, "")
-}
-
 func convertAnthropicSpoolPayloadTo(in *RequestPayload, tempDir string) (model string, stream bool, convID string, out *RequestPayload, err error) {
 	ra, closer, err := in.OpenReaderAt()
 	if err != nil {

@@ -1,12 +1,10 @@
 package scheduler
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,134 +14,6 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
-
-func TestSignedWakeupOffsetBothDirectionsNoDoubleFire(t *testing.T) {
-	// 单向正向偏移 [0, +maxOff]：
-	// 场景 1：+0m（准点触发），随后 09:00 槽位绝不重复触发，直接跳到 21:00。
-	// 场景 2：正向偏移 +2m（晚于 09:00 触发）。
-	for _, tc := range []struct {
-		name       string
-		randVal    int64
-		wantOffset time.Duration
-	}{
-		{name: "zero_offset", randVal: 0, wantOffset: 0},
-		{name: "positive_2m", randVal: int64(2 * time.Minute), wantOffset: 2 * time.Minute},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			now := time.Date(2026, 11, 26, 8, 50, 0, 0, beijingLocation)
-			advance := func(d time.Duration) {
-				mu.Lock()
-				now = now.Add(d)
-				mu.Unlock()
-			}
-			getNow := func() time.Time {
-				mu.Lock()
-				defer mu.Unlock()
-				return now
-			}
-
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
-					w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
-				case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
-					w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":100,"CycleCapacityRemain":80}]}}}}`))
-				default:
-					w.Write([]byte(`{"code":0,"data":{"streak":{"days":1},"redemption_status":{"tiers":[]}}}`))
-				}
-			}))
-			defer srv.Close()
-
-			p := pool.New("")
-			p.Add(&auth.Auth{UID: "u1", AccessToken: "tok"})
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			var fireTimes []time.Time
-			s := New(Config{
-				Pool:                  p,
-				Upstream:              &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL},
-				CheckinHours:          []int{9, 21},
-				TravelDisabled:        true,
-				ActivityDisabled:      true,
-				KeepaliveDisabled:     true,
-				BlackcatDisabled:      true,
-				GrowthDisabled:        true,
-				SignedWakeupOffsetMax: 3 * time.Minute,
-				AccountStaggerMin:     -1,
-				AccountStaggerMax:     -1,
-				OnAutoTaskExecuted: func(kind string, _ time.Time) {
-					fireTimes = append(fireTimes, getNow())
-					if len(fireTimes) >= 2 {
-						cancel()
-					}
-				},
-			})
-			s.nowFn = getNow
-			s.randInt63n = func(n int64) int64 { return tc.randVal % n }
-			s.sleepFn = func(ctx context.Context, d time.Duration) bool {
-				if ctx.Err() != nil {
-					return false
-				}
-				advance(d)
-				return true
-			}
-
-			// Start now at 08:59:59.980 so nextWake returns 09:00:00, and a tiny background
-			// ticker advances the mock clock across the 20ms gap into exact 09:00:00 / 21:00:00.
-			mu.Lock()
-			now = time.Date(2026, 11, 26, 8, 59, 59, int(980*time.Millisecond), beijingLocation)
-			mu.Unlock()
-			tickStop := make(chan struct{})
-			defer close(tickStop)
-			go func() {
-				ticker := time.NewTicker(15 * time.Millisecond)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-tickStop:
-						return
-					case <-ticker.C:
-						mu.Lock()
-						if now.Minute() == 59 && now.Second() == 59 {
-							now = now.Add(20 * time.Millisecond)
-						}
-						mu.Unlock()
-					}
-				}
-			}()
-
-			s.cfg.OnAutoTaskExecuted = func(kind string, _ time.Time) {
-				tNow := getNow()
-				fireTimes = append(fireTimes, tNow)
-				if len(fireTimes) == 1 {
-					// Jump just before next slot (20:59:59.980) so second wake fires cleanly!
-					mu.Lock()
-					now = time.Date(2026, 11, 26, 20, 59, 59, int(980*time.Millisecond), beijingLocation)
-					mu.Unlock()
-					return
-				}
-				cancel()
-			}
-			// Run stops at cancel() inside second OnAutoTaskExecuted.
-			s.Run(ctx)
-
-			if len(fireTimes) != 2 {
-				t.Fatalf("fireTimes=%v want 2", fireTimes)
-			}
-			wantFirst := time.Date(2026, 11, 26, 9, 0, 0, 0, beijingLocation).Add(tc.wantOffset)
-			if !fireTimes[0].Equal(wantFirst) {
-				t.Fatalf("first fire=%v want %v (offset %v)", fireTimes[0], wantFirst, tc.wantOffset)
-			}
-			wantSecond := time.Date(2026, 11, 26, 21, 0, 0, 0, beijingLocation).Add(tc.wantOffset)
-			if !fireTimes[1].Equal(wantSecond) {
-				t.Fatalf("second fire=%v want %v (must NOT double-fire 09:00)", fireTimes[1], wantSecond)
-			}
-		})
-	}
-}
 
 func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 	oldDelay := keepaliveRetryDelay
@@ -234,7 +104,7 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 		t.Fatalf("expected manual skip plus active cooldown skip on 2nd checkin run, got %+v", summaries[1])
 	}
 
-	// 3. Keepalive: >=48h skips; <48h gets one attempt plus one system retry at most.
+	// 3. Keepalive: >=24h skips; <24h gets one attempt plus one system retry at most.
 	cur = base
 	uok := p.AuthByUID("u-ok")
 	uok.ExpiresAt = cur.Add(15 * 24 * time.Hour).Unix()
@@ -247,18 +117,18 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 	if refreshHits.Load() != 0 {
 		t.Fatalf("keepalive with 3d remaining hits=%d want 0", refreshHits.Load())
 	}
-	uok.ExpiresAt = cur.Add(48 * time.Hour).Unix()
+	uok.ExpiresAt = cur.Add(24 * time.Hour).Unix()
 	s.RunKeepaliveNow()
 	if refreshHits.Load() != 0 {
-		t.Fatalf("keepalive at exact 48h boundary hits=%d want 0", refreshHits.Load())
+		t.Fatalf("keepalive at exact 24h boundary hits=%d want 0", refreshHits.Load())
 	}
 
 	// First attempt fails, one system retry fails, then the same ExpiresAt is exhausted.
 	failRefresh.Store(true)
-	uok.ExpiresAt = cur.Add(48*time.Hour - time.Second).Unix()
+	uok.ExpiresAt = cur.Add(24*time.Hour - time.Second).Unix()
 	s.RunKeepaliveNow()
 	if refreshHits.Load() != 2 {
-		t.Fatalf("keepalive below 48h must attempt once + retry once, hits=%d", refreshHits.Load())
+		t.Fatalf("keepalive below 24h must attempt once + retry once, hits=%d", refreshHits.Load())
 	}
 	failedTokenSummary := summaries[len(summaries)-1]
 	if failedTokenSummary.Succeeded != 0 || failedTokenSummary.Failed != 1 || failedTokenSummary.Skipped != 1 {

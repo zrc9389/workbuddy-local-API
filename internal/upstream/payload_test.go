@@ -105,23 +105,27 @@ func TestPrepareBodyOptWithEfforts(t *testing.T) {
 		wantKey string // 输出应带有的 effort 字段名；空表示该字段应不存在
 		wantVal string // 期望值
 	}{
-		{"downgrade to highest supported at or below request",
+		{"above model ceiling clamps to highest supported",
 			`{"model":"glm-5.2-mini","reasoning_effort":"high"}`, efforts, "reasoning_effort", "medium"},
-		{"floor to lowest when all supported above request",
+		{"below model floor moves up to nearest supported",
 			`{"model":"glm-5.2-max","reasoning_effort":"low"}`, efforts, "reasoning_effort", "high"},
 		{"supported effort passes through unchanged",
 			`{"model":"glm-5.2","reasoning_effort":"low"}`, efforts, "reasoning_effort", "low"},
-		{"camelCase field name downgrades and keeps key",
+		{"camelCase field name resolves and keeps key",
 			`{"model":"glm-5.2-mini","reasoningEffort":"high"}`, efforts, "reasoningEffort", "medium"},
-		{"unknown model passes through",
+		{"unknown model uses safe three-tier catalog",
 			`{"model":"unknown","reasoning_effort":"max"}`, efforts, "reasoning_effort", "max"},
-		{"unknown effort value passes through",
-			`{"model":"glm-5.2","reasoning_effort":"ultra"}`, efforts, "reasoning_effort", "ultra"},
-		{"empty cache passes through",
+		{"ultra alias clamps to model ceiling",
+			`{"model":"glm-5.2","reasoning_effort":"ultra"}`, efforts, "reasoning_effort", "high"},
+		{"empty cache falls back to safe three-tier catalog",
 			`{"model":"glm-5.2","reasoning_effort":"max"}`, map[string][]string{}, "reasoning_effort", "max"},
+		{"invalid effort is removed before defaults",
+			`{"model":"glm-5.2-mini","reasoning_effort":"foo"}`, efforts, "", ""},
+		{"none is never lifted into an enabled tier",
+			`{"model":"glm-5.2","reasoning_effort":"none"}`, efforts, "reasoning_effort", "none"},
 		{"no effort field untouched",
 			`{"model":"glm-5.2-mini","messages":[]}`, efforts, "", ""},
-		{"nil efforts map passes through",
+		{"nil efforts map falls back to safe three-tier catalog",
 			`{"model":"glm-5.2","reasoning_effort":"max"}`, nil, "reasoning_effort", "max"},
 	}
 	for _, c := range cases {
@@ -143,6 +147,65 @@ func TestPrepareBodyOptWithEfforts(t *testing.T) {
 			got, ok := m[c.wantKey].(string)
 			if !ok || got != c.wantVal {
 				t.Errorf("%s: got %v (%T) want %q", c.wantKey, m[c.wantKey], m[c.wantKey], c.wantVal)
+			}
+		})
+	}
+}
+
+func TestReasoningEffortAliasesInvalidDefaultsAndRealmCatalog(t *testing.T) {
+	cases := []struct {
+		name          string
+		realm         string
+		body          string
+		efforts       map[string][]string
+		defaults      map[string]string
+		wantKey       string
+		wantVal       string
+		wantFieldGone bool
+	}{
+		{name: "cn static upward", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"medium"}`, wantKey: "reasoning_effort", wantVal: "high"},
+		{name: "cn static alias ceiling", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":" ULTRA "}`, wantKey: "reasoning_effort", wantVal: "xhigh"},
+		{name: "cn ultrathink alias", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"ultrathink"}`, wantKey: "reasoning_effort", wantVal: "xhigh"},
+		{name: "cn extreme alias", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"extreme"}`, wantKey: "reasoning_effort", wantVal: "xhigh"},
+		{name: "cn extra_high alias", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"extra_high"}`, wantKey: "reasoning_effort", wantVal: "xhigh"},
+		{name: "cn invalid prose defaults on deepseek", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"foo"}`, wantKey: "reasoning_effort", wantVal: "high"},
+		{name: "cn invalid empty defaults on deepseek", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":""}`, wantKey: "reasoning_effort", wantVal: "high"},
+		{name: "cn invalid number removed without default", realm: "cn", body: `{"model":"glm-5.3","reasoning_effort":42}`, wantFieldGone: true},
+		{name: "cn invalid camelCase number removed", realm: "cn", body: `{"model":"glm-5.3","reasoningEffort":42}`, wantFieldGone: true},
+		{name: "cn none stays disabled", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"none"}`, wantKey: "reasoning_effort", wantVal: "none"},
+		{name: "cn off stays disabled", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"off"}`, wantKey: "reasoning_effort", wantVal: "off"},
+		{name: "cn light alias", realm: "cn", body: `{"model":"hy3","reasoning_effort":"light"}`, wantKey: "reasoning_effort", wantVal: "low"},
+		{name: "cn x-high alias exact", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"x-high"}`, wantKey: "reasoning_effort", wantVal: "xhigh"},
+		{name: "global static upward", realm: "global", body: `{"model":"deepseek-v4.1-flash","reasoning_effort":"low"}`, wantKey: "reasoning_effort", wantVal: "high"},
+		{name: "global static ceiling", realm: "global", body: `{"model":"deepseek-v4.1-flash","reasoning_effort":"max"}`, wantKey: "reasoning_effort", wantVal: "high"},
+		{name: "safe three tiers medium", realm: "cn", body: `{"model":"new-model-x","reasoning_effort":"medium"}`, wantKey: "reasoning_effort", wantVal: "high"},
+		{name: "safe three tiers xhigh", realm: "cn", body: `{"model":"new-model-x","reasoning_effort":"xhigh"}`, wantKey: "reasoning_effort", wantVal: "max"},
+		{name: "safe three tiers ultra", realm: "cn", body: `{"model":"new-model-x","reasoning_effort":"ultra"}`, wantKey: "reasoning_effort", wantVal: "max"},
+		{name: "camelCase alias and ceiling", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoningEffort":"maximum"}`, wantKey: "reasoningEffort", wantVal: "xhigh"},
+		{name: "remote overrides static", realm: "global", body: `{"model":"deepseek-v4.1-flash","reasoning_effort":"max"}`, efforts: map[string][]string{"deepseek-v4.1-flash": {"low", "medium", "high", "xhigh", "max"}}, defaults: map[string]string{"deepseek-v4.1-flash": "high"}, wantKey: "reasoning_effort", wantVal: "max"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			efforts, defaults := c.efforts, c.defaults
+			if c.realm != "" {
+				efforts, defaults = realmEffortMap(c.realm, efforts, defaults)
+			}
+			out := PrepareBodyOptWithEffortsAndDefault([]byte(c.body), false, efforts, defaults)
+			var obj map[string]any
+			if err := json.Unmarshal(out, &obj); err != nil {
+				t.Fatalf("unmarshal: %v (out=%s)", err, out)
+			}
+			if c.wantFieldGone {
+				for _, key := range []string{"reasoning_effort", "reasoningEffort"} {
+					if _, ok := obj[key]; ok {
+						t.Fatalf("%s should be absent (out=%s)", key, out)
+					}
+				}
+				return
+			}
+			got, ok := obj[c.wantKey].(string)
+			if !ok || got != c.wantVal {
+				t.Fatalf("%s=%v want %q (out=%s)", c.wantKey, obj[c.wantKey], c.wantVal, out)
 			}
 		})
 	}

@@ -135,10 +135,7 @@ func TestNodeLatestHistoryRestoresOutcome(t *testing.T) {
 			state := m.snapshotLocked()
 			m.mu.Unlock()
 			state.NodeHistory[nodes[0].ID] = []History{tc.sample}
-			got, err := m.readNodes(ctx, state)
-			if err != nil {
-				t.Fatal(err)
-			}
+			got := nodesFromState(state)
 			n := got[nodes[0].ID]
 			if n.Status != tc.status || (n.DelayMS != nil) != tc.delay || (n.TestedAt != nil) != !tc.sample.Time.IsZero() {
 				t.Fatalf("restored %+v", n)

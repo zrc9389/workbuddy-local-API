@@ -46,7 +46,7 @@ func TestUpstreamActionCallsAllFourRealEndpoints(t *testing.T) {
 			t.Fatalf("%s: %v", step, err)
 		}
 	}
-	want := []string{"POST /v2/plugin/auth/token/refresh", "POST /v2/billing/meter/daily-checkin", "POST /v2/billing/meter/get-user-resource", "POST /v2/report", "GET /activity/growth/heatmap", "POST /billing/meter/claim-gift", "POST /billing/meter/claim-compensation", "GET /activity/growth/streak", "GET /activity/growth/lottery/summary", "GET /activity/growth/buddy/info", "GET /activity/growth/buddy/travel/status", "POST /activity/growth/buddy/travel/depart"}
+	want := []string{"POST /v2/plugin/auth/token/refresh", "POST /v2/billing/meter/daily-checkin", "POST /v2/billing/meter/get-user-resource", "POST /v2/report", "GET /activity/growth/heatmap", "POST /billing/meter/claim-gift", "POST /billing/meter/claim-compensation", "GET /activity/growth/streak", "GET /activity/growth/lottery/summary", "GET /activity/growth/buddy/info", "GET /activity/growth/buddy/travel/status", "POST /activity/growth/buddy/travel/depart", "GET /activity/growth/buddy/travel/status"}
 	if strings.Join(paths, "|") != strings.Join(want, "|") {
 		t.Fatalf("paths=%v want=%v", paths, want)
 	}

@@ -36,6 +36,7 @@ func TestCompletedResultsRestoreDeleteAndExpire(t *testing.T) {
 	if err := restored.DeleteAccount("a"); err != nil {
 		t.Fatal(err)
 	}
+	p.Remove("a")
 	check := New(p, nil)
 	defer check.Close()
 	if err := check.SetStorage(path); err != nil {
@@ -48,13 +49,13 @@ func TestCompletedResultsRestoreDeleteAndExpire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := check.Prune(end.Add(retention - time.Second)); err != nil {
+	if err := check.Prune(end.Add(prevExecutionRetention - time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := check.Prune(end.Add(retention)); err != nil {
+	if err := check.Prune(end.Add(prevExecutionRetention)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {

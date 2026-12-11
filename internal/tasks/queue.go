@@ -10,6 +10,8 @@
 package tasks
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -61,12 +64,24 @@ func growthPending(t upstream.Task) bool {
 
 // queueItem 队列执行单元。
 type QueueItem struct {
-	UID      string `json:"uid"`
-	Nickname string `json:"nickname"`
-	Kind     string `json:"kind"` // growth
-	Code     string `json:"code"`
-	Status   string `json:"status"` // pending | running | done | skipped | error
-	Message  string `json:"message,omitempty"`
+	UID         string `json:"uid"`
+	Nickname    string `json:"nickname"`
+	Kind        string `json:"kind"` // growth
+	Code        string `json:"code"`
+	Status      string `json:"status"` // pending | running | done | skipped | error
+	Message     string `json:"message,omitempty"`
+	Expired     bool   `json:"expired,omitempty"`
+	FailureKind string `json:"failure_kind,omitempty"`
+}
+
+func queueCoordFailure(err error) (status, message string, expired bool, failureKind string) {
+	if errors.Is(err, maintenance.ErrTaskExpired) {
+		return "error", "任务超时（超出官方有效时间窗口，未执行）", true, "expired"
+	}
+	if err == nil {
+		return "skipped", "", false, ""
+	}
+	return "skipped", err.Error(), false, ""
 }
 
 // queueState 队列运行状态。Seq 每次启动 +1——前端只渲染"自己启动的那一轮"，
@@ -118,14 +133,14 @@ func (p *Service) StartGrowthQueue(concurrency int, growth bool) (started bool, 
 	q.mu.Unlock()
 
 	// 扫描待办（复用扫描逻辑的拉取部分）。
-	states := p.cfg.Pool.List()
+	states := shuffleStates(p.cfg.Pool.List())
 
 	var accts []queueAccount
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	firstQueuedScan := true
 	for _, st := range states {
-		if st.Blocked || st.Disabled {
+		if taskAccountExcluded(st) {
 			continue
 		}
 		if p.AccountDeletionStarted(st.UID) {
@@ -274,6 +289,14 @@ func (p *Service) runQueueItems(accts []queueAccount, items []QueueItem, concurr
 			if !q.hasPending(one.a.UID) {
 				return
 			}
+			if unavailable, msg := p.queueAccountUnavailable(one.a.UID); unavailable {
+				p.queueSet(q, one.a.UID, func(it *QueueItem) {
+					if it.Status == "pending" {
+						it.Status, it.Message = "skipped", msg
+					}
+				})
+				return
+			}
 			// per-account 互斥：与单任务/一键完成共用一把锁。
 			if !p.tryLockQueuedAccount(one.a.UID, one.generation) {
 				p.queueSet(q, one.a.UID, func(it *QueueItem) {
@@ -285,12 +308,32 @@ func (p *Service) runQueueItems(accts []queueAccount, items []QueueItem, concurr
 				return
 			}
 			defer p.UnlockAccount(one.a.UID)
+			coord := p.coordinatorSnapshot()
+			deadline := maintenance.OfficialDeadline("growth", time.Now())
+			minGap, maxGap := maintenance.CrossTaskGap(maintenance.ManualBudgetForCount(len(accts)))
+			releaseCoord, coordErr := coord.Acquire(context.Background(), one.a.UID, minGap, maxGap, deadline)
+			if coordErr != nil {
+				status, msg, expired, failureKind := queueCoordFailure(coordErr)
+				p.queueSet(q, one.a.UID, func(it *QueueItem) {
+					if it.Status == "pending" {
+						it.Status, it.Message = status, msg
+						it.Expired, it.FailureKind = expired, failureKind
+					}
+				})
+				return
+			}
+			defer releaseCoord()
 			// 前置：批量接受尚未接受的任务。上游对 not_accepted 的任务不计数——
 			// 面板「一键完成」一直有这步，队列路径此前漏了（表现为上报 200 但进度
 			// 一直 not_accepted、无法领奖）。失败不阻塞（行为事件才是进度判据）。
 			if !p.AccountDeletionStarted(one.a.UID) {
+				if !p.pauseSubCall(context.Background()) {
+					return
+				}
 				if accepted := p.acceptPendingTasks(one.a); accepted > 0 {
-					time.Sleep(reportGap) // 给上游状态流转留时间
+					if !p.pauseSubCall(context.Background()) {
+						return
+					}
 				}
 			}
 			for i := range items {
@@ -300,6 +343,14 @@ func (p *Service) runQueueItems(accts []queueAccount, items []QueueItem, concurr
 				}
 				if status != "pending" {
 					continue
+				}
+				if unavailable, msg := p.queueAccountUnavailable(uid); unavailable {
+					p.queueSet(q, uid, func(it *QueueItem) {
+						if it.Status == "pending" {
+							it.Status, it.Message = "skipped", msg
+						}
+					})
+					return
 				}
 				if !p.startQueueItem(i, uid) {
 					continue
@@ -315,7 +366,9 @@ func (p *Service) runQueueItems(accts []queueAccount, items []QueueItem, concurr
 				} else {
 					p.queueMarkAt(i, "done", msg)
 				}
-				time.Sleep(reportGap) // 项间节流
+				if !p.pauseSubCall(context.Background()) {
+					return
+				}
 			}
 			p.RefreshAccountCredits(one.a)
 		}(one)
@@ -371,6 +424,26 @@ func (p *Service) startQueueItem(index int, uid string) bool {
 	return true
 }
 
+func (p *Service) queueAccountUnavailable(uid string) (bool, string) {
+	if p == nil || p.cfg.Pool == nil {
+		return true, "账号池不可用"
+	}
+	st, ok := p.cfg.Pool.Status(uid)
+	if !ok {
+		return true, "账号不存在"
+	}
+	if st.DeletionPending {
+		return true, "账号待删除，跳过任务"
+	}
+	if st.ImportCooldown {
+		return true, "导入冷却跳过"
+	}
+	if st.Blocked || st.Disabled {
+		return true, "账号已隔离或系统禁用，跳过任务"
+	}
+	return false, ""
+}
+
 // snapshotAt 锁内读条目三元组（避免锁外持有指针）。
 func (q *queueState) snapshotAt(i int) (uid, kind, code, status string) {
 	q.mu.Lock()
@@ -412,6 +485,9 @@ func (p *Service) acceptPendingTasks(a *auth.Auth) int {
 	if len(codes) == 0 {
 		return 0
 	}
+	if !p.pauseSubCall(context.Background()) {
+		return 0
+	}
 	if err := p.cfg.Upstream.AcceptTasks(a, codes); err != nil {
 		log.Printf("panel: 队列 accept uid=%s: %v（不阻塞）", a.UID, err)
 		return 0
@@ -423,25 +499,30 @@ func (p *Service) acceptPendingTasks(a *auth.Auth) int {
 // runGrowthQueued 执行单个成长任务（动作 + 回读 + 自动领奖；与
 // accountTaskAuto 同语义，结果以文字返回）。
 func (p *Service) runGrowthQueued(a *auth.Auth, code string) (string, error) {
+	msg, _, _, err := p.runGrowthQueuedContext(context.Background(), a, code)
+	return msg, err
+}
+
+func (p *Service) runGrowthQueuedContext(ctx context.Context, a *auth.Auth, code string) (string, int64, int64, error) {
 	act := autoActionFor(code)
 	if act == nil {
-		return "", fmt.Errorf("任务 %s 无自动动作", code)
+		return "", 0, 0, fmt.Errorf("任务 %s 无自动动作", code)
 	}
 	// taskByCode 已双口径（mp 专属码自动回落 mp 列表）。
 	before, err := p.taskByCode(a, code)
 	if err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 	if before == nil {
-		return "该账号无此任务", nil
+		return "该账号无此任务", 0, 0, nil
 	}
 	isMP := isMPTaskCode(code)
 	if before.Claimed {
-		return "已完成（已领取）", nil
+		return "已完成（已领取）", 0, 0, nil
 	}
 	msg, err := act.run(p, a)
 	if err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 	var after *upstream.Task
 	if isMP {
@@ -449,8 +530,11 @@ func (p *Service) runGrowthQueued(a *auth.Auth, code string) (string, error) {
 	} else {
 		after, _ = p.taskByCodeWaiting(a, code)
 	}
+	var credit, energy int64
 	if after != nil && after.Claimable {
-		var credit, energy int64
+		if !p.pauseSubCall(ctx) {
+			return msg, 0, 0, ctx.Err()
+		}
 		var cerr error
 		if isMP {
 			credit, energy, cerr = p.cfg.Upstream.ClaimRewardMP(a, code)
@@ -465,7 +549,7 @@ func (p *Service) runGrowthQueued(a *auth.Auth, code string) (string, error) {
 		msg += "（进度 " + taskProgressText(after) + "）"
 	}
 	log.Printf("panel: 队列 growth uid=%s code=%s: %s", a.UID, code, msg)
-	return msg, nil
+	return msg, credit, energy, nil
 }
 
 // tasksQueueStatus 队列状态（轮询用）。

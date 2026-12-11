@@ -1,0 +1,1782 @@
+package scheduler
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
+)
+
+const dailyPlanVersion = 1
+
+const dailyPlanMinSlotGap = 30 * time.Minute
+
+// DailyPlan 是绑定 CST 自然日与 128-bit 随机 nonce 的全天候每日计划。
+type DailyPlan struct {
+	Version   int                          `json:"version"`
+	PlanDate  string                       `json:"plan_date"`
+	PlanNonce string                       `json:"plan_nonce"`
+	CreatedAt time.Time                    `json:"created_at"`
+	Accounts  map[string]*AccountDayPlan   `json:"accounts"`
+	PrevDay   map[string]AccountPrevRecord `json:"prev_day"`
+	// CarryBlackcat 保存跨 CST 零点仍在有效期内、尚未完成的夜猫子槽位。
+	CarryBlackcat map[string]TaskSlotPlan `json:"carry_blackcat,omitempty"`
+	// CarryToken 保存 24 小时续期窗口内需要跨零点执行的补充检查槽位。
+	CarryToken map[string]TaskSlotPlan `json:"carry_token,omitempty"`
+}
+
+type AccountDayPlan struct {
+	OrderID int                     `json:"order_id"`
+	Slots   map[string]TaskSlotPlan `json:"slots"`
+}
+
+type TaskSlotPlan struct {
+	PlannedAt  int64 `json:"planned_at"`
+	DeadlineAt int64 `json:"deadline_at"`
+	Executed   bool  `json:"executed,omitempty"`
+	Expired    bool  `json:"expired,omitempty"`
+	SecondAt   int64 `json:"second_at,omitempty"`
+	SecondDone bool  `json:"second_done,omitempty"`
+	RetryAt    int64 `json:"retry_at,omitempty"`
+	RetryDone  bool  `json:"retry_done,omitempty"`
+}
+
+// ResumeExpiry describes a missed slot whose official deadline elapsed while
+// the scheduler was paused/disabled. The scheduler records it through the same
+// round-summary path as a runtime deadline miss.
+type ResumeExpiry struct {
+	UID        string
+	Step       string
+	PlannedAt  int64
+	DeadlineAt int64
+}
+
+type AccountPrevRecord struct {
+	OrderID  int              `json:"order_id"`
+	SlotsSec map[string]int64 `json:"slots_sec"`
+}
+
+var dailyTaskSteps = []string{"checkin", "activity", "travel", "growth"}
+
+var dayTaskPermutations = buildDayTaskPermutations()
+
+func buildDayTaskPermutations() [24][]string {
+	var out [24][]string
+	work := append([]string(nil), dailyTaskSteps...)
+	idx := 0
+	var emit func(int)
+	emit = func(pos int) {
+		if pos == len(work) {
+			out[idx] = append([]string(nil), work...)
+			idx++
+			return
+		}
+		for i := pos; i < len(work); i++ {
+			work[pos], work[i] = work[i], work[pos]
+			emit(pos + 1)
+			work[pos], work[i] = work[i], work[pos]
+		}
+	}
+	emit(0)
+	return out
+}
+
+// DayTaskOrder 返回 0..23 对应的白天四任务全排列副本。
+func DayTaskOrder(orderID int) []string {
+	id := orderID % len(dayTaskPermutations)
+	if id < 0 {
+		id += len(dayTaskPermutations)
+	}
+	return append([]string(nil), dayTaskPermutations[id]...)
+}
+
+// DayTaskPermutations 返回全部 24 种排列的深拷贝，供调度与测试只读使用。
+func DayTaskPermutations() [24][]string {
+	var out [24][]string
+	for i := range dayTaskPermutations {
+		out[i] = append([]string(nil), dayTaskPermutations[i]...)
+	}
+	return out
+}
+
+// DailyPlanManager 负责每日计划的生成、日切作废、增量补抽与原子落盘。
+type DailyPlanManager struct {
+	path   string
+	mu     sync.Mutex
+	plan   *DailyPlan
+	loaded bool
+}
+
+func NewDailyPlanManager(path string) *DailyPlanManager {
+	return &DailyPlanManager{path: path}
+}
+
+// EnsurePlan 确保 plan_date == now 所在 CST 自然日，并返回计划与是否发生变更。
+// 日切时丢弃旧 Accounts，但把 08:00 截止线前仍未完成的 blackcat 槽位持久化到
+// CarryBlackcat；同一天新增 UID 只补抽该 UID，不改动已有槽位。
+func (m *DailyPlanManager) EnsurePlan(now time.Time, activeUIDs []string, cooldownUntil ...map[string]time.Time) (*DailyPlan, bool, error) {
+	plan, changed, _, err := m.ensurePlan(now, activeUIDs, cooldownUntil...)
+	return plan, changed, err
+}
+
+// ensurePlan additionally reports whether a brand-new day plan was generated.
+// Restart-time reloads of the same day's persisted plan must not look like a rollover.
+func (m *DailyPlanManager) ensurePlan(now time.Time, activeUIDs []string, cooldownUntil ...map[string]time.Time) (*DailyPlan, bool, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cooldowns := firstCooldownMap(cooldownUntil)
+
+	if !m.loaded {
+		plan, err := loadDailyPlanFile(m.path)
+		if err != nil {
+			return nil, false, false, err
+		}
+		m.plan = plan
+		m.loaded = true
+	}
+
+	cstNow := now.In(cstZone)
+	today := cstNow.Format("2006-01-02")
+	uids := uniqueNonEmptyUIDs(activeUIDs)
+	changed := false
+	rolledOver := false
+
+	if m.plan == nil || m.plan.PlanDate != today {
+		prev := extractPrevDay(m.plan, uids)
+		next, err := buildDailyPlan(cstNow, today, uids, prev)
+		if err != nil {
+			return nil, false, false, err
+		}
+		if carry := carryBlackcatAcrossRollover(m.plan, uids, cstNow); len(carry) > 0 {
+			next.CarryBlackcat = carry
+		}
+		if carry := carryTokenAcrossRollover(m.plan, uids, cstNow); len(carry) > 0 {
+			next.CarryToken = carry
+		}
+		floor := cstNow.Add(30 * time.Second)
+		clampNewPlan(floor, next)
+		nextDay := cstDayStart(cstNow)
+		for uid, acc := range next.Accounts {
+			clampNewAccount(nextDay, importCooldownFloor(uid, floor, cooldowns), acc)
+		}
+		m.plan = next
+		changed = true
+		rolledOver = true
+	} else {
+		if m.plan.Accounts == nil {
+			m.plan.Accounts = make(map[string]*AccountDayPlan)
+			changed = true
+		}
+		if m.plan.PrevDay == nil {
+			m.plan.PrevDay = make(map[string]AccountPrevRecord)
+			changed = true
+		}
+		if m.plan.Version == 0 {
+			m.plan.Version = dailyPlanVersion
+			changed = true
+		}
+		if m.plan.PlanNonce == "" {
+			m.plan.PlanNonce = newPlanNonce()
+			changed = true
+		}
+
+		activeSet := make(map[string]struct{}, len(uids))
+		for _, uid := range uids {
+			activeSet[uid] = struct{}{}
+		}
+		for uid := range m.plan.Accounts {
+			if _, ok := activeSet[uid]; ok {
+				continue
+			}
+			delete(m.plan.Accounts, uid)
+			changed = true
+		}
+		if pruneCarryBlackcat(m.plan, activeSet, cstNow) {
+			changed = true
+		}
+		if pruneCarryToken(m.plan, activeSet, cstNow) {
+			changed = true
+		}
+
+		day := cstDayStart(cstNow)
+		additions := make(map[string]*AccountDayPlan)
+		usedOrders := make(map[int]struct{}, len(m.plan.Accounts)+len(uids))
+		for _, acc := range m.plan.Accounts {
+			if acc != nil {
+				usedOrders[acc.OrderID] = struct{}{}
+			}
+		}
+		for _, uid := range uids {
+			if _, ok := m.plan.Accounts[uid]; ok {
+				continue
+			}
+			prevRec, hasPrev := m.plan.PrevDay[uid]
+			orderID := randomOrderIDExcluding(prevRec.OrderID, hasPrev, usedOrders)
+			usedOrders[orderID] = struct{}{}
+			var prev *AccountPrevRecord
+			if hasPrev {
+				rec := prevRec
+				prev = &rec
+			}
+			acc, err := buildAccountDayPlan(day, orderID, prev)
+			if err != nil {
+				return nil, false, false, err
+			}
+			clampNewAccount(day, importCooldownFloor(uid, cstNow.Add(30*time.Second), cooldowns), acc)
+			additions[uid] = acc
+		}
+		if len(additions) > 0 {
+			for uid, acc := range additions {
+				m.plan.Accounts[uid] = acc
+			}
+			changed = true
+		}
+		if backfillMissingDaySlots(m.plan, cstNow, cooldowns) {
+			changed = true
+		}
+		if len(cooldowns) > 0 {
+			day := cstDayStart(cstNow)
+			floor := cstNow.Add(30 * time.Second)
+			for uid, until := range cooldowns {
+				acc := m.plan.Accounts[uid]
+				if acc == nil {
+					continue
+				}
+				clampFloor := importCooldownFloor(uid, floor, map[string]time.Time{uid: until})
+				if !accountHasSlotBefore(acc, clampFloor) {
+					continue
+				}
+				if clampNewAccount(day, clampFloor, acc) {
+					changed = true
+				}
+			}
+		}
+	}
+
+	if changed {
+		if err := writeDailyPlanAtomic(m.path, m.plan); err != nil {
+			return nil, false, false, err
+		}
+	}
+	return m.plan, changed, rolledOver, nil
+}
+
+func firstCooldownMap(values []map[string]time.Time) map[string]time.Time {
+	if len(values) == 0 {
+		return nil
+	}
+	return values[0]
+}
+
+func importCooldownFloor(uid string, floor time.Time, cooldowns map[string]time.Time) time.Time {
+	if c, ok := cooldowns[uid]; ok && c.After(floor) {
+		return c
+	}
+	return floor
+}
+
+func accountHasSlotBefore(acc *AccountDayPlan, floor time.Time) bool {
+	if acc == nil {
+		return false
+	}
+	for _, slot := range acc.Slots {
+		if !slot.Executed && slot.PlannedAt > 0 && time.Unix(slot.PlannedAt, 0).In(cstZone).Before(floor) {
+			return true
+		}
+	}
+	return false
+}
+
+// backfillMissingDaySlots repairs already-loaded plans after upgrades. It only
+// adds a missing slot when a future minute still exists before its deadline,
+// and never rewrites existing executed/expired slots.
+func backfillMissingDaySlots(plan *DailyPlan, now time.Time, cooldownUntil ...map[string]time.Time) bool {
+	if plan == nil || len(plan.Accounts) == 0 {
+		return false
+	}
+	cooldowns := firstCooldownMap(cooldownUntil)
+	day := cstDayStart(now)
+	floor := now.Add(30 * time.Second)
+	changed := false
+	for uid, acc := range plan.Accounts {
+		if acc == nil {
+			continue
+		}
+		if acc.Slots == nil {
+			acc.Slots = make(map[string]TaskSlotPlan)
+		}
+		malformed := false
+		for _, slot := range acc.Slots {
+			if slot.PlannedAt <= 0 && !slot.Executed {
+				malformed = true
+				break
+			}
+		}
+		if malformed {
+			continue
+		}
+		occupied := make([]time.Time, 0, len(acc.Slots))
+		for _, slot := range acc.Slots {
+			if slot.PlannedAt > 0 {
+				occupied = append(occupied, time.Unix(slot.PlannedAt, 0).In(cstZone))
+			}
+		}
+		accFloor := importCooldownFloor(uid, floor, cooldowns)
+		for _, step := range dailyTaskSteps {
+			if _, ok := acc.Slots[step]; ok {
+				continue
+			}
+			start, end := dailySlotWindow(step, day)
+			if start.IsZero() || end.IsZero() {
+				continue
+			}
+			deadline := time.Unix(slotDeadline(step, day), 0)
+			lower := accFloor
+			if lower.Before(start) {
+				lower = start
+			}
+			if lower.After(end) || !lower.Before(deadline) {
+				continue
+			}
+			at := pickFreeMinute(lower, end, occupied)
+			if !at.Before(deadline) {
+				continue
+			}
+			acc.Slots[step] = TaskSlotPlan{PlannedAt: at.Unix(), DeadlineAt: deadline.Unix()}
+			occupied = append(occupied, at)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// RescheduleManualPaused repairs today's slots that were consumed only because
+// the account was manually paused. The caller supplies the steps whose manual
+// disabled-skip rows were cleared by maintenance, so succeeded/expired slots
+// are outside this path by construction.
+func (m *DailyPlanManager) RescheduleManualPaused(now time.Time, uid string, steps []string) (int, error) {
+	if m == nil || strings.TrimSpace(uid) == "" || len(steps) == 0 {
+		return 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil || m.plan.PlanDate != now.In(cstZone).Format("2006-01-02") {
+		return 0, nil
+	}
+	acc := m.plan.Accounts[uid]
+	if acc == nil {
+		return 0, nil
+	}
+	day := cstDayStart(now.In(cstZone))
+	floor := now.Add(30 * time.Second)
+	occupied := make([]time.Time, 0, len(acc.Slots))
+	for step, slot := range acc.Slots {
+		if slot.PlannedAt <= 0 {
+			continue
+		}
+		if slot.Expired {
+			continue
+		}
+		if !slot.Executed {
+			occupied = append(occupied, time.Unix(slot.PlannedAt, 0).In(cstZone))
+		}
+		_ = step
+	}
+	rescheduled := 0
+	for _, rawStep := range steps {
+		step := maintenance.CanonicalStep(rawStep)
+		slot, ok := acc.Slots[step]
+		if !ok || slot.Expired {
+			continue
+		}
+		start, end := dailySlotWindow(step, day)
+		if start.IsZero() || end.IsZero() {
+			continue
+		}
+		deadline := time.Unix(slot.DeadlineAt, 0)
+		if slot.DeadlineAt <= 0 {
+			deadline = time.Unix(slotDeadline(step, day), 0)
+		}
+		lower := floor
+		if lower.Before(start) {
+			lower = start
+		}
+		if lower.After(end) || !now.Before(deadline) {
+			continue
+		}
+		at := pickFreeMinute(lower, end, occupied)
+		if !at.Before(deadline) {
+			continue
+		}
+		slot.PlannedAt = at.Unix()
+		slot.DeadlineAt = deadline.Unix()
+		slot.Executed = false
+		slot.RetryAt = 0
+		slot.RetryDone = false
+		if step == "travel" {
+			slot.SecondAt = 0
+			slot.SecondDone = false
+		}
+		acc.Slots[step] = slot
+		occupied = append(occupied, at)
+		rescheduled++
+	}
+	if rescheduled == 0 {
+		return 0, nil
+	}
+	if err := writeDailyPlanAtomic(m.path, m.plan); err != nil {
+		return 0, err
+	}
+	return rescheduled, nil
+}
+
+// Save atomically persists the current plan. Scheduler mutates slot state on
+// the pointer returned by EnsurePlan and calls Save immediately afterwards.
+func (m *DailyPlanManager) Save() error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return nil
+	}
+	return writeDailyPlanAtomic(m.path, m.plan)
+}
+
+// UpdateSlot applies fn to one slot and persists the change atomically.
+func (m *DailyPlanManager) UpdateSlot(uid, step string, fn func(*TaskSlotPlan)) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return nil
+	}
+	acc := m.plan.Accounts[uid]
+	if acc == nil {
+		return nil
+	}
+	slot := acc.Slots[step]
+	fn(&slot)
+	acc.Slots[step] = slot
+	return writeDailyPlanAtomic(m.path, m.plan)
+}
+
+// RemoveAccount atomically drops a deleted UID from both the day plan and the
+// carried blackcat map. It loads the persisted plan if the scheduler has not
+// started yet, so a delete before the first run cannot be resurrected later.
+func (m *DailyPlanManager) RemoveAccount(uid string) error {
+	if m == nil || strings.TrimSpace(uid) == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.loaded {
+		plan, err := loadDailyPlanFile(m.path)
+		if err != nil {
+			return err
+		}
+		m.plan = plan
+		m.loaded = true
+	}
+	if m.plan == nil {
+		return nil
+	}
+	changed := false
+	if _, ok := m.plan.Accounts[uid]; ok {
+		delete(m.plan.Accounts, uid)
+		changed = true
+	}
+	if _, ok := m.plan.CarryBlackcat[uid]; ok {
+		delete(m.plan.CarryBlackcat, uid)
+		changed = true
+	}
+	if _, ok := m.plan.CarryToken[uid]; ok {
+		delete(m.plan.CarryToken, uid)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return writeDailyPlanAtomic(m.path, m.plan)
+}
+
+// RescheduleMissedOnResume repairs slots whose PlannedAt already elapsed while
+// the scheduler was paused or disabled. Passed official deadlines are consumed
+// as EXPIRED; remaining slots get fresh randomized, per-account-staggered times
+// inside the still-valid window so a resume never produces a simultaneous burst.
+// enabledSteps is optional; empty means all plan steps are eligible.
+func (m *DailyPlanManager) RescheduleMissedOnResume(now time.Time, activeUIDs []string, enabledSteps ...string) (rescheduled int, expired []ResumeExpiry, err error) {
+	if m == nil {
+		return 0, nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return 0, nil, nil
+	}
+	active := make(map[string]struct{}, len(activeUIDs))
+	for _, uid := range activeUIDs {
+		uid = strings.TrimSpace(uid)
+		if uid != "" {
+			active[uid] = struct{}{}
+		}
+	}
+	enabled := make(map[string]bool, len(enabledSteps))
+	for _, step := range enabledSteps {
+		if name := maintenance.CanonicalStep(step); name != "" {
+			enabled[name] = true
+		}
+	}
+	nowUnix := now.In(cstZone).Unix()
+	day := cstDayStart(now)
+	changed := false
+	expired = make([]ResumeExpiry, 0)
+
+	markExpired := func(uid, step string, slot *TaskSlotPlan) {
+		if slot == nil {
+			return
+		}
+		slot.Executed = true
+		slot.Expired = true
+		slot.RetryAt = 0
+		slot.RetryDone = true
+		expired = append(expired, ResumeExpiry{UID: uid, Step: step, PlannedAt: slot.PlannedAt, DeadlineAt: slot.DeadlineAt})
+		changed = true
+	}
+
+	for uid, acc := range m.plan.Accounts {
+		if uid == "" || acc == nil || acc.Slots == nil {
+			continue
+		}
+		if len(active) > 0 {
+			if _, ok := active[uid]; !ok {
+				continue
+			}
+		}
+		order := append([]string(nil), DayTaskOrder(acc.OrderID)...)
+		order = append(order, "token", "blackcat")
+		occupied := make([]time.Time, 0, len(order))
+		missed := make([]string, 0, len(order))
+		for _, step := range order {
+			slot, ok := acc.Slots[step]
+			if !ok || slot.PlannedAt == 0 || slot.Executed {
+				continue
+			}
+			if len(enabled) > 0 && !enabled[maintenance.CanonicalStep(step)] {
+				continue
+			}
+			planned := time.Unix(slot.PlannedAt, 0).In(cstZone)
+			if planned.After(now) {
+				occupied = append(occupied, planned)
+				continue
+			}
+			if slot.DeadlineAt > 0 && nowUnix >= slot.DeadlineAt {
+				markExpired(uid, step, &slot)
+				acc.Slots[step] = slot
+				continue
+			}
+			missed = append(missed, step)
+		}
+
+		floor := now
+		for _, step := range missed {
+			slot := acc.Slots[step]
+			start, end := dailySlotWindow(step, day)
+			lower := floor
+			if start.After(lower) {
+				lower = start
+			}
+			lower = lower.Add(time.Duration(15+dailyCryptoInt64n(76)) * time.Second)
+			upper := end
+			if slot.DeadlineAt > 0 {
+				deadline := time.Unix(slot.DeadlineAt, 0).In(cstZone)
+				limit := deadline.Add(-2 * time.Minute)
+				if upper.IsZero() || limit.Before(upper) {
+					upper = limit
+				}
+			}
+			if upper.Before(lower) || !upper.After(now) {
+				if slot.DeadlineAt > 0 {
+					deadline := time.Unix(slot.DeadlineAt, 0).In(cstZone)
+					latest := deadline.Add(-time.Minute)
+					if latest.After(now) {
+						upper = latest
+					}
+				}
+			}
+			if upper.Before(lower) || !upper.After(now) {
+				markExpired(uid, step, &slot)
+				acc.Slots[step] = slot
+				continue
+			}
+			at := pickResumeMinute(lower, upper, occupied)
+			slot.PlannedAt = at.Unix()
+			slot.Executed = false
+			slot.Expired = false
+			slot.RetryAt = 0
+			slot.RetryDone = false
+			acc.Slots[step] = slot
+			occupied = append(occupied, at)
+			floor = at.Add(dailyPlanMinSlotGap)
+			rescheduled++
+			changed = true
+		}
+	}
+	if !changed {
+		return rescheduled, expired, nil
+	}
+	if err := writeDailyPlanAtomic(m.path, m.plan); err != nil {
+		return rescheduled, expired, err
+	}
+	return rescheduled, expired, nil
+}
+
+func pickResumeMinute(start, end time.Time, occupied []time.Time) time.Time {
+	if !end.After(start) {
+		return start
+	}
+	minutes := int(end.Sub(start)/time.Minute) + 1
+	for i := 0; i < 96; i++ {
+		at := start.Add(time.Duration(dailyCryptoInt64n(int64(minutes))) * time.Minute)
+		if separatedFromAll(at, occupied) {
+			return at
+		}
+	}
+	for i := 0; i < minutes; i++ {
+		at := start.Add(time.Duration(i) * time.Minute)
+		if separatedFromAll(at, occupied) {
+			return at
+		}
+	}
+	return start
+}
+
+// UpdateCarrySlot applies fn to a carried blackcat slot and persists the result.
+func (m *DailyPlanManager) UpdateCarrySlot(uid string, fn func(*TaskSlotPlan)) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil || m.plan.CarryBlackcat == nil {
+		return nil
+	}
+	slot, ok := m.plan.CarryBlackcat[uid]
+	if !ok {
+		return nil
+	}
+	fn(&slot)
+	m.plan.CarryBlackcat[uid] = slot
+	return writeDailyPlanAtomic(m.path, m.plan)
+}
+
+// ConsumeCarrySlot marks a carried slot executed and drops it once no retry remains.
+func (m *DailyPlanManager) ConsumeCarrySlot(uid string, retry bool) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil || m.plan.CarryBlackcat == nil {
+		return nil
+	}
+	slot, ok := m.plan.CarryBlackcat[uid]
+	if !ok {
+		return nil
+	}
+	slot.Executed = true
+	if retry {
+		slot.RetryDone = true
+	}
+	if slot.RetryDone || slot.RetryAt == 0 {
+		delete(m.plan.CarryBlackcat, uid)
+	} else {
+		m.plan.CarryBlackcat[uid] = slot
+	}
+	return writeDailyPlanAtomic(m.path, m.plan)
+}
+
+// PlanIdentity returns the persisted plan date/nonce under the manager lock.
+func (m *DailyPlanManager) PlanIdentity() (date, nonce string) {
+	if m == nil {
+		return "", ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return "", ""
+	}
+	return m.plan.PlanDate, m.plan.PlanNonce
+}
+
+// UpdateCarryTokenSlot applies fn to a carried token slot and persists the result.
+func (m *DailyPlanManager) UpdateCarryTokenSlot(uid string, fn func(*TaskSlotPlan)) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil || m.plan.CarryToken == nil {
+		return nil
+	}
+	slot, ok := m.plan.CarryToken[uid]
+	if !ok {
+		return nil
+	}
+	fn(&slot)
+	m.plan.CarryToken[uid] = slot
+	return writeDailyPlanAtomic(m.path, m.plan)
+}
+
+// ConsumeCarryTokenSlot marks a carried token slot executed and drops it once no retry remains.
+func (m *DailyPlanManager) ConsumeCarryTokenSlot(uid string, retry bool) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil || m.plan.CarryToken == nil {
+		return nil
+	}
+	slot, ok := m.plan.CarryToken[uid]
+	if !ok {
+		return nil
+	}
+	slot.Executed = true
+	if retry {
+		slot.RetryDone = true
+	}
+	if slot.RetryDone || slot.RetryAt == 0 {
+		delete(m.plan.CarryToken, uid)
+	} else {
+		m.plan.CarryToken[uid] = slot
+	}
+	return writeDailyPlanAtomic(m.path, m.plan)
+}
+
+// ScheduleTokenCarry persists a follow-up token check slot when the 24h renewal
+// window opens after today's random lottery slot or near expiry.
+func (m *DailyPlanManager) ScheduleTokenCarry(uid string, plannedAt, deadlineAt time.Time) error {
+	if m == nil || strings.TrimSpace(uid) == "" || plannedAt.IsZero() {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return nil
+	}
+	if m.plan.CarryToken == nil {
+		m.plan.CarryToken = make(map[string]TaskSlotPlan)
+	}
+	next := TaskSlotPlan{
+		PlannedAt:  plannedAt.Unix(),
+		DeadlineAt: deadlineAt.Unix(),
+	}
+	if existing, ok := m.plan.CarryToken[uid]; ok && !existing.Executed &&
+		existing.PlannedAt == next.PlannedAt && existing.DeadlineAt == next.DeadlineAt {
+		return nil
+	}
+	m.plan.CarryToken[uid] = next
+	return writeDailyPlanAtomic(m.path, m.plan)
+}
+
+// CarrySlot returns a copy of the carried blackcat slot for uid.
+func (m *DailyPlanManager) CarrySlot(uid string) (TaskSlotPlan, bool) {
+	if m == nil {
+		return TaskSlotPlan{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return TaskSlotPlan{}, false
+	}
+	slot, ok := m.plan.CarryBlackcat[uid]
+	return slot, ok
+}
+
+// CarryTokenSlot returns a copy of the carried token slot for uid.
+func (m *DailyPlanManager) CarryTokenSlot(uid string) (TaskSlotPlan, bool) {
+	if m == nil {
+		return TaskSlotPlan{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return TaskSlotPlan{}, false
+	}
+	slot, ok := m.plan.CarryToken[uid]
+	return slot, ok
+}
+
+// Slot returns a copy of one account slot while holding the plan lock.
+func (m *DailyPlanManager) Slot(uid, step string) (TaskSlotPlan, bool) {
+	if m == nil {
+		return TaskSlotPlan{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return TaskSlotPlan{}, false
+	}
+	acc := m.plan.Accounts[uid]
+	if acc == nil {
+		return TaskSlotPlan{}, false
+	}
+	slot, ok := acc.Slots[step]
+	return slot, ok
+}
+
+// AccountCount returns the current account count without exposing the live map.
+func (m *DailyPlanManager) AccountCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return 0
+	}
+	return len(m.plan.Accounts)
+}
+
+// Snapshot deep-clones the plan so the scheduler can scan it without racing a
+// concurrent RemoveAccount or slot update.
+func (m *DailyPlanManager) Snapshot() *DailyPlan {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return nil
+	}
+	out := &DailyPlan{
+		Version:       m.plan.Version,
+		PlanDate:      m.plan.PlanDate,
+		PlanNonce:     m.plan.PlanNonce,
+		CreatedAt:     m.plan.CreatedAt,
+		Accounts:      make(map[string]*AccountDayPlan, len(m.plan.Accounts)),
+		CarryBlackcat: make(map[string]TaskSlotPlan, len(m.plan.CarryBlackcat)),
+		CarryToken:    make(map[string]TaskSlotPlan, len(m.plan.CarryToken)),
+	}
+	for uid, acc := range m.plan.Accounts {
+		if acc == nil {
+			out.Accounts[uid] = nil
+			continue
+		}
+		clone := &AccountDayPlan{OrderID: acc.OrderID, Slots: make(map[string]TaskSlotPlan, len(acc.Slots))}
+		for step, slot := range acc.Slots {
+			clone.Slots[step] = slot
+		}
+		out.Accounts[uid] = clone
+	}
+	for uid, slot := range m.plan.CarryBlackcat {
+		out.CarryBlackcat[uid] = slot
+	}
+	for uid, slot := range m.plan.CarryToken {
+		out.CarryToken[uid] = slot
+	}
+	return out
+}
+
+// QuarantineMalformedSlots removes empty-UID/carry entries and consumes slots
+// that have no planned timestamp so the runner cannot select them forever.
+func (m *DailyPlanManager) QuarantineMalformedSlots() (int, error) {
+	if m == nil {
+		return 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return 0, nil
+	}
+	changed := 0
+	for uid, acc := range m.plan.Accounts {
+		if uid == "" || acc == nil {
+			delete(m.plan.Accounts, uid)
+			changed++
+			continue
+		}
+		for step, slot := range acc.Slots {
+			if slot.PlannedAt == 0 && !slot.Executed {
+				slot.Executed = true
+				slot.RetryAt = 0
+				slot.RetryDone = true
+				acc.Slots[step] = slot
+				changed++
+			}
+		}
+	}
+	for uid, slot := range m.plan.CarryBlackcat {
+		if uid == "" || slot.PlannedAt == 0 {
+			delete(m.plan.CarryBlackcat, uid)
+			changed++
+		}
+	}
+	for uid, slot := range m.plan.CarryToken {
+		if uid == "" || slot.PlannedAt == 0 {
+			delete(m.plan.CarryToken, uid)
+			changed++
+		}
+	}
+	if changed == 0 {
+		return 0, nil
+	}
+	return changed, writeDailyPlanAtomic(m.path, m.plan)
+}
+
+// clampNewPlan keeps a freshly generated plan from immediately replaying the
+// whole day's past slots after a mid-day deploy/first start.
+func clampNewPlan(floor time.Time, plan *DailyPlan) {
+	if plan == nil {
+		return
+	}
+	day := cstDayStart(floor.In(cstZone))
+	for _, acc := range plan.Accounts {
+		clampNewAccount(day, floor, acc)
+	}
+}
+
+func clampNewAccount(day, floor time.Time, acc *AccountDayPlan) bool {
+	if acc == nil || acc.Slots == nil {
+		return false
+	}
+	order := DayTaskOrder(acc.OrderID)
+	anyPast := false
+	for _, step := range order {
+		slot, ok := acc.Slots[step]
+		if ok && slot.PlannedAt != 0 && time.Unix(slot.PlannedAt, 0).In(cstZone).Before(floor) {
+			anyPast = true
+			break
+		}
+	}
+	if anyPast {
+		nextMin := floor
+		travelPos := -1
+		for i, step := range order {
+			if step == "travel" {
+				travelPos = i
+				break
+			}
+		}
+		morningEnd := day.Add(11*time.Hour + 30*time.Minute)
+		travelEnd := morningEnd
+		canMorning := !floor.After(morningEnd) && !floor.Add(time.Duration(travelPos)*dailyPlanMinSlotGap).After(morningEnd)
+		if !canMorning {
+			travelEnd = day.Add(22*time.Hour + 30*time.Minute)
+		}
+		travelLimit := time.Time{}
+		if travelPos >= 0 {
+			travelLimit = travelEnd
+			if !canMorning {
+				travelLimit = travelEnd.Add(-time.Duration(len(order)-travelPos-1) * dailyPlanMinSlotGap)
+			}
+		}
+		for i, step := range order {
+			start, end := dailySlotWindow(step, day)
+			if start.Before(nextMin) {
+				start = nextMin
+			}
+			limit := time.Time{}
+			switch {
+			case travelPos >= 0 && i < travelPos:
+				capEnd := travelLimit.Add(-time.Duration(travelPos-i) * dailyPlanMinSlotGap)
+				if capEnd.Before(end) {
+					end = capEnd
+				}
+				limit = end
+			case travelPos >= 0 && i == travelPos:
+				if start.After(end) {
+					end = day.Add(22*time.Hour + 30*time.Minute)
+					travelEnd = end
+					travelLimit = travelEnd.Add(-time.Duration(len(order)-travelPos-1) * dailyPlanMinSlotGap)
+				}
+				end = travelEnd
+				limit = travelLimit
+			default:
+				remaining := len(order) - i - 1
+				limit = end.Add(-time.Duration(remaining) * dailyPlanMinSlotGap)
+			}
+			futureLimit := time.Time{}
+			for j := i + 1; j < len(order); j++ {
+				_, futureEnd := dailySlotWindow(order[j], day)
+				if order[j] == "travel" && !canMorning {
+					futureEnd = travelEnd
+				}
+				bound := futureEnd.Add(-time.Duration(j-i) * dailyPlanMinSlotGap)
+				if futureLimit.IsZero() || bound.Before(futureLimit) {
+					futureLimit = bound
+				}
+			}
+			if !futureLimit.IsZero() && (limit.IsZero() || futureLimit.Before(limit)) {
+				limit = futureLimit
+			}
+			slot := acc.Slots[step]
+			if start.After(end) || start.After(limit) {
+				at := floor
+				if nextMin.After(at) {
+					at = nextMin
+				}
+				deadlineUnix := slotDeadline(step, day)
+				if deadlineUnix > 0 {
+					latest := time.Unix(deadlineUnix, 0).In(cstZone).Add(-time.Minute)
+					if step == "travel" {
+						travelCutoff := day.Add(22*time.Hour + 30*time.Minute)
+						if travelCutoff.Before(latest) {
+							latest = travelCutoff
+						}
+					}
+					if at.After(latest) && !latest.Before(floor) {
+						at = latest
+					}
+					if at.Before(floor) {
+						at = floor
+					}
+					slot.PlannedAt = at.Unix()
+					slot.DeadlineAt = deadlineUnix
+					acc.Slots[step] = slot
+					nextMin = at.Add(dailyPlanMinSlotGap)
+					continue
+				}
+				slot.PlannedAt = at.Unix()
+				slot.DeadlineAt = floor.Add(-time.Second).Unix()
+				acc.Slots[step] = slot
+				nextMin = at.Add(dailyPlanMinSlotGap)
+				continue
+			}
+			upper := end
+			if limit.Before(upper) {
+				upper = limit
+			}
+			at := randomTimeInclusive(start, upper)
+			slot.PlannedAt = at.Unix()
+			slot.DeadlineAt = slotDeadline(step, day)
+			acc.Slots[step] = slot
+			nextMin = at.Add(dailyPlanMinSlotGap)
+		}
+	}
+
+	steps := []string{"token", "blackcat"}
+	occupied := make([]time.Time, 0, len(order)+len(steps))
+	for _, step := range order {
+		if slot, ok := acc.Slots[step]; ok && slot.PlannedAt != 0 {
+			occupied = append(occupied, time.Unix(slot.PlannedAt, 0).In(cstZone))
+		}
+	}
+	for _, step := range steps {
+		slot, ok := acc.Slots[step]
+		if !ok || slot.PlannedAt == 0 || slot.Executed {
+			continue
+		}
+		start, end := dailySlotWindow(step, day)
+		if start.Before(floor) {
+			start = floor
+		}
+		if end.Before(start) {
+			slot.PlannedAt = floor.Unix()
+			slot.DeadlineAt = floor.Add(-time.Second).Unix()
+			acc.Slots[step] = slot
+			continue
+		}
+		candidate := pickFreeMinute(start, end, occupied)
+		slot.PlannedAt = candidate.Unix()
+		slot.DeadlineAt = slotDeadline(step, day)
+		acc.Slots[step] = slot
+		occupied = append(occupied, candidate)
+	}
+	return true
+}
+
+func pickFreeMinute(start, end time.Time, occupied []time.Time) time.Time {
+	if end.Before(start) {
+		return start
+	}
+	minuteCount := int(end.Sub(start)/time.Minute) + 1
+	if minuteCount <= 0 {
+		return start
+	}
+	for i := 0; i < 64; i++ {
+		at := start.Add(time.Duration(dailyCryptoInt64n(int64(minuteCount))) * time.Minute)
+		if separatedFromAll(at, occupied) {
+			return at
+		}
+	}
+	for i := 0; i < minuteCount; i++ {
+		at := start.Add(time.Duration(i) * time.Minute)
+		if separatedFromAll(at, occupied) {
+			return at
+		}
+	}
+	return start
+}
+
+func buildDailyPlan(now time.Time, planDate string, uids []string, prev map[string]AccountPrevRecord) (*DailyPlan, error) {
+	if prev == nil {
+		prev = make(map[string]AccountPrevRecord)
+	}
+	pm := &DailyPlan{
+		Version:   dailyPlanVersion,
+		PlanDate:  planDate,
+		PlanNonce: newPlanNonce(),
+		CreatedAt: now.In(cstZone),
+		Accounts:  make(map[string]*AccountDayPlan, len(uids)),
+		PrevDay:   prev,
+	}
+	day := cstDayStart(now)
+	shuffled := maintenance.ShuffleStrings(uids)
+	deck := newOrderDeck()
+	for _, uid := range shuffled {
+		prevRec, hasPrev := prev[uid]
+		orderID, nextDeck := dealOrderID(deck, prevRec.OrderID, hasPrev)
+		deck = nextDeck
+		var prevPtr *AccountPrevRecord
+		if hasPrev {
+			rec := prevRec
+			prevPtr = &rec
+		}
+		acc, err := buildAccountDayPlan(day, orderID, prevPtr)
+		if err != nil {
+			return nil, err
+		}
+		pm.Accounts[uid] = acc
+	}
+	return pm, nil
+}
+
+func extractPrevDay(old *DailyPlan, activeUIDs []string) map[string]AccountPrevRecord {
+	out := make(map[string]AccountPrevRecord)
+	if old == nil {
+		return out
+	}
+	for _, uid := range activeUIDs {
+		acc := old.Accounts[uid]
+		if acc == nil {
+			continue
+		}
+		slotsSec := make(map[string]int64, len(acc.Slots))
+		for step, slot := range acc.Slots {
+			if slot.PlannedAt == 0 {
+				continue
+			}
+			slotsSec[step] = secondOfDayCST(time.Unix(slot.PlannedAt, 0))
+		}
+		out[uid] = AccountPrevRecord{OrderID: acc.OrderID, SlotsSec: slotsSec}
+	}
+	return out
+}
+
+func carryBlackcatAcrossRollover(old *DailyPlan, uids []string, now time.Time) map[string]TaskSlotPlan {
+	if old == nil || len(uids) == 0 {
+		return nil
+	}
+	out := make(map[string]TaskSlotPlan)
+	for _, uid := range uids {
+		if acc := old.Accounts[uid]; acc != nil {
+			if slot, ok := acc.Slots["blackcat"]; ok && carryBlackcatEligibleForRollover(slot, now) {
+				out[uid] = slot
+				continue
+			}
+		}
+		if slot, ok := old.CarryBlackcat[uid]; ok && carryBlackcatEligibleForRollover(slot, now) {
+			out[uid] = slot
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func carryBlackcatEligibleForRollover(slot TaskSlotPlan, now time.Time) bool {
+	if slot.PlannedAt == 0 || slot.DeadlineAt <= now.Unix() {
+		return false
+	}
+	if !slot.Executed {
+		return true
+	}
+	return !slot.RetryDone && slot.RetryAt > now.Unix()
+}
+
+func carryBlackcatNeedsAttention(slot TaskSlotPlan, now time.Time) bool {
+	if slot.PlannedAt == 0 || slot.DeadlineAt <= now.Unix() {
+		return false
+	}
+	if !slot.Executed {
+		return true
+	}
+	return !slot.RetryDone && slot.RetryAt != 0
+}
+
+func pruneCarryBlackcat(plan *DailyPlan, activeUIDs map[string]struct{}, now time.Time) bool {
+	if plan == nil || len(plan.CarryBlackcat) == 0 {
+		return false
+	}
+	changed := false
+	for uid, slot := range plan.CarryBlackcat {
+		_, active := activeUIDs[uid]
+		if !active || !carryBlackcatNeedsAttention(slot, now) {
+			delete(plan.CarryBlackcat, uid)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func carryTokenAcrossRollover(old *DailyPlan, uids []string, now time.Time) map[string]TaskSlotPlan {
+	if old == nil || len(uids) == 0 {
+		return nil
+	}
+	out := make(map[string]TaskSlotPlan)
+	for _, uid := range uids {
+		if slot, ok := old.CarryToken[uid]; ok && carryTokenEligibleForRollover(slot, now) {
+			out[uid] = slot
+			continue
+		}
+		if acc := old.Accounts[uid]; acc != nil {
+			if slot, ok := acc.Slots["token"]; ok && carryTokenSlotRetryOrFuture(slot, now) {
+				out[uid] = slot
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func carryTokenSlotRetryOrFuture(slot TaskSlotPlan, now time.Time) bool {
+	if !carryTokenEligibleForRollover(slot, now) {
+		return false
+	}
+	if !slot.Executed {
+		return slot.PlannedAt > now.Unix()
+	}
+	return !slot.RetryDone && slot.RetryAt > now.Unix()
+}
+
+func carryTokenEligibleForRollover(slot TaskSlotPlan, now time.Time) bool {
+	if slot.PlannedAt == 0 {
+		return false
+	}
+	if slot.DeadlineAt > 0 && slot.DeadlineAt <= now.Unix() {
+		return false
+	}
+	if !slot.Executed {
+		return true
+	}
+	return !slot.RetryDone && slot.RetryAt > now.Unix()
+}
+
+func carryTokenNeedsAttention(slot TaskSlotPlan, now time.Time) bool {
+	if slot.PlannedAt == 0 {
+		return false
+	}
+	if slot.DeadlineAt > 0 && slot.DeadlineAt <= now.Unix() {
+		return false
+	}
+	if !slot.Executed {
+		return true
+	}
+	return !slot.RetryDone && slot.RetryAt != 0
+}
+
+func pruneCarryToken(plan *DailyPlan, activeUIDs map[string]struct{}, now time.Time) bool {
+	if plan == nil || len(plan.CarryToken) == 0 {
+		return false
+	}
+	changed := false
+	for uid, slot := range plan.CarryToken {
+		_, active := activeUIDs[uid]
+		if !active || !carryTokenNeedsAttention(slot, now) {
+			delete(plan.CarryToken, uid)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func buildAccountDayPlan(day time.Time, orderID int, prev *AccountPrevRecord) (*AccountDayPlan, error) {
+	order := DayTaskOrder(orderID)
+	slots, err := buildDayTaskSlots(day, order, prev)
+	if err != nil {
+		return nil, err
+	}
+	occupied := make([]time.Time, 0, len(slots)+2)
+	for _, slot := range slots {
+		occupied = append(occupied, time.Unix(slot.PlannedAt, 0).In(cstZone))
+	}
+
+	tokenAt, err := pickSpacedSlot("token", day, occupied, prev)
+	if err != nil {
+		return nil, err
+	}
+	slots["token"] = TaskSlotPlan{PlannedAt: tokenAt.Unix(), DeadlineAt: 0}
+	occupied = append(occupied, tokenAt)
+
+	blackcatAt, err := pickSpacedSlot("blackcat", day, occupied, prev)
+	if err != nil {
+		return nil, err
+	}
+	slots["blackcat"] = TaskSlotPlan{
+		PlannedAt:  blackcatAt.Unix(),
+		DeadlineAt: day.AddDate(0, 0, 1).Add(8 * time.Hour).Unix(),
+	}
+	return &AccountDayPlan{OrderID: orderID, Slots: slots}, nil
+}
+
+func buildDayTaskSlots(day time.Time, order []string, prev *AccountPrevRecord) (map[string]TaskSlotPlan, error) {
+	var best map[string]time.Time
+	bestMet, bestScore := -1, int64(-1)
+	for attempt := 0; attempt < 12; attempt++ {
+		times, err := oneDaySchedule(day, order)
+		if err != nil {
+			return nil, err
+		}
+		met, score := scorePrevMap(prev, times)
+		if best == nil || met > bestMet || (met == bestMet && score > bestScore) {
+			best = times
+			bestMet, bestScore = met, score
+		}
+	}
+	slots := make(map[string]TaskSlotPlan, len(best)+2)
+	for step, at := range best {
+		slots[step] = TaskSlotPlan{PlannedAt: at.Unix(), DeadlineAt: slotDeadline(step, day)}
+	}
+	return slots, nil
+}
+
+func oneDaySchedule(day time.Time, order []string) (map[string]time.Time, error) {
+	travelPos := -1
+	for i, step := range order {
+		if step == "travel" {
+			travelPos = i
+			break
+		}
+	}
+	if travelPos < 0 {
+		return nil, fmt.Errorf("daily plan: order %v missing travel", order)
+	}
+
+	earliestTravel := dailySlotStart("travel", day)
+	if travelPos > 0 {
+		if bound := earliestBefore(order, travelPos-1, day).Add(dailyPlanMinSlotGap); bound.After(earliestTravel) {
+			earliestTravel = bound
+		}
+	}
+	latestTravel := day.Add(11*time.Hour + 30*time.Minute)
+	if earliestTravel.After(latestTravel) {
+		return nil, fmt.Errorf("daily plan: travel window exhausted")
+	}
+	travelAt := randomTimeInclusive(earliestTravel, latestTravel)
+	times := map[string]time.Time{"travel": travelAt}
+
+	next := travelAt
+	for i := travelPos - 1; i >= 0; i-- {
+		step := order[i]
+		lowerBound := earliestBefore(order, i, day)
+		room := next.Sub(lowerBound)
+		if room < dailyPlanMinSlotGap {
+			return nil, fmt.Errorf("daily plan: no room before travel for %s", step)
+		}
+		upper := room
+		if upper > 2*time.Hour {
+			upper = 2 * time.Hour
+		}
+		at := next.Add(-dailyRandDurationSeconds(dailyPlanMinSlotGap, upper))
+		if at.Before(lowerBound) {
+			at = lowerBound
+		}
+		times[step] = at
+		next = at
+	}
+
+	next = travelAt
+	for i := travelPos + 1; i < len(order); i++ {
+		step := order[i]
+		upperBound := latestAfter(order, i, day)
+		room := upperBound.Sub(next)
+		if room < dailyPlanMinSlotGap {
+			return nil, fmt.Errorf("daily plan: no room after travel for %s", step)
+		}
+		upper := room
+		if upper > 2*time.Hour {
+			upper = 2 * time.Hour
+		}
+		at := next.Add(dailyRandDurationSeconds(dailyPlanMinSlotGap, upper))
+		if at.After(upperBound) {
+			at = upperBound
+		}
+		times[step] = at
+		next = at
+	}
+	return times, nil
+}
+
+func dailySlotStart(step string, day time.Time) time.Time {
+	start, _ := dailySlotWindow(step, day)
+	return start
+}
+
+func earliestBefore(order []string, end int, day time.Time) time.Time {
+	var earliest time.Time
+	for i := 0; i <= end; i++ {
+		start := dailySlotStart(order[i], day)
+		bound := start.Add(time.Duration(end-i) * dailyPlanMinSlotGap)
+		if earliest.IsZero() || bound.After(earliest) {
+			earliest = bound
+		}
+	}
+	return earliest
+}
+
+func latestAfter(order []string, start int, day time.Time) time.Time {
+	var latest time.Time
+	for i := start; i < len(order); i++ {
+		_, end := dailySlotWindow(order[i], day)
+		bound := end.Add(-time.Duration(i-start) * dailyPlanMinSlotGap)
+		if latest.IsZero() || bound.Before(latest) {
+			latest = bound
+		}
+	}
+	return latest
+}
+
+func pickSpacedSlot(step string, day time.Time, occupied []time.Time, prev *AccountPrevRecord) (time.Time, error) {
+	start, end := dailySlotWindow(step, day)
+	if start.IsZero() || end.IsZero() || end.Before(start) {
+		return time.Time{}, fmt.Errorf("daily plan: invalid %s window", step)
+	}
+	candidates := make([]time.Time, 0, 900)
+	for at := start; !at.After(end); at = at.Add(time.Minute) {
+		if separatedFromAll(at, occupied) {
+			candidates = append(candidates, at)
+		}
+	}
+	if len(candidates) == 0 {
+		return time.Time{}, fmt.Errorf("daily plan: no spaced slot for %s", step)
+	}
+	if prev != nil {
+		if prevSec, ok := prev.SlotsSec[step]; ok {
+			best := candidates[0]
+			bestMet, bestScore := -1, int64(-1)
+			for i := 0; i < 32; i++ {
+				at := candidates[int(dailyCryptoInt64n(int64(len(candidates))))]
+				dist := circularSeconds(secondOfDayCST(at), prevSec)
+				met := 0
+				if dist >= int64((2 * time.Hour).Seconds()) {
+					met = 1
+				}
+				score := dist
+				if score > int64((4 * time.Hour).Seconds()) {
+					score = int64((4 * time.Hour).Seconds())
+				}
+				if met > bestMet || (met == bestMet && score > bestScore) {
+					best = at
+					bestMet, bestScore = met, score
+				}
+			}
+			return best, nil
+		}
+	}
+	return candidates[int(dailyCryptoInt64n(int64(len(candidates))))], nil
+}
+
+func dailySlotWindow(step string, day time.Time) (time.Time, time.Time) {
+	switch step {
+	case "checkin", "activity":
+		return day.Add(7*time.Hour + 30*time.Minute), day.Add(22*time.Hour + 30*time.Minute)
+	case "travel":
+		return day.Add(7*time.Hour + 30*time.Minute), day.Add(11*time.Hour + 30*time.Minute)
+	case "growth":
+		return day.Add(1*time.Hour + 30*time.Minute), day.AddDate(0, 0, 1).Add(-time.Minute)
+	case "blackcat":
+		return day.Add(23*time.Hour + 15*time.Minute), day.AddDate(0, 0, 1).Add(6*time.Hour + 30*time.Minute)
+	case "token":
+		return day.Add(9 * time.Hour), day.Add(23 * time.Hour)
+	default:
+		return time.Time{}, time.Time{}
+	}
+}
+
+func slotDeadline(step string, day time.Time) int64 {
+	switch step {
+	case "checkin", "activity", "travel", "growth":
+		return day.AddDate(0, 0, 1).Unix()
+	case "blackcat":
+		return day.AddDate(0, 0, 1).Add(8 * time.Hour).Unix()
+	default:
+		return 0
+	}
+}
+
+func separatedFromAll(at time.Time, occupied []time.Time) bool {
+	for _, other := range occupied {
+		diff := at.Sub(other)
+		if diff < dailyPlanMinSlotGap && diff > -dailyPlanMinSlotGap {
+			return false
+		}
+	}
+	return true
+}
+
+func scorePrevMap(prev *AccountPrevRecord, times map[string]time.Time) (int, int64) {
+	if prev == nil {
+		return 0, 0
+	}
+	met, score := 0, int64(0)
+	for step, at := range times {
+		prevSec, ok := prev.SlotsSec[step]
+		if !ok {
+			continue
+		}
+		dist := circularSeconds(secondOfDayCST(at), prevSec)
+		if dist >= int64((2 * time.Hour).Seconds()) {
+			met++
+		}
+		if dist > int64((4 * time.Hour).Seconds()) {
+			dist = int64((4 * time.Hour).Seconds())
+		}
+		score += dist
+	}
+	return met, score
+}
+
+func secondOfDayCST(at time.Time) int64 {
+	cst := at.In(cstZone)
+	return int64(cst.Hour()*3600 + cst.Minute()*60 + cst.Second())
+}
+
+func circularSeconds(a, b int64) int64 {
+	diff := a - b
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 86400-diff {
+		return 86400 - diff
+	}
+	return diff
+}
+
+// ComputeTravelSecondAt 在到站时刻后真随机延迟 15m~150m，并钳位到 now 所在 CST
+// 自然日的 22:30，避免二趟领奖跨出安全窗。
+func ComputeTravelSecondAt(arriveAt, now time.Time) time.Time {
+	cstNow := now.In(cstZone)
+	cap := time.Date(cstNow.Year(), cstNow.Month(), cstNow.Day(), 22, 30, 0, 0, cstZone)
+	at := arriveAt.Add(dailyRandDurationSeconds(15*time.Minute, 150*time.Minute)).In(cstZone)
+	if at.After(cap) {
+		return cap
+	}
+	return at
+}
+
+func newPlanNonce() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+func newOrderDeck() []int {
+	deck := make([]int, 24)
+	for i := range deck {
+		deck[i] = i
+	}
+	for i := len(deck) - 1; i > 0; i-- {
+		j := int(dailyCryptoInt64n(int64(i + 1)))
+		deck[i], deck[j] = deck[j], deck[i]
+	}
+	return deck
+}
+
+func dealOrderID(deck []int, prevOrder int, hasPrev bool) (int, []int) {
+	for {
+		if len(deck) == 0 {
+			deck = newOrderDeck()
+		}
+		if !hasPrev || deck[0] != prevOrder {
+			return deck[0], deck[1:]
+		}
+		swapAt := -1
+		for i := 1; i < len(deck); i++ {
+			if deck[i] != prevOrder {
+				swapAt = i
+				break
+			}
+		}
+		if swapAt < 0 {
+			deck = append(deck, newOrderDeck()...)
+			continue
+		}
+		deck[0], deck[swapAt] = deck[swapAt], deck[0]
+	}
+}
+
+func randomOrderIDExcluding(prevOrder int, hasPrev bool, used map[int]struct{}) int {
+	candidates := make([]int, 0, 24)
+	for id := 0; id < 24; id++ {
+		if hasPrev && id == prevOrder {
+			continue
+		}
+		if _, ok := used[id]; ok {
+			continue
+		}
+		candidates = append(candidates, id)
+	}
+	if len(candidates) == 0 {
+		for id := 0; id < 24; id++ {
+			if !hasPrev || id != prevOrder {
+				candidates = append(candidates, id)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		for id := 0; id < 24; id++ {
+			candidates = append(candidates, id)
+		}
+	}
+	return candidates[int(dailyCryptoInt64n(int64(len(candidates))))]
+}
+
+func randomTimeInclusive(start, end time.Time) time.Time {
+	if end.Before(start) {
+		start, end = end, start
+	}
+	return start.Add(dailyRandDurationSeconds(0, end.Sub(start)))
+}
+
+func dailyRandDurationSeconds(min, max time.Duration) time.Duration {
+	if min < 0 {
+		min = 0
+	}
+	if max < min {
+		min, max = max, min
+	}
+	if max <= 0 {
+		return 0
+	}
+	minSec := int64(min / time.Second)
+	maxSec := int64(max / time.Second)
+	if maxSec < minSec {
+		return min
+	}
+	return time.Duration(minSec+dailyCryptoInt64n(maxSec-minSec+1)) * time.Second
+}
+
+func dailyCryptoInt64n(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	v, err := rand.Int(rand.Reader, big.NewInt(n))
+	if err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	return v.Int64()
+}
+
+func uniqueNonEmptyUIDs(uids []string) []string {
+	seen := make(map[string]struct{}, len(uids))
+	out := make([]string, 0, len(uids))
+	for _, uid := range uids {
+		if uid == "" {
+			continue
+		}
+		if _, ok := seen[uid]; ok {
+			continue
+		}
+		seen[uid] = struct{}{}
+		out = append(out, uid)
+	}
+	return out
+}
+
+func cstDayStart(at time.Time) time.Time {
+	cst := at.In(cstZone)
+	return time.Date(cst.Year(), cst.Month(), cst.Day(), 0, 0, 0, 0, cstZone)
+}
+
+func writeDailyPlanAtomic(path string, plan *DailyPlan) error {
+	if path == "" {
+		return nil
+	}
+	data, err := json.Marshal(plan)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func loadDailyPlanFile(path string) (*DailyPlan, error) {
+	if path == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var plan DailyPlan
+	if err := json.Unmarshal(data, &plan); err != nil {
+		if backupErr := quarantineDailyPlanFile(path, data); backupErr != nil {
+			log.Printf("scheduler: quarantine corrupt daily plan %s: %v", path, backupErr)
+		}
+		log.Printf("scheduler: corrupt daily plan quarantined, regenerating: %v", err)
+		return nil, nil
+	}
+	return &plan, nil
+}
+
+func quarantineDailyPlanFile(path string, data []byte) error {
+	if path == "" {
+		return nil
+	}
+	suffix := time.Now().In(cstZone).Format("20060102-150405.000000000")
+	backup := path + ".corrupt." + suffix
+	if err := os.WriteFile(backup, data, 0o600); err != nil {
+		return err
+	}
+	return os.Remove(path)
+}

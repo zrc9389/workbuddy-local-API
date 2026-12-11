@@ -366,6 +366,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	p.cfg.Pool.Add(a)
+	p.notifyPoolMembershipChanged("")
 	if replacedOld != nil {
 		accountEgressService.Forget(replacedOld)
 		if p.cfg.Upstream != nil {
@@ -472,13 +473,13 @@ func (p *Panel) loginRegions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// setLoginProxy 动态为设备流授权配置定向代理出口（默认启用 uTLS 拟态传输层，严禁回退直连）。
+// setLoginProxy 动态为设备流授权配置定向代理出口（默认 node_official uTLS 拟态传输层，严禁回退直连）。
 func setLoginProxy(proxyURL string) error {
-	return setLoginProxyWithProfile(proxyURL, upstream.TLSProfileChromeAuto)
+	return setLoginProxyWithProfile(proxyURL, upstream.TLSProfileNodeOfficial)
 }
 
 // setLoginProxyWithProfile 按 tlsProfile 为设备流授权配置代理传输层：
-// tlsProfile != "go_h1" 时复用 uTLS HelloChrome_Auto + HTTP/2 代理传输层。
+// node_official/chrome_auto 复用 uTLS 拟态；go_h1 回落标准 Go HTTP/1.1。
 func setLoginProxyWithProfile(proxyURL, tlsProfile string) error {
 	raw := strings.TrimSpace(proxyURL)
 	if raw == "" {

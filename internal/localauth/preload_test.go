@@ -245,3 +245,33 @@ func TestUnlockDoesNotWaitForSensitiveDataProvider(t *testing.T) {
 		t.Fatal("provider refresh failed:", err)
 	}
 }
+
+func TestPreloadDoesNotTriggerLoginHookUntilUnlock(t *testing.T) {
+	a := &Auth{path: filepath.Join(t.TempDir(), "password.json")}
+	if err := a.setPassword("fixture-password"); err != nil {
+		t.Fatal(err)
+	}
+	triggered := make(chan struct{}, 2)
+	a.SetOnLoginSuccess(func() {
+		triggered <- struct{}{}
+	})
+	pm := NewPreloadManager(a, func() ([]byte, error) {
+		return []byte("{\"ready\":true}"), nil
+	})
+	if _, err := pm.GetOrCreateBundle(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-triggered:
+		t.Fatal("preload bundle unexpectedly triggered login callback")
+	case <-time.After(80 * time.Millisecond):
+	}
+	if _, err := pm.Unlock("127.0.0.1", "fixture-password"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-triggered:
+	case <-time.After(time.Second):
+		t.Fatal("expected unlock to trigger login callback")
+	}
+}

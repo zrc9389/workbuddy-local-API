@@ -27,7 +27,7 @@ func (s *Scheduler) runStreakBonusFor(ctx context.Context, auto bool, uids map[s
 		if uids != nil && !uids[st.UID] {
 			continue
 		}
-		if st.Blocked || st.Disabled || st.DeletionPending {
+		if st.Blocked || st.Disabled || st.DeletionPending || st.ImportCooldown {
 			continue
 		}
 		if st.ManualDisabled {

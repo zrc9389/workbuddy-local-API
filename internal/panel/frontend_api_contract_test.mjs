@@ -6,9 +6,9 @@ import vm from 'node:vm';
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 const geometric = readFileSync(new URL('./assets/geometric.js', import.meta.url), 'utf8');
 
-test('frontend built-in version fallback is 3.1.1', () => {
-  assert.match(geometric, /coreVersion:\s*'3\.1\.1'/);
-  assert.match(geometric, /WBState\.coreVersion\s*\|\|\s*'3\.1\.1'/);
+test('frontend built-in version fallback is 3.2.0', () => {
+  assert.match(geometric, /coreVersion:\s*'3\.2\.0'/);
+  assert.match(geometric, /WBState\.coreVersion\s*\|\|\s*'3\.2\.0'/);
 });
 
 test('current geometry frontend exposes only the local session API families', () => {
@@ -60,7 +60,7 @@ test('runtime inline page uses the documented API paths and methods', () => {
   const expected = [
     ['GET','/api/preload-bundle'], ['GET','/api/telemetry'], ['GET','/auth/session'], ['POST','/auth/login'],
     ['POST','/auth/logout'], ['POST','/auth/password'], ['GET','/panel/api/overview'],
-    ['GET','/panel/api/meta/nodes'], ['GET','/panel/api/meta/stats'], ['GET','/panel/api/preferences'], ['GET','/panel/api/packages'], ['GET','/panel/api/request_logs?id={state}'], ['GET','/panel/api/request_logs?summary=1&limit=50'], ['GET','/panel/api/customization'],
+    ['GET','/panel/api/meta/nodes'], ['GET','/panel/api/preferences'], ['GET','/panel/api/packages'], ['GET','/panel/api/request_logs?id={state}'], ['GET','/panel/api/request_logs?summary=1&limit=500'], ['GET','/panel/api/customization'],
     ['GET','/panel/api/login/poll?state={state}'], ['POST','/panel/api/meta/subscriptions'],
     ['POST','/panel/api/customization'], ['GET','/panel/api/egress'], ['GET','/panel/api/egress/default'], ['POST','/panel/api/egress/default'], ['POST','/panel/api/update/check'], ['POST','/panel/api/update/apply'],
     ['GET','/panel/api/models'], ['GET','/panel/api/music'], ['POST','/panel/api/music/upload'], ['POST','/panel/api/music/action'], ['POST','/panel/api/refresh'], ['POST','/panel/api/accounts/'],
@@ -71,6 +71,7 @@ test('runtime inline page uses the documented API paths and methods', () => {
     ['POST','/panel/api/preferences'],
     ['POST','/panel/api/maintenance/pause'],
     ['GET','/panel/api/tasks/schedule'], ['POST','/panel/api/tasks/schedule'],
+    ['GET','/panel/api/mobile/status'], ['POST','/panel/api/mobile/pair/code'], ['POST','/panel/api/mobile/devices/revoke'], ['POST','/panel/api/mobile/tls/rotate'], ['POST','/panel/api/config'],
   ];
   for (const [method,path] of expected) {
     assert.ok(found.some(([p,m]) => p === path && m === method), `${method} ${path} missing`);

@@ -492,8 +492,12 @@ func (g *aggAcc) finish() Agg {
 	if g.CreditTokens > 0 {
 		a.CreditsPer1MTokens = g.Credits / float64(g.CreditTokens) * 1_000_000
 	}
-	if total := g.CacheHitTokens + g.CacheMissTokens; total > 0 {
-		a.CacheHitRate = float64(g.CacheHitTokens) / float64(total) * 100
+	denom := g.CacheHitTokens + g.CacheMissTokens
+	if denom <= 0 && g.PromptTokens > 0 {
+		denom = g.PromptTokens
+	}
+	if denom > 0 {
+		a.CacheHitRate = float64(g.CacheHitTokens) / float64(denom) * 100
 	}
 	return a
 }

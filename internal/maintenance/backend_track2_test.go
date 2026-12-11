@@ -95,15 +95,14 @@ func TestShouldSkipNextAtCST(t *testing.T) {
 
 	exp := base.Add(10 * 24 * time.Hour).Unix()
 	d = store.shouldSkip("token", "u-token-exp", &auth.Auth{UID: "u-token-exp", ExpiresAt: exp}, false, base, false)
-	assertDecision("token expiry", d, time.Unix(exp, 0).Add(-TokenForcedRefreshLead), "Token 有效期充足（剩余 >= 48 小时，无需刷新），12月4日 09:00 可用")
+	assertDecision("token expiry", d, time.Unix(exp, 0).Add(-TokenForcedRefreshLead), "Token 有效期充足（剩余 >= 24 小时，无需刷新），12月5日 09:00 可用")
 
-	store.RecordOutputConfirmed("token", "u-token-ttl", "Token已刷新", base)
 	cur = base.Add(24 * time.Hour)
 	d = store.shouldSkip("token", "u-token-ttl", &auth.Auth{UID: "u-token-ttl"}, false, cur, false)
-	assertDecision("token ttl", d, base.Add(TokenCooldownWindow), "Token 10 天内已保活，12月6日 09:00 可用")
+	assertDecision("token ttl", d, time.Time{}, "Token 到期时间未知，等待 401 被动刷新")
 
 	store.mu.Lock()
-	nearExp := base.Add(24 * time.Hour).Unix()
+	nearExp := base.Add(24*time.Hour - time.Second).Unix()
 	store.entries[entryKey("token", "u-token-exhausted")] = CooldownEntry{
 		Step: "token", UID: "u-token-exhausted", ForcedAttemptExp: nearExp, ForcedAttemptCount: 2,
 	}
@@ -194,8 +193,8 @@ func TestTopStepTracksLatestPureSkipWhileHistoryPreserved(t *testing.T) {
 
 	cur = nextCSTDayStart(now)
 	rolled := svc.Status().Steps[1]
-	if rolled.State != "pending" || rolled.Total != 0 || len(rolled.Accounts) != 0 || rolled.LastSubstantive != nil || rolled.LastAttempt != nil || rolled.DurationMS != 0 {
-		t.Fatalf("CST day rollover must clear result and history snapshots, got %+v", rolled)
+	if rolled.State != "pending" || rolled.Total != 0 || rolled.Skipped != 0 || len(rolled.Accounts) != 0 || rolled.PrevExecution == nil || rolled.PrevExecution.Skipped != 2 {
+		t.Fatalf("midnight CST rollover must archive prior result and reset today, got %+v", rolled)
 	}
 	svc.SyncExternalStep(RoundSummary{
 		Task:       "checkin",
@@ -211,9 +210,14 @@ func TestTopStepTracksLatestPureSkipWhileHistoryPreserved(t *testing.T) {
 	if fresh.Completed != 0 || fresh.Skipped != 2 || fresh.Total != 2 || len(fresh.Accounts) != 2 {
 		t.Fatalf("pure skip after rollover should display fresh attempt, got %+v", fresh)
 	}
+	cur = cur.Add(retention).Add(time.Minute)
+	expired := svc.Status().Steps[1]
+	if expired.State != "pending" || expired.Total != 0 || len(expired.Accounts) != 0 || expired.DurationMS != 0 || expired.PrevExecution == nil || expired.PrevExecution.Skipped != 2 {
+		t.Fatalf("new CST day must keep previous result in prev_execution, got %+v", expired)
+	}
 }
 
-func TestLastSubstantiveExpiresAtBlackcatClose(t *testing.T) {
+func TestBlackcatRetainsSubstantiveUntilRetention(t *testing.T) {
 	now := cstAt(time.Now(), 23, 15)
 	cur := now
 	store, err := NewCooldownStoreWithNow("", func() time.Time { return cur })
@@ -234,21 +238,36 @@ func TestLastSubstantiveExpiresAtBlackcatClose(t *testing.T) {
 			{UID: "u1", Step: "blackcat", State: "done", Message: "完成 3 次夜间对话"},
 		},
 	})
-	if step := svc.Status().Steps[4]; step.Completed != 1 || step.LastSubstantive == nil {
+	if step := svc.Status().Steps[5]; step.Completed != 1 || step.LastSubstantive == nil {
 		t.Fatalf("blackcat substantive snapshot setup failed: %+v", step)
 	}
 
 	sevenFiftyFive := time.Date(now.Year(), now.Month(), now.Day()+1, 7, 55, 0, 0, CSTZone)
 	cur = sevenFiftyFive
-	if step := svc.Status().Steps[4]; step.Completed != 1 || step.LastSubstantive == nil {
+	if step := svc.Status().Steps[5]; step.Completed != 1 || step.LastSubstantive == nil {
 		t.Fatalf("same night session should still show substantive snapshot at 07:55: %+v", step)
 	}
 
 	eight := time.Date(now.Year(), now.Month(), now.Day()+1, 8, 0, 0, 0, CSTZone)
 	cur = eight
-	step := svc.Status().Steps[4]
-	if step.LastSubstantive != nil || step.LastAttempt != nil || step.State != "dormant" || step.Total != 0 || len(step.Accounts) != 0 {
-		t.Fatalf("blackcat 08:00 close must expire substantive snapshot, got %+v", step)
+	step := svc.Status().Steps[5]
+	if step.State != "dormant" || step.Completed != 0 || step.Total != 0 || len(step.Accounts) != 0 || step.PrevExecution == nil || step.PrevExecution.Completed != 1 {
+		t.Fatalf("blackcat 08:00 close must archive its result into prev_execution, got %+v", step)
+	}
+
+	svc.mu.Lock()
+	svc.state.Steps[5].State = "dormant"
+	svc.mu.Unlock()
+	cur = time.Date(now.Year(), now.Month(), now.Day()+1, 23, 15, 0, 0, CSTZone)
+	nightStep := svc.Status().Steps[5]
+	if nightStep.State != "pending" || nightStep.Completed != 0 || len(nightStep.Accounts) != 0 || nightStep.PrevExecution == nil || nightStep.PrevExecution.Completed != 1 {
+		t.Fatalf("new night session must reset current and keep previous result, got %+v", nightStep)
+	}
+
+	cur = time.Date(now.Year(), now.Month(), now.Day()+2, 23, 30, 0, 0, CSTZone)
+	expired := svc.Status().Steps[5]
+	if expired.PrevExecution != nil {
+		t.Fatalf("prev_execution must expire after 48h, got %+v", expired)
 	}
 }
 

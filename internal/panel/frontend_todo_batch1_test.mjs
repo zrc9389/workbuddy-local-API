@@ -111,9 +111,11 @@ test('login progress bar stays strictly monotonic across backend failure and ret
     stepFrame(7900);
     assert.equal(statusEl.textContent, '[ RETRYING BACKEND ]');
     stepFrame(7950); // BACKEND_RETRY_WAIT frame
-    stepFrame(9200);
+    stepFrame(9200); // 1300ms elapsed (< 2400ms exponential backoff), no premature retry
+    assert.equal(preloadCalls, 2);
+    stepFrame(10350); // 2450ms elapsed (>= 2400ms backoff) -> retry #2 fires
     assert.equal(preloadCalls, 3);
-    stepFrame(9216);
+    stepFrame(10366);
     assert.equal(context.currentProgressValue, 98);
 
     // 6. Verify strict monotonicity across every pre-rewind sample and counter render
@@ -132,17 +134,17 @@ test('login progress bar stays strictly monotonic across backend failure and ret
     // 7. Backend succeeds -> BURST_TO_100 -> REWIND_TO_0 works untouched
     context.backendPreloadFinished = true;
     context.backendPreloadSuccess = true;
-    stepFrame(9300); // triggers BURST_TO_100
-    stepFrame(9600); // completes 100% and schedules REWIND_TO_0
+    stepFrame(10450); // triggers BURST_TO_100
+    stepFrame(10750); // completes 100% and schedules REWIND_TO_0
     assert.equal(context.currentProgressValue, 100);
     assert.equal(progressBarEl.style.width, '100%');
 
-    stepFrame(9800); // fires 180ms rewind timer and starts REWIND_TO_0
-    stepFrame(10050);
-    stepFrame(10400); // finishes rewind
+    stepFrame(10950); // fires 180ms rewind timer and starts REWIND_TO_0
+    stepFrame(11200);
+    stepFrame(11550); // finishes rewind
     assert.ok(soundtrackStarted > 0);
     assert.ok(renderedDuringRewind.includes(0));
-    stepFrame(10700); // fires 240ms DONE timer -> focuses input
+    stepFrame(11850); // fires 240ms DONE timer -> focuses input
     assert.equal(passwordStateChecked, 1);
 });
 

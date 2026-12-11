@@ -14,6 +14,10 @@ import (
 // 运维在 /status 一处即可看到「为什么被降权/冷却」，不新增台账字段。
 const degradeReason = "consecutive failures"
 
+// DefaultImportCooldown 新导入账号的默认上游静默期。导入后的 90 秒内只允许
+// 调度器抽签/排程，不发起签到、保活、余额刷新、任务或聊天等上游请求。
+const DefaultImportCooldown = 90 * time.Second
+
 type CoolKind int
 
 const (
@@ -56,16 +60,22 @@ type TokenUsageDelta struct {
 	TotalTokens         int64
 	HasLatencyMs        bool
 	LatencyMs           int64
+	HasTTFBMs           bool
+	TTFBMs              int64
 	HasTokensPerSecond  bool
 	TokensPerSecond     float64
 }
 
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
-	// State 账号当前业务状态：HEALTHY / COOLING / BLOCKED / PAUSED / DISABLED
+	// State 账号当前业务状态：HEALTHY / COOLING / BLOCKED / BANNED / PAUSED / DISABLED
 	State string `json:"state"`
+	// CanonicalStatus 账号池单一事实来源主状态键（banned/locked/disabled/paused/import_cooldown/cooldown/low_quota/healthy）。
+	CanonicalStatus string `json:"primary_status,omitempty"`
 	// Blocked 是否属于隔离待授权（令牌失效 UNAUTHORIZED / TOKEN_EXPIRED）
-	Blocked         bool   `json:"blocked,omitempty"`
+	Blocked bool `json:"blocked,omitempty"`
+	// Banned 上游明确封号/永久停用，与普通令牌隔离（Blocked）区分展示。
+	Banned          bool   `json:"banned,omitempty"`
 	DeletionPending bool   `json:"deletion_pending,omitempty"`
 	ManualDisabled  bool   `json:"manual_disabled"`
 	ForceEnabled    bool   `json:"force_enabled"`
@@ -87,9 +97,12 @@ type Status struct {
 	Cooling                  bool      `json:"cooling"`
 	CoolKind                 string    `json:"cool_kind,omitempty"`
 	CoolRemaining            int64     `json:"cool_remaining_sec,omitempty"`
-	Until                    time.Time `json:"until,omitempty"`
-	Reason                   string    `json:"reason,omitempty"`
-	SoftStreak               int       `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
+	// ImportCooldown 新导入账号的 90 秒上游静默期；仅未到期时输出截止时间。
+	ImportCooldown      bool      `json:"import_cooldown,omitempty"`
+	ImportCooldownUntil time.Time `json:"import_cooldown_until,omitempty"`
+	Until               time.Time `json:"until,omitempty"`
+	Reason              string    `json:"reason,omitempty"`
+	SoftStreak          int       `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
 	// RateLimitedModels 当前仍在限额的模型列表。
 	// 仅「带解析时间 6004」触发的模型级独立冷却（modelCooldowns 未到期条目）时非空，
 	// 每模型一行；运维据此看到"账号 A 的模型 X 还在限额中，预计 Z 时间恢复"。到期即消失（零回归）。
@@ -130,6 +143,30 @@ type Status struct {
 	InFlight     int       `json:"in_flight"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
+}
+
+// PrimaryStatus returns the canonical whole-account primary status key.
+// Single-model rate limits (RateLimitedModels) intentionally do not alter
+// PrimaryStatus: an account whose body is healthy remains "healthy".
+func (s Status) PrimaryStatus() string {
+	switch {
+	case s.Banned || s.State == "BANNED":
+		return "banned"
+	case s.Blocked || s.DeletionPending:
+		return "locked"
+	case s.Disabled || s.ManualDisabled:
+		return "disabled"
+	case s.Paused:
+		return "paused"
+	case s.ImportCooldown:
+		return "import_cooldown"
+	case s.Cooling:
+		return "cooldown"
+	case s.BalanceBlocked:
+		return "low_quota"
+	default:
+		return "healthy"
+	}
 }
 
 // ModelCostStatus 单个 (账号, 模型) 的成本台账行（P1-anti-monopoly 可观测性）。
@@ -227,12 +264,18 @@ type entry struct {
 	coolKind       CoolKind
 	until          time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
 	disabled       bool
+	// banned 上游明确封号/永久停用。与 disabled 同属不可用终态，但面板展示为
+	// 「封号」而不是「令牌隔离」；仅在 token 更新/重新授权/人工解冻时清除。
+	banned bool
 	// paused 暂停选号：与 disabled 正交。置位后退出选号候选（healthy 判否），
 	// 但保号任务遍历只按 Disabled 过滤，故 paused 号天然继续参与签到 / 活跃上报 /
 	// 保活 / 余额刷新。持久化（state.json），跨重启不丢。
 	paused   bool
 	reason   string
 	lastUsed time.Time // 最近被选中时刻（防并发撞号）
+	// importCooldownUntil 新导入账号的上游静默期截止；未到期时阻断选号与所有
+	// 非抽签上游动作。惰性持久化：仅 now.Before(until) 时写入 state.json。
+	importCooldownUntil time.Time
 	// usedSeq 单调递增的选中序号：每次被 pick 选中时取 p.pickSeq 自增值。
 	// Windows 等平台 time.Now() 精度有限（~0.5ms），高并发/快速连续选号时多个
 	// 账号 lastUsed 完全相等，基于 wall-clock 的 LRU/防惊群判定失效。
@@ -306,6 +349,9 @@ func (e *entry) healthy(now time.Time) bool {
 	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused {
 		return false
 	}
+	if !e.importCooldownUntil.IsZero() && now.Before(e.importCooldownUntil) {
+		return false
+	}
 	if !e.until.IsZero() && now.Before(e.until) {
 		return false
 	}
@@ -324,6 +370,9 @@ func (e *entry) healthy(now time.Time) bool {
 // healthyForModel 与 ServableNow 共用本谓词，保证 chat 选号与探活口径一致。
 // 调用方负责 now 与冷却有效性的判断（本方法只看形态，不看冷却是否已过期）。
 func (e *entry) modelExempt() bool {
+	if !e.importCooldownUntil.IsZero() && time.Now().Before(e.importCooldownUntil) {
+		return false
+	}
 	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
 		return false
 	}
@@ -359,6 +408,9 @@ func (e *entry) modelCooled(now time.Time, reqModel string) bool {
 // 且账号级 healthy 成立）。空 reqModel / 未记录模型 → 等价 healthy。
 func (e *entry) healthyForModel(now time.Time, reqModel string) bool {
 	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused {
+		return false
+	}
+	if !e.importCooldownUntil.IsZero() && now.Before(e.importCooldownUntil) {
 		return false
 	}
 	if e.modelCooled(now, reqModel) {
@@ -445,17 +497,20 @@ func (e *entry) fallbackKind(now time.Time) string {
 
 // stateAccount 单个账号的持久化状态（JSON tag 全小写下划线，向后兼容：缺字段零值）。
 type stateAccount struct {
-	ManualDisabled bool      `json:"manual_disabled"`
-	ForceEnabled   bool      `json:"force_enabled,omitempty"`
-	BalanceKnown   bool      `json:"balance_known"`
-	Credits        int64     `json:"credits"`
-	CreditsTotal   int64     `json:"credits_total,omitempty"`
-	Disabled       bool      `json:"disabled"`
-	Paused         bool      `json:"paused,omitempty"`
-	Reason         string    `json:"reason,omitempty"`
-	Until          time.Time `json:"until,omitempty"`
-	CoolKind       CoolKind  `json:"cool_kind"`
-	SuccessCount   int64     `json:"success_count,omitempty"`
+	ManualDisabled bool  `json:"manual_disabled"`
+	ForceEnabled   bool  `json:"force_enabled,omitempty"`
+	BalanceKnown   bool  `json:"balance_known"`
+	Credits        int64 `json:"credits"`
+	CreditsTotal   int64 `json:"credits_total,omitempty"`
+	Disabled       bool  `json:"disabled"`
+	Banned         bool  `json:"banned,omitempty"`
+	Paused         bool  `json:"paused,omitempty"`
+	// ImportCooldownUntil 导入冷却截止；仅在仍有效时落盘/恢复。
+	ImportCooldownUntil *time.Time `json:"import_cooldown_until,omitempty"`
+	Reason              string     `json:"reason,omitempty"`
+	Until               time.Time  `json:"until,omitempty"`
+	CoolKind            CoolKind   `json:"cool_kind"`
+	SuccessCount        int64      `json:"success_count,omitempty"`
 	// err_total 累计错误计数。旧版 err_count（连续错误）仍可读：加载时映射到 err_total，
 	// 仅作一次性迁移，不再回写 err_count。
 	ErrTotal    int64     `json:"err_total,omitempty"`
@@ -525,7 +580,8 @@ type stateModelCost struct {
 
 // stateFile 持久化格式。
 type stateFile struct {
-	Accounts map[string]stateAccount `json:"accounts"`
+	Accounts       map[string]stateAccount `json:"accounts"`
+	ModelLatencies map[string][]int64      `json:"model_latencies,omitempty"`
 }
 
 // flushInterval 后台落盘周期。
@@ -589,6 +645,9 @@ func (e *entry) balanceBelowGuard() bool {
 
 // isBlocked 判断该账号是否处于隔离待授权集合 (令牌失效、UNAUTHORIZED、TOKEN_EXPIRED 等)
 func (e *entry) isBlocked() bool {
+	if e.banned {
+		return true
+	}
 	if !e.disabled && !e.manualDisabled {
 		return false
 	}
@@ -602,4 +661,11 @@ func (e *entry) isBlocked() bool {
 		strings.Contains(r, "auth_forbidden") ||
 		strings.Contains(r, "request illegal") ||
 		strings.Contains(r, "invalid token")
+}
+
+// isBanned reports an explicit upstream ban/permanent suspension. It is kept
+// separate from the broader token-isolation predicate so the panel can show
+// 封号 without mislabeling ordinary 11140 re-login failures.
+func (e *entry) isBanned() bool {
+	return e != nil && e.banned
 }

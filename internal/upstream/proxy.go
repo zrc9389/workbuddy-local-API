@@ -123,17 +123,17 @@ func (s safeProxyTransport) CloseIdleConnections() {
 }
 func ValidateProxyURL(raw string) error { return auth.ValidateProxyURL(raw) }
 
-// TLSProfileValue 返回客户端当前生效的 TLS 拟态档位（chrome_auto / go_h1）。
+// TLSProfileValue 返回客户端当前生效的 TLS 拟态档位（node_official / chrome_auto / go_h1）。
 func (c *Client) TLSProfileValue() string {
 	if c == nil {
-		return TLSProfileChromeAuto
+		return TLSProfileNodeOfficial
 	}
 	return c.effectiveTLSProfile()
 }
 
 // NewProxyRoundTripper 构造独立代理传输层（供 panel OAuth 登录等外部调用方复用）：
-// tlsProfile != "go_h1" 时默认采用 uTLS HelloChrome_Auto + HTTP/2 代理传输层，
-// 否则回落标准 Go http.Transport。
+// node_official 采用 Node API H1 + Chrome Web 分流；chrome_auto 全量 Chrome 133；
+// go_h1 回落标准 Go http.Transport。
 func NewProxyRoundTripper(proxyURL, tlsProfile string) (http.RoundTripper, error) {
 	raw := strings.TrimSpace(proxyURL)
 	if err := auth.ValidateProxyURL(raw); err != nil {
@@ -143,7 +143,7 @@ func NewProxyRoundTripper(proxyURL, tlsProfile string) (http.RoundTripper, error
 	if err != nil {
 		return nil, err
 	}
-	profile := strings.ToLower(strings.TrimSpace(tlsProfile))
+	profile := NormalizeTLSProfile(tlsProfile)
 	if profile == TLSProfileGoH1 {
 		tr := newTransport()
 		tr.Proxy = http.ProxyURL(u)
@@ -153,7 +153,7 @@ func NewProxyRoundTripper(proxyURL, tlsProfile string) (http.RoundTripper, error
 		tr.IdleConnTimeout = idleConnTimeout
 		return tr, nil
 	}
-	return newUTLSProxyTransport(newTransport(), u)
+	return newUTLSProxyTransportForProfile(newTransport(), u, profile)
 }
 func (c *Client) ForgetTransport(uid string) {
 	if c == nil {
@@ -289,7 +289,7 @@ func (c *Client) accountTransport(base *http.Client, a *auth.Auth) http.RoundTri
 		clone.IdleConnTimeout = idleConnTimeout
 		rt = clone
 	} else {
-		ut, err := newUTLSProxyTransport(tr, u)
+		ut, err := newUTLSProxyTransportForProfile(tr, u, profile)
 		if err != nil {
 			return proxyFailure{}
 		}

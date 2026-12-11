@@ -262,6 +262,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		delta.HasLatencyMs = true
 		delta.LatencyMs = latencyMs
+		delta.HasTTFBMs = true
+		if ttfb > 0 {
+			ms := ttfb.Milliseconds()
+			if ms < 1 {
+				ms = 1
+			}
+			delta.TTFBMs = ms
+		}
 
 		// HasCompletionTokens 是「本次有没有 token 观测」的独立判断，与速率怎么算
 		// 无关，所以留在调用点；速率本身的边界（TTFB 缺失/超界）收在 tokensPerSecond。
@@ -357,6 +365,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		chatMeta.ConversationRequestID = session.TurnRequestID("")
 	}
 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
+	if sessKey != "" || turnKey != "" {
+		step, prevMessageID, messageID := session.NextHarnessStep(sessKey + "\x00" + turnKey)
+		chatMeta.HarnessStep = step
+		chatMeta.PreviousMessageID = prevMessageID
+		chatMeta.MessageID = messageID
+	}
 
 	if active, rem := h.restrict.active(); active {
 		secs := int(math.Ceil(rem.Seconds()))
@@ -415,6 +429,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	boundUID := stickyUID
 	isSpillover := false
+	poolAllBusy := false
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
@@ -452,12 +467,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if acct == nil {
 			st.status = http.StatusServiceUnavailable
-			// 记下"是不是模型级阻塞"。选号返回 nil 有两种完全不同的成因：
-			//   (a) 池子真的没有可用号（账号级冷却/在途占满/积分保底）；
-			//   (b) 号都在，但每个号都对这个模型处于模型级冷却（11102/6004）。
-			// 两者此前都报 no_healthy_account，导致「模型不可用」被读成「号全挂了」。
-			// 在这里取一次快照，供下方错误构造区分。
 			modelBlock = h.cfg.Pool.ModelBlocked(bareModel)
+			poolAllBusy = h.cfg.Pool.AllBusyForRealm(tried, bareModel, realm)
 			break
 		}
 		st.uid = acct.UID
@@ -532,6 +543,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			if isCrossAccount {
 				attemptMeta.ConversationID = ""
+				attemptMeta.SuppressConversationID = true
 			}
 			ra, closer, rerr := payload.OpenReaderAt()
 			if rerr != nil {
@@ -546,6 +558,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			attemptBody := body
 			if isCrossAccount {
 				attemptMeta.ConversationID = ""
+				attemptMeta.SuppressConversationID = true
 				attemptBody = upstream.StripConversationID(attemptBody)
 			}
 			rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, attemptBody, clientIP, attemptMeta)
@@ -949,7 +962,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if waiter, ok := w.(interface{ beginLiveStreamWait() }); ok && waiter != nil {
 			waiter.beginLiveStreamWait()
 		}
-		resp, responseSpool, err := upstream.AggregateSpoolWithObserver(rc, observer)
+		stats := newChatStatsReaderSince(rc, st.start)
+		resp, responseSpool, err := upstream.AggregateSpoolWithObserver(stats, observer)
 		rc.Close()
 		if err == nil && !payload.IsSpool && aggregateStarved(resp) && !liveResponseStarted(w) {
 			if starvedBody, ok := starvedRetryBodyWithFloor(body, 0); ok {
@@ -957,13 +971,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					starvedBody = upstream.StripConversationID(starvedBody)
 				}
 				if sRC, sStatus, _, sErr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, starvedBody, clientIP, attemptMeta); sErr == nil && sStatus < 400 && sRC != nil {
-					sResp, sSpool, aErr := upstream.AggregateSpoolWithObserver(resource.LimitResponse(sRC, 32<<20), observer)
+					sStats := newChatStatsReaderSince(sRC, attemptStarted)
+					sResp, sSpool, aErr := upstream.AggregateSpoolWithObserver(resource.LimitResponse(sStats, 32<<20), observer)
 					sRC.Close()
 					if aErr == nil && !aggregateStarved(sResp) {
 						if responseSpool != nil {
 							_ = responseSpool.Close()
 						}
 						resp, responseSpool = sResp, sSpool
+						stats = sStats
 					} else if sSpool != nil {
 						_ = sSpool.Close()
 					}
@@ -979,8 +995,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if responseSpool != nil {
 			defer responseSpool.Close()
 		}
+		st.ttfb = stats.TTFB()
 		if err != nil {
-			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, stats.TTFB())
 			h.cfg.Pool.NoteFailures(acct.UID)
 			if stickyUID != "" && acct.UID == stickyUID {
 				unbindSticky()
@@ -998,7 +1015,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.cacheHit, st.cacheMiss, st.hasCache = int64(hit), int64(miss), true
 			}
 		}
-		recordAttempt(acct.UID, usageDeltaFromResponse(resp), credit, hasCredit, attemptStarted, 0)
+		recordAttempt(acct.UID, usageDeltaFromResponse(resp), credit, hasCredit, attemptStarted, stats.TTFB())
 		if st.hasCache {
 			cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, st.cacheHit, st.cacheMiss)
 		}
@@ -1055,6 +1072,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	} else if errors.Is(lastErr, errUpstreamTimeout) {
 		code = "upstream_timeout"
 		msg = "upstream timed out: rotation stopped (another account would hit the same slow upstream), please retry later"
+	} else if lastErr == nil && !modelBlock.Blocked && poolAllBusy {
+		status = http.StatusTooManyRequests
+		code = "pool_busy"
+		msg = "all healthy accounts are busy in-flight; please retry shortly"
+		retryAfterSec = 5
+		hint = "pool_busy: all healthy accounts reached max_in_flight; retry after Retry-After"
 	}
 	var ue *upstream.Error
 	if errors.As(lastErr, &ue) {

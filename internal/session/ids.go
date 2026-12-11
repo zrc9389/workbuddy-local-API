@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"time"
 )
 
 // ResolveConversationID 从请求体提取会话头族的 conversationId（snake/camel 双形态，
@@ -54,6 +55,59 @@ func NewMessageID() string {
 	}
 	// 熵源故障的极端兜底：仍保证 32 hex（fallbackID 不 panic、不空串）。
 	return fmt.Sprintf("%016x%016x", uint64(rand.Uint64())|1, rand.Uint64())
+}
+
+// NewSpanID 生成 16 位 hex 链路 Span ID。
+func NewSpanID() string {
+	b := make([]byte, 8)
+	if _, err := cryptorand.Read(b); err == nil {
+		return hex.EncodeToString(b)
+	}
+	return fmt.Sprintf("%016x", uint64(rand.Uint64())|1)
+}
+
+// NewTimeOrderedID 生成 UUIDv7 形态的时间有序标识（xxxxxxxx-xxxx-7xxx-yxxx-xxxxxxxxxxxx）。
+func NewTimeOrderedID() string {
+	b := make([]byte, 16)
+	if _, err := cryptorand.Read(b); err != nil {
+		for i := range b {
+			b[i] = byte(rand.Uint64())
+		}
+	}
+	ms := uint64(time.Now().UnixMilli())
+	return formatUUIDv7(ms, b[6:])
+}
+
+// SeededTimeOrderedID 基于稳定键和毫秒时间戳构造确定性 UUIDv7 形态 ID。
+func SeededTimeOrderedID(seed string) string {
+	sum := sha256.Sum256([]byte(deriveSalt + "|uuidv7|" + seed))
+	// 使用进程启动内固定窗口基准 + seed 哈希末位保证同会话恒定且符合 UUIDv7 位布局
+	var randBytes [10]byte
+	copy(randBytes[:], sum[6:16])
+	ms := uint64(1796200000000) + uint64(sum[0])<<16 + uint64(sum[1])<<8 + uint64(sum[2])
+	return formatUUIDv7(ms, randBytes[:])
+}
+
+func formatUUIDv7(ms uint64, randTail []byte) string {
+	var b [16]byte
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	if len(randTail) >= 10 {
+		copy(b[6:], randTail[:10])
+	}
+	b[6] = (b[6] & 0x0f) | 0x70 // version 7
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		uint32(b[0])<<24|uint32(b[1])<<16|uint32(b[2])<<8|uint32(b[3]),
+		uint16(b[4])<<8|uint16(b[5]),
+		uint16(b[6])<<8|uint16(b[7]),
+		uint16(b[8])<<8|uint16(b[9]),
+		uint64(b[10])<<40|uint64(b[11])<<32|uint64(b[12])<<24|uint64(b[13])<<16|uint64(b[14])<<8|uint64(b[15]),
+	)
 }
 
 // deriveSalt 进程启动随机盐：对所有稳定聚合 ID 的纯派生统一加盐，使派生值无法

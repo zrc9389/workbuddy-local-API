@@ -70,6 +70,10 @@ test('index.html isolates mobile overrides inside @media (max-width: 767px) and 
   assert.match(mobileBlock, /#project-page-view[\s\S]*overflow-y:\s*auto\s*!important/);
   assert.match(mobileBlock, /#editorial-scale-shell[\s\S]*transform:\s*none\s*!important/);
   assert.match(mobileBlock, /#chapter-nav[\s\S]*overflow-x:\s*auto\s*!important/);
+  assert.match(mobileBlock, /#chapter-nav\s*\{[\s\S]*?justify-content:\s*flex-start\s*!important/);
+  assert.match(mobileBlock, /#chapter-nav\s*\{[\s\S]*?-webkit-overflow-scrolling:\s*touch/);
+  assert.match(mobileBlock, /\.chapter-btn[\s\S]*?flex-shrink:\s*0\s*!important/);
+  assert.match(mobileBlock, /#chapter-nav\s*>\s*\.chapter-link[\s\S]*?flex-shrink:\s*0\s*!important/);
   assert.match(mobileBlock, /flex-direction:\s*column\s*!important/);
   assert.match(mobileBlock, /#preview-canvas[\s\S]*max-width:\s*320px\s*!important[\s\S]*height:\s*260px\s*!important/);
   assert.match(mobileBlock, /#password-container\s*>\s*div[\s\S]*max-width:\s*calc\(100vw - 36px\)/);

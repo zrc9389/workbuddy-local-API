@@ -110,5 +110,8 @@ func (p *Panel) loadModelsCache() {
 			d.LastFail = time.Time{}
 		}
 		p.modelsCache[realm] = &panelModelsSnapshot{infos: d.Infos, fetched: d.Fetched, lastFail: d.LastFail, lastErr: "上游模型查询失败（缓存）"}
+		if p.cfg.ModelsSynced != nil && len(d.Infos) > 0 {
+			p.cfg.ModelsSynced(realm, append([]upstream.ModelInfo(nil), d.Infos...), d.Fetched)
+		}
 	}
 }

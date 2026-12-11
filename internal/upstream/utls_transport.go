@@ -15,8 +15,9 @@ import (
 	"sync"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
-	"golang.org/x/net/http2"
+	fhttp "github.com/bogdanfinn/fhttp"
+	fhttp2 "github.com/bogdanfinn/fhttp/http2"
+	butls "github.com/bogdanfinn/utls"
 	xproxy "golang.org/x/net/proxy"
 )
 
@@ -28,31 +29,6 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
-}
-
-// utlsConnAdapter 将 *utls.UConn 适配为提供标准库 ConnectionState() tls.ConnectionState 的 net.Conn，
-// 供 golang.org/x/net/http2 读取 NegotiatedProtocol 与填充 http.Response.TLS。
-type utlsConnAdapter struct {
-	*utls.UConn
-}
-
-func (c *utlsConnAdapter) ConnectionState() tls.ConnectionState {
-	st := c.UConn.ConnectionState()
-	return tls.ConnectionState{
-		Version:                     st.Version,
-		HandshakeComplete:           st.HandshakeComplete,
-		DidResume:                   st.DidResume,
-		CipherSuite:                 st.CipherSuite,
-		NegotiatedProtocol:          st.NegotiatedProtocol,
-		NegotiatedProtocolIsMutual:  st.NegotiatedProtocolIsMutual,
-		ServerName:                  st.ServerName,
-		PeerCertificates:            st.PeerCertificates,
-		VerifiedChains:              st.VerifiedChains,
-		SignedCertificateTimestamps: st.SignedCertificateTimestamps,
-		OCSPResponse:                st.OCSPResponse,
-		TLSUnique:                   st.TLSUnique,
-		ECHAccepted:                 st.ECHAccepted,
-	}
 }
 
 // cancelOnCloseBody 在响应 Body 关闭时释放派生上下文，避免在 SSE 流读取期间提前取消上下文。
@@ -144,20 +120,30 @@ func (b *shieldedReqBody) unshield(forceClose bool) {
 	}
 }
 
-// utlsProxyTransport 为单个账号独占的 uTLS + HTTP/2 拟态代理传输层：
-//   - 明文 http:// 请求走每账号独立克隆的 h1PlainTr（经代理，保持兼容）；
+// utlsProxyTransport 为单个账号独占的 uTLS + fhttp 拟态代理传输层：
+//   - 明文 http:// 请求走每账号独立克隆的 fhttp h1PlainTr（经代理，保持兼容）；
 //   - 加密 https:// 请求严格先穿透账号代理隧道（HTTP/HTTPS CONNECT 或 SOCKS5 远端解析），
-//     再执行 utls.HelloChrome_Auto 握手，按 ALPN 协商结果零双重握手分发到独占的 h2Tr 或 h1TLSTr。
+//     再按 profile 执行 Chrome 133 或 Node v22.21.1 ClientHello，按 ALPN 结果分发到
+//     独占的 h2Tr（仅 Chrome）或 h1TLSTr。
 type utlsProxyTransport struct {
+	profile               string
 	proxyURL              *url.URL
 	dialCtx               func(ctx context.Context, network, addr string) (net.Conn, error)
 	baseTLSConfig         *tls.Config
 	tlsHandshakeTimeout   time.Duration
 	responseHeaderTimeout time.Duration
 
-	h1PlainTr *http.Transport
-	h2Tr      *http2.Transport
-	h1TLSTr   *http.Transport
+	h1PlainTr *fhttp.Transport
+	h2Tr      *fhttp2.Transport
+	h1TLSTr   *fhttp.Transport
+
+	// webFallback 仅 node_official 外层持有：明确浏览器 Web 请求（x-client-platform=web
+	// 或 Chrome UA）回落独立 Chrome 133 H2/H1 传输层，避免与 Node API 的 H1 连接/协议
+	// 缓存发生串线。
+	webFallback *utlsProxyTransport
+
+	// sessionCache 按账号独占：同一 UID 复用 TLS Session Ticket，严禁跨账号共享。
+	sessionCache butls.ClientSessionCache
 
 	mu         sync.Mutex
 	protoCache map[string]string
@@ -165,6 +151,29 @@ type utlsProxyTransport struct {
 }
 
 func newUTLSProxyTransport(base *http.Transport, proxyURL *url.URL) (*utlsProxyTransport, error) {
+	return newUTLSProxyTransportSingle(base, proxyURL, TLSProfileChromeAuto)
+}
+
+// newUTLSProxyTransportForProfile 按配置构造单账号拟态传输层。node_official 会同时
+// 构造 Node API H1 与 Chrome Web H2 两套独立连接池/协议缓存/session cache。
+func newUTLSProxyTransportForProfile(base *http.Transport, proxyURL *url.URL, tlsProfile string) (*utlsProxyTransport, error) {
+	profile := NormalizeTLSProfile(tlsProfile)
+	if profile == TLSProfileNodeOfficial {
+		node, err := newUTLSProxyTransportSingle(base, proxyURL, profile)
+		if err != nil {
+			return nil, err
+		}
+		chrome, err := newUTLSProxyTransportSingle(base, proxyURL, TLSProfileChromeAuto)
+		if err != nil {
+			return nil, err
+		}
+		node.webFallback = chrome
+		return node, nil
+	}
+	return newUTLSProxyTransportSingle(base, proxyURL, profile)
+}
+
+func newUTLSProxyTransportSingle(base *http.Transport, proxyURL *url.URL, profile string) (*utlsProxyTransport, error) {
 	if proxyURL == nil {
 		return nil, errors.New("proxy URL is nil")
 	}
@@ -204,47 +213,57 @@ func newUTLSProxyTransport(base *http.Transport, proxyURL *url.URL) (*utlsProxyT
 		hdrTimeout = base.ResponseHeaderTimeout
 	}
 
-	var h1PlainTr *http.Transport
-	if base != nil {
-		h1PlainTr = base.Clone()
-	} else {
-		h1PlainTr = newTransport()
+	h1PlainTr := &fhttp.Transport{
+		Proxy:               fhttp.ProxyURL(&proxyCopy),
+		DialContext:         dialCtx,
+		TLSClientConfig:     toUTLSConfig(baseTLS, "", nil),
+		TLSHandshakeTimeout: hsTimeout,
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 2,
+		MaxConnsPerHost:     4,
+		IdleConnTimeout:     idleConnTimeout,
+		DisableCompression:  true,
+		// 非 nil 空 map：显式关闭 fhttp.Transport 的隐式 HTTP/2，明文路径只走 h1。
+		TLSNextProto: make(map[string]func(authority string, c *butls.Conn) fhttp.RoundTripper),
 	}
-	h1PlainTr.Proxy = http.ProxyURL(&proxyCopy)
-	h1PlainTr.MaxIdleConns = 4
-	h1PlainTr.MaxIdleConnsPerHost = 2
-	h1PlainTr.MaxConnsPerHost = 4
-	h1PlainTr.IdleConnTimeout = idleConnTimeout
-	h1PlainTr.DisableCompression = true
 
 	u := &utlsProxyTransport{
+		profile:               profile,
 		proxyURL:              &proxyCopy,
 		dialCtx:               dialCtx,
 		baseTLSConfig:         baseTLS,
 		tlsHandshakeTimeout:   hsTimeout,
 		responseHeaderTimeout: hdrTimeout,
 		h1PlainTr:             h1PlainTr,
+		sessionCache:          butls.NewLRUClientSessionCache(chrome133SessionCacheSize),
 		protoCache:            make(map[string]string),
 		handoff:               make(map[string][]*handoffEntry),
 	}
 
-	u.h2Tr = &http2.Transport{
-		DialTLSContext:             u.dialH2TLSContext,
-		DisableCompression:         true,
-		AllowHTTP:                  false,
-		StrictMaxConcurrentStreams: true,
-		ReadIdleTimeout:            h2ReadIdleTimeout,
-		PingTimeout:                h2PingTimeout,
-		IdleConnTimeout:            idleConnTimeout,
+	if profile != TLSProfileNodeOfficial {
+		u.h2Tr = &fhttp2.Transport{
+			DialTLS:                    u.dialH2TLS,
+			DisableCompression:         true,
+			AllowHTTP:                  false,
+			StrictMaxConcurrentStreams: true,
+			ReadIdleTimeout:            h2ReadIdleTimeout,
+			PingTimeout:                h2PingTimeout,
+			IdleConnTimeout:            idleConnTimeout,
+			Settings:                   chrome133H2Settings(),
+			SettingsOrder:              chrome133H2SettingsOrder(),
+			ConnectionFlow:             chrome133ConnectionFlow,
+			PseudoHeaderOrder:          chrome133PseudoHeaderOrder(),
+			HeaderPriority:             chrome133HeaderPriority(),
+		}
 	}
 
-	u.h1TLSTr = &http.Transport{
+	u.h1TLSTr = &fhttp.Transport{
 		Proxy: nil,
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			return nil, errors.New("direct dial prohibited on uTLS HTTPS transport")
 		},
 		DialTLSContext:        u.dialH1TLSContext,
-		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		TLSNextProto:          make(map[string]func(authority string, c *butls.Conn) fhttp.RoundTripper),
 		TLSHandshakeTimeout:   hsTimeout,
 		MaxIdleConns:          4,
 		MaxIdleConnsPerHost:   2,
@@ -261,9 +280,12 @@ func (u *utlsProxyTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if req == nil || req.URL == nil {
 		return nil, errors.New("nil request or url")
 	}
+	if u.webFallback != nil && isBrowserWebRequest(req) {
+		return u.webFallback.RoundTrip(req)
+	}
 	switch strings.ToLower(req.URL.Scheme) {
 	case "http":
-		return u.h1PlainTr.RoundTrip(req)
+		return u.roundTripPlain(req)
 	case "https":
 		// 经代理 + uTLS 拟态发送
 	default:
@@ -280,7 +302,7 @@ func (u *utlsProxyTransport) RoundTrip(req *http.Request) (*http.Response, error
 			}
 			return nil, err
 		}
-		if alpn == "h2" {
+		if alpn == "h2" && u.profile != TLSProfileNodeOfficial {
 			proto = "h2"
 		} else {
 			proto = "http/1.1"
@@ -299,12 +321,12 @@ func (u *utlsProxyTransport) RoundTrip(req *http.Request) (*http.Response, error
 		firstReq = &reqCopy
 	}
 
-	if proto == "h2" {
+	if proto == "h2" && u.h2Tr != nil {
 		resp, err := u.roundTripH2(firstReq)
 		var sw *alpnSwitchError
 		if errors.As(err, &sw) && sw.proto == "http/1.1" {
 			defer u.releaseUnusedHandoff(authority, sw.entry)
-			return u.h1TLSTr.RoundTrip(req)
+			return u.roundTripH1(req)
 		}
 		if bodyShield != nil {
 			bodyShield.unshield(err != nil)
@@ -312,7 +334,7 @@ func (u *utlsProxyTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return resp, err
 	}
 
-	resp, err := u.h1TLSTr.RoundTrip(firstReq)
+	resp, err := u.roundTripH1(firstReq)
 	var sw *alpnSwitchError
 	if errors.As(err, &sw) && sw.proto == "h2" {
 		defer u.releaseUnusedHandoff(authority, sw.entry)
@@ -324,12 +346,36 @@ func (u *utlsProxyTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return resp, err
 }
 
+// roundTripPlain 让明文 HTTP 也走 fhttp.Transport，确保 HeaderOrderKey 生效；
+// 请求仍严格经账号代理（h1PlainTr.Proxy），不会直连。
+func (u *utlsProxyTransport) roundTripPlain(req *http.Request) (*http.Response, error) {
+	resp, err := u.h1PlainTr.RoundTrip(toFHTTPRequestWithProfile(req, u.profile))
+	if err != nil {
+		return nil, err
+	}
+	return fromFHTTPResponse(resp, req), nil
+}
+
+// roundTripH1 走 fhttp.Transport HTTPS/1.1 路径，保留 HeaderOrderKey 原样大小写与顺序。
+func (u *utlsProxyTransport) roundTripH1(req *http.Request) (*http.Response, error) {
+	resp, err := u.h1TLSTr.RoundTrip(toFHTTPRequestWithProfile(req, u.profile))
+	if err != nil {
+		return nil, err
+	}
+	return fromFHTTPResponse(resp, req), nil
+}
+
 // roundTripH2 在响应头到达前施加 responseHeaderTimeout 保护；
 // 响应头到达后立刻停表且不取消上下文，直到 resp.Body.Close() 才释放派生上下文，绝不掐断 SSE 长流。
 func (u *utlsProxyTransport) roundTripH2(req *http.Request) (*http.Response, error) {
+	fReq := toFHTTPRequestWithProfile(req, TLSProfileChromeAuto)
 	timeout := u.responseHeaderTimeout
 	if timeout <= 0 {
-		return u.h2Tr.RoundTrip(req)
+		resp, err := u.h2Tr.RoundTrip(fReq)
+		if err != nil {
+			return nil, err
+		}
+		return fromFHTTPResponse(resp, req), nil
 	}
 
 	ctx, cancel := context.WithCancel(req.Context())
@@ -347,7 +393,7 @@ func (u *utlsProxyTransport) roundTripH2(req *http.Request) (*http.Response, err
 		mu.Unlock()
 	})
 
-	resp, err := u.h2Tr.RoundTrip(req.WithContext(ctx))
+	resp, err := u.h2Tr.RoundTrip(fReq.WithContext(ctx))
 
 	mu.Lock()
 	done = true
@@ -371,18 +417,23 @@ func (u *utlsProxyTransport) roundTripH2(req *http.Request) (*http.Response, err
 	}
 	if resp.Body == nil {
 		cancel()
-		return resp, nil
+		return fromFHTTPResponse(resp, req), nil
 	}
 	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
-	return resp, nil
+	return fromFHTTPResponse(resp, req), nil
 }
 
-func (u *utlsProxyTransport) dialH2TLSContext(ctx context.Context, _, addr string, _ *tls.Config) (net.Conn, error) {
+// dialH2TLS 是 fhttp/http2.Transport 的拨号钩子（该库无带 context 的变体）。
+// 代理隧道与 TLS 握手内部均有 10s 超时；返回的 UConn 必须完成 h2 ALPN 协商。
+func (u *utlsProxyTransport) dialH2TLS(_, addr string, _ *butls.Config) (net.Conn, error) {
+	if u.profile == TLSProfileNodeOfficial || u.h2Tr == nil {
+		return nil, errors.New("HTTP/2 dial prohibited under node_official profile")
+	}
 	authority := canonicalAddr(addr)
 	if conn := u.takeHandoff(authority, "h2"); conn != nil {
 		return conn, nil
 	}
-	conn, alpn, err := u.dialUTLS(ctx, authority)
+	conn, alpn, err := u.dialUTLS(context.Background(), authority)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +466,7 @@ func (u *utlsProxyTransport) dialH1TLSContext(ctx context.Context, _, addr strin
 	return nil, &alpnSwitchError{proto: "h2", entry: entry}
 }
 
-// dialUTLS 强制先经账号代理建立隧道，再在隧道上执行 uTLS HelloChrome_Auto 握手。
+// dialUTLS 强制先经账号代理建立隧道，再在隧道上执行对应 profile 的 ClientHello 握手。
 func (u *utlsProxyTransport) dialUTLS(ctx context.Context, authority string) (net.Conn, string, error) {
 	rawConn, err := u.dialProxyTunnel(ctx, authority)
 	if err != nil {
@@ -423,15 +474,7 @@ func (u *utlsProxyTransport) dialUTLS(ctx context.Context, authority string) (ne
 	}
 
 	serverName := extractHost(authority)
-	ucfg := &utls.Config{
-		ServerName: serverName,
-	}
-	if u.baseTLSConfig != nil {
-		ucfg.RootCAs = u.baseTLSConfig.RootCAs
-		ucfg.InsecureSkipVerify = u.baseTLSConfig.InsecureSkipVerify
-		ucfg.MinVersion = u.baseTLSConfig.MinVersion
-		ucfg.MaxVersion = u.baseTLSConfig.MaxVersion
-	}
+	ucfg := toUTLSConfig(u.baseTLSConfig, serverName, u.sessionCache)
 
 	timeout := u.tlsHandshakeTimeout
 	if timeout <= 0 {
@@ -440,15 +483,29 @@ func (u *utlsProxyTransport) dialUTLS(ctx context.Context, authority string) (ne
 	hCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// 保持 HelloChrome_Auto 原生 ClientHello（含 ["h2", "http/1.1"] ALPN），绝不篡改/删减扩展列表。
-	uconn := utls.UClient(rawConn, ucfg, utls.HelloChrome_Auto)
+	var uconn *butls.UConn
+	if u.profile == TLSProfileNodeOfficial {
+		ucfg.NextProtos = []string{nodeOfficialALPN}
+		// 自定义 ClientHelloSpec 不含 pre_shared_key；缓存里若有 ticket，uTLS 默认会
+		// 尝试恢复并 panic。保持 session cache 按账号隔离，但无 PSK 扩展时不恢复。
+		ucfg.PreferSkipResumptionOnNilExtension = true
+		uconn = butls.UClient(rawConn, ucfg, butls.HelloCustom, false, false, false)
+		if err := uconn.ApplyPreset(newNodeOfficialClientHelloSpec()); err != nil {
+			_ = rawConn.Close()
+			return nil, "", err
+		}
+	} else {
+		ucfg.NextProtos = []string{"h2", "http/1.1"}
+		// 锁定 Chrome 133 Windows 指纹（GREASE + ALPN h2,http/1.1），绝不篡改/删减扩展列表。
+		uconn = butls.UClient(rawConn, ucfg, butls.HelloChrome_133, false, false, false)
+	}
 	if err := uconn.HandshakeContext(hCtx); err != nil {
 		_ = rawConn.Close()
 		return nil, "", err
 	}
 
 	alpn := uconn.ConnectionState().NegotiatedProtocol
-	return &utlsConnAdapter{UConn: uconn}, alpn, nil
+	return uconn, alpn, nil
 }
 
 // dialProxyTunnel 按账号代理协议建立至 targetAddr 的隧道连接；绝不允许任何直连公网回退。
@@ -668,6 +725,9 @@ func (u *utlsProxyTransport) releaseUnusedHandoff(authority string, target *hand
 func (u *utlsProxyTransport) CloseIdleConnections() {
 	if u == nil {
 		return
+	}
+	if u.webFallback != nil {
+		u.webFallback.CloseIdleConnections()
 	}
 	if u.h2Tr != nil {
 		u.h2Tr.CloseIdleConnections()

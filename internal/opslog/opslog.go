@@ -43,10 +43,12 @@ const (
 )
 
 type FailedAccountItem struct {
-	Name   string `json:"name,omitempty"`
-	UID8   string `json:"uid8,omitempty"`
-	Step   string `json:"step,omitempty"`
-	Reason string `json:"reason"`
+	Name        string `json:"name,omitempty"`
+	UID8        string `json:"uid8,omitempty"`
+	Step        string `json:"step,omitempty"`
+	Reason      string `json:"reason"`
+	Expired     bool   `json:"expired,omitempty"`
+	FailureKind string `json:"failure_kind,omitempty"`
 }
 
 type TaskAccountReturn struct {
@@ -62,12 +64,22 @@ type TaskAccountReturn struct {
 	CreditsDelta      int64     `json:"credits_delta,omitempty"`
 	TokenExpiresAt    int64     `json:"token_expires_at,omitempty"`
 	TokenRemainingSec int64     `json:"token_remaining_sec,omitempty"`
+	Expired           bool      `json:"expired,omitempty"`
+	FailureKind       string    `json:"failure_kind,omitempty"`
+	StartedAt         time.Time `json:"started_at,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at,omitempty"`
 }
 
 var opslogCST = time.FixedZone("CST", 8*60*60)
 
 func opslogDate(t time.Time) string {
 	return t.In(opslogCST).Format("2006-01-02")
+}
+
+// ActivePinned reports whether a pinned event is still active for the current
+// CST natural day. Pinned daily summaries auto-unpin across day boundaries.
+func ActivePinned(ev Event, now time.Time) bool {
+	return ev.Pinned && opslogDate(ev.Time) == opslogDate(now)
 }
 
 type FailedSubItem struct {
@@ -82,7 +94,9 @@ type Event struct {
 	Kind                string              `json:"kind"`
 	KindLabel           string              `json:"kind_label,omitempty"`
 	Status              string              `json:"status"`           // ok | warn | error
-	Source              string              `json:"source,omitempty"` // auto | manual | system
+	Source              string              `json:"source,omitempty"` // auto | manual | mobile | system
+	SourceLabel         string              `json:"source_label,omitempty"`
+	Pinned              bool                `json:"pinned,omitempty"`
 	Summary             string              `json:"summary"`
 	Detail              string              `json:"detail,omitempty"`
 	DurationMS          int64               `json:"duration_ms,omitempty"`
@@ -92,6 +106,7 @@ type Event struct {
 	Succeeded           int                 `json:"succeeded,omitempty"`
 	Skipped             int                 `json:"skipped,omitempty"`
 	Failed              int                 `json:"failed,omitempty"`
+	Expired             int                 `json:"expired,omitempty"`
 	FailedAccounts      []FailedAccountItem `json:"failed_accounts,omitempty"`
 	AccountReturns      []TaskAccountReturn `json:"account_returns,omitempty"`
 	NodesSucceeded      int                 `json:"nodes_succeeded,omitempty"`
@@ -109,10 +124,12 @@ type Event struct {
 
 type Store struct {
 	mu      sync.Mutex
+	nowMu   sync.Mutex
 	dir     string
 	maxFile int64
 	recent  []Event
 	seq     atomic.Uint64
+	rev     atomic.Uint64
 	nowFn   func() time.Time
 }
 
@@ -129,11 +146,44 @@ func New(dir string) *Store {
 	return s
 }
 
+func (s *Store) SetNowFn(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	s.nowMu.Lock()
+	if fn != nil {
+		s.nowFn = fn
+	} else {
+		s.nowFn = time.Now
+	}
+	s.nowMu.Unlock()
+}
+
 func (s *Store) now() time.Time {
-	if s != nil && s.nowFn != nil {
-		return s.nowFn()
+	if s == nil {
+		return time.Now()
+	}
+	s.nowMu.Lock()
+	fn := s.nowFn
+	s.nowMu.Unlock()
+	if fn != nil {
+		return fn()
 	}
 	return time.Now()
+}
+
+// Now returns the current time using the store clock.
+func (s *Store) Now() time.Time {
+	return s.now()
+}
+
+// Revision returns a monotonic change sequence. It lets read-side caches skip
+// expensive disk scans when no event has been written since the last read.
+func (s *Store) Revision() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.rev.Load()
 }
 
 func kindLabelFor(kind string) string {
@@ -160,6 +210,26 @@ func kindLabelFor(kind string) string {
 		return "系统异常"
 	default:
 		return "系统事件"
+	}
+}
+
+// SourceLabel returns the user-facing origin label used by Web and mobile logs.
+func SourceLabel(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "auto":
+		return "自动排程"
+	case "manual":
+		return "VPS / 运维"
+	case "mobile":
+		return "移动设备（APP）"
+	case "recovery":
+		return "断点续跑"
+	case "system":
+		return "系统运行"
+	case "api":
+		return "模型接口"
+	default:
+		return "系统"
 	}
 }
 
@@ -219,6 +289,9 @@ func sanitizeEvent(e Event) Event {
 	if e.KindLabel == "" {
 		e.KindLabel = kindLabelFor(e.Kind)
 	}
+	if e.SourceLabel == "" {
+		e.SourceLabel = SourceLabel(e.Source)
+	}
 	if e.Status != StatusOK && e.Status != StatusWarn && e.Status != StatusError {
 		switch {
 		case e.Failed > 0 || e.SubsFailed > 0 || (e.NodesFailed > 0 && e.NodesSucceeded == 0):
@@ -263,6 +336,135 @@ func (s *Store) Record(e Event) Event {
 	if s == nil {
 		return e
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recordLocked(e)
+}
+
+// Ensure creates an event with the given ID only when it does not already
+// exist, returning the existing event and false when present. This makes
+// idempotent daily summaries safe across restarts and repeated calls.
+func (s *Store) Ensure(id string, build func() Event) (Event, bool) {
+	if s == nil {
+		return Event{}, false
+	}
+	id = strings.TrimSpace(id)
+	if id == "" || build == nil {
+		return Event{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prev := s.latestLocked(id); prev != nil {
+		return *prev, false
+	}
+	e := build()
+	if strings.TrimSpace(e.ID) == "" {
+		e.ID = id
+	}
+	return s.recordLocked(e), true
+}
+
+// latestLocked returns the newest stored copy of id. Caller must hold s.mu.
+func (s *Store) latestLocked(id string) *Event {
+	var prev *Event
+	for i := range s.recent {
+		if s.recent[i].ID == id {
+			copied := s.recent[i]
+			prev = &copied
+			break
+		}
+	}
+	if prev == nil && s.dir != "" {
+		cutoff := s.now().Add(-RetentionWindow)
+		files, _ := filepath.Glob(filepath.Join(s.dir, "ops-*.jsonl"))
+		sort.Strings(files)
+		for _, p := range files {
+			for _, ev := range readJSONLFile(p, cutoff) {
+				if ev.ID != id {
+					continue
+				}
+				if prev == nil || !ev.Time.Before(prev.Time) {
+					copied := ev
+					prev = &copied
+				}
+			}
+		}
+	}
+	return prev
+}
+
+// UnpinOlderPinned clears Pinned on stored events sharing prefix but not keepID.
+// It only rewrites entries whose latest state is still pinned and returns the
+// number of entries changed.
+func (s *Store) UnpinOlderPinned(prefix, keepID string, at time.Time) int {
+	if s == nil {
+		return 0
+	}
+	prefix = strings.TrimSpace(prefix)
+	keepID = strings.TrimSpace(keepID)
+	if prefix == "" {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := at
+	if now.IsZero() {
+		now = s.now()
+	}
+	cutoff := now.Add(-RetentionWindow)
+	byID := make(map[string]Event)
+	if s.dir != "" {
+		files, _ := filepath.Glob(filepath.Join(s.dir, "ops-*.jsonl"))
+		sort.Strings(files)
+		for _, p := range files {
+			for _, ev := range readJSONLFile(p, cutoff) {
+				byID[ev.ID] = ev
+			}
+		}
+	}
+	for _, ev := range s.recent {
+		if !ev.Time.Before(cutoff) {
+			byID[ev.ID] = ev
+		}
+	}
+	ids := make([]string, 0, len(byID))
+	for id, ev := range byID {
+		if id == keepID || !ev.Pinned || !strings.HasPrefix(id, prefix) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		ev := byID[id]
+		ev.Pinned = false
+		s.recordLocked(ev)
+	}
+	return len(ids)
+}
+
+// Upsert merges an event with the latest copy of the same ID under the store
+// mutex, then places it first in recent memory and appends a fresh JSONL row.
+func (s *Store) Upsert(id string, build func(prev *Event) Event) Event {
+	if s == nil {
+		return Event{}
+	}
+	id = strings.TrimSpace(id)
+	if id == "" || build == nil {
+		return Event{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.latestLocked(id)
+	e := build(prev)
+	if strings.TrimSpace(e.ID) == "" {
+		e.ID = id
+	}
+	return s.recordLocked(e)
+}
+
+func (s *Store) recordLocked(e Event) Event {
+	s.rev.Add(1)
 	if e.Time.IsZero() {
 		e.Time = s.now()
 	}
@@ -280,8 +482,13 @@ func (s *Store) Record(e Event) Event {
 		raw, err = json.Marshal(e)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	keptRecent := s.recent[:0]
+	for _, prev := range s.recent {
+		if prev.ID != e.ID {
+			keptRecent = append(keptRecent, prev)
+		}
+	}
+	s.recent = keptRecent
 	s.recent = append([]Event{e}, s.recent...)
 	if len(s.recent) > maxRecentMemory {
 		s.recent = s.recent[:maxRecentMemory]
@@ -315,21 +522,21 @@ func (s *Store) Read(limit int, statusFilter string) []Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cutoff := s.now().Add(-RetentionWindow)
+	now := s.now()
+	cutoff := now.Add(-RetentionWindow)
 	byID := make(map[string]Event)
+	if s.dir != "" {
+		files, _ := filepath.Glob(filepath.Join(s.dir, "ops-*.jsonl"))
+		sort.Strings(files)
+		for _, p := range files {
+			for _, e := range readJSONLFile(p, cutoff) {
+				byID[e.ID] = e
+			}
+		}
+	}
 	for _, e := range s.recent {
 		if !e.Time.Before(cutoff) {
 			byID[e.ID] = e
-		}
-	}
-	if s.dir != "" {
-		files, _ := filepath.Glob(filepath.Join(s.dir, "ops-*.jsonl"))
-		for _, p := range files {
-			for _, e := range readJSONLFile(p, cutoff) {
-				if _, exists := byID[e.ID]; !exists {
-					byID[e.ID] = e
-				}
-			}
 		}
 	}
 	out := make([]Event, 0, len(byID))
@@ -346,6 +553,11 @@ func (s *Store) Read(limit int, statusFilter string) []Event {
 		out = append(out, e)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		pi := ActivePinned(out[i], now)
+		pj := ActivePinned(out[j], now)
+		if pi != pj {
+			return pi
+		}
 		if out[i].Time.Equal(out[j].Time) {
 			return out[i].ID > out[j].ID
 		}
@@ -422,6 +634,9 @@ func readJSONLFile(path string, cutoff time.Time) []Event {
 		}
 		var e Event
 		if json.Unmarshal([]byte(line), &e) == nil && !e.Time.Before(cutoff) {
+			if e.SourceLabel == "" {
+				e.SourceLabel = SourceLabel(e.Source)
+			}
 			out = append(out, e)
 		}
 	}
