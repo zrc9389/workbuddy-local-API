@@ -96,3 +96,23 @@ func TestResolveTaskDisplayPreAccountsAreNotPending(t *testing.T) {
 		t.Fatalf("display=%+v, want done", got)
 	}
 }
+
+func TestResolveTaskDisplayImportCooldownPreAccountIsNotCooldown(t *testing.T) {
+	step := maintenance.Step{
+		Name: "activity", State: "pending", Total: 6,
+		PreAccounts: []maintenance.AccountResult{{UID: "new", State: "skipped", SkipReason: "import_cooldown", DisabledSkipped: true, Message: "导入冷却跳过"}},
+	}
+	got := resolveTaskDisplay(step, nil, time.Now())
+	if got.State != "waiting" && got.State != "pending_run" {
+		t.Fatalf("display=%+v, want waiting/pending_run, not cooldown", got)
+	}
+}
+
+func TestResolveTaskDisplayRealCooldownStillCooldown(t *testing.T) {
+	step := maintenance.Step{Name: "activity", State: "done", Skipped: 3, Total: 3, Accounts: []maintenance.AccountResult{
+		skippedAccount("u1", "cooldown"), skippedAccount("u2", "cooldown"), skippedAccount("u3", "cooldown"),
+	}}
+	if got := resolveTaskDisplay(step, nil, time.Now()); got.State != "cooldown" {
+		t.Fatalf("display=%+v, want cooldown", got)
+	}
+}

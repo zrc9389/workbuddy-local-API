@@ -30,7 +30,8 @@ type taskDisplayCounts struct {
 
 func accountSkipKind(acct maintenance.AccountResult) (cooldown, disabled, skipped bool) {
 	reason := strings.ToLower(strings.TrimSpace(acct.SkipReason))
-	if acct.DisabledSkipped || reason == "disabled" {
+	// 导入冷却属于预渲染的不可执行状态，不能计入「冷却」，否则未执行任务会整行显示冷却。
+	if acct.DisabledSkipped || reason == "disabled" || reason == "import_cooldown" || strings.Contains(acct.Message, "导入冷却") {
 		return false, true, false
 	}
 	if reason == "cooldown" || strings.Contains(acct.Message, "冷却") {
@@ -42,16 +43,14 @@ func accountSkipKind(acct maintenance.AccountResult) (cooldown, disabled, skippe
 func classifyStepAccounts(step maintenance.Step) taskDisplayCounts {
 	var counts taskDisplayCounts
 	accounts := step.Accounts
-	if len(accounts) == 0 && len(step.PreAccounts) > 0 {
-		accounts = step.PreAccounts
-	}
 	if len(accounts) == 0 {
-		// 无账号明细时退回聚合计数，保证面板仍有稳定终态。
+		// 本轮尚无执行结果：只按聚合计数推导，预渲染账号（暂停/停用/导入冷却）不计入终态，
+		// 否则刚导入的账号会让整行任务误显示「冷却」。
 		counts.done = maxInt(step.Completed, 0)
 		counts.failed = maxInt(step.Failed, 0)
 		counts.skipped = maxInt(step.Skipped, 0)
-		total := maxInt(step.Total, counts.done+counts.failed+counts.skipped)
-		counts.pending = maxInt(total-counts.done-counts.failed-counts.skipped, 0)
+		total := maxInt(step.Total, counts.done+counts.failed+counts.skipped+len(step.PreAccounts))
+		counts.pending = maxInt(total-counts.done-counts.failed-counts.skipped-len(step.PreAccounts), 0)
 		return counts
 	}
 	for _, acct := range accounts {
