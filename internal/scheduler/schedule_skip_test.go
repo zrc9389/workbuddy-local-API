@@ -19,10 +19,10 @@ func TestScheduleSkipPendingFiltersAndPreviewsCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-ok", Nickname: "OK", AccessToken: "tok"})
-	p.Add(&auth.Auth{UID: "u-cool", Nickname: "Cool", AccessToken: "tok"})
-	p.Add(&auth.Auth{UID: "u-blocked", Nickname: "Blocked", AccessToken: "tok"})
-	p.Add(&auth.Auth{UID: "u-manual", Nickname: "Manual", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ok", Nickname: "OK", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-cool", Nickname: "Cool", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-blocked", Nickname: "Blocked", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-manual", Nickname: "Manual", AccessToken: "tok"})
 	p.NoteUnauthorized("u-blocked", "UNAUTHORIZED: token expired")
 	p.SetManualDisabled("u-manual", true)
 	cd.RecordOutputConfirmed("checkin", "u-cool", "余额已回读", slot)
@@ -45,7 +45,7 @@ func TestEmitScheduleSkippedDedupAndZeroPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-ok", Nickname: "OK", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ok", Nickname: "OK", AccessToken: "tok"})
 
 	var mu sync.Mutex
 	var calls []struct {
@@ -105,7 +105,7 @@ func TestEmitScheduleSkippedDedupAndZeroPending(t *testing.T) {
 
 	// N == 0 时不记录；用冷却命中的账号验证预检不会触发告警。
 	p2 := pool.New("")
-	p2.Add(&auth.Auth{UID: "u-cool-only", AccessToken: "tok"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-cool-only", AccessToken: "tok"})
 	cd.RecordOutputConfirmed("checkin", "u-cool-only", "余额已回读", slot)
 	zero := 0
 	s3 := New(Config{
@@ -122,4 +122,3 @@ func TestEmitScheduleSkippedDedupAndZeroPending(t *testing.T) {
 		t.Fatalf("N=0 should not record, callbacks=%d", zero)
 	}
 }
-

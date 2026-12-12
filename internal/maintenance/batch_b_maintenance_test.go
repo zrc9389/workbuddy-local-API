@@ -14,9 +14,9 @@ import (
 
 func TestBatchBMaintenanceStaggerAndSkipOn401OrTokenFail(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-ok-1"})
-	p.Add(&auth.Auth{UID: "u-401-2"})
-	p.Add(&auth.Auth{UID: "u-ok-3"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ok-1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-401-2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ok-3"})
 
 	var mu sync.Mutex
 	callsByUID := make(map[string][]string)

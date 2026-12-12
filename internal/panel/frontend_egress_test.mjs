@@ -240,8 +240,13 @@ test('node picker sorts all occupied states last and clears frozen order after m
 
   state.frozenAccountNodeIds = ['stale'];
   state.frozenAccountNodesUid = '__SYSTEM__';
+  const beforeEmpty = requested.length;
   await globalThis.selectSystemDefaultEgress('');
-  assert.notDeepEqual(state.frozenAccountNodeIds, ['stale'], 'successful default-unbind must drop the old order snapshot');
+  assert.equal(requested.length, beforeEmpty, 'empty default egress must not send a direct-connect request');
+  assert.deepEqual(state.frozenAccountNodeIds, ['stale']);
+  assert.equal(state.frozenAccountNodesUid, '__SYSTEM__');
+  await globalThis.selectSystemDefaultEgress('free');
+  assert.notDeepEqual(state.frozenAccountNodeIds, ['stale'], 'successful default selection must drop the old order snapshot');
   assert.equal(state.frozenAccountNodesUid, 'target');
 });
 

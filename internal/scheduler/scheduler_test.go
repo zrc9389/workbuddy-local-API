@@ -155,7 +155,7 @@ func TestRunAllDisabledNoSpinNoCalls(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	up := &upstream.Client{
 		HTTP:          srv.Client(),
 		ChatBaseCN:    srv.URL,
@@ -248,13 +248,13 @@ func jsonString(v string) string {
 	return string(b)
 }
 
-func TestRunCheckinReenablesCoolingAccount(t *testing.T) {
+func TestRunCheckinSchedulesRefreshAndLaterRevives(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 500}
 	srv := f.server()
 	defer srv.Close()
 
 	p := pool.New("")
-	a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
 	p.Add(a)
 	p.Cooldown("u1", pool.CoolHard, time.Hour, "余额不足")
 
@@ -273,9 +273,25 @@ func TestRunCheckinReenablesCoolingAccount(t *testing.T) {
 	if f.checkinCalls.Load() != 1 {
 		t.Errorf("checkin calls=%d", f.checkinCalls.Load())
 	}
+	due, ok := s.refreshTicketDue("u1")
+	if !ok {
+		t.Fatal("checkin success did not schedule refresh ticket")
+	}
+	delay := time.Until(due)
+	if delay < 19*time.Second || delay > 41*time.Second {
+		t.Fatalf("refresh delay=%v want 20-40s", delay)
+	}
 	st, _ := p.Status("u1")
+	if !st.Cooling {
+		t.Fatalf("checkin must not refresh immediately: %+v", st)
+	}
+	result := s.RefreshAccountNow("u1")
+	if !result.OK || result.CreditsValue() != 500 {
+		t.Fatalf("refresh result=%+v", result)
+	}
+	st, _ = p.Status("u1")
 	if st.Cooling {
-		t.Errorf("account should be reenabled after checkin with credits: %+v", st)
+		t.Errorf("account should be reenabled after refresh with credits: %+v", st)
 	}
 	if st.Credits != 500 {
 		t.Errorf("credits=%d want 500", st.Credits)
@@ -288,7 +304,7 @@ func TestRunKeepaliveRefreshesTokens(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1}
 	p.Add(a)
 
 	up := &upstream.Client{
@@ -314,7 +330,7 @@ func TestRunKeepaliveSessionDeadDisables(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1}
 	p.Add(a)
 
 	up := &upstream.Client{
@@ -358,7 +374,7 @@ func TestRunKeepaliveSessionDeadResetBySuccess(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1}
 	p.Add(a)
 
 	up := &upstream.Client{
@@ -393,7 +409,7 @@ func TestCheckinErrorDoesNotCrash(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	up := &upstream.Client{
 		HTTP:          srv.Client(),
 		ChatBaseCN:    srv.URL,
@@ -406,22 +422,24 @@ func TestCheckinErrorDoesNotCrash(t *testing.T) {
 	_ = errors.New("unused")
 }
 
-// TestRunBalanceRefreshNowUpdatesCreditsAndRevives 只查余额（不签到）即可更新 credits
-// 并解冻余额恢复的冷却账号——面板手动刷新与后台周期任务共用该语义。
-func TestRunBalanceRefreshNowUpdatesCreditsAndRevives(t *testing.T) {
+// TestRefreshAccountNowUpdatesCreditsAndRevives 手动刷新只查单账号余额并解冻。
+func TestRefreshAccountNowUpdatesCreditsAndRevives(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 777}
 	srv := f.server()
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.Cooldown("u1", pool.CoolHard, time.Hour, "余额不足")
 	p.Disable("u2", "manual")
 
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
-	s.RunBalanceRefreshNow()
+	result := s.RefreshAccountNow("u1")
+	if !result.OK || result.Skipped || result.CreditsValue() != 777 {
+		t.Fatalf("result=%+v", result)
+	}
 
 	st, _ := p.Status("u1")
 	if st.Cooling || st.Credits != 777 {
@@ -436,19 +454,14 @@ func TestRunBalanceRefreshNowUpdatesCreditsAndRevives(t *testing.T) {
 	}
 }
 
-func TestRunBalanceRefreshNowBoundsUpstreamConcurrency(t *testing.T) {
-	var current, peak, requests atomic.Int32
+func TestRefreshAccountNowQueriesOnlyTargetAccount(t *testing.T) {
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/get-user-resource") {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
 		requests.Add(1)
-		n := current.Add(1)
-		for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
-		}
-		time.Sleep(20 * time.Millisecond)
-		current.Add(-1)
 		_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
 	}))
 	defer srv.Close()
@@ -456,15 +469,12 @@ func TestRunBalanceRefreshNowBoundsUpstreamConcurrency(t *testing.T) {
 	p := pool.New("")
 	for i := 0; i < 12; i++ {
 		uid := fmt.Sprintf("user-%02d", i)
-		p.Add(&auth.Auth{UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	}
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
-	New(Config{Pool: p, Upstream: up}).RunBalanceRefreshNow()
-	if got := requests.Load(); got != 12 {
-		t.Fatalf("balance calls=%d want 12", got)
-	}
-	if got := peak.Load(); got > 3 {
-		t.Fatalf("peak upstream balance concurrency=%d want <=3", got)
+	result := New(Config{Pool: p, Upstream: up}).RefreshAccountNow("user-00")
+	if !result.OK || requests.Load() != 1 {
+		t.Fatalf("result=%+v balance calls=%d want 1", result, requests.Load())
 	}
 }
 
@@ -491,19 +501,19 @@ func TestNextWakeGrowthSlot(t *testing.T) {
 	}
 }
 
-func TestRunBalanceRefreshReplacesExpirySnapshot(t *testing.T) {
+func TestRefreshAccountNowReplacesExpirySnapshot(t *testing.T) {
 	end := time.Now().In(time.FixedZone("CST", 8*3600)).Add(24 * time.Hour).Format("2006-01-02 15:04:05")
 	f := &fakeUpstream{resourceRemain: 100, resourceEnd: end}
 	srv := f.server()
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.SetCreditsDetailed("u1", 999, 999, 999, time.Now().Add(time.Hour), 999)
 
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up, ExpiringSoonWindow: 7 * 24 * time.Hour})
-	s.RunBalanceRefreshNow()
+	s.RefreshAccountNow("u1")
 
 	st, _ := p.Status("u1")
 	if st.Credits != 100 || st.CreditsExpiring != 100 || st.CreditsEarliestRemaining != 100 || st.CreditsEarliestExpiry.IsZero() {
@@ -511,7 +521,7 @@ func TestRunBalanceRefreshReplacesExpirySnapshot(t *testing.T) {
 	}
 
 	f.resourceEnd = ""
-	s.RunBalanceRefreshNow()
+	s.RefreshAccountNow("u1")
 	st, _ = p.Status("u1")
 	if st.CreditsExpiring != 0 || st.CreditsEarliestRemaining != 0 || !st.CreditsEarliestExpiry.IsZero() {
 		t.Fatalf("zero expiry refresh did not clear snapshot=%+v", st)
@@ -520,7 +530,7 @@ func TestRunBalanceRefreshReplacesExpirySnapshot(t *testing.T) {
 
 func TestSetExpiringSoonWindowClearsSnapshot(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetCreditsDetailed("u1", 100, 100, 50, time.Now().Add(time.Hour), 50)
 	s := New(Config{Pool: p, ExpiringSoonWindow: 7 * 24 * time.Hour})
 
@@ -534,15 +544,11 @@ func TestSetExpiringSoonWindowClearsSnapshot(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// schedule.include_disabled_in_tasks：保号类四任务是否覆盖「已禁用」账号
-// ---------------------------------------------------------------------------
-
 // poolWithDisabledAccount 建一个两账号池：u1 可用、u2 被人工禁用（终态）。
 func poolWithDisabledAccount() *pool.Pool {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.Disable("u2", "manual disable (test)")
 	return p
 }
@@ -563,8 +569,8 @@ func TestRunCheckinIncludesDisabledByDefault(t *testing.T) {
 	}
 }
 
-// TestRunCheckinIncludesDisabledWhenConfigured 旧配置开关不再覆盖系统禁用红线。
-func TestRunCheckinIncludesDisabledWhenConfigured(t *testing.T) {
+// TestRunCheckinSkipsSystemDisabledAccount 系统禁用账号不签到。
+func TestRunCheckinSkipsSystemDisabledAccount(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 500}
 	srv := f.server()
 	defer srv.Close()
@@ -573,8 +579,7 @@ func TestRunCheckinIncludesDisabledWhenConfigured(t *testing.T) {
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	s := New(Config{
 		Pool: p, Upstream: up,
-		CheckinHours:           []int{9, 21},
-		IncludeDisabledInTasks: true,
+		CheckinHours: []int{9, 21},
 	})
 
 	s.RunCheckinNow()
@@ -590,15 +595,15 @@ func TestRunCheckinIncludesDisabledWhenConfigured(t *testing.T) {
 	}
 }
 
-// TestRunKeepaliveIncludesDisabledRenewsToken 旧配置开关不再续期系统禁用账号。
-func TestRunKeepaliveIncludesDisabledRenewsToken(t *testing.T) {
+// TestRunKeepaliveSkipsSystemDisabledAccount 系统禁用账号不再续期。
+func TestRunKeepaliveSkipsSystemDisabledAccount(t *testing.T) {
 	f := &fakeUpstream{}
 	srv := f.server()
 	defer srv.Close()
 
 	p := poolWithDisabledAccount()
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
-	s := New(Config{Pool: p, Upstream: up, IncludeDisabledInTasks: true})
+	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunKeepaliveNow()
 	if got := f.refreshCalls.Load(); got != 0 {
@@ -606,18 +611,21 @@ func TestRunKeepaliveIncludesDisabledRenewsToken(t *testing.T) {
 	}
 }
 
-// TestRunBalanceRefreshIncludesDisabledUpdatesCredits 开关打开后禁用账号的积分也被刷新
-// （面板据此判断下一个该启用谁），但不会被解冻。
-func TestRunBalanceRefreshIncludesDisabledUpdatesCredits(t *testing.T) {
+// TestManualRefreshUpdatesSystemDisabledCreditsWithoutRevive 手动刷新可更新系统禁用账号
+// 的余额，但不会解冻该账号。
+func TestManualRefreshUpdatesSystemDisabledCreditsWithoutRevive(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 700}
 	srv := f.server()
 	defer srv.Close()
 
 	p := poolWithDisabledAccount()
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
-	s := New(Config{Pool: p, Upstream: up, IncludeDisabledInTasks: true})
+	s := New(Config{Pool: p, Upstream: up})
 
-	s.RunBalanceRefreshNow()
+	result := s.RefreshAccountNow("u2")
+	if !result.OK || result.Skipped || result.CreditsValue() != 700 {
+		t.Fatalf("result=%+v", result)
+	}
 	st, _ := p.Status("u2")
 	if st.Credits != 700 {
 		t.Errorf("禁用号 credits=%d want 700（余额刷新应覆盖禁用号）", st.Credits)
@@ -627,8 +635,8 @@ func TestRunBalanceRefreshIncludesDisabledUpdatesCredits(t *testing.T) {
 	}
 }
 
-// TestSetIncludeDisabledInTasksHot setter 热更新立即生效（面板保存配置走这条路径）。
-func TestSetIncludeDisabledInTasksHot(t *testing.T) {
+// TestCheckinScheduleIsNotAffectedByRemovedBalanceToggle 已删除的余额开关不再影响签到。
+func TestCheckinScheduleIsNotAffectedByRemovedBalanceToggle(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 500}
 	srv := f.server()
 	defer srv.Close()
@@ -641,8 +649,6 @@ func TestSetIncludeDisabledInTasksHot(t *testing.T) {
 	if got := f.checkinCalls.Load(); got != 1 {
 		t.Fatalf("前置：仅可用账号应签到，got %d", got)
 	}
-
-	s.SetIncludeDisabledInTasks(true)
 	s.RunCheckinNow()
 	if got := f.checkinCalls.Load(); got != 2 {
 		t.Errorf("热更新后 checkin calls=%d want 2", got)
@@ -652,20 +658,20 @@ func TestSetIncludeDisabledInTasksHot(t *testing.T) {
 // TestPausedAccountStillRunsKeepaliveTasks 暂停选号的账号**照常参与**保号任务
 // （签到 / 保活 / 余额刷新）——这是「暂停选号」与「禁用」的核心区别，也是本功能
 // 的存在理由：轮换用法下让位的号仍需养着，否则积分断档、token 过期要重新登录。
-// 注意：**不开** IncludeDisabledInTasks——paused 不依赖那个全局开关。
+// paused 照常参与保号任务。
 func TestPausedAccountStillRunsKeepaliveTasks(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 700}
 	srv := f.server()
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()})
-	p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()})
 	if !p.Pause("u2") {
 		t.Fatal("Pause 失败")
 	}
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
-	s := New(Config{Pool: p, Upstream: up}) // 有意不设 IncludeDisabledInTasks
+	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunCheckinNow()
 	if got := f.checkinCalls.Load(); got != 2 {
@@ -675,7 +681,7 @@ func TestPausedAccountStillRunsKeepaliveTasks(t *testing.T) {
 	if got := f.refreshCalls.Load(); got != 2 {
 		t.Errorf("refresh calls=%d want 2（暂停号也续期 token）", got)
 	}
-	s.RunBalanceRefreshNow()
+	s.RefreshAccountNow("u2")
 	if st, _ := p.Status("u2"); st.Credits != 700 {
 		t.Errorf("暂停号 credits=%d want 700（余额刷新应覆盖）", st.Credits)
 	}
@@ -689,22 +695,22 @@ func TestPausedAccountStillRunsKeepaliveTasks(t *testing.T) {
 	}
 }
 
-// TestPausedVsDisabledTaskParticipation 固化二者对比：都退出选号，但禁用号默认
-// 跳过保号（除非开 include_disabled_in_tasks），暂停号**无条件**参与。
+// TestPausedVsDisabledTaskParticipation 固化二者对比：都退出选号，但禁用号跳过保号，
+// 暂停号**无条件**参与。
 func TestPausedVsDisabledTaskParticipation(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 700}
 	srv := f.server()
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u3", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u3", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.Pause("u2")
 	p.Disable("u3", "manual disable (test)")
 
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
-	s := New(Config{Pool: p, Upstream: up}) // 全局开关有意保持关闭
+	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunCheckinNow()
 	// u1（正常）+ u2（暂停）签到；u3（禁用）跳过 ⇒ 2 次
@@ -722,8 +728,8 @@ func TestPausedStillTravels(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.Pause("u2")
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
@@ -734,19 +740,19 @@ func TestPausedStillTravels(t *testing.T) {
 	}
 }
 
-func TestBalanceRefreshNeverUsesTokenIsolatedAccount(t *testing.T) {
+func TestRefreshAccountNeverUsesTokenIsolatedAccount(t *testing.T) {
 	f := &fakeUpstream{resourceRemain: 777}
 	srv := f.server()
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "blocked", AccessToken: "fake", RefreshToken: "fake"})
-	p.Add(&auth.Auth{UID: "available", AccessToken: "fake", RefreshToken: "fake"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "blocked", AccessToken: "fake", RefreshToken: "fake"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "available", AccessToken: "fake", RefreshToken: "fake"})
 	p.Disable("blocked", "invalid token")
-	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}, IncludeDisabledInTasks: true})
-	result := s.RunBalanceRefreshNow()
+	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
+	result := s.RefreshAccountNow("blocked")
 	blocked, _ := p.Status("blocked")
 	available, _ := p.Status("available")
-	if result.Total != 1 || result.Completed != 1 || blocked.Credits != 0 || available.Credits != 777 {
+	if !result.Skipped || result.SkipReason != "blocked" || blocked.Credits != 0 || available.Credits != 0 {
 		t.Fatalf("unexpected result: %+v blocked=%+v available=%+v", result, blocked, available)
 	}
 }
@@ -758,18 +764,18 @@ func TestBalanceRefreshSessionDeadUsesThreeStrikeThreshold(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "expired", AccessToken: "fake", RefreshToken: "fake", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "expired", AccessToken: "fake", RefreshToken: "fake", ExpiresAt: 9999999999})
 	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
 	for i := 0; i < 2; i++ {
-		result := s.RunBalanceRefreshNow()
+		result := s.RefreshAccountNow("expired")
 		st, _ := p.Status("expired")
-		if result.Failed != 1 || result.Isolated != 0 || st.Disabled {
+		if result.OK || result.Error == "" || st.Disabled {
 			t.Fatalf("run %d disabled too early: result=%+v status=%+v", i+1, result, st)
 		}
 	}
-	result := s.RunBalanceRefreshNow()
+	result := s.RefreshAccountNow("expired")
 	st, _ := p.Status("expired")
-	if result.Total != 1 || result.Isolated != 1 || result.Failed != 0 || !st.Blocked {
+	if result.OK || !st.Blocked {
 		t.Fatalf("result=%+v status=%+v", result, st)
 	}
 }
@@ -795,12 +801,12 @@ func TestBalanceRefreshOpenResty401RefreshesAndReplaysOnce(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "transient", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "transient", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999})
 	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
 
-	result := s.RunBalanceRefreshNow()
+	result := s.RefreshAccountNow("transient")
 	st, _ := p.Status("transient")
-	if result.Total != 1 || result.Completed != 1 || result.Failed != 0 || result.Isolated != 0 || st.Disabled || st.Blocked {
+	if !result.OK || result.Skipped || st.Disabled || st.Blocked {
 		t.Fatalf("result=%+v status=%+v", result, st)
 	}
 	if resourceCalls.Load() != 2 || refreshCalls.Load() != 1 {
@@ -829,19 +835,19 @@ func TestBalanceRepeatedPostRefresh401UsesThreeStrikeThreshold(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "persistent-401", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "persistent-401", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999})
 	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
 
 	for i := 0; i < 2; i++ {
-		result := s.RunBalanceRefreshNow()
+		result := s.RefreshAccountNow("persistent-401")
 		st, _ := p.Status("persistent-401")
-		if st.Disabled || st.Blocked || result.Isolated != 0 {
+		if st.Disabled || st.Blocked || result.OK {
 			t.Fatalf("run %d isolated too early: result=%+v status=%+v", i+1, result, st)
 		}
 	}
-	result := s.RunBalanceRefreshNow()
+	result := s.RefreshAccountNow("persistent-401")
 	st, _ := p.Status("persistent-401")
-	if !st.Disabled || !st.Blocked || result.Isolated != 1 {
+	if !st.Disabled || !st.Blocked || result.OK {
 		t.Fatalf("third repeated post-refresh 401 should isolate: result=%+v status=%+v", result, st)
 	}
 	if resourceCalls.Load() != 6 || refreshCalls.Load() != 3 {
@@ -856,7 +862,7 @@ func TestKeepaliveSessionDeadUsesThreeStrikeThreshold(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "dead", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "dead", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()})
 	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
 	for i := 0; i < 2; i++ {
 		s.RunKeepaliveNow()

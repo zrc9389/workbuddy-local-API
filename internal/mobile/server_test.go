@@ -40,6 +40,25 @@ func newTestServer(t *testing.T) *Server {
 	return server
 }
 
+func TestRefreshAccountActionIsForwarded(t *testing.T) {
+	server := newTestServer(t)
+	backend := &countingBackend{}
+	server.cfg.Backend = backend
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/accounts/acct-1/refresh", strings.NewReader(`{}`))
+	req.SetPathValue("uid", "acct-1")
+	req.SetPathValue("action", "refresh")
+	rec := httptest.NewRecorder()
+	server.handleAccountAction(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if backend.actionCalls != 1 || backend.lastUID != "acct-1" || backend.lastAction != "refresh" {
+		t.Fatalf("forwarded action calls=%d uid=%q action=%q", backend.actionCalls, backend.lastUID, backend.lastAction)
+	}
+}
+
 func hubEventsAfter(server *Server, afterID int64) []Event {
 	server.hub.mu.Lock()
 	defer server.hub.mu.Unlock()
@@ -646,6 +665,9 @@ type countingBackend struct {
 	usageTag     int
 	proxiesTag   int
 	packagesTag  int
+	actionCalls  int
+	lastUID      string
+	lastAction   string
 }
 
 func (b *countingBackend) Overview() map[string]any {
@@ -692,7 +714,10 @@ func (b *countingBackend) Settings() (map[string]any, int64) { return map[string
 func (b *countingBackend) SaveSettings(json.RawMessage, int64) (int, map[string]any) {
 	return http.StatusOK, map[string]any{"ok": true}
 }
-func (b *countingBackend) AccountAction(string, string, json.RawMessage) (int, map[string]any) {
+func (b *countingBackend) AccountAction(uid, action string, _ json.RawMessage) (int, map[string]any) {
+	b.actionCalls++
+	b.lastUID = uid
+	b.lastAction = action
 	return http.StatusOK, map[string]any{"ok": true}
 }
 func (b *countingBackend) Rebind(string, json.RawMessage) (int, map[string]any) {

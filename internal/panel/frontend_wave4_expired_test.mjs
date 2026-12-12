@@ -71,7 +71,7 @@ function rowFor(html, markerLine) {
 
 function mixedExpiredStep(marker) {
     return {
-        name: 'checkin', state: 'partial', total: 4, completed: 1, skipped: 1, failed: 2, expired: 1,
+        name: 'checkin', state: 'partial', display_state: 'error', total: 4, completed: 1, skipped: 1, failed: 2, expired: 1,
         accounts: [
             { uid: 'u-ok', state: 'done', message: `${marker} 完成` },
             { uid: 'u-skip', state: 'skipped', skip_reason: 'cooldown', message: '冷却跳过' },
@@ -81,7 +81,7 @@ function mixedExpiredStep(marker) {
     };
 }
 
-isolatedTest('Wave 4: mixed expired step keeps failCnt=2, paints 2/4 red, and shows 超时 with 含超时 hover', () => {
+isolatedTest('Wave 4: mixed expired step keeps failCnt=2, paints 2/4 red, and shows 报错 with 含超时 hover', () => {
     resetTaskState();
     globalThis.WBState.accounts = [
         { uid: 'u-ok', name: 'DoneUser', region: 'CN' },
@@ -106,7 +106,7 @@ isolatedTest('Wave 4: mixed expired step keeps failCnt=2, paints 2/4 red, and sh
     assert.match(row, /task-seg-fault[^>]*style="[^"]*width:50%/);
     assert.match(row, /<span style="color:#f0c987;font-weight:500;">1<\/span><span[^>]*>\/<\/span><span class="tone-fault font-medium" title="跳过 1 \/ 报错 2（含超时 1）">2<\/span>/);
     assert.doesNotMatch(row, /1<\/span><span[^>]*>\/<\/span><span class="tone-fault font-medium"[^>]*>3<\/span>/);
-    assert.match(row, /tone-fault[^>]*>超时<\/span>/);
+    assert.match(row, /tone-fault[^>]*>报错<\/span>/);
     assert.match(row, /含超时 1/);
     assert.match(globalThis.buildTaskRowSkipFailHtml(step, false, 2), /含超时 1/);
 });
@@ -122,7 +122,7 @@ isolatedTest('Wave 4: non-expired mixed step shows 报错, never 超时', () => 
         running: false,
         paused: false,
         steps: [{
-            name: 'activity', state: 'partial', total: 3, completed: 1, skipped: 1, failed: 1,
+            name: 'activity', state: 'partial', display_state: 'error', total: 3, completed: 1, skipped: 1, failed: 1,
             accounts: [
                 { uid: 'n-ok', state: 'done', message: 'wave4-noexpire 完成' },
                 { uid: 'n-skip', state: 'skipped', skip_reason: 'cooldown', message: '冷却跳过' },
@@ -143,31 +143,20 @@ isolatedTest('Wave 4: non-expired mixed step shows 报错, never 超时', () => 
     assert.doesNotMatch(row, /含超时/);
 });
 
-isolatedTest('Wave 4: paused/schedule-disabled wins over expired, then running, expired, failed, skipped order holds', () => {
+isolatedTest('Wave 4: task row state is driven only by backend display_state', () => {
     const step = {
         backendState: 'failed', totalCount: 3, processedCount: 3, progress: 100,
         okCount: 1, skippedCount: 1, failedCount: 1, expiredCount: 1,
         failures: [{ uid: 'x', expired: true }]
     };
-    globalThis.WBState.tasks.pausedAll = true;
-    globalThis.WBState.tasks.scheduleEnabled = true;
-    assert.deepEqual(globalThis.resolveTaskStatePresentation(step, 0).stateLabel, '已暂停');
-    assert.equal(globalThis.resolveTaskStatePresentation(step, 0).stateCls, 'tone-paused');
-
-    globalThis.WBState.tasks.pausedAll = false;
-    globalThis.WBState.tasks.scheduleEnabled = false;
-    assert.equal(globalThis.resolveTaskStatePresentation(step, 0).stateLabel, '排程停用');
-    assert.equal(globalThis.resolveTaskStatePresentation(step, 0).stateCls, 'tone-paused');
-
-    globalThis.WBState.tasks.scheduleEnabled = true;
-    assert.equal(globalThis.resolveTaskStatePresentation({ ...step, backendState: 'running' }, 0).stateLabel, '执行中');
-    assert.equal(globalThis.resolveTaskStatePresentation({ ...step, backendState: 'expired' }, 0).stateLabel, '超时');
-    assert.equal(globalThis.resolveTaskStatePresentation({ ...step, backendState: 'failed' }, 0).stateLabel, '超时');
-    assert.equal(globalThis.resolveTaskStatePresentation({ ...step, expiredCount: 0, failures: [], failedCount: 1 }, 0).stateLabel, '报错');
+    assert.equal(globalThis.resolveTaskStatePresentation({ ...step, displayState: 'error' }, 0).stateLabel, '报错');
+    assert.equal(globalThis.resolveTaskStatePresentation({ ...step, displayState: 'running', runSource: 'auto' }, 0).stateLabel, '系统执行中');
+    assert.equal(globalThis.resolveTaskStatePresentation({ ...step, displayState: 'pending_run' }, 0).stateLabel, '待完成');
+    assert.equal(globalThis.resolveTaskStatePresentation({ ...step, displayState: 'waiting' }, 0).stateLabel, '待执行');
     assert.equal(globalThis.resolveTaskStatePresentation({
-        backendState: 'skipped', totalCount: 2, processedCount: 2, progress: 100,
-        okCount: 0, skippedCount: 2, failedCount: 0, expiredCount: 0, failures: []
-    }, 0).stateLabel, '已跳过');
+        backendState: 'dormant', displayState: 'dormant', totalCount: 0, processedCount: 0, progress: 0,
+        okCount: 0, skippedCount: 0, failedCount: 0, expiredCount: 0, failures: []
+    }, 0).stateLabel, '休眠');
 });
 
 isolatedTest('Wave 4: task detail badges and compact description render expired as red 超时', () => {

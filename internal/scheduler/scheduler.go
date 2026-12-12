@@ -1,15 +1,13 @@
-// Package scheduler 定时任务：签到 / 活跃上报 / 猫猫旅行 / token keepalive / 夜猫子 / 成长任务六类独立排程及周期余额刷新。
-// 签到成功后重新查余额，余额 > 0 的冷却账号自动解冻。
+// Package scheduler 定时任务：签到 / 活跃上报 / 猫猫旅行 / token keepalive / 夜猫子 / 成长任务六类独立排程。
+// 任务成功后按账号排入延迟余额刷新票，不再做周期或全量余额刷新。
 package scheduler
 
 import (
 	"context"
-	"errors"
 	"log"
 	"math/rand"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -53,10 +51,6 @@ type Config struct {
 	// GrowthDisabled 显式关闭成长任务自动排程（schedule.growth_enabled=false）。
 	GrowthDisabled bool
 
-	// IncludeDisabledInTasks 控制余额刷新是否包含手动停用账号；签到、活跃、续期与旅行
-	// 始终尝试维护全部账号。停用账号始终不参与 API 选号。
-	IncludeDisabledInTasks bool
-
 	// GrowthHook 成长任务队列执行回调（panel.RunGrowthQueueOnce：扫描全部账号
 	// 待办并执行，与面板「执行全部待办」按钮同管线）。调度器只管时点不管实现——
 	// panel 在 scheduler 之后构造，用 SetGrowthHook 事后挂载；nil 时到点跳过。
@@ -81,7 +75,7 @@ type Config struct {
 	//   - 0：使用默认 3 分钟（defaultAutoJitterMax）
 	//   - >0：随机等待 (0, AutoJitterMax]
 	//   - <0：显式关闭后台唤醒抖动
-	// 仅作用于后台自动排程（Run / StartBalanceRefresh），不影响面板手动 Run*Now。
+	// 仅作用于后台自动排程（Run），不影响面板手动 Run*Now。
 	AutoJitterMax time.Duration
 
 	// AccountStaggerMin / AccountStaggerMax 后台自动排程遍历账号时的账号间随机错峰间隔：
@@ -116,20 +110,15 @@ type Scheduler struct {
 	adoptTried map[string]string
 
 	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改（面板保存配置时调用）。
-	// rearmSchedule/rearmBalance 是「排程已变，立即重算」通知：Run 与余额刷新循环各自消费，
-	// 分别用独立 channel（同 channel 被两个 select 消费会丢信号）。
+	// rearmSchedule 是「排程已变，立即重算」通知，Run 消费。
 	schedMu       sync.Mutex
 	rearmSchedule chan struct{}
-	rearmBalance  chan struct{}
 
-	// balanceInterval 余额刷新间隔（纳秒，0=暂停）。atomic 读写：执行循环每轮读当前值，
-	// SetBalanceInterval 可任意时刻热改（面板保存配置）。
-	balanceInterval atomic.Int64
-	// balanceSlots bounds upstream balance calls across manual and scheduled runs.
-	// The pool may contain many accounts, but a small fixed window avoids a burst
-	// of upstream requests and keeps memory/connection pressure predictable.
-	balanceSlots chan struct{}
-	balanceMu    sync.Mutex
+	refreshMu        sync.Mutex
+	refreshTickets   map[string]time.Time
+	refreshWake      chan struct{}
+	refreshStartOnce sync.Once
+	refreshQueueDone chan struct{}
 
 	// 测试注入钩子（nil 时走生产默认 sleepCtx / rand.Int63n / time.Now）。
 	sleepFn       func(ctx context.Context, d time.Duration) bool
@@ -144,20 +133,6 @@ type Scheduler struct {
 	coordinator *maintenance.AccountTaskCoordinator
 	dailyPlan   *DailyPlanManager
 	pauseSource func() bool
-}
-
-type BalanceRefreshResult struct {
-	Total          int              `json:"total"`
-	Completed      int              `json:"completed"`
-	Failed         int              `json:"failed"`
-	Isolated       int              `json:"isolated"`
-	FailedAccounts []BalanceFailure `json:"failed_accounts,omitempty"`
-}
-
-type BalanceFailure struct {
-	UID    string `json:"uid,omitempty"`
-	Name   string `json:"name,omitempty"`
-	Reason string `json:"reason"`
 }
 
 // New 构建。
@@ -185,8 +160,8 @@ func New(cfg Config) *Scheduler {
 		cfg:                cfg,
 		adoptTried:         make(map[string]string),
 		rearmSchedule:      make(chan struct{}, 1),
-		rearmBalance:       make(chan struct{}, 1),
-		balanceSlots:       make(chan struct{}, 3),
+		refreshTickets:     make(map[string]time.Time),
+		refreshWake:        make(chan struct{}, 1),
 		scheduleSkipLogged: make(map[string]struct{}),
 	}
 	s.dailyPlan = NewDailyPlanManager(cfg.DailyPlanPath)
@@ -228,10 +203,28 @@ func (s *Scheduler) SetDailyPlanPath(path string) {
 	poke(s.rearmSchedule)
 }
 
+func (s *Scheduler) hasDailyPlan() bool {
+	if s == nil {
+		return false
+	}
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	return strings.TrimSpace(s.cfg.DailyPlanPath) != ""
+}
+
 // ScheduleTravelSecond persists the automatic reclaim time for a dispatched or
 // already-traveling cat and wakes the daily-plan loop immediately.
 func (s *Scheduler) ScheduleTravelSecond(uid string, arriveAt time.Time) {
 	if s == nil || strings.TrimSpace(uid) == "" || arriveAt.IsZero() {
+		return
+	}
+	s.scheduleTravelSecondAt(uid, ComputeTravelSecondAt(arriveAt, s.now()))
+}
+
+// scheduleTravelSecondAt persists an already-computed second-leg time. It keeps
+// the message shown to the operator and the plan slot in lockstep.
+func (s *Scheduler) scheduleTravelSecondAt(uid string, second time.Time) {
+	if s == nil || strings.TrimSpace(uid) == "" || second.IsZero() {
 		return
 	}
 	s.schedMu.Lock()
@@ -240,7 +233,6 @@ func (s *Scheduler) ScheduleTravelSecond(uid string, arriveAt time.Time) {
 	if dp == nil {
 		return
 	}
-	second := ComputeTravelSecondAt(arriveAt, s.now())
 	if err := dp.UpdateSlot(uid, "travel", func(slot *TaskSlotPlan) {
 		slot.SecondAt = second.Unix()
 		slot.SecondDone = false
@@ -255,6 +247,16 @@ func (s *Scheduler) ScheduleTravelSecond(uid string, arriveAt time.Time) {
 // ReenableManualPaused repairs today's slots skipped only by manual pause. The
 // step list comes from maintenance after it clears the stale disabled-skip rows.
 func (s *Scheduler) ReenableManualPaused(uid string, steps []string) (int, error) {
+	return s.rescheduleSkippedSteps(uid, steps)
+}
+
+// ReenableNodeUnbound repairs today's slots skipped because the account had no
+// own egress node. Binding success calls it after clearing stale skip rows.
+func (s *Scheduler) ReenableNodeUnbound(uid string, steps []string) (int, error) {
+	return s.rescheduleSkippedSteps(uid, steps)
+}
+
+func (s *Scheduler) rescheduleSkippedSteps(uid string, steps []string) (int, error) {
 	if s == nil || strings.TrimSpace(uid) == "" || len(steps) == 0 {
 		return 0, nil
 	}
@@ -338,30 +340,29 @@ func (s *Scheduler) now() time.Time {
 }
 
 // FourTasksEnabled reports the four core daily account maintenance schedules together
-// (checkin / travel / activity / keepalive). For the complete 6-schedule + balance_refresh
-// snapshot, use ScheduleStatus / AllTasksEnabled.
+// (checkin / travel / activity / keepalive). For the complete 6-schedule snapshot,
+// use ScheduleStatus / AllTasksEnabled.
 func (s *Scheduler) FourTasksEnabled() bool {
 	s.schedMu.Lock()
 	defer s.schedMu.Unlock()
 	return !s.cfg.CheckinDisabled && !s.cfg.TravelDisabled && !s.cfg.ActivityDisabled && !s.cfg.KeepaliveDisabled
 }
 
-// ScheduleStatus returns the current enabled flags for all 6 scheduled task families plus balance_refresh.
+// ScheduleStatus returns the current enabled flags for all 6 scheduled task families.
 func (s *Scheduler) ScheduleStatus() map[string]bool {
 	s.schedMu.Lock()
 	defer s.schedMu.Unlock()
 	return map[string]bool{
-		"checkin_enabled":         !s.cfg.CheckinDisabled,
-		"travel_enabled":          !s.cfg.TravelDisabled,
-		"activity_enabled":        !s.cfg.ActivityDisabled,
-		"keepalive_enabled":       !s.cfg.KeepaliveDisabled,
-		"blackcat_enabled":        !s.cfg.BlackcatDisabled,
-		"growth_enabled":          !s.cfg.GrowthDisabled,
-		"balance_refresh_enabled": s.balanceInterval.Load() > 0,
+		"checkin_enabled":   !s.cfg.CheckinDisabled,
+		"travel_enabled":    !s.cfg.TravelDisabled,
+		"activity_enabled":  !s.cfg.ActivityDisabled,
+		"keepalive_enabled": !s.cfg.KeepaliveDisabled,
+		"blackcat_enabled":  !s.cfg.BlackcatDisabled,
+		"growth_enabled":    !s.cfg.GrowthDisabled,
 	}
 }
 
-// AllTasksEnabled reports whether all 6 scheduled tasks and balance refresh are enabled.
+// AllTasksEnabled reports whether all 6 scheduled tasks are enabled.
 func (s *Scheduler) AllTasksEnabled() bool {
 	for _, on := range s.ScheduleStatus() {
 		if !on {
@@ -442,23 +443,6 @@ func (s *Scheduler) SetCooldown(cd *maintenance.CooldownStore, skipDisabled bool
 	poke(s.rearmSchedule)
 }
 
-// includeDisabledInTasks 返回保号类任务是否应覆盖禁用账号（配置快照，供循环开头取一次）。
-func (s *Scheduler) includeDisabledInTasks() bool {
-	s.schedMu.Lock()
-	defer s.schedMu.Unlock()
-	return s.cfg.IncludeDisabledInTasks
-}
-
-// SetIncludeDisabledInTasks 热更新「保号类任务是否覆盖禁用账号」
-// （schedule.include_disabled_in_tasks）。
-// 用独立 setter 而非并入 Reconfigure：后者已有 12 个位置参数，继续追加会让调用点难以
-// 校对；本开关语义独立（只影响账号过滤，不影响时点），单独设值更清晰。
-func (s *Scheduler) SetIncludeDisabledInTasks(v bool) {
-	s.schedMu.Lock()
-	s.cfg.IncludeDisabledInTasks = v
-	s.schedMu.Unlock()
-}
-
 func (s *Scheduler) Reconfigure(checkinHours, travelHours, activityHours, keepaliveHours, blackcatHours, growthHours []int,
 	checkinDisabled, travelDisabled, activityDisabled, keepaliveDisabled, blackcatDisabled, growthDisabled bool) {
 	s.schedMu.Lock()
@@ -489,7 +473,6 @@ func (s *Scheduler) Reconfigure(checkinHours, travelHours, activityHours, keepal
 	s.syncCooldownCountsLocked()
 	s.schedMu.Unlock()
 	poke(s.rearmSchedule)
-	poke(s.rearmBalance)
 }
 
 // poke 非阻塞发一次唤醒信号（已有待处理信号则忽略，语义等价）。
@@ -762,9 +745,6 @@ func (s *Scheduler) dispatchScheduledKind(ctx context.Context, k taskKind) {
 		s.notifyAutoTaskExecuted(ctx, k)
 	case taskTravel:
 		s.runTravel(ctx, true)
-		if ctx.Err() == nil {
-			s.runBalanceRefresh(ctx, true)
-		}
 		s.notifyAutoTaskExecuted(ctx, k)
 	case taskActivity:
 		s.runActivity(ctx, true)
@@ -926,7 +906,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// RunCheckinNow 立即对所有账号执行签到 + 余额刷新 + 解冻。
+// RunCheckinNow 立即对所有账号执行签到；成功的账号会排入刷新票。
 // 冷却、停用和隔离账号都参与；停用只控制 API 选号。
 // 旅行已从签到剥离为独立排程（travel_hours），不再搭签到便车。
 // 连登奖励链已并入每日活跃上报（activity.go），签到不再重复触发。
@@ -935,7 +915,6 @@ func (s *Scheduler) RunCheckinNow() {
 }
 
 func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
-	expiringSoon := s.ExpiringSoonWindow()
 	all := s.cfg.Pool.List()
 	candidates := make([]pool.Status, 0, len(all))
 	for _, st := range all {
@@ -973,7 +952,6 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 		if !reserved {
 			continue
 		}
-		creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 		var checkinErr error
 		if !a.IsEnterprise() {
 			if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
@@ -989,22 +967,15 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 				log.Printf("checkin %s: 签到成功", logfmt.Label(st.UID, st.Nickname))
 			}
 		}
-		remain, total, expiring, earliestAt, earliestRemaining, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
-		if err != nil {
-			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			rt.recordFailure(st, err)
-			release()
-			continue
-		}
-		s.cfg.Pool.ReenableIfCredits(st.UID, remain, total)
-		s.cfg.Pool.SetCreditsDetailed(st.UID, remain, total, expiring, earliestAt, earliestRemaining)
-		creditsDelta := maintenance.CreditsDeltaForStep("checkin", creditsBefore, maintenance.AccountCredits(s.cfg.Pool, st.UID), 0, "")
 		if checkinErr != nil {
 			rt.recordFailure(st, checkinErr)
 			release()
 			continue
 		}
-		rt.recordSuccessCredits(st, "签到与余额已更新", true, creditsDelta)
+		if !a.IsEnterprise() {
+			s.ScheduleAccountRefreshAfterTask(st.UID)
+		}
+		rt.recordSuccess(st, "签到成功", true)
 		release()
 	}
 	rt.finish(ctx)
@@ -1278,241 +1249,6 @@ func (s *Scheduler) notifyTokenExpiring(st pool.Status, now time.Time) {
 		return
 	}
 	s.cfg.OnTokenExpiring(st.UID, st.Nickname, exp)
-}
-
-// RunBalanceRefreshNow 并发查询余额并更新池内 credits。
-// 账号范围：默认跳过禁用账号；schedule.include_disabled_in_tasks 打开时一并刷新
-// （轮换用法下据此判断下一个该启用谁）。注意 ReenableIfCredits 对 disabled 是
-// no-op，所以本开关**不会**导致禁用号被自动解冻——它只让已有账号的积分保持新鲜。
-// 解冻语义与签到一致（ReenableIfCredits：余额 > 0 的冷却账号自动解冻），
-// 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
-// 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
-func (s *Scheduler) RunBalanceRefreshNow() BalanceRefreshResult {
-	return s.runBalanceRefresh(context.Background(), false)
-}
-
-// RunBalanceRefreshContext 并发查询余额并更新池内 credits，支持通过 ctx 中断退出。
-func (s *Scheduler) RunBalanceRefreshContext(ctx context.Context) BalanceRefreshResult {
-	return s.runBalanceRefresh(ctx, false)
-}
-
-func (s *Scheduler) refreshSingleAccountCredits(a *auth.Auth) {
-	if s == nil || s.cfg.Pool == nil || s.cfg.Upstream == nil || a == nil {
-		return
-	}
-	if st, ok := s.cfg.Pool.Status(a.UID); ok && st.ImportCooldown {
-		return
-	}
-	remain, total, expiring, earliestAt, earliestRemaining, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, s.ExpiringSoonWindow())
-	if err != nil {
-		return
-	}
-	s.cfg.Pool.ReenableIfCredits(a.UID, remain, total)
-	s.cfg.Pool.SetCreditsDetailed(a.UID, remain, total, expiring, earliestAt, earliestRemaining)
-}
-
-func (s *Scheduler) runBalanceRefresh(ctx context.Context, auto bool) BalanceRefreshResult {
-	s.balanceMu.Lock()
-	defer s.balanceMu.Unlock()
-	var wg sync.WaitGroup
-	var result BalanceRefreshResult
-	var resultMu sync.Mutex
-	expiringSoon := s.ExpiringSoonWindow()
-	includeDisabled := s.includeDisabledInTasks()
-	first := true
-	for _, st := range s.cfg.Pool.List() {
-		if st.ImportCooldown {
-			continue
-		}
-		if st.Blocked {
-			resultMu.Lock()
-			result.Isolated++
-			resultMu.Unlock()
-			continue
-		}
-		if st.Disabled && !includeDisabled {
-			continue
-		}
-		a := s.cfg.Pool.AuthByUID(st.UID)
-		if a == nil {
-			continue
-		}
-		if auto {
-			if !first {
-				if !s.waitAccountStagger(ctx) {
-					break
-				}
-			} else if ctx.Err() != nil {
-				break
-			}
-		}
-		first = false
-		if auto {
-			select {
-			case <-ctx.Done():
-				goto waitDone
-			case s.balanceSlots <- struct{}{}:
-			}
-		} else {
-			s.balanceSlots <- struct{}{}
-		}
-		result.Total++
-		wg.Add(1)
-		go func(a *auth.Auth, uid string) {
-			defer wg.Done()
-			defer func() { <-s.balanceSlots }()
-			recordFailed := func(reason ...string) {
-				resultMu.Lock()
-				result.Failed++
-				text := "余额刷新失败"
-				if len(reason) > 0 && strings.TrimSpace(reason[0]) != "" {
-					text = reason[0]
-				}
-				result.FailedAccounts = append(result.FailedAccounts, BalanceFailure{UID: uid, Name: a.NicknameValue(), Reason: text})
-				resultMu.Unlock()
-			}
-			recordIsolated := func() {
-				resultMu.Lock()
-				result.Isolated++
-				resultMu.Unlock()
-			}
-			recordSessionDead := func(err error) {
-				log.Printf("balance %s: confirmed session dead: %v", logfmt.Label(uid, a.NicknameValue()), err)
-				if s.cfg.Pool.NoteSessionDead(uid) {
-					log.Printf("balance %s: 连续 %d 次确认 session dead — 隔离", logfmt.Label(uid, a.NicknameValue()), pool.SessionDeadThreshold())
-					recordIsolated()
-					return
-				}
-				recordFailed(err.Error())
-			}
-			query := func() (int64, int64, int64, time.Time, int64, error) {
-				return s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
-			}
-			atBefore := a.AccessTokenValue()
-			remain, total, expiring, earliestAt, earliestRemaining, err := query()
-			if err != nil && upstream.IsConfirmedSessionDead(err) {
-				recordSessionDead(err)
-				return
-			}
-			if err != nil && upstream.IsAuthFailure(err) {
-				log.Printf("balance %s: auth failure, refreshing before penalty: %v", logfmt.Label(uid, a.NicknameValue()), err)
-				reusedRotatedAT := atBefore != "" && a.AccessTokenValue() != atBefore
-				if !reusedRotatedAT {
-					if refreshErr := s.cfg.Upstream.RefreshTokenContext(ctx, a); refreshErr != nil {
-						if upstream.IsConfirmedSessionDead(refreshErr) {
-							recordSessionDead(refreshErr)
-							return
-						}
-						log.Printf("balance %s: refresh after 401 failed (no permanent penalty): %v", logfmt.Label(uid, a.NicknameValue()), refreshErr)
-						s.cfg.Pool.Cooldown(uid, pool.CoolSoft, time.Minute, "auth refresh transient failure")
-						recordFailed(refreshErr.Error())
-						return
-					}
-					if saveErr := a.SaveAtomic(); saveErr != nil {
-						log.Printf("balance %s: refresh save failed: %v", logfmt.Label(uid, a.NicknameValue()), saveErr)
-					}
-				}
-				remain, total, expiring, earliestAt, earliestRemaining, err = query()
-				if err != nil {
-					log.Printf("balance %s: replay after auth refresh failed: %v", logfmt.Label(uid, a.NicknameValue()), err)
-					if upstream.IsConfirmedSessionDead(err) {
-						recordSessionDead(err)
-						return
-					}
-					if upstream.IsAuthFailure(err) {
-						if s.cfg.Pool.NoteAuthFailure(uid, "UNAUTHORIZED: repeated post-refresh HTTP 401") {
-							log.Printf("balance %s: 连续 %d 次 post-refresh 401 — 隔离", logfmt.Label(uid, a.NicknameValue()), pool.SessionDeadThreshold())
-							recordIsolated()
-							return
-						}
-						s.cfg.Pool.Cooldown(uid, pool.CoolSoft, time.Minute, "post-refresh HTTP 401")
-						recordFailed(err.Error())
-						return
-					}
-					var ue *upstream.Error
-					if errors.As(err, &ue) && ue.Kind == upstream.ErrServer {
-						s.cfg.Pool.Cooldown(uid, pool.CoolSoft, time.Minute, "balance replay upstream error")
-					}
-					recordFailed(err.Error())
-					return
-				}
-			}
-			if err != nil {
-				log.Printf("balance %s: %v", logfmt.Label(uid, a.NicknameValue()), err)
-				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrServer {
-					s.cfg.Pool.Cooldown(uid, pool.CoolSoft, time.Minute, "balance upstream error")
-				}
-				recordFailed(err.Error())
-				return
-			}
-			s.cfg.Pool.ClearSessionDead(uid)
-			s.cfg.Pool.ReenableIfCredits(uid, remain, total)
-			s.cfg.Pool.SetCreditsDetailed(uid, remain, total, expiring, earliestAt, earliestRemaining)
-			resultMu.Lock()
-			result.Completed++
-			resultMu.Unlock()
-		}(a, st.UID)
-	}
-waitDone:
-	wg.Wait()
-	return result
-}
-
-// StartBalanceRefresh 后台周期性余额刷新（独立 ticker goroutine，ctx 取消即停）。
-// interval<=0 时同样启动协程并在 rearmBalance 上静默待命，运行期通过 SetBalanceInterval 热激活无需重启。
-// 独立于 Run 的小时制排程：余额是分钟级观测量，不值得为它扩展 nextFire 的粒度。
-// 运行期可用 SetBalanceInterval 热改间隔（下一轮生效）。
-func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Duration) {
-	if interval < 0 {
-		interval = 0
-	}
-	s.balanceInterval.Store(int64(interval))
-	go func() {
-		var logged time.Duration
-		for {
-			cur := time.Duration(s.balanceInterval.Load())
-			if cur != logged {
-				log.Printf("scheduler: 余额后台刷新每 %s（暂停中显示 0s）", cur)
-				logged = cur
-			}
-			if cur <= 0 {
-				// 被热改暂停：等重排通知（重新启用时唤醒）或退出。
-				select {
-				case <-ctx.Done():
-					return
-				case <-s.rearmBalance:
-					continue
-				}
-			}
-			timer := time.NewTimer(cur)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-s.rearmBalance:
-				timer.Stop() // 间隔已变：立刻按新值重算
-			case <-timer.C:
-				capD := cur / 4
-				if capD <= 0 {
-					capD = cur
-				}
-				if !s.waitAutoWakeupJitter(ctx, capD) {
-					return
-				}
-				s.runBalanceRefresh(ctx, true)
-			}
-		}
-	}()
-}
-
-// SetBalanceInterval 热改余额刷新间隔；<=0 表示暂停循环（面板关闭该开关时）。
-func (s *Scheduler) SetBalanceInterval(d time.Duration) {
-	if d < 0 {
-		d = 0
-	}
-	s.balanceInterval.Store(int64(d))
-	poke(s.rearmBalance)
 }
 
 // DailyPlanSnapshot returns a deep copy of today's plan for panel display state.

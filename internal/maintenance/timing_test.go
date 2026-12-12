@@ -50,8 +50,8 @@ func TestStatusEmptyBeforeFirstRun(t *testing.T) {
 // 部分失败：四步各 1 成功 1 失败，结果 partial，失败数按步求和。
 func TestRunRecordsPartialOutcome(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "a"})
-	p.Add(&auth.Auth{UID: "b"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "b"})
 	s := New(p, func(_ context.Context, job, uid string) (string, error) {
 		if uid == "b" {
 			return "", errors.New("12153 offline session not found")
@@ -79,7 +79,7 @@ func TestRunRecordsPartialOutcome(t *testing.T) {
 // 全成功：结果 ok，失败数为 0。
 func TestRunRecordsOKOutcome(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "a"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
 	s := New(p, func(context.Context, string, string) (string, error) {
 		return "done", nil
 	})

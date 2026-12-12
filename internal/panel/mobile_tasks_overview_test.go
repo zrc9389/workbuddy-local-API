@@ -19,7 +19,6 @@ import (
 func newMobileTaskControlPanel(t *testing.T) (*Panel, *scheduler.Scheduler) {
 	t.Helper()
 	s := scheduler.New(scheduler.Config{Pool: pool.New("")})
-	s.SetBalanceInterval(time.Hour)
 	p := New(Config{Pool: pool.New(""), Scheduler: s, SaveConfig: func(raw []byte) ([]string, error) {
 		var patch struct {
 			Schedule map[string]bool `json:"schedule"`
@@ -34,11 +33,6 @@ func newMobileTaskControlPanel(t *testing.T) (*Panel, *scheduler.Scheduler) {
 		s.Reconfigure(nil, nil, nil, nil, nil, nil,
 			!cur["checkin_enabled"], !cur["travel_enabled"], !cur["activity_enabled"],
 			!cur["keepalive_enabled"], !cur["blackcat_enabled"], !cur["growth_enabled"])
-		if cur["balance_refresh_enabled"] {
-			s.SetBalanceInterval(time.Hour)
-		} else {
-			s.SetBalanceInterval(0)
-		}
 		return nil, nil
 	}})
 	return p, s
@@ -72,7 +66,7 @@ func TestMobileTasksPauseIdleTogglesSchedule(t *testing.T) {
 
 func TestMobileTasksPauseRunningDelegatesToMaintenance(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "pause-running"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "pause-running"})
 	release := make(chan struct{})
 	svc := maintenance.New(accounts, func(ctx context.Context, _, _ string) (string, error) {
 		select {
@@ -195,8 +189,8 @@ func TestMobileTasksExposePrevExecutionAndRealTokenProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "u-token", Nickname: "TokenUser"})
-	accounts.Add(&auth.Auth{UID: "u-night", Nickname: "NightUser"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-token", Nickname: "TokenUser"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-night", Nickname: "NightUser"})
 	svc := maintenance.New(accounts, nil)
 	defer svc.Close()
 	svc.SetPolicy(maintenance.Policy{Cooldown: clock})
@@ -276,8 +270,8 @@ func TestMobileLastRunUsesManualOnly(t *testing.T) {
 
 func TestMobileTasksRunStepsAndTokenPreRunTotals(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "u-ok", Nickname: "OkUser"})
-	accounts.Add(&auth.Auth{UID: "u-paused", Nickname: "PausedUser"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ok", Nickname: "OkUser"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-paused", Nickname: "PausedUser"})
 	accounts.SetManualDisabled("u-paused", true)
 	var ran []string
 	var ranMu sync.Mutex
@@ -360,7 +354,7 @@ func TestMobilePrevExecutionStateNormalizesNonTerminalStates(t *testing.T) {
 func TestMobileTasksNormalizesPrevExecutionAfterDeletedAccountFilter(t *testing.T) {
 	now := time.Now()
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "u-live", Nickname: "LiveUser"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-live", Nickname: "LiveUser"})
 	svc := maintenance.New(accounts, nil)
 	defer svc.Close()
 

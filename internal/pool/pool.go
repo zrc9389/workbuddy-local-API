@@ -459,6 +459,21 @@ func (p *Pool) Add(a *auth.Auth) {
 	p.upsertLocked(a)
 }
 
+// AddBound registers an account whose account-level egress binding is already
+// known to exist. It is used when an import restores a binding before admission;
+// ordinary imports must go through Add and derive the state from ProxyURL.
+func (p *Pool) AddBound(a *auth.Auth) {
+	if p == nil || a == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.upsertLocked(a)
+	if e := p.byUID[a.UID]; e != nil {
+		e.egressBound = true
+	}
+}
+
 // SyncToDir 用最新扫描结果对齐池：新账号加入、消失的账号剔除（状态保留）。
 // 剔除结果持久化回 state.json，避免已删账号在下次启动时被 load() 复活。
 func (p *Pool) SyncToDir(auths []*auth.Auth) []string {
@@ -534,6 +549,7 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 			oldRefresh = strings.TrimSpace(oldAuth.RefreshTokenValue())
 		}
 		e.a = a // 保留 credits/cooling 状态
+		e.egressBound = strings.TrimSpace(a.ProxyURLValue()) != ""
 		// 新凭证/重新授权是封号的权威解除信号；普通禁用状态仍由调用方显式复活。
 		if e.banned && (oldAccess != "" || oldRefresh != "") &&
 			(oldAccess != strings.TrimSpace(a.AccessTokenValue()) ||
@@ -543,7 +559,23 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		p.dirty.Store(true)
 		return
 	}
-	p.byUID[a.UID] = &entry{a: a, guardLow: p.balanceGuardLow}
+	p.byUID[a.UID] = &entry{a: a, guardLow: p.balanceGuardLow, egressBound: strings.TrimSpace(a.ProxyURLValue()) != ""}
+}
+
+// SetEgressBound synchronizes the account-level binding marker after an
+// explicit bind/unbind. Account ProxyURL remains the routing source of truth.
+func (p *Pool) SetEgressBound(uid string, bound bool) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[uid]
+	if e == nil {
+		return false
+	}
+	e.egressBound = bound
+	return true
 }
 
 // Pick 返回 healthy 中积分最高的账号；无可用返回 nil。

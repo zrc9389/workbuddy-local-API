@@ -40,9 +40,9 @@ func TestSetStorageRecoversRunningCrashSnapshot(t *testing.T) {
 	}
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "a"})
-	p.Add(&auth.Auth{UID: "b"})
-	p.Add(&auth.Auth{UID: "old"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "b"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "old"})
 	p.Disable("old", "historical fixture")
 	s := New(p, func(context.Context, string, string) (string, error) { return "ok", nil })
 	defer s.Close()

@@ -34,7 +34,7 @@ func TestBatchBAllTransportFailurePreventsCascadeDegrade(t *testing.T) {
 	pl := pool.New("")
 	pl.SetDegrade(1, time.Minute, time.Minute)
 	for _, uid := range []string{"u-net-1", "u-net-2", "u-net-3"} {
-		pl.Add(&auth.Auth{UID: uid, AccessToken: "tok", ExpiresAt: time.Now().Add(time.Hour).Unix()})
+		pl.AddBound(&auth.Auth{UID: uid, AccessToken: "tok", ExpiresAt: time.Now().Add(time.Hour).Unix()})
 	}
 	h := NewHandler(Config{Pool: pl, Upstream: up, MaxRotate: 3})
 
@@ -72,8 +72,8 @@ func TestBatchBPartialTransportFailurePenalizesOnlyFailedAccountWhenAnotherSucce
 	}
 	pl := pool.New("")
 	pl.SetDegrade(2, time.Minute, time.Minute)
-	pl.Add(&auth.Auth{UID: "u-part-1", AccessToken: "tok1", ExpiresAt: time.Now().Add(time.Hour).Unix()})
-	pl.Add(&auth.Auth{UID: "u-part-2", AccessToken: "tok2", ExpiresAt: time.Now().Add(time.Hour).Unix()})
+	pl.AddBound(&auth.Auth{UID: "u-part-1", AccessToken: "tok1", ExpiresAt: time.Now().Add(time.Hour).Unix()})
+	pl.AddBound(&auth.Auth{UID: "u-part-2", AccessToken: "tok2", ExpiresAt: time.Now().Add(time.Hour).Unix()})
 	h := NewHandler(Config{Pool: pl, Upstream: up, MaxRotate: 3})
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
@@ -114,7 +114,7 @@ func TestBatchBSSEFirstBytePingEndToEnd(t *testing.T) {
 	up := upstream.New()
 	up.ChatBaseCN = ts.URL
 	pl := pool.New("")
-	pl.Add(&auth.Auth{UID: "u-slow-sse", AccessToken: "tok", ExpiresAt: time.Now().Add(time.Hour).Unix()})
+	pl.AddBound(&auth.Auth{UID: "u-slow-sse", AccessToken: "tok", ExpiresAt: time.Now().Add(time.Hour).Unix()})
 
 	h := NewHandler(Config{
 		Pool:             pl,

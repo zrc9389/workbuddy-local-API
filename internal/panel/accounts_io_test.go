@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
 	"mime/multipart"
 	"net/http"
@@ -119,7 +120,7 @@ func TestAccountsImportValidatesWholeBatchAndBounds(t *testing.T) {
 func TestAccountsImportRejectsOutsidePath(t *testing.T) {
 	p := ioTestPanel(t)
 	outside := filepath.Join(t.TempDir(), "outside.json")
-	a := &auth.Auth{UID: "safe", AccessToken: "old", FilePath: outside}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "safe", AccessToken: "old", FilePath: outside}
 	p.cfg.Pool.Add(a)
 	w := httptest.NewRecorder()
 	p.AccountsImport(w, httptest.NewRequest("POST", "/", strings.NewReader(`{"uid":"safe","accessToken":"fake"}`)))
@@ -163,7 +164,7 @@ func TestLegacyAccountFileImportAcceptsNestedWorkBuddyJSONWithoutUpstreamCalls(t
 
 func TestBlockedAccountCannotBeManuallyEnabledOrProbed(t *testing.T) {
 	p := ioTestPanel(t)
-	p.cfg.Pool.Add(&auth.Auth{UID: "isolated", AccessToken: "fake"})
+	p.cfg.Pool.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "isolated", AccessToken: "fake"})
 	p.cfg.Pool.Disable("isolated", "invalid token")
 	p.cfg.Pool.SetManualDisabled("isolated", true)
 	req := httptest.NewRequest("POST", "/", strings.NewReader("{\"disabled\":false}"))
@@ -176,6 +177,7 @@ func TestBlockedAccountCannotBeManuallyEnabledOrProbed(t *testing.T) {
 	}
 	req = httptest.NewRequest("POST", "/", nil)
 	req.SetPathValue("uid", "isolated")
+	p.cfg.Scheduler = scheduler.New(scheduler.Config{Pool: p.cfg.Pool})
 	w = httptest.NewRecorder()
 	p.accountRevive(w, req)
 	if w.Code != 409 {
@@ -190,9 +192,9 @@ func TestBlockedAccountCannotBeManuallyEnabledOrProbed(t *testing.T) {
 	req = httptest.NewRequest("POST", "/", nil)
 	req.SetPathValue("uid", "isolated")
 	w = httptest.NewRecorder()
-	p.accountBalance(w, req)
-	if w.Code != 409 {
-		t.Fatalf("balance: %d", w.Code)
+	p.accountRefresh(w, req)
+	if w.Code != 200 {
+		t.Fatalf("balance: %d body=%s status=%+v", w.Code, w.Body.String(), st)
 	}
 }
 
@@ -201,7 +203,7 @@ func TestImportDoesNotReplacePendingDeletionCredential(t *testing.T) {
 	pl := pool.New("")
 	p := New(Config{Pool: pl, AuthDir: dir, DeletionJournalPath: filepath.Join(dir, "journal.json"), RequestLog: failingDeleteSink{}})
 	path := filepath.Join(dir, "workbuddy-u.json")
-	a := &auth.Auth{UID: "u", AccessToken: "old-fake", FilePath: path}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u", AccessToken: "old-fake", FilePath: path}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +227,7 @@ func TestImportDoesNotReplacePendingDeletionCredential(t *testing.T) {
 
 func TestPackagesSkipsTokenIsolatedAccount(t *testing.T) {
 	p := ioTestPanel(t)
-	p.cfg.Pool.Add(&auth.Auth{UID: "isolated", AccessToken: "fake"})
+	p.cfg.Pool.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "isolated", AccessToken: "fake"})
 	p.cfg.Pool.Disable("isolated", "invalid token")
 	w := httptest.NewRecorder()
 	p.packages(w, httptest.NewRequest("GET", "/", nil))
@@ -338,7 +340,7 @@ func TestAccountRemoveMarksAuthDeletedAndPersistsBlacklist(t *testing.T) {
 		CredentialQuarantineDir: filepath.Join(dir, "deleted"),
 	})
 	authPath := filepath.Join(authDir, "workbuddy-removed.json")
-	a := &auth.Auth{UID: "removed", AccessToken: "fake-access", FilePath: authPath}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "removed", AccessToken: "fake-access", FilePath: authPath}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +398,7 @@ func TestAccountsImportRechecksDeletedBlacklistUnderDeletionLock(t *testing.T) {
 		},
 	})
 	uid := "reentered-deletion"
-	a := &auth.Auth{UID: uid, AccessToken: "old-access", FilePath: filepath.Join(authDir, "workbuddy-"+uid+".json")}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, AccessToken: "old-access", FilePath: filepath.Join(authDir, "workbuddy-"+uid+".json")}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
@@ -496,7 +498,7 @@ func TestAccountRemoveSurfacesBlacklistPersistenceFailure(t *testing.T) {
 		CredentialQuarantineDir: filepath.Join(dir, "deleted"),
 	})
 	uid := "blacklist-write-fails"
-	a := &auth.Auth{UID: uid, AccessToken: "access", FilePath: filepath.Join(authDir, "workbuddy-"+uid+".json")}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, AccessToken: "access", FilePath: filepath.Join(authDir, "workbuddy-"+uid+".json")}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +609,7 @@ func TestImportedMissingExpiryStaysUnknownAndListingsExposeExpiry(t *testing.T) 
 		t.Fatalf("missing expiry was invented: %+v", got)
 	}
 	expiresAt := time.Now().Add(3 * time.Hour).Unix()
-	p.cfg.Pool.Add(&auth.Auth{UID: "with-expiry", AccessToken: "fake", ExpiresAt: expiresAt})
+	p.cfg.Pool.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "with-expiry", AccessToken: "fake", ExpiresAt: expiresAt})
 	for name, handler := range map[string]func(http.ResponseWriter, *http.Request){
 		"overview":     p.overview,
 		"accountsList": p.accountsList,
@@ -625,7 +627,7 @@ func TestAccountsExportFiltersDeletedAndPending(t *testing.T) {
 	pl := pool.New("")
 	p := New(Config{Pool: pl, AuthDir: filepath.Join(dir, "auths"), DeletionJournalPath: filepath.Join(dir, "journal.json")})
 	for _, uid := range []string{"safe", "gone", "pending"} {
-		pl.Add(&auth.Auth{UID: uid, AccessToken: "fake-" + uid})
+		pl.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, AccessToken: "fake-" + uid})
 	}
 	if err := p.deletedAccounts.Add("gone"); err != nil {
 		t.Fatal(err)

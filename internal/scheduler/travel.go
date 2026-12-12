@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -107,9 +108,7 @@ func (s *Scheduler) runTravel(ctx context.Context, auto bool) {
 		if !reserved {
 			continue
 		}
-		creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 		result, err := s.travelOneResult(ctx, a)
-		creditsAfter := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 		if err != nil {
 			rt.recordFailure(st, err)
 			release()
@@ -125,8 +124,20 @@ func (s *Scheduler) runTravel(ctx context.Context, auto bool) {
 		case "failed":
 			rt.recordFailure(st, fmt.Errorf("%s", result.Message))
 		default:
-			rt.recordSuccessCreditsOutcome(st, result.Message, true,
-				maintenance.CreditsDeltaForStep("travel", creditsBefore, creditsAfter, 0, result.Message), result.Outcome)
+			if result.RefreshAfterSuccess {
+				s.ScheduleAccountRefreshAfterTask(st.UID)
+			}
+			if !result.TravelClaimed && result.Outcome == maintenance.OutcomeDeparted && s.hasDailyPlan() {
+				if arriveAt := s.travelArriveAt(a); !arriveAt.IsZero() {
+					result.ArriveAt = arriveAt
+					result.TravelSecondAt = maintenance.TravelSecondAt(arriveAt, s.now())
+					if !strings.Contains(result.Message, "预计") {
+						result.Message += fmt.Sprintf("，预计 %s 回来领奖", result.TravelSecondAt.In(cstZone).Format("15:04"))
+					}
+					s.scheduleTravelSecondAt(st.UID, result.TravelSecondAt)
+				}
+			}
+			rt.recordTravelResult(st, result)
 		}
 		release()
 	}
@@ -146,7 +157,7 @@ func (s *Scheduler) travelOneOutcome(ctx context.Context, a *auth.Auth) (string,
 func (s *Scheduler) travelOneResult(ctx context.Context, a *auth.Auth) (maintenance.StepResult, error) {
 	if s.cfg.Pool != nil {
 		if st, ok := s.cfg.Pool.Status(a.UID); ok && st.ImportCooldown {
-			return maintenance.StepResult{State: "skipped", SkipReason: "import_cooldown", Message: "导入冷却跳过"}, nil
+			return maintenance.StepResult{State: "skipped", SkipReason: maintenance.SkipReasonNodeUnbound, Message: maintenance.SkipMessageNodeUnbound}, nil
 		}
 	}
 	if !pauseTravel(ctx) {
@@ -227,7 +238,9 @@ func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) (mainten
 		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
 	}
 	log.Printf("travel %s: claim ok record=%d reward=%d", logfmt.Label(a.UID, a.NicknameValue()), ts.RecordID, reward)
-	s.refreshSingleAccountCredits(a)
+	// The claim itself succeeded; later post-claim status/depart failures must not
+	// suppress the balance refresh for the newly claimed reward.
+	s.ScheduleAccountRefreshAfterTask(a.UID)
 	if !pauseTravel(context.Background()) {
 		return maintenance.StepResult{State: "failed", Message: "travel pause canceled"}, context.Canceled
 	}
@@ -238,14 +251,16 @@ func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) (mainten
 	fresh, statusErr := s.cfg.Upstream.TravelStatus(a)
 	if statusErr != nil {
 		log.Printf("travel %s: post-claim status: %v", logfmt.Label(a.UID, a.NicknameValue()), statusErr)
-		return maintenance.StepResult{State: "done", Message: base, Outcome: maintenance.OutcomeClaimed}, nil
+		return maintenance.StepResult{State: "done", Message: base, Outcome: maintenance.OutcomeClaimed, TravelClaimed: true, RefreshAfterSuccess: true}, nil
 	}
 	if fresh.DailyLimitReached {
 		return maintenance.StepResult{
-			State:   "done",
-			Message: base,
-			Outcome: maintenance.OutcomeDailyExhausted,
-			NextAt:  maintenance.NextCSTDayStart(s.now()),
+			State:               "done",
+			Message:             base,
+			Outcome:             maintenance.OutcomeDailyExhausted,
+			NextAt:              maintenance.NextCSTDayStart(s.now()),
+			TravelClaimed:       true,
+			RefreshAfterSuccess: true,
 		}, nil
 	}
 	if !pauseTravel(context.Background()) {
@@ -254,11 +269,11 @@ func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) (mainten
 	if depErr := s.cfg.Upstream.TravelDepart(a, travelLocationID); depErr == nil {
 		log.Printf("travel %s: compound depart ok location=%d", logfmt.Label(a.UID, a.NicknameValue()), travelLocationID)
 		if reward > 0 {
-			return maintenance.StepResult{State: "done", Message: fmt.Sprintf("已领奖 (+%d) 并已派出旅行", reward), Outcome: maintenance.OutcomeDeparted}, nil
+			return maintenance.StepResult{State: "done", Message: fmt.Sprintf("已领奖 (+%d) 并已派出旅行", reward), Outcome: maintenance.OutcomeDeparted, TravelClaimed: true, RefreshAfterSuccess: true}, nil
 		}
-		return maintenance.StepResult{State: "done", Message: "已领奖并已派出旅行", Outcome: maintenance.OutcomeDeparted}, nil
+		return maintenance.StepResult{State: "done", Message: "已领奖并已派出旅行", Outcome: maintenance.OutcomeDeparted, TravelClaimed: true, RefreshAfterSuccess: true}, nil
 	}
-	return maintenance.StepResult{State: "done", Message: base, Outcome: maintenance.OutcomeClaimed}, nil
+	return maintenance.StepResult{State: "done", Message: base, Outcome: maintenance.OutcomeClaimed, TravelClaimed: true, RefreshAfterSuccess: true}, nil
 }
 
 // travelAdopt 无猫时领养，链路：report → agreement → buddy/first。
@@ -289,7 +304,6 @@ func (s *Scheduler) travelAdopt(ctx context.Context, a *auth.Auth) (maintenance.
 	err := s.cfg.Upstream.BuddyFirst(a)
 	switch {
 	case err == nil:
-		s.refreshSingleAccountCredits(a)
 		log.Printf("travel %s: adopt ok (+300 credits)", logfmt.Label(a.UID, a.NicknameValue()))
 		return s.travelAdoptDepart(a)
 	case upstream.IsBuddyTaskIncomplete(err):
@@ -322,6 +336,22 @@ func (s *Scheduler) travelAdoptDepart(a *auth.Auth) (maintenance.StepResult, err
 		}
 	}
 	return maintenance.StepResult{State: "done", Message: "已提交领养", Outcome: maintenance.OutcomeAdoptSubmitted}, nil
+}
+
+// travelArriveAt reads the active cat's arrival time without inventing one when
+// the upstream status is unavailable.
+func (s *Scheduler) travelArriveAt(a *auth.Auth) time.Time {
+	if s == nil || s.cfg.Upstream == nil || a == nil {
+		return time.Time{}
+	}
+	st, err := s.cfg.Upstream.TravelStatus(a)
+	if err != nil || st == nil || st.ArriveAt <= 0 {
+		return time.Time{}
+	}
+	if st.State != travelStateTraveling && st.ArriveAt <= s.now().Unix() {
+		return time.Time{}
+	}
+	return time.Unix(st.ArriveAt, 0).In(cstZone)
 }
 
 // adoptTriedToday 该账号当日是否已判定领养门槛未达。

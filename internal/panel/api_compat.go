@@ -74,7 +74,7 @@ func (p *Panel) accountsCreateOrUpdate(w http.ResponseWriter, r *http.Request) {
 	writeErr(w, http.StatusNotImplemented, "account import requires multipart data")
 }
 
-// accountsRefresh 承接账号刷新操作并触发全量余额刷新
+// accountsRefresh 承接账号刷新操作，只返回本地账号池快照。
 func (p *Panel) accountsRefresh(w http.ResponseWriter, r *http.Request) {
 	p.balanceAll(w, r)
 }
@@ -281,32 +281,21 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 		}
 		defer release(time.Now())
 	}
-	// This endpoint is intentionally limited to the four data families shown
-	// by the refresh control.  Each operation reports its own result so a
-	// failed upstream call cannot be presented as a successful full refresh.
+	// This endpoint only rebuilds local snapshots. It never requests upstream
+	// balances or package data.
 	result := map[string]any{}
 	var packagesSnapshot any = map[string]any{}
 	allOK := true
 	anyOK := false
-	if p.cfg.Scheduler == nil {
-		result["balance"] = map[string]any{"ok": false, "error": "scheduler unavailable"}
-		allOK = false
-	} else {
-		b := p.cfg.Scheduler.RunBalanceRefreshNow()
-		result["balance"] = map[string]any{
-			"ok":              b.Failed == 0,
-			"total":           b.Total,
-			"completed":       b.Completed,
-			"failed":          b.Failed,
-			"isolated":        b.Isolated,
-			"failed_accounts": b.FailedAccounts,
-		}
-		if b.Failed != 0 {
-			allOK = false
-		} else {
-			anyOK = true
-		}
+	balanceTotal := 0
+	if p.cfg.Pool != nil {
+		balanceTotal = len(p.cfg.Pool.List())
 	}
+	result["balance"] = map[string]any{
+		"ok": true, "local_only": true, "upstream_refresh": "disabled",
+		"total": balanceTotal, "completed": 0, "failed": 0, "isolated": 0, "failed_accounts": []any{},
+	}
+	anyOK = true
 	if p.cfg.Usage == nil {
 		result["usage"] = map[string]any{"ok": false, "error": "usage recorder not available"}
 		allOK = false
@@ -327,8 +316,7 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 		result["errors"] = map[string]any{"ok": true, "recent": len(s.Recent), "failed": s.Failed}
 		anyOK = true
 	}
-	// Reuse the packages handler so refresh has the same upstream semantics as
-	// the packages view.  Capture its JSON without emitting a second response.
+	// Reuse the packages handler to include the same local-only cache snapshot.
 	if p.cfg.Pool == nil {
 		result["packages"] = map[string]any{"ok": false, "error": "pool unavailable"}
 		allOK = false
@@ -351,7 +339,7 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	status := http.StatusOK
-	if p.cfg.Scheduler == nil || p.cfg.Pool == nil || !anyOK {
+	if p.cfg.Pool == nil || !anyOK {
 		status = http.StatusServiceUnavailable
 	}
 	usageSnapshot := any(map[string]any{})

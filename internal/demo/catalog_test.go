@@ -38,6 +38,9 @@ func TestSeedAddsRichCooldownFixtures(t *testing.T) {
 
 func assertDemoCooldownFixtures(t *testing.T, accounts *pool.Pool) {
 	t.Helper()
+	for _, st := range accounts.List() {
+		accounts.SetEgressBound(st.UID, true)
+	}
 	full, ok := accounts.Status("demo_05")
 	if !ok || !full.Cooling || len(full.RateLimitedModels) != 2 {
 		t.Fatalf("demo_05 cooling=%v models=%v", full.Cooling, full.RateLimitedModels)

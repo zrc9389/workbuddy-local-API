@@ -18,7 +18,7 @@ import (
 
 func TestAuthenticatedMaintenanceFlow(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "test-account"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "test-account"})
 	calls := make(chan string, 5)
 	svc := maintenance.New(accounts, func(_ context.Context, step, _ string) (string, error) {
 		calls <- step
@@ -142,7 +142,7 @@ func maintenanceStatusJSON(t *testing.T, p *Panel) map[string]any {
 
 func TestMaintenanceStatusExposesTimingFields(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "u"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u"})
 	svc := maintenance.New(accounts, func(context.Context, string, string) (string, error) {
 		return "done", nil
 	})
@@ -270,7 +270,7 @@ func TestOverviewReportsServiceMemoryAvailability(t *testing.T) {
 
 func TestMaintenanceRunTargetedStepsAndValidation(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-step", Nickname: "StepUser"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-step", Nickname: "StepUser"})
 	calls := make(chan string, 16)
 	svc := maintenance.New(p, func(_ context.Context, step, uid string) (string, error) {
 		calls <- step
@@ -319,7 +319,7 @@ func TestMaintenanceRunRejectsBlackcatOutsideNightWindow(t *testing.T) {
 	defer func() { maintenanceWindowNow = oldNow }()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-day"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-day"})
 	calls := make(chan string, 4)
 	svc := maintenance.New(p, func(_ context.Context, step, _ string) (string, error) {
 		calls <- step

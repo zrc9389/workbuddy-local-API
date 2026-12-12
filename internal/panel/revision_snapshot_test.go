@@ -300,7 +300,7 @@ func TestModelPolicyRevisionOptimisticLock(t *testing.T) {
 func TestAccountMutationRevisionAndSnapshots(t *testing.T) {
 	pl := pool.New("")
 	uid := "uid-revision"
-	pl.Add(&auth.Auth{UID: uid})
+	pl.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid})
 	p := New(Config{Pool: pl})
 
 	rec := httptest.NewRecorder()

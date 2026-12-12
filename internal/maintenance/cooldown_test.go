@@ -85,7 +85,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	} {
 		cs.RecordOutputConfirmed("token", tc.existingUID, "历史Token记录", base.Add(-time.Hour))
 		for _, uid := range []string{tc.existingUID, tc.freshUID} {
-			aTok := &auth.Auth{UID: uid, ExpiresAt: tc.expiresAt}
+			aTok := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, ExpiresAt: tc.expiresAt}
 			if skip, reason, tag := cs.ShouldSkip("token", uid, aTok, false, base); !skip || tag != "cooldown" || !strings.Contains(reason, "24 小时") {
 				t.Fatalf("%s token %s should skip at >=24h, got (%v,%q,%q)", tc.name, uid, skip, reason, tag)
 			}
@@ -95,7 +95,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	// <24h: preview is side-effect free; first attempt + one failed retry then exhausted.
 	forcedUID := "u-tok-under-24h"
 	forcedExp := base.Add(24*time.Hour - time.Second).Unix()
-	aForced := &auth.Auth{UID: forcedUID, ExpiresAt: forcedExp}
+	aForced := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: forcedUID, ExpiresAt: forcedExp}
 	for i := 0; i < 2; i++ {
 		if skip, _, tag := cs.ShouldSkipPreview("token", forcedUID, aForced, false, base); skip || tag != "forced_refresh" {
 			t.Fatalf("preview %d consumed forced refresh: skip=%v tag=%q", i, skip, tag)
@@ -134,7 +134,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	// Legacy entry with ForcedAttemptExp but no count is treated as one attempt, allowing only the retry.
 	legacyUID := "u-tok-legacy-count"
 	legacyExp := base.Add(20 * time.Hour).Unix()
-	aLegacy := &auth.Auth{UID: legacyUID, ExpiresAt: legacyExp}
+	aLegacy := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: legacyUID, ExpiresAt: legacyExp}
 	cs.mu.Lock()
 	cs.entries[entryKey("token", legacyUID)] = CooldownEntry{Step: "token", UID: legacyUID, ForcedAttemptExp: legacyExp}
 	cs.mu.Unlock()
@@ -148,7 +148,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	// Successful refresh keeps the same ExpiresAt locked, even when the upstream returns the same expiry.
 	successUID := "u-tok-success-same-exp"
 	successExp := base.Add(20 * time.Hour).Unix()
-	aSuccess := &auth.Auth{UID: successUID, ExpiresAt: successExp}
+	aSuccess := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: successUID, ExpiresAt: successExp}
 	if skip, _, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base); skip || tag != "forced_refresh" {
 		t.Fatalf("expected initial <24h forced refresh, got skip=%v tag=%q", skip, tag)
 	}
@@ -187,7 +187,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	preserveUID := "u-tok-preserve-output"
 	existingAt := base.Add(-24 * time.Hour)
 	cs.RecordOutputConfirmed("token", preserveUID, "原有消息", existingAt)
-	aPreserve := &auth.Auth{UID: preserveUID, ExpiresAt: base.Add(20 * time.Hour).Unix()}
+	aPreserve := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: preserveUID, ExpiresAt: base.Add(20 * time.Hour).Unix()}
 	if skip, _, tag := cs.ShouldSkip("token", preserveUID, aPreserve, false, base); skip || tag != "forced_refresh" {
 		t.Fatalf("expected existing token record to enter forced refresh, got skip=%v tag=%q", skip, tag)
 	}
@@ -202,7 +202,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	}
 
 	newNoOutputUID := "u-tok-new-no-output"
-	aNoOutput := &auth.Auth{UID: newNoOutputUID, ExpiresAt: base.Add(20 * time.Hour).Unix()}
+	aNoOutput := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: newNoOutputUID, ExpiresAt: base.Add(20 * time.Hour).Unix()}
 	if skip, _, tag := cs.ShouldSkip("token", newNoOutputUID, aNoOutput, false, base); skip || tag != "forced_refresh" {
 		t.Fatalf("expected new <24h account to force refresh, got skip=%v tag=%q", skip, tag)
 	}
@@ -224,7 +224,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 		{uid: "u-tok-zero-exp", exp: 0},
 		{uid: "u-tok-negative-exp", exp: -1},
 	} {
-		zeroAuth := &auth.Auth{UID: tc.uid, ExpiresAt: tc.exp}
+		zeroAuth := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: tc.uid, ExpiresAt: tc.exp}
 		if skip, reason, tag := cs.ShouldSkip("token", tc.uid, zeroAuth, false, base); !skip || tag != "cooldown" || !strings.Contains(reason, "未知") {
 			t.Fatalf("expected invalid ExpiresAt %d to wait for reactive 401 refresh, got (%v,%q,%q)", tc.exp, skip, reason, tag)
 		}
@@ -294,9 +294,9 @@ func TestServiceCooldownDisabledTagRoundSummaryAndRecovery(t *testing.T) {
 	cs.SetNowFunc(func() time.Time { return base })
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-ok", Nickname: "Alpha", ExpiresAt: base.Add(12 * time.Hour).Unix()})
-	p.Add(&auth.Auth{UID: "u-dis", Nickname: "DisabledUser", ExpiresAt: base.Add(12 * time.Hour).Unix()})
-	p.Add(&auth.Auth{UID: "u-bad", Nickname: "FailUser", ExpiresAt: base.Add(12 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ok", Nickname: "Alpha", ExpiresAt: base.Add(12 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-dis", Nickname: "DisabledUser", ExpiresAt: base.Add(12 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-bad", Nickname: "FailUser", ExpiresAt: base.Add(12 * time.Hour).Unix()})
 	p.SetCredits("u-ok", 100, 1000)
 	p.SetCredits("u-bad", 50, 500)
 	p.SetManualDisabled("u-dis", true)
@@ -408,9 +408,9 @@ func TestManualDisabledSkipsWhileTokenIsolatedFails(t *testing.T) {
 	cs.SetNowFunc(func() time.Time { return nightNow })
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-ok", Nickname: "OK"})
-	p.Add(&auth.Auth{UID: "u-manual", Nickname: "Manual"})
-	p.Add(&auth.Auth{UID: "u-isolated", Nickname: "Isolated"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ok", Nickname: "OK"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-manual", Nickname: "Manual"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-isolated", Nickname: "Isolated"})
 	p.SetManualDisabled("u-manual", true)
 	p.NoteUnauthorized("u-isolated", "UNAUTHORIZED: token expired, re-login required")
 
@@ -504,8 +504,8 @@ func TestTokenStepSyncPreservedUntilRetention(t *testing.T) {
 		t.Fatalf("NewCooldownStoreWithNow: %v", err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-token-1", Nickname: "TokenOne", ExpiresAt: base.Add(72 * time.Hour).Unix()})
-	p.Add(&auth.Auth{UID: "u-token-2", Nickname: "TokenTwo", ExpiresAt: base.Add(72 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-token-1", Nickname: "TokenOne", ExpiresAt: base.Add(72 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-token-2", Nickname: "TokenTwo", ExpiresAt: base.Add(72 * time.Hour).Unix()})
 	calls := 0
 	s := New(p, func(_ context.Context, step, uid string) (string, error) {
 		calls++

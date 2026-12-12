@@ -32,7 +32,7 @@ func TestSessionBootstrapIsSingleFlightPerBrowserSession(t *testing.T) {
 
 	accounts := pool.New("")
 	for i := 0; i < 5; i++ {
-		accounts.Add(&auth.Auth{UID: fmt.Sprintf("bootstrap-%02d", i), AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: fmt.Sprintf("bootstrap-%02d", i), AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	}
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	svc := scheduler.New(scheduler.Config{Pool: accounts, Upstream: up})
@@ -65,8 +65,8 @@ func TestSessionBootstrapIsSingleFlightPerBrowserSession(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := calls.Load(); got != 5 {
-		t.Fatalf("upstream calls=%d want exactly 5 for one bootstrap", got)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("upstream calls=%d want 0 for local bootstrap", got)
 	}
 	var firstStatus bootstrapState
 	status := httptest.NewRecorder()
@@ -98,24 +98,21 @@ func TestSessionBootstrapIsSingleFlightPerBrowserSession(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := calls.Load(); got != 10 {
-		t.Fatalf("independent browser refresh calls=%d want 10 total", got)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("independent browser refresh calls=%d want 0 total", got)
 	}
 }
 
-func TestSessionBootstrapFailureCanRetry(t *testing.T) {
-	var round atomic.Int32
+func TestSessionBootstrapLocalSnapshotDoesNotCallUpstream(t *testing.T) {
+	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if round.Load() == 0 {
-			_, _ = w.Write([]byte(`{"code":12345,"msg":"temporary business failure"}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
+		calls.Add(1)
+		http.Error(w, "must not be called", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
 
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "retry-one", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "retry-one", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	p := New(Config{Pool: accounts, Scheduler: scheduler.New(scheduler.Config{Pool: accounts, Upstream: up})})
 	post := func() *httptest.ResponseRecorder {
@@ -128,14 +125,9 @@ func TestSessionBootstrapFailureCanRetry(t *testing.T) {
 	if rec := post(); rec.Code != http.StatusAccepted {
 		t.Fatalf("first bootstrap status=%d", rec.Code)
 	}
-	waitBootstrap(t, p, "retry-session", func(s bootstrapState) bool { return s.Failed })
-	round.Store(1)
-	if rec := post(); rec.Code != http.StatusAccepted {
-		t.Fatalf("retry bootstrap status=%d body=%s", rec.Code, rec.Body.String())
-	}
 	s := waitBootstrap(t, p, "retry-session", func(s bootstrapState) bool { return s.Completed })
-	if s.FailedCount != 0 || s.Succeeded != 1 {
-		t.Fatalf("retry did not replace failed result: %+v", s)
+	if s.FailedCount != 0 || s.Succeeded != 1 || calls.Load() != 0 {
+		t.Fatalf("local bootstrap result=%+v calls=%d", s, calls.Load())
 	}
 }
 

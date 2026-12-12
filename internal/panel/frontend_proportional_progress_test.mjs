@@ -55,7 +55,7 @@ function approx(actual, expected, label) {
 test('partial auto execution 1/3 keeps total 3 and a 67% gray remaining bar', () => {
   const h = harness([{uid: 'a'}, {uid: 'b'}, {uid: 'c'}]);
   const step = h.buildTaskViewModel({
-    name: 'activity', state: 'done', total: 1, completed: 1, skipped: 0, failed: 0,
+    name: 'activity', state: 'done', display_state: 'pending_run', total: 3, completed: 1, skipped: 0, failed: 0,
     accounts: [{uid: 'a', state: 'done'}],
   }, 0);
   assert.equal(step.totalCount, 3);
@@ -70,7 +70,7 @@ test('partial auto execution 1/3 keeps total 3 and a 67% gray remaining bar', ()
 test('mid-day add turns 2/2 into 2/3 and keeps one third gray', () => {
   const h = harness([{uid: 'a'}, {uid: 'b'}, {uid: 'c'}]);
   const step = h.buildTaskViewModel({
-    name: 'checkin', state: 'done', total: 2, completed: 2, skipped: 0, failed: 0,
+    name: 'checkin', state: 'done', display_state: 'pending_run', total: 3, completed: 2, skipped: 0, failed: 0,
     accounts: [{uid: 'a', state: 'done'}, {uid: 'b', state: 'done'}],
   }, 0);
   assert.equal(step.totalCount, 3);
@@ -83,7 +83,7 @@ test('mid-day add turns 2/2 into 2/3 and keeps one third gray', () => {
 test('finished step never leaves a 1% gray sliver', () => {
   const h = harness([{uid: 'a'}, {uid: 'b'}, {uid: 'c'}]);
   const step = h.buildTaskViewModel({
-    name: 'travel', state: 'done', total: 3, completed: 3, skipped: 0, failed: 0,
+    name: 'travel', state: 'done', display_state: 'done', total: 3, completed: 3, skipped: 0, failed: 0,
     accounts: [{uid: 'a', state: 'done'}, {uid: 'b', state: 'done'}, {uid: 'c', state: 'done'}],
   }, 0);
   const metrics = h.computeTaskTrackMetrics(step);
@@ -101,7 +101,7 @@ test('pending partial progress stays proportional and excludes system-disabled a
   ]);
   assert.equal(h.taskEligibleAccountCount(), 3);
   const step = h.buildTaskViewModel({
-    name: 'growth', state: 'pending', total: 3, completed: 1, skipped: 0, failed: 0,
+    name: 'growth', state: 'pending', display_state: 'pending_run', total: 3, completed: 1, skipped: 0, failed: 0,
     accounts: [{uid: 'a', state: 'done'}],
   }, 5);
   assert.equal(step.name, '成长任务');

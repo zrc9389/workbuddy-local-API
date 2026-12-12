@@ -97,7 +97,7 @@ func TestPausedOrDisabledPlanEventDoesNotConsumeSlot(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := pool.New("")
-			p.Add(&auth.Auth{UID: "u1"})
+			p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 			s := New(Config{
 				Pool:              p,
 				DailyPlanPath:     path,
@@ -149,7 +149,7 @@ func TestNextPlanEventSkipsDisabledKindWithoutBusyLoop(t *testing.T) {
 
 func TestSchedulerFailureMarksExplicitBan(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	s := New(Config{Pool: p})
 	st, _ := p.Status("u1")
 	rt := s.newSlotRoundTracker("checkin", st)

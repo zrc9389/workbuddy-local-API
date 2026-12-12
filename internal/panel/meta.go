@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -343,6 +344,9 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 					return nil, err
 				}
 			}
+			if p.cfg.Pool != nil {
+				p.cfg.Pool.SetEgressBound(uid, false)
+			}
 			if p.cfg.Upstream != nil {
 				p.cfg.Upstream.ForgetTransport(uid)
 			}
@@ -354,6 +358,9 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 				}
 				if err := a.SetProxyAndSave(current); err != nil {
 					return err
+				}
+				if p.cfg.Pool != nil {
+					p.cfg.Pool.SetEgressBound(uid, true)
 				}
 				if p.cfg.Upstream != nil {
 					p.cfg.Upstream.ForgetTransport(uid)
@@ -385,6 +392,9 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 			Summary: fmt.Sprintf("删除订阅并解绑账号: %s", subLabel),
 			Detail:  detail,
 		})
+		if len(unboundNames) > 0 {
+			p.notifyAccountRoutingChanged()
+		}
 		p.writeMetaInventory(w, http.StatusOK, map[string]any{"ok": true, "id": v.ID})
 		return
 	default:
@@ -489,6 +499,9 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 		if err := a.SetProxyAndSave(proxy); err != nil {
 			return err
 		}
+		if p.cfg.Pool != nil {
+			p.cfg.Pool.SetEgressBound(a.UID, true)
+		}
 		if p.cfg.Upstream != nil {
 			p.cfg.Upstream.ForgetTransport(a.UID)
 		}
@@ -509,6 +522,7 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	name := p.accountDisplayName(a.UID)
+	p.afterAccountBound(a.UID)
 	p.recordOps(opslog.Event{
 		Time:    time.Now(),
 		Kind:    opslog.KindEgressBinding,
@@ -528,6 +542,47 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 		"snapshot": map[string]any{"nodes": nodes, "egress": egress},
 	})
 }
+
+// afterAccountBound must run only after the account-level proxy has been
+// persisted successfully. It repairs skip rows for today's remaining windows and
+// starts exactly one balance refresh; refresh failure never rolls back the bind.
+func (p *Panel) afterAccountBound(uid string) {
+	if p == nil || p.cfg.Scheduler == nil {
+		return
+	}
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return
+	}
+	if p.cfg.Maintenance != nil {
+		steps := p.cfg.Maintenance.ReenableNodeUnbound(uid)
+		if len(steps) > 0 {
+			if _, err := p.cfg.Scheduler.ReenableNodeUnbound(uid, steps); err != nil {
+				log.Printf("panel: node-bind reschedule uid=%s failed: %v", uid, err)
+			}
+		}
+	}
+	p.cfg.Scheduler.NotifyPoolChanged()
+	go func() {
+		result := p.cfg.Scheduler.RefreshAccountNow(uid)
+		if result.Error != "" {
+			log.Printf("panel: node-bind balance refresh uid=%s failed: %s", uid, result.Error)
+		}
+	}()
+}
+
+func (p *Panel) notifyAccountRoutingChanged() {
+	if p == nil {
+		return
+	}
+	if p.cfg.Scheduler != nil {
+		p.cfg.Scheduler.NotifyPoolChanged()
+	}
+	if p.cfg.Maintenance != nil {
+		p.cfg.Maintenance.NotifyAccountsChanged()
+	}
+}
+
 func (p *Panel) MetaAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

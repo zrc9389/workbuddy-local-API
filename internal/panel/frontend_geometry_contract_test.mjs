@@ -152,12 +152,12 @@ test('actual geometry refresh calls the component endpoint and treats partial re
   assert.equal(calls[0][0], '/panel/api/refresh');
   assert.equal(calls.length, 6);
   assert.ok(calls.some(([url]) => url === '/panel/api/usage?hours=24'));
-  assert.match(notices.at(-1), /刷新部分成功/);
+  assert.match(notices.at(-1), /本地数据部分同步/);
   assert.match(notices.at(-1), /积分构成/);
   assert.ok(frameStates.includes('error'), 'partial result must not flash success');
 });
 
-test('global refresh applies partial snapshots, reports failed accounts, and refreshes active 6H usage', async () => {
+test('global refresh applies partial snapshots and refreshes active 6H usage without upstream balance wording', async () => {
   const calls = [], applied = [], notices = [], finishStates = [];
   const refresh = runFunction(
     functionSource('        async function triggerGlobalDataRefresh() {', '        document.getElementById(\'btn-refresh-all\')'),
@@ -200,9 +200,9 @@ test('global refresh applies partial snapshots, reports failed accounts, and ref
   assert.deepEqual(applied.map(item => item[0]), ['overview', 'nodes', 'packages', 'logs', 'usage', 'usage', 'render']);
   assert.equal(applied[4][2], '24H');
   assert.equal(applied[5][2], '6H');
-  assert.match(notices.at(-1), /刷新部分成功[\s\S]*快照已更新/);
+  assert.match(notices.at(-1), /本地数据部分同步[\s\S]*快照已更新/);
   assert.match(notices.at(-1), /用量存储/);
-  assert.match(notices.at(-1), /Broken-A/);
+  assert.doesNotMatch(notices.at(-1), /Broken-A|账号额度或出口/);
   assert.equal(finishStates.at(-1), 'error');
 });
 
@@ -304,14 +304,16 @@ test('shared action feedback follows outcomes and ignores stale concurrent resul
 });
 
 test('isolated account enable failure shows error without changing state', async () => {
-  const notices = [], frames = [], account = {uid:'u', manualOn:false, state:'BLOCKED'};
+  const notices = [], frames = [], feedbackTargets = [], account = {uid:'u', manualOn:false, state:'BLOCKED'};
   const window = {};
-  const handler = runFunction(functionSource('window.toggleAccountManual = async (uid) => {', '            window.bindAccountEgress = async'), 'window.toggleAccountManual', {
+  const clicked = {dataset:{action:'toggle-account-manual', uid:'u'}, closest:() => null};
+  const handler = runFunction(functionSource('window.toggleAccountManual = async (uid, el = feedbackTarget) => {', '            window.bindAccountEgress = async'), 'window.toggleAccountManual', {
     window, WBState:{accounts:[account]}, safeApiFetch:async () => null,
-    beginActionFeedback: () => x => frames.push(x), notifyEditorialStatus:x => notices.push(x), encodeURIComponent,
+    beginActionFeedback: el => { feedbackTargets.push(el); return x => frames.push(x); }, notifyEditorialStatus:x => notices.push(x), encodeURIComponent,
   });
-  await handler('u');
+  await handler('u', clicked);
   assert.equal(account.manualOn, false);
+  assert.equal(feedbackTargets[0], clicked);
   assert.equal(frames[0], 'error');
   assert.match(notices[0], /重新授权/);
 });

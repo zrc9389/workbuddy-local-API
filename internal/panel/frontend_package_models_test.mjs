@@ -205,12 +205,12 @@ test('07 packages ACCOUNT view removes placeholder cards and drops polyline smoo
     assert.equal((cardSection.match(/data-hover-model="AccountModel"/g) || []).length, 2);
     assert.ok(!cardSection.includes('>--<'), 'ACCOUNT footer must not render "--" placeholder cards');
 
-    // Empty account list: flat baseline polyline across all 6 x-coords, 0 circles, 0 labels, 0 cards
+    // Empty snapshot: only the local-snapshot explanation remains.
     globalThis.WBState.accounts = [];
     window.renderEditorialStage(false);
     const emptyHtml = stageEl.innerHTML;
-    assert.match(emptyHtml, /<polyline[^>]*points="40,68 110,68 210,68 310,68 410,68 500,68"/);
-    assert.equal((emptyHtml.match(/<circle /g) || []).length, 0);
-    assert.equal((emptyHtml.match(/<text x="\d+" y="82"/g) || []).length, 0);
-    assert.equal((emptyHtml.match(/data-hover-model="AccountModel"/g) || []).length, 0);
+    assert.match(emptyHtml, /积分构成已停止向上游拉取，仅显示最近一次快照/);
+    assert.doesNotMatch(emptyHtml, /data-pkg-chart/);
+    assert.doesNotMatch(emptyHtml, /data-hover-model="AccountModel"/);
+    assert.doesNotMatch(emptyHtml, /EXPIRY MODEL|SORT: USAGE/);
 });

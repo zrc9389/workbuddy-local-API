@@ -21,8 +21,8 @@ func TestScheduleCrashRecoveryLogsImmediatelyAndResumesRemainingOnly(t *testing.
 	}
 	ops := opslog.New(t.TempDir())
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-done", Nickname: "DoneGuy"})
-	p.Add(&auth.Auth{UID: "u-left", Nickname: "LeftGuy"})
+	p.AddBound(&auth.Auth{UID: "u-done", Nickname: "DoneGuy"})
+	p.AddBound(&auth.Auth{UID: "u-left", Nickname: "LeftGuy"})
 
 	// Simulate an interrupted batch where u-done finished checkin, leaving travel+u-left unfinished.
 	cd.StartCheckpoint("interrupted-run", "manual", []maintenance.PendingItem{

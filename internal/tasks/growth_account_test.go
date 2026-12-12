@@ -35,7 +35,7 @@ func TestRunGrowthAccountEmptyReturnsSkipAndCooldownOutcome(t *testing.T) {
 	s := serviceFixture(t, 0, func(r *http.Request) (*http.Response, error) {
 		return growthHTTPResponse(200, `{"code":0,"data":{"tasks":[]}}`), nil
 	})
-	s.cfg.Pool.Add(&auth.Auth{UID: "u-empty", AccessToken: "fake"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "u-empty", AccessToken: "fake"})
 	res, err := s.RunGrowthAccount(context.Background(), "u-empty")
 	if err != nil {
 		t.Fatal(err)
@@ -50,9 +50,9 @@ func TestRunGrowthAccountSkipsGlobalEnterpriseAndConcurrent(t *testing.T) {
 	s := serviceFixture(t, 0, func(r *http.Request) (*http.Response, error) {
 		return growthHTTPResponse(200, `{"code":0,"data":{"tasks":[]}}`), nil
 	})
-	s.cfg.Pool.Add(&auth.Auth{UID: "global", AccessToken: "fake", Domain: "workbuddy.ai"})
-	s.cfg.Pool.Add(&auth.Auth{UID: "enterprise", AccessToken: "fake", EnterpriseID: "ent"})
-	s.cfg.Pool.Add(&auth.Auth{UID: "busy", AccessToken: "fake"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "global", AccessToken: "fake", Domain: "workbuddy.ai"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "enterprise", AccessToken: "fake", EnterpriseID: "ent"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "busy", AccessToken: "fake"})
 
 	for _, uid := range []string{"global", "enterprise"} {
 		res, err := s.RunGrowthAccount(context.Background(), uid)
@@ -95,8 +95,8 @@ func TestRunGrowthAccountExecutesOnlyTargetUID(t *testing.T) {
 		}
 		return growthHTTPResponse(200, `{"code":0,"data":{}}`), nil
 	})
-	s.cfg.Pool.Add(&auth.Auth{UID: "target", AccessToken: "fake"})
-	s.cfg.Pool.Add(&auth.Auth{UID: "other", AccessToken: "fake"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "target", AccessToken: "fake"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "other", AccessToken: "fake"})
 
 	res, err := s.RunGrowthAccount(context.Background(), "target")
 	if err != nil || res.State != "done" || res.Outcome != "growth_done" {
@@ -114,6 +114,32 @@ func TestRunGrowthAccountExecutesOnlyTargetUID(t *testing.T) {
 	}
 }
 
+func TestRunGrowthAccountSchedulesRefreshForSuccessfulAccount(t *testing.T) {
+	withGrowthActions(t, []autoAction{{
+		TaskCode: "refresh-task",
+		run:      func(*Service, *auth.Auth) (string, error) { return "executed", nil },
+	}})
+	s := serviceFixture(t, 0, func(r *http.Request) (*http.Response, error) {
+		return growthHTTPResponse(200, `{"code":0,"data":{"tasks":[{"task_code":"refresh-task","target":1,"current":0,"accept_status":"accepted"}]}}`), nil
+	})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "refresh-target", AccessToken: "fake"})
+
+	var scheduled []string
+	s.SetAccountRefreshHook(func(uid string) { scheduled = append(scheduled, uid) })
+	res, err := s.RunGrowthAccount(context.Background(), "refresh-target")
+	if err != nil || res.State != "done" {
+		t.Fatalf("growth result=%+v err=%v", res, err)
+	}
+	if len(scheduled) != 1 || scheduled[0] != "refresh-target" {
+		t.Fatalf("scheduled=%v want [refresh-target]", scheduled)
+	}
+
+	s.SetAccountRefreshHook(nil)
+	if _, err := s.RunGrowthAccount(context.Background(), "refresh-target"); err != nil {
+		t.Fatalf("nil refresh hook must be safe: %v", err)
+	}
+}
+
 func TestRunGrowthAccountAttemptErrorStaysDoneButHardErrorsFail(t *testing.T) {
 	withGrowthActions(t, []autoAction{{
 		TaskCode: "attempt-task",
@@ -123,7 +149,7 @@ func TestRunGrowthAccountAttemptErrorStaysDoneButHardErrorsFail(t *testing.T) {
 	s := serviceFixture(t, 0, func(r *http.Request) (*http.Response, error) {
 		return growthHTTPResponse(200, `{"code":0,"data":{"tasks":[{"task_code":"attempt-task","target":1,"current":0,"accept_status":"accepted"}]}}`), nil
 	})
-	s.cfg.Pool.Add(&auth.Auth{UID: "attempt", AccessToken: "fake"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "attempt", AccessToken: "fake"})
 	res, err := s.RunGrowthAccount(context.Background(), "attempt")
 	if err != nil || res.State != "done" || !strings.Contains(res.Message, "尝试未点亮") {
 		t.Fatalf("attempt failure should not redden account: %+v err=%v", res, err)
@@ -136,7 +162,7 @@ func TestRunGrowthAccountAttemptErrorStaysDoneButHardErrorsFail(t *testing.T) {
 	s = serviceFixture(t, 0, func(r *http.Request) (*http.Response, error) {
 		return growthHTTPResponse(200, `{"code":0,"data":{"tasks":[{"task_code":"hard-task","target":1,"current":0,"accept_status":"accepted"}]}}`), nil
 	})
-	s.cfg.Pool.Add(&auth.Auth{UID: "hard", AccessToken: "fake"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "hard", AccessToken: "fake"})
 	res, err = s.RunGrowthAccount(context.Background(), "hard")
 	if err == nil || res.State != "failed" {
 		t.Fatalf("all hard errors should fail: %+v err=%v", res, err)
@@ -148,7 +174,7 @@ func TestRunGrowthAccountAuthFailureReturnsError(t *testing.T) {
 	s := serviceFixture(t, 0, func(r *http.Request) (*http.Response, error) {
 		return growthHTTPResponse(http.StatusUnauthorized, `{"code":12153,"msg":"session dead"}`), nil
 	})
-	s.cfg.Pool.Add(&auth.Auth{UID: "u401", AccessToken: "fake", ExpiresAt: time.Now().Add(time.Hour).Unix()})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "u401", AccessToken: "fake", ExpiresAt: time.Now().Add(time.Hour).Unix()})
 	res, err := s.RunGrowthAccount(context.Background(), "u401")
 	if err == nil || res.State != "failed" {
 		t.Fatalf("auth failure result=%+v err=%v", res, err)
@@ -165,7 +191,7 @@ func TestRunGrowthAccountExplicitBanMarksPoolAccountBanned(t *testing.T) {
 	s := serviceFixture(t, 0, func(r *http.Request) (*http.Response, error) {
 		return growthHTTPResponse(200, `{"code":0,"data":{"tasks":[{"task_code":"ban-task","target":1,"current":0,"accept_status":"accepted"}]}}`), nil
 	})
-	s.cfg.Pool.Add(&auth.Auth{UID: "ban-target", AccessToken: "fake"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "ban-target", AccessToken: "fake"})
 	_, err := s.RunGrowthAccount(context.Background(), "ban-target")
 	if err == nil {
 		t.Fatal("explicit ban should surface an error")

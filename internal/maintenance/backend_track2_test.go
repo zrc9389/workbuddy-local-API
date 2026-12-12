@@ -94,11 +94,11 @@ func TestShouldSkipNextAtCST(t *testing.T) {
 	assertDecision("blackcat next night", d, time.Date(2026, 11, 27, 23, 0, 0, 0, CSTZone), "次日 23:00 可用")
 
 	exp := base.Add(10 * 24 * time.Hour).Unix()
-	d = store.shouldSkip("token", "u-token-exp", &auth.Auth{UID: "u-token-exp", ExpiresAt: exp}, false, base, false)
+	d = store.shouldSkip("token", "u-token-exp", &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-token-exp", ExpiresAt: exp}, false, base, false)
 	assertDecision("token expiry", d, time.Unix(exp, 0).Add(-TokenForcedRefreshLead), "Token 有效期充足（剩余 >= 24 小时，无需刷新），12月5日 09:00 可用")
 
 	cur = base.Add(24 * time.Hour)
-	d = store.shouldSkip("token", "u-token-ttl", &auth.Auth{UID: "u-token-ttl"}, false, cur, false)
+	d = store.shouldSkip("token", "u-token-ttl", &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-token-ttl"}, false, cur, false)
 	assertDecision("token ttl", d, time.Time{}, "Token 到期时间未知，等待 401 被动刷新")
 
 	store.mu.Lock()
@@ -107,7 +107,7 @@ func TestShouldSkipNextAtCST(t *testing.T) {
 		Step: "token", UID: "u-token-exhausted", ForcedAttemptExp: nearExp, ForcedAttemptCount: 2,
 	}
 	store.mu.Unlock()
-	d = store.shouldSkip("token", "u-token-exhausted", &auth.Auth{UID: "u-token-exhausted", ExpiresAt: nearExp}, false, base, false)
+	d = store.shouldSkip("token", "u-token-exhausted", &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-token-exhausted", ExpiresAt: nearExp}, false, base, false)
 	if !d.Skip || !d.NextAt.IsZero() {
 		t.Fatalf("token exhausted decision=%+v want skip with zero NextAt", d)
 	}
@@ -123,8 +123,8 @@ func TestTopStepTracksLatestPureSkipWhileHistoryPreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "One"})
-	p.Add(&auth.Auth{UID: "u2", Nickname: "Two"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "One"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", Nickname: "Two"})
 	svc := New(p, nil)
 	defer svc.Close()
 	if err := svc.SetStorage(path); err != nil {
@@ -225,7 +225,7 @@ func TestBlackcatRetainsSubstantiveUntilRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "One"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "One"})
 	svc := New(p, nil)
 	defer svc.Close()
 	svc.SetPolicy(Policy{Cooldown: store, SkipDisabled: true})
@@ -328,7 +328,7 @@ func TestInProcessPureSkipPreservesProgressAndSummaryNext(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "One"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "One"})
 	calls := 0
 	var summaries []RoundSummary
 	svc := New(p, func(context.Context, string, string) (string, error) {

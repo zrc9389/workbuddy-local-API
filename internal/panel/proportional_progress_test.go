@@ -25,7 +25,7 @@ func panelProgressStep(t *testing.T, body map[string]any, name string) map[strin
 func TestMaintenanceStatusExposesEligibleTotalForPartialAutoStep(t *testing.T) {
 	accounts := pool.New("")
 	for _, uid := range []string{"a", "b", "c"} {
-		accounts.Add(&auth.Auth{UID: uid})
+		accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid})
 	}
 	svc := maintenance.New(accounts, nil)
 	defer svc.Close()
@@ -47,8 +47,8 @@ func TestMaintenanceStatusExposesEligibleTotalForPartialAutoStep(t *testing.T) {
 
 func TestMobileTasksUsesEligibleTotalWithoutBackfillingMissingAccounts(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "a"})
-	accounts.Add(&auth.Auth{UID: "b"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "b"})
 	svc := maintenance.New(accounts, nil)
 	defer svc.Close()
 	now := time.Now()

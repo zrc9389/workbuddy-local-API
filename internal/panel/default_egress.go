@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -87,27 +88,14 @@ func (p *Panel) SetDefaultEgress(w http.ResponseWriter, r *http.Request) {
 		writeRevisionConflict(w, revision, p.defaultEgressSnapshot())
 		return
 	}
-	m := p.metaManager(w)
-	if m == nil {
+	// 系统默认出口不允许切回直连；空值不再表示“解绑后直连”。
+	v.Node = strings.TrimSpace(v.Node)
+	if v.Node == "" || strings.EqualFold(v.Node, "direct") {
+		writeErr(w, http.StatusBadRequest, "系统默认出口不能设为直连")
 		return
 	}
-
-	// 1. 若传空：解绑默认出口
-	if v.Node == "" {
-		defaultEgressMu.Lock()
-		currentDefaultNodeID = ""
-		currentDefaultProxyURL = ""
-		defaultEgressMu.Unlock()
-
-		if p.cfg.Upstream != nil {
-			p.cfg.Upstream.SetDefaultProxy("")
-		}
-		_ = setLoginProxyWithProfile("", p.loginTLSProfile())
-		p.persistDefaultEgress("")
-		nextRevision := p.bumpEgressRevision()
-		p.recordOps(opslog.Event{Time: time.Now(), Kind: opslog.KindEgressBinding, Status: opslog.StatusOK, Source: "manual",
-			Summary: "解绑系统默认出口", Detail: "系统默认出口已清空，后续使用本机直连；代理凭据已脱敏不记录"})
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": "", "revision": nextRevision})
+	m := p.metaManager(w)
+	if m == nil {
 		return
 	}
 

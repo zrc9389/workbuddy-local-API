@@ -22,7 +22,7 @@ func TestEnsureDailyPlanReloadDoesNotEmitRollover(t *testing.T) {
 	}
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok"})
 	s := New(Config{Pool: p, DailyPlanPath: path})
 	s.nowFn = func() time.Time { return now.Add(5 * time.Minute) }
 	var calls atomic.Int32
@@ -79,7 +79,7 @@ func TestScheduleRecoverableRetryPersistsSingleWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok"})
 	s := New(Config{Pool: p, DailyPlanPath: path})
 	s.nowFn = func() time.Time { return now }
 
@@ -135,7 +135,7 @@ func TestExecuteRetryMarksDoneWithoutExecutingPastDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok"})
 	s := New(Config{Pool: p, DailyPlanPath: path})
 	s.nowFn = func() time.Time { return now }
 	s.executePlanEvent(context.Background(), planEvent{uid: "u1", step: "checkin", at: now.Add(-time.Minute), retry: true})

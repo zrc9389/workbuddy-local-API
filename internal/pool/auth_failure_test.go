@@ -9,7 +9,7 @@ import (
 
 func TestNoteAuthFailureUsesThreeStrikeThreshold(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "post-refresh-401", AccessToken: "at"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "post-refresh-401", AccessToken: "at"})
 	for i := 0; i < 2; i++ {
 		if p.NoteAuthFailure("post-refresh-401", "UNAUTHORIZED: repeated post-refresh HTTP 401") {
 			t.Fatalf("strike %d disabled too early", i+1)

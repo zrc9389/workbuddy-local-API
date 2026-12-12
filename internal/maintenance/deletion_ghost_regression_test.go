@@ -35,7 +35,7 @@ func testDeletionStatus(now time.Time, checkin Step) Status {
 func TestSetStorageDeletedLookupPurgesGhostRowsEverywhere(t *testing.T) {
 	now := time.Now()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "alive"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "alive"})
 	path := filepath.Join(t.TempDir(), "maintenance.json")
 	state := testDeletionStatus(now, Step{
 		Name:       "checkin",
@@ -86,8 +86,8 @@ func TestSetStorageDeletedLookupPurgesGhostRowsEverywhere(t *testing.T) {
 func TestDeleteAccountPersistsTombstoneAndHydratesOnRestart(t *testing.T) {
 	now := time.Now()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "a"})
-	p.Add(&auth.Auth{UID: "b"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "b"})
 	path := filepath.Join(t.TempDir(), "maintenance.json")
 	svc := New(p, nil)
 	defer svc.Close()
@@ -144,8 +144,8 @@ func TestDeleteAccountClosesCheckinGateAndCancelsActiveAction(t *testing.T) {
 	manualWaitFn = nil
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "waiting"})
-	p.Add(&auth.Auth{UID: "other"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "waiting"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "other"})
 	started := make(chan struct{})
 	var startOnce sync.Once
 	var activityWaitingCalls int32

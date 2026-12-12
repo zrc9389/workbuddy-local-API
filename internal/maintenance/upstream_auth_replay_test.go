@@ -19,7 +19,7 @@ import (
 func newMaintenanceAuthFixture(t *testing.T, uid string) (*pool.Pool, *auth.Auth) {
 	t.Helper()
 	accounts := pool.New("")
-	a := &auth.Auth{
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL,
 		UID:          uid,
 		AccessToken:  "old-at",
 		RefreshToken: "old-rt",
@@ -77,7 +77,7 @@ func TestMaintenanceTransient401RefreshesAndReplaysCheckin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("checkin: %v", err)
 	}
-	if summary != "余额已回读" || checkinCalls.Load() != 2 || refreshCalls.Load() != 1 || resourceCalls.Load() != 1 {
+	if summary != "签到成功" || checkinCalls.Load() != 2 || refreshCalls.Load() != 1 || resourceCalls.Load() != 0 {
 		t.Fatalf("summary=%q checkin=%d refresh=%d resource=%d", summary, checkinCalls.Load(), refreshCalls.Load(), resourceCalls.Load())
 	}
 	if got := a.AccessTokenValue(); got != "new-at" {

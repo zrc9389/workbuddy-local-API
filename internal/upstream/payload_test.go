@@ -94,7 +94,7 @@ func TestNormalizeRoles(t *testing.T) {
 
 func TestPrepareBodyOptWithEfforts(t *testing.T) {
 	efforts := map[string][]string{
-		"glm-5.2":      {"off", "low", "high"},
+		"glm-5.2":      {"none", "low", "high"},
 		"glm-5.2-mini": {"low", "medium"},
 		"glm-5.2-max":  {"high", "xhigh"},
 	}
@@ -173,7 +173,7 @@ func TestReasoningEffortAliasesInvalidDefaultsAndRealmCatalog(t *testing.T) {
 		{name: "cn invalid number removed without default", realm: "cn", body: `{"model":"glm-5.3","reasoning_effort":42}`, wantFieldGone: true},
 		{name: "cn invalid camelCase number removed", realm: "cn", body: `{"model":"glm-5.3","reasoningEffort":42}`, wantFieldGone: true},
 		{name: "cn none stays disabled", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"none"}`, wantKey: "reasoning_effort", wantVal: "none"},
-		{name: "cn off stays disabled", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"off"}`, wantKey: "reasoning_effort", wantVal: "off"},
+		{name: "cn off normalizes to none", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"off"}`, wantKey: "reasoning_effort", wantVal: "none"},
 		{name: "cn light alias", realm: "cn", body: `{"model":"hy3","reasoning_effort":"light"}`, wantKey: "reasoning_effort", wantVal: "low"},
 		{name: "cn x-high alias exact", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"x-high"}`, wantKey: "reasoning_effort", wantVal: "xhigh"},
 		{name: "global static upward", realm: "global", body: `{"model":"deepseek-v4.1-flash","reasoning_effort":"low"}`, wantKey: "reasoning_effort", wantVal: "high"},
@@ -265,7 +265,7 @@ func TestPrepareBodyDeterministic(t *testing.T) {
 	for i, in := range inputs {
 		var first []byte
 		for round := 0; round < 5; round++ {
-			out := PrepareBodyOptWithEfforts([]byte(in), true, map[string][]string{"glm-5.2": {"off", "low", "high"}})
+			out := PrepareBodyOptWithEfforts([]byte(in), true, map[string][]string{"glm-5.2": {"none", "low", "high"}})
 			if round == 0 {
 				first = out
 				continue

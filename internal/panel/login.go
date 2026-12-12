@@ -4,7 +4,7 @@
 //	  原方案在 Windows 上不可用），返回授权 URL；
 //	GET  /panel/api/login/poll   → 面板前端每 3s 轮询本接口；未完成返回 done=false，
 //	  完成后取 uid/nickname、凭证落盘 auths/workbuddy-<uid>.json、热加载进池
-//	  （pool.Add + Revive），并顺带签到 + 余额刷新 —— 免重启加载新账号。
+//	  （pool.Add + Revive），并顺带签到；签到成功后由刷新队列延迟查余额。
 //
 // 无 PKCE（workbuddy 设备流由服务端签发 state），请求头与上游端点与 cmd/login 保持一致。
 package panel
@@ -375,10 +375,11 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
 
-	// 顺带签到 + 余额刷新（幂等；失败不影响登录结果，只体现在返回字段里）。
+	// 顺带签到（幂等；失败不影响登录结果，只体现在返回字段里）。
 	// realm 分支：CN 走 DailyCheckin；global 无 CN 签到体系，改为注册激活 + trial 领取
 	// （D4 门控同 scheduler：CN 任务端点对 global 不发起任何调用）。
 	checkinMsg := ""
+	checkinSucceeded := false
 	remain := int64(-1)
 	total := int64(0)
 	if sess.realm == "global" {
@@ -400,16 +401,16 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	} else if !a.IsEnterprise() {
 		// 企业版跳过签到：上游 POST /v2/billing/meter/daily-checkin 对企业号
 		// 400 code 10001「企业账号不支持该操作」，发了只会把该错误写进登录返回。
-		// 下方 UserResource 余额查询照常（企业额度走 get-enterprise-user-usage 口径）。
 		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
 			checkinMsg = err.Error()
+			checkinSucceeded = upstream.IsAlreadyCheckin(err)
+		} else {
+			checkinSucceeded = true
 		}
 	}
-	if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
-		remain, total = rm, tt
-		p.cfg.Pool.ReenableIfCredits(acct.UID, rm, tt)
+	if checkinSucceeded && p.cfg.Scheduler != nil {
+		p.cfg.Scheduler.ScheduleAccountRefreshAfterTask(acct.UID)
 	}
-
 	p.loginMu.Lock()
 	delete(p.logins, state)
 	p.loginMu.Unlock()

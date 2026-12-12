@@ -62,7 +62,7 @@ func (p *Service) RunGrowthAccount(ctx context.Context, uid string) (result main
 		return maintenance.StepResult{State: "skipped", SkipReason: "disabled", Message: "停用跳过 (手动停用)"}, nil
 	}
 	if st.ImportCooldown {
-		return maintenance.StepResult{State: "skipped", SkipReason: "import_cooldown", Message: "导入冷却跳过"}, nil
+		return maintenance.StepResult{State: "skipped", SkipReason: maintenance.SkipReasonNodeUnbound, Message: maintenance.SkipMessageNodeUnbound}, nil
 	}
 	if st.Blocked || st.Disabled {
 		reason := strings.TrimSpace(st.Reason)
@@ -167,8 +167,8 @@ func (p *Service) RunGrowthAccount(ctx context.Context, uid string) (result main
 		err := errors.New("成长任务可执行项全部报错: " + msg)
 		return maintenance.StepResult{State: "failed", Message: err.Error()}, err
 	}
-	if credits > 0 || energy > 0 {
-		p.RefreshAccountCredits(a)
+	if success > 0 {
+		p.scheduleAccountRefresh(a.UID)
 	}
 	msg := growthSummary(success, skipped, attemptSoft, attemptErrors, hardErrors, credits, energy)
 	return maintenance.StepResult{

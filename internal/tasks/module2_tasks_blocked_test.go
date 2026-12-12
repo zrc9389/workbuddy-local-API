@@ -23,8 +23,8 @@ func TestTasksScanAndQueueSkipBlockedAccounts(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-blocked-task", AccessToken: "tok-b1"})
-	p.Add(&auth.Auth{UID: "u-system-disabled-task", AccessToken: "tok-b2"})
+	p.AddBound(&auth.Auth{UID: "u-blocked-task", AccessToken: "tok-b1"})
+	p.AddBound(&auth.Auth{UID: "u-system-disabled-task", AccessToken: "tok-b2"})
 	p.Disable("u-blocked-task", "invalid token")
 	p.Disable("u-system-disabled-task", "quota exhausted")
 	st, ok := p.Status("u-blocked-task")

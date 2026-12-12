@@ -34,8 +34,8 @@ func TestWave2ManualStepsRunConcurrentlyButSerializePerUID(t *testing.T) {
 	manualWaitFn = func(ctx context.Context, _ time.Time) bool { return ctx.Err() == nil }
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "One"})
-	p.Add(&auth.Auth{UID: "u2", Nickname: "Two"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "One"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", Nickname: "Two"})
 	var active int32
 	var maxActive int32
 	var perUID sync.Map
@@ -112,11 +112,11 @@ func TestWave2ManualPreSkipAndExpiredAccountsNeverCallUpstream(t *testing.T) {
 	}
 	cd.RecordOutputConfirmed("checkin", "cool", "already done", now)
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "skip-disabled"})
-	p.Add(&auth.Auth{UID: "cool"})
-	p.Add(&auth.Auth{UID: "pre"})
-	p.Add(&auth.Auth{UID: "acquire-exp"})
-	p.Add(&auth.Auth{UID: "run"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "skip-disabled"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "cool"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "pre"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "acquire-exp"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "run"})
 	p.SetManualDisabled("skip-disabled", true)
 	var calls int32
 	svc := New(p, func(context.Context, string, string) (string, error) {
@@ -212,10 +212,10 @@ func TestManualBudgetExcludesBlockedAndSystemDisabled(t *testing.T) {
 	}
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "healthy-1", Nickname: "Healthy 1"})
-	p.Add(&auth.Auth{UID: "healthy-2", Nickname: "Healthy 2"})
-	p.Add(&auth.Auth{UID: "blocked", Nickname: "Blocked"})
-	p.Add(&auth.Auth{UID: "system-disabled", Nickname: "System Disabled"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "healthy-1", Nickname: "Healthy 1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "healthy-2", Nickname: "Healthy 2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "blocked", Nickname: "Blocked"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "system-disabled", Nickname: "System Disabled"})
 	p.Disable("blocked", "UNAUTHORIZED: token expired")
 	p.Disable("system-disabled", "quota exhausted")
 
@@ -267,7 +267,7 @@ func TestManualRunCancelsDeletedWaitImmediately(t *testing.T) {
 	manualWaitFn = nil // exercise the production change-aware wait path
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "waiting", Nickname: "Waiting"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "waiting", Nickname: "Waiting"})
 	var calls int32
 	svc := New(p, func(context.Context, string, string) (string, error) {
 		atomic.AddInt32(&calls, 1)
@@ -322,7 +322,7 @@ func TestManualRunPicksUpNewlyAddedAccount(t *testing.T) {
 	manualWaitFn = nil // exercise the production change-aware wait path
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "base", Nickname: "Base"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "base", Nickname: "Base"})
 	var mu sync.Mutex
 	seen := map[string]int{}
 	svc := New(p, func(_ context.Context, step, uid string) (string, error) {
@@ -337,7 +337,7 @@ func TestManualRunPicksUpNewlyAddedAccount(t *testing.T) {
 		t.Fatal("StartSteps rejected")
 	}
 	time.Sleep(50 * time.Millisecond)
-	p.Add(&auth.Auth{UID: "new", Nickname: "New"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "new", Nickname: "New"})
 	svc.NotifyAccountsChanged()
 
 	st := waitFinished(t, svc)
@@ -361,7 +361,7 @@ func TestWave2SyncExternalStepMergesSequentialSingleAccountUpdates(t *testing.T)
 	}
 	p := pool.New("")
 	for _, uid := range []string{"u1", "u2", "u3"} {
-		p.Add(&auth.Auth{UID: uid})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid})
 	}
 	svc := New(p, nil)
 	defer svc.Close()

@@ -171,9 +171,9 @@ func clampGPTMinMaxTokens(obj map[string]any) {
 	}
 }
 
-// effortRank 官方档位从低到高；none/off 同为关闭档，保持各自的官方词形。
+// effortRank 官方档位从低到高；none 为关闭档。
 var effortRank = map[string]int{
-	"none": 0, "off": 0, "minimal": 1, "low": 2,
+	"none": 0, "minimal": 1, "low": 2,
 	"medium": 3, "high": 4, "xhigh": 5, "max": 6,
 }
 
@@ -187,6 +187,7 @@ var effortAliases = map[string]string{
 	"x-high":     "xhigh",
 	"xhigh":      "xhigh",
 	"light":      "low",
+	"off":        "none",
 }
 
 // safeEfforts 无远端与静态能力数据时，新模型统一收敛到的安全三档。
@@ -258,7 +259,7 @@ func canonicalEfforts(raw []string) []string {
 }
 
 // chooseReasoningEffort 按模型支持集合取档：精确命中保持；否则向上取最近支持档；
-// 高于最高档封顶，低于最低档取最低档。none/off 不向上抬成开启档。
+// 高于最高档封顶，低于最低档取最低档。none 不向上抬成开启档。
 func chooseReasoningEffort(requested string, supported []string) string {
 	requestedRank, ok := effortRank[requested]
 	if !ok {

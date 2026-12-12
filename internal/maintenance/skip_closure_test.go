@@ -20,7 +20,7 @@ func TestOnline04RecoversFromFailedSubstantiveToPureSkip(t *testing.T) {
 	}
 	p := pool.New("")
 	for _, uid := range []string{"u1", "u2", "u3", "u4", "u5"} {
-		p.Add(&auth.Auth{UID: uid, Nickname: uid})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, Nickname: uid})
 	}
 	svc := New(p, nil)
 	defer svc.Close()
@@ -180,7 +180,7 @@ func TestManualDisabledSkipsWithoutSkipDisabledPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "manual", Nickname: "Manual"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "manual", Nickname: "Manual"})
 	p.SetManualDisabled("manual", true)
 	calls := 0
 	svc := New(p, func(context.Context, string, string) (string, error) {
@@ -209,8 +209,8 @@ func TestBlackcatBlockedAndSystemDisabledStayFailedAt0755(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "blocked", Nickname: "Blocked"})
-	p.Add(&auth.Auth{UID: "system-disabled", Nickname: "SystemDisabled"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "blocked", Nickname: "Blocked"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "system-disabled", Nickname: "SystemDisabled"})
 	p.NoteUnauthorized("blocked", "invalid token")
 	p.Disable("system-disabled", "invalid token")
 	calls := 0

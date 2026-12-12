@@ -91,7 +91,7 @@ func TestCooldownReservePreventsDuplicateDispatchAndExpires(t *testing.T) {
 	expiredRelease()
 }
 
-func TestMaintenanceSkippedOutcomePersistsAndPureSkipSkipsRefresh(t *testing.T) {
+func TestMaintenanceSkippedOutcomePersists(t *testing.T) {
 	now := time.Date(2026, 11, 26, 10, 0, 0, 0, CSTZone)
 	cur := now
 	store, err := NewCooldownStoreWithNow("", func() time.Time { return cur })
@@ -99,8 +99,7 @@ func TestMaintenanceSkippedOutcomePersistsAndPureSkipSkipsRefresh(t *testing.T) 
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "One"})
-	var refreshCalls atomic.Int32
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "One"})
 	svc := New(p, nil)
 	defer svc.Close()
 	svc.SetPolicy(Policy{
@@ -114,7 +113,6 @@ func TestMaintenanceSkippedOutcomePersistsAndPureSkipSkipsRefresh(t *testing.T) 
 				NextAt:     NextCSTDayStart(now),
 			}, nil
 		},
-		PostRoundRefresh: func(context.Context) { refreshCalls.Add(1) },
 	})
 	if !svc.StartSteps([]string{"travel"}) {
 		t.Fatal("start failed")
@@ -133,9 +131,6 @@ func TestMaintenanceSkippedOutcomePersistsAndPureSkipSkipsRefresh(t *testing.T) 
 	store.mu.Unlock()
 	if entry.LastOutcome != OutcomeDailyExhausted {
 		t.Fatalf("skipped travel outcome not persisted: %+v", entry)
-	}
-	if refreshCalls.Load() != 0 {
-		t.Fatalf("pure-skip round must not run PostRoundRefresh, calls=%d", refreshCalls.Load())
 	}
 }
 

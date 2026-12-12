@@ -101,11 +101,8 @@ func (p *Service) AccountTaskAuto(w http.ResponseWriter, r *http.Request) {
 			} else {
 				resp["message"] = msg + "；奖励此前已领取"
 			}
-			if credit > 0 {
-				go func() {
-					time.Sleep(500 * time.Millisecond)
-					p.RefreshAccountCredits(a)
-				}()
+			if credit > 0 || energy > 0 {
+				p.scheduleAccountRefresh(a.UID)
 			}
 		} else {
 			resp["claim_error"] = cerr.Error()

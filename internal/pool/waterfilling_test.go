@@ -14,8 +14,8 @@ func TestWaterFillingSWRRScheduling(t *testing.T) {
 	p := New("")
 	p.SetMaxInFlight(3)
 
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.SetCredits("u1", 2000, 2000)
 	p.SetCredits("u2", 2000, 2000)
 

@@ -13,7 +13,7 @@ import (
 func newPeriodTestService(t *testing.T, now *time.Time, calls *[]string, mu *sync.Mutex) *Service {
 	t.Helper()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-period", Nickname: "Period"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-period", Nickname: "Period"})
 	clock, err := NewCooldownStoreWithNow("", func() time.Time { return *now })
 	if err != nil {
 		t.Fatal(err)

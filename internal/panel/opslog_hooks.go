@@ -10,7 +10,6 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
 const opsSourceHeader = "X-WorkBuddy-Ops-Source"
@@ -18,27 +17,14 @@ const opsSourceHeader = "X-WorkBuddy-Ops-Source"
 func normalizeOpsFailureKind(kind string, expired bool, msg string) string {
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	switch kind {
-	case "expired", "banned", "isolated", "failed":
+	case maintenance.FailureKindExpired, maintenance.FailureKindBanned, maintenance.FailureKindIsolated, maintenance.FailureKindFailed,
+		maintenance.FailureKindNodeTimeout, maintenance.FailureKindUpstreamError, maintenance.FailureKindRateLimited:
 		return kind
 	}
 	if expired {
-		return "expired"
+		return maintenance.FailureKindExpired
 	}
-	clean := strings.TrimSpace(msg)
-	if upstream.IsExplicitBan(clean) || strings.Contains(clean, "封号") {
-		return "banned"
-	}
-	low := strings.ToLower(clean)
-	for _, marker := range []string{
-		"12153", "401", "unauthorized", "token_expired", "token expired",
-		"令牌隔离", "令牌已隔离", "re-login required", "refresh token is invalid",
-		"invalid refresh token", "refresh_failed",
-	} {
-		if strings.Contains(low, marker) {
-			return "isolated"
-		}
-	}
-	return "failed"
+	return maintenance.FailureKindForMessage(msg)
 }
 
 type opsSourceContextKey struct{}

@@ -147,26 +147,6 @@ func isolatedFailureReason(st pool.Status) string {
 	return "账号已被系统自动停用"
 }
 
-func roundFailureKind(st pool.Status, reason string) string {
-	if st.Banned || st.State == "BANNED" || upstream.IsExplicitBan(reason) || strings.Contains(reason, "封号") {
-		return "banned"
-	}
-	low := strings.ToLower(strings.TrimSpace(reason))
-	if st.Blocked || st.State == "BLOCKED" || st.State == "TOKEN_EXPIRED" || st.State == "UNAUTHORIZED" {
-		return "isolated"
-	}
-	for _, marker := range []string{
-		"12153", "401", "unauthorized", "token_expired", "token expired",
-		"令牌隔离", "令牌已隔离", "re-login required", "refresh token is invalid",
-		"invalid refresh token", "refresh_failed",
-	} {
-		if strings.Contains(low, marker) {
-			return "isolated"
-		}
-	}
-	return "failed"
-}
-
 func (rt *roundTracker) recordSkip(st pool.Status, tag, reason string, nextAt time.Time) {
 	rt.recordSkipOutcome(st, tag, reason, nextAt, "")
 }
@@ -229,6 +209,42 @@ func (rt *roundTracker) recordSuccessCreditsOutcome(st pool.Status, msg string, 
 	}
 }
 
+// recordTravelResult keeps the first dispatch of the day non-terminal. Only a
+// confirmed claim marks the account done; a dispatch records waiting plus the
+// persisted second-leg time so the progress bar cannot count it as completed.
+func (rt *roundTracker) recordTravelResult(st pool.Status, result maintenance.StepResult) {
+	rt.touchedUIDs[st.UID] = true
+	rt.succeeded++
+	if rt.cooldown != nil {
+		rt.cooldown.RecordOutputConfirmedWithOutcome(rt.step, st.UID, result.Message, result.Outcome, rt.sched.now())
+	}
+	state := "waiting"
+	claimedOn := ""
+	if result.TravelClaimed || strings.Contains(result.Message, "不适用旅行") {
+		state = "done"
+	}
+	if result.TravelClaimed {
+		claimedOn = maintenance.CSTDate(rt.sched.now())
+	}
+	tokenExp, tokenRemain := rt.tokenMeta(st.UID)
+	rt.returns = append(rt.returns, maintenance.AccountReturnSummary{
+		UID:               st.UID,
+		Name:              accountDisplayName(st.UID, st.Nickname),
+		Step:              rt.step,
+		State:             state,
+		Message:           result.Message,
+		CreditsDelta:      result.CreditsDelta,
+		TokenExpiresAt:    tokenExp,
+		TokenRemainingSec: tokenRemain,
+		TravelClaimed:     result.TravelClaimed,
+		TravelClaimedOn:   claimedOn,
+		TravelSecondAt:    result.TravelSecondAt,
+	})
+	if rt.auto && rt.cooldown != nil {
+		rt.cooldown.CompleteCheckpointItem(rt.runID, rt.step, st.UID)
+	}
+}
+
 func (rt *roundTracker) recordFailure(st pool.Status, err error) {
 	rt.touchedUIDs[st.UID] = true
 	rt.failed++
@@ -244,7 +260,7 @@ func (rt *roundTracker) recordFailure(st pool.Status, err error) {
 			rt.sched.cfg.Pool.DisableBanned(st.UID, "account banned by upstream: "+summary)
 		}
 	}
-	failureKind := roundFailureKind(st, reason)
+	failureKind := maintenance.FailureKindFor(st, err)
 	name := accountDisplayName(st.UID, st.Nickname)
 	tokenExp, tokenRemain := rt.tokenMeta(st.UID)
 	rt.failedList = append(rt.failedList, maintenance.FailedAccountSummary{

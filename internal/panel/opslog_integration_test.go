@@ -16,6 +16,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/telemetry"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
@@ -540,7 +541,7 @@ func TestActivityRoundCreditsFeedTodayTaskPanel(t *testing.T) {
 func TestOpsLogAccountStateAndSingleTasks(t *testing.T) {
 	ops := opslog.New(t.TempDir())
 	pl := pool.New("")
-	a := &auth.Auth{
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL,
 		UID:          "uid-state-1",
 		AccessToken:  "tok-1",
 		RefreshToken: "rt-1",
@@ -569,9 +570,10 @@ func TestOpsLogAccountStateAndSingleTasks(t *testing.T) {
 	up := &upstream.Client{HTTP: upSrv.Client(), ChatBaseCN: upSrv.URL, BillingBaseCN: upSrv.URL, WebBaseCN: upSrv.URL}
 
 	p := New(Config{
-		Pool:     pl,
-		Upstream: up,
-		OpsLog:   ops,
+		Pool:      pl,
+		Upstream:  up,
+		Scheduler: scheduler.New(scheduler.Config{Pool: pl, Upstream: up}),
+		OpsLog:    ops,
 	})
 
 	callPOST := func(path, body string) *httptest.ResponseRecorder {
@@ -597,13 +599,14 @@ func TestOpsLogAccountStateAndSingleTasks(t *testing.T) {
 	}
 	pl.Disable("uid-state-1", "12153 session dead")
 	pl.Revive("uid-state-1")
+	pl.SetManualDisabled("uid-state-1", false)
 
 	// 2. Single-account manual checkin/balance success & failure
 	if rec := callPOST("/panel/api/accounts/uid-state-1/checkin", `{}`); rec.Code != 200 {
 		t.Fatalf("checkin ok code=%d", rec.Code)
 	}
 	failUpstream = true
-	if rec := callPOST("/panel/api/accounts/uid-state-1/balance", `{}`); rec.Code != http.StatusBadGateway {
+	if rec := callPOST("/panel/api/accounts/uid-state-1/refresh", `{}`); rec.Code != http.StatusBadGateway {
 		t.Fatalf("balance fail expected 502, got %d", rec.Code)
 	}
 

@@ -40,8 +40,8 @@ func TestCompatRoutesAndPersonalization(t *testing.T) {
 	{
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/accounts/refresh", strings.NewReader(`{}`)))
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("POST /panel/api/accounts/refresh must report scheduler unavailable, returned %d", rec.Code)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"local_only":true`) {
+			t.Fatalf("POST /panel/api/accounts/refresh must return local snapshot, returned %d: %s", rec.Code, rec.Body.String())
 		}
 	}
 
@@ -129,8 +129,11 @@ func TestCompatRoutesAndPersonalization(t *testing.T) {
 	{
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/refresh", strings.NewReader(`{}`)))
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("POST /panel/api/refresh must report scheduler unavailable, returned %d", rec.Code)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /panel/api/refresh must return local snapshot, returned %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"local_only":true`) || !strings.Contains(rec.Body.String(), `"upstream_refresh":"disabled"`) {
+			t.Fatalf("POST /panel/api/refresh must report local-only refresh: %s", rec.Body.String())
 		}
 
 		rec = httptest.NewRecorder()

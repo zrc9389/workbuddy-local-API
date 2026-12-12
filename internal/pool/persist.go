@@ -174,17 +174,50 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			s.Disabled = false
 			s.ManualDisabled = true
 		}
+		creditsKnown := s.CreditsKnown != nil && *s.CreditsKnown
+		creditsCalibrated := s.CreditsCalibrated
+		if s.CreditsKnown == nil && (s.Credits > 0 || s.CreditsTotal > 0) {
+			creditsKnown = true
+			creditsCalibrated = s.Credits
+		}
+		if creditsCalibrated < 0 {
+			creditsCalibrated = 0
+		}
+		creditsSpent := s.CreditsSpent
+		if creditsSpent < 0 {
+			creditsSpent = 0
+		}
+		pricedTokens := s.PricedTokens
+		if pricedTokens < 0 {
+			pricedTokens = 0
+		}
+		pricedCredits := s.PricedCredits
+		if pricedCredits < 0 {
+			pricedCredits = 0
+		}
+		creditsUnpriced := s.CreditsUnpriced
+		if creditsUnpriced < 0 {
+			creditsUnpriced = 0
+		}
 		e := &entry{
 			a:                        &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
 			credits:                  s.Credits,
 			creditsTotal:             s.CreditsTotal,
+			creditsCalibrated:        creditsCalibrated,
+			creditsSpent:             creditsSpent,
+			creditsKnown:             creditsKnown,
+			creditsUpdatedAt:         s.CreditsUpdatedAt,
+			creditsDeviation:         s.CreditsDeviation,
+			pricedTokens:             pricedTokens,
+			pricedCredits:            pricedCredits,
+			creditsUnpriced:          creditsUnpriced,
 			creditsExpiring:          s.CreditsExpiring,
 			creditsEarliestExpiry:    s.CreditsEarliestExpiry,
 			creditsEarliestRemaining: s.CreditsEarliestRemaining,
 			disabled:                 s.Disabled,
 			banned:                   s.Banned,
 			manualDisabled:           s.ManualDisabled, forceEnabled: s.ForceEnabled,
-			balanceKnown: s.BalanceKnown || s.Credits > 0, guardLow: p.balanceGuardLow,
+			balanceKnown: s.BalanceKnown || s.Credits > 0 || creditsKnown, guardLow: p.balanceGuardLow,
 			paused:           s.Paused,
 			reason:           s.Reason,
 			until:            s.Until,
@@ -199,6 +232,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			sessionDeadFails: s.SessionDeadFails,
 			consecutiveFails: s.ConsecutiveFails,
 		}
+		e.recomputeCreditEstimate()
 		// 三态互斥：手动停用优先于强行启用，修复旧状态/异常写入的叠加态。
 		if e.manualDisabled && e.forceEnabled {
 			e.forceEnabled = false
@@ -236,10 +270,6 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		// 连败降权：未过期才恢复（过期/零值不写不复活）。
 		if s.DegradeUntil != nil && now.Before(*s.DegradeUntil) {
 			e.degradeUntil = *s.DegradeUntil
-		}
-		// 导入冷却：未过期才恢复（过期/零值不复活）。
-		if s.ImportCooldownUntil != nil && now.Before(*s.ImportCooldownUntil) {
-			e.importCooldownUntil = *s.ImportCooldownUntil
 		}
 		// 模型级独立冷却（6004 重置墙钟 / 11102 负缓存）：惰性过滤已过期条目。
 		if len(s.ModelCooldowns) > 0 {
@@ -357,12 +387,21 @@ func (p *Pool) stateOverviewLocked() stateFile {
 		}
 	}
 	for uid, e := range p.byUID {
+		creditsKnown := e.creditsKnown
 		s := stateAccount{
-			Credits:        e.credits,
-			CreditsTotal:   e.creditsTotal,
-			Disabled:       e.disabled,
-			Banned:         e.banned,
-			ManualDisabled: e.manualDisabled, ForceEnabled: e.forceEnabled,
+			Credits:           e.credits,
+			CreditsTotal:      e.creditsTotal,
+			CreditsCalibrated: e.creditsCalibrated,
+			CreditsSpent:      e.creditsSpent,
+			CreditsKnown:      &creditsKnown,
+			CreditsUpdatedAt:  e.creditsUpdatedAt,
+			CreditsDeviation:  e.creditsDeviation,
+			PricedTokens:      e.pricedTokens,
+			PricedCredits:     e.pricedCredits,
+			CreditsUnpriced:   e.creditsUnpriced,
+			Disabled:          e.disabled,
+			Banned:            e.banned,
+			ManualDisabled:    e.manualDisabled, ForceEnabled: e.forceEnabled,
 			BalanceKnown:             e.balanceKnown,
 			Paused:                   e.paused,
 			Reason:                   e.reason,
@@ -391,11 +430,6 @@ func (p *Pool) stateOverviewLocked() stateFile {
 		if !e.degradeUntil.IsZero() && now.Before(e.degradeUntil) {
 			u := e.degradeUntil
 			s.DegradeUntil = &u
-		}
-		// 导入冷却截止：仅未过期才落盘。
-		if !e.importCooldownUntil.IsZero() && now.Before(e.importCooldownUntil) {
-			u := e.importCooldownUntil
-			s.ImportCooldownUntil = &u
 		}
 		// 模型级独立冷却：惰性过滤已过期条目（Hits 不落盘，重启后 11102 退避从基数重学）。
 		if len(e.modelCooldowns) > 0 {

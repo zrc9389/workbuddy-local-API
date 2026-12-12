@@ -99,6 +99,9 @@ export function handleDataAction(el, ev) {
         case 'select-default-egress':
             if (typeof globalObj.selectSystemDefaultEgress === 'function') globalObj.selectSystemDefaultEgress(el.dataset.node);
             return true;
+        case 'refresh-single-account':
+            if (typeof globalObj.refreshSingleAccount === 'function') globalObj.refreshSingleAccount(el.dataset.uid, el);
+            return true;
         case 'bind-egress':
             if (typeof globalObj.bindAccountEgress === 'function') globalObj.bindAccountEgress(el.dataset.uid, el.dataset.node);
             return true;
@@ -112,7 +115,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.refreshAccountPickerSubs === 'function') globalObj.refreshAccountPickerSubs();
             return true;
         case 'toggle-account-manual':
-            if (typeof globalObj.toggleAccountManual === 'function') globalObj.toggleAccountManual(el.dataset.uid);
+            if (typeof globalObj.toggleAccountManual === 'function') globalObj.toggleAccountManual(el.dataset.uid, el);
             return true;
         case 'delete-account':
             if (typeof globalObj.deleteAccountItem === 'function') globalObj.deleteAccountItem(el.dataset.uid);

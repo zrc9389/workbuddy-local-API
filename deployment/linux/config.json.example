@@ -13,8 +13,6 @@
     "travel_enabled": true,
     "activity_enabled": true,
     "keepalive_enabled": true,
-    "blackcat_enabled": true,
-    "balance_refresh_enabled": true,
-    "balance_refresh_minutes": 5
+    "blackcat_enabled": true
   }
 }

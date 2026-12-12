@@ -81,7 +81,7 @@ func TestMessagesAndResponsesFirstBytePingBeforeSlowDelta(t *testing.T) {
 	defer upSrv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-ping-1", AccessToken: "tok-ping-1", ExpiresAt: time.Now().Add(time.Hour).Unix()})
+	p.AddBound(&auth.Auth{UID: "u-ping-1", AccessToken: "tok-ping-1", ExpiresAt: time.Now().Add(time.Hour).Unix()})
 	up := &upstream.Client{
 		HTTP:          upSrv.Client(),
 		ChatHTTP:      upSrv.Client(),

@@ -8,6 +8,10 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 )
 
+func cstAt(hour, minute, second int) time.Time {
+	return time.Date(2026, 12, 12, hour, minute, second, 0, maintenance.CSTZone)
+}
+
 func skippedAccount(uid, reason string) maintenance.AccountResult {
 	return maintenance.AccountResult{UID: uid, State: "skipped", SkipReason: reason}
 }
@@ -16,19 +20,26 @@ func doneAccount(uid string) maintenance.AccountResult {
 	return maintenance.AccountResult{UID: uid, State: "done"}
 }
 
+func planForStep(step string, slots map[string]scheduler.TaskSlotPlan) *scheduler.DailyPlan {
+	accounts := make(map[string]*scheduler.AccountDayPlan, len(slots))
+	for uid, slot := range slots {
+		accounts[uid] = &scheduler.AccountDayPlan{Slots: map[string]scheduler.TaskSlotPlan{step: slot}}
+	}
+	return &scheduler.DailyPlan{Accounts: accounts}
+}
+
 func TestResolveTaskDisplayPartialSkipIsDone(t *testing.T) {
 	step := maintenance.Step{Name: "activity", State: "done", Completed: 1, Skipped: 5, Total: 6, Accounts: []maintenance.AccountResult{
 		doneAccount("u1"), skippedAccount("u2", "cooldown"), skippedAccount("u3", "cooldown"),
 		skippedAccount("u4", "cooldown"), skippedAccount("u5", "cooldown"), skippedAccount("u6", "cooldown"),
 	}}
-	got := resolveTaskDisplay(step, nil, time.Now())
-	if got.State != "done" {
+	if got := resolveTaskDisplay(step, nil, cstAt(10, 0, 0)); got.State != "done" {
 		t.Fatalf("display=%+v, want done", got)
 	}
 }
 
 func TestResolveTaskDisplayUniformReasons(t *testing.T) {
-	now := time.Now()
+	now := cstAt(10, 0, 0)
 	allCooldown := maintenance.Step{Name: "activity", State: "done", Skipped: 3, Total: 3, Accounts: []maintenance.AccountResult{
 		skippedAccount("u1", "cooldown"), skippedAccount("u2", "cooldown"), skippedAccount("u3", "cooldown"),
 	}}
@@ -49,40 +60,204 @@ func TestResolveTaskDisplayUniformReasons(t *testing.T) {
 	}
 }
 
+func TestResolveTaskDisplayMixedTerminalIsDone(t *testing.T) {
+	step := maintenance.Step{Name: "activity", State: "done", Total: 3, Accounts: []maintenance.AccountResult{
+		doneAccount("u1"), skippedAccount("u2", "cooldown"), skippedAccount("u3", "disabled"),
+	}}
+	if got := resolveTaskDisplay(step, nil, cstAt(10, 0, 0)); got.State != "done" {
+		t.Fatalf("display=%+v, want done", got)
+	}
+}
+
 func TestResolveTaskDisplayAnyFailureWins(t *testing.T) {
 	step := maintenance.Step{Name: "checkin", State: "done", Completed: 2, Skipped: 2, Failed: 1, Total: 5, Accounts: []maintenance.AccountResult{
 		doneAccount("u1"), doneAccount("u2"), skippedAccount("u3", "cooldown"),
 		skippedAccount("u4", "cooldown"), {UID: "u5", State: "failed"},
 	}}
-	if got := resolveTaskDisplay(step, nil, time.Now()); got.State != "error" {
+	if got := resolveTaskDisplay(step, nil, cstAt(10, 0, 0)); got.State != "error" {
 		t.Fatalf("display=%+v, want error", got)
 	}
 }
 
 func TestResolveTaskDisplayPendingUsesPlannedAt(t *testing.T) {
-	now := time.Now()
-	plan := &scheduler.DailyPlan{Accounts: map[string]*scheduler.AccountDayPlan{
-		"u1": {Slots: map[string]scheduler.TaskSlotPlan{"activity": {PlannedAt: now.Add(-time.Minute).Unix()}}},
-		"u2": {Slots: map[string]scheduler.TaskSlotPlan{"activity": {PlannedAt: now.Add(time.Hour).Unix()}}},
-	}}
+	now := cstAt(10, 0, 0)
+	past := now.Add(-time.Minute)
+	future := now.Add(time.Hour)
+	plan := planForStep("activity", map[string]scheduler.TaskSlotPlan{
+		"u1": {PlannedAt: past.Unix()},
+		"u2": {PlannedAt: future.Unix()},
+	})
 	pendingStep := func() maintenance.Step {
 		return maintenance.Step{Name: "activity", State: "pending", Total: 2, Accounts: []maintenance.AccountResult{{UID: "u1"}, {UID: "u2"}}}
 	}
-	if got := resolveTaskDisplay(pendingStep(), plan, now); got.State != "pending_run" || !got.InWindow {
+	if got := resolveTaskDisplay(pendingStep(), plan, now); got.State != "pending_run" || !got.InWindow || got.PlannedAt != past.Unix() {
 		t.Fatalf("past slot: %+v", got)
 	}
-	future := &scheduler.DailyPlan{Accounts: map[string]*scheduler.AccountDayPlan{
-		"u1": {Slots: map[string]scheduler.TaskSlotPlan{"activity": {PlannedAt: now.Add(time.Hour).Unix()}}},
-	}}
-	if got := resolveTaskDisplay(pendingStep(), future, now); got.State != "waiting" || got.InWindow {
+	futurePlan := planForStep("activity", map[string]scheduler.TaskSlotPlan{
+		"u1": {PlannedAt: future.Unix()},
+		"u2": {PlannedAt: future.Add(time.Minute).Unix()},
+	})
+	if got := resolveTaskDisplay(pendingStep(), futurePlan, now); got.State != "waiting" || !got.InWindow || got.PlannedAt != future.Unix() {
 		t.Fatalf("future slot: %+v", got)
+	}
+}
+
+func TestResolveTaskDisplayDonePlusFutureIsWaiting(t *testing.T) {
+	now := cstAt(10, 0, 0)
+	future := now.Add(time.Hour)
+	step := maintenance.Step{Name: "activity", State: "done", Total: 2, Accounts: []maintenance.AccountResult{
+		doneAccount("u1"), {UID: "u2"},
+	}}
+	plan := planForStep("activity", map[string]scheduler.TaskSlotPlan{"u2": {PlannedAt: future.Unix()}})
+	got := resolveTaskDisplay(step, plan, now)
+	if got.State != "waiting" || got.Pending != 1 || got.PlannedAt != future.Unix() {
+		t.Fatalf("display=%+v, want waiting with future plan", got)
+	}
+}
+
+func TestResolveTaskDisplayWindowOutsideIsDormant(t *testing.T) {
+	now := cstAt(0, 30, 0)
+	step := maintenance.Step{Name: "activity", State: "pending", Total: 2, Accounts: []maintenance.AccountResult{
+		{UID: "u1"}, {UID: "u2"},
+	}}
+	plan := planForStep("activity", map[string]scheduler.TaskSlotPlan{
+		"u1": {PlannedAt: cstAt(10, 0, 0).Unix()},
+		"u2": {PlannedAt: cstAt(11, 0, 0).Unix()},
+	})
+	if got := resolveTaskDisplay(step, plan, now); got.State != "dormant" || got.InWindow {
+		t.Fatalf("display=%+v, want dormant outside window", got)
+	}
+}
+
+func TestResolveTaskDisplayEarlyMorningAndFreshImportStayOutOfPendingRun(t *testing.T) {
+	now := cstAt(0, 30, 0)
+	growth := maintenance.Step{Name: "growth", State: "pending", Total: 3}
+	plan := planForStep("growth", map[string]scheduler.TaskSlotPlan{
+		"u1": {PlannedAt: cstAt(2, 0, 0).Unix()},
+		"u2": {PlannedAt: cstAt(3, 0, 0).Unix()},
+		"u3": {PlannedAt: cstAt(4, 0, 0).Unix()},
+	})
+	if got := resolveTaskDisplay(growth, plan, now); got.State != "dormant" || got.Pending != 3 {
+		t.Fatalf("early morning display=%+v, want dormant", got)
+	}
+
+	importNow := cstAt(10, 0, 0)
+	imported := maintenance.Step{Name: "activity", State: "pending", Total: 1}
+	importPlan := planForStep("activity", map[string]scheduler.TaskSlotPlan{
+		"new": {PlannedAt: cstAt(11, 0, 0).Unix()},
+	})
+	if got := resolveTaskDisplay(imported, importPlan, importNow); got.State != "waiting" {
+		t.Fatalf("fresh import display=%+v, want waiting", got)
+	}
+}
+
+func TestResolveTaskDisplayWindowBoundaries(t *testing.T) {
+	activity := maintenance.Step{Name: "activity", State: "pending", Total: 0}
+	for _, tc := range []struct {
+		now  time.Time
+		want string
+	}{
+		{cstAt(7, 29, 59), "dormant"},
+		{cstAt(7, 30, 0), "waiting"},
+		{cstAt(22, 30, 0), "waiting"},
+		{cstAt(22, 30, 1), "dormant"},
+	} {
+		if got := resolveTaskDisplay(activity, nil, tc.now); got.State != tc.want {
+			t.Fatalf("activity at %s display=%+v want %s", tc.now, got, tc.want)
+		}
+	}
+	token := maintenance.Step{Name: "token", State: "pending", Total: 1, Accounts: []maintenance.AccountResult{{UID: "u1"}}}
+	if got := resolveTaskDisplay(token, nil, cstAt(3, 0, 0)); got.State != "waiting" || !got.InWindow {
+		t.Fatalf("token outside official window must not sleep: %+v", got)
+	}
+	tokenNoPermission := token
+	tokenNoPermission.State = "no_permission"
+	if got := resolveTaskDisplay(tokenNoPermission, nil, cstAt(3, 0, 0)); got.State != "waiting" || !got.InWindow {
+		t.Fatalf("token with account activity must be classified by account order: %+v", got)
+	}
+	emptyToken := maintenance.Step{Name: "token", State: "no_permission"}
+	if got := resolveTaskDisplay(emptyToken, nil, cstAt(3, 0, 0)); got.State != "no_permission" {
+		t.Fatalf("empty token must stay no_permission: %+v", got)
+	}
+}
+
+func TestResolveTaskDisplayBlackcatCrossesMidnight(t *testing.T) {
+	step := func() maintenance.Step {
+		return maintenance.Step{Name: "blackcat", State: "pending", Total: 1, Accounts: []maintenance.AccountResult{{UID: "u1"}}}
+	}
+	latePlan := planForStep("blackcat", map[string]scheduler.TaskSlotPlan{"u1": {PlannedAt: cstAt(23, 30, 0).Unix()}})
+	if got := resolveTaskDisplay(step(), latePlan, cstAt(23, 20, 0)); got.State != "waiting" || !got.InWindow {
+		t.Fatalf("before draw: %+v", got)
+	}
+	if got := resolveTaskDisplay(step(), latePlan, cstAt(23, 14, 0)); got.State != "dormant" || got.InWindow {
+		t.Fatalf("before window: %+v", got)
+	}
+	earlyPlan := planForStep("blackcat", map[string]scheduler.TaskSlotPlan{"u1": {PlannedAt: cstAt(1, 0, 0).Unix()}})
+	if got := resolveTaskDisplay(step(), earlyPlan, cstAt(2, 0, 0)); got.State != "pending_run" || !got.InWindow {
+		t.Fatalf("after midnight draw: %+v", got)
+	}
+	edgePlan := planForStep("blackcat", map[string]scheduler.TaskSlotPlan{"u1": {PlannedAt: cstAt(6, 0, 0).Unix()}})
+	if got := resolveTaskDisplay(step(), edgePlan, cstAt(6, 30, 0)); got.State != "pending_run" || !got.InWindow {
+		t.Fatalf("window end: %+v", got)
+	}
+	if got := resolveTaskDisplay(step(), edgePlan, cstAt(6, 31, 0)); got.State != "dormant" || got.InWindow {
+		t.Fatalf("after window: %+v", got)
+	}
+}
+
+func TestResolveTaskDisplayTravelRequiresClaim(t *testing.T) {
+	now := cstAt(10, 0, 0)
+	plan := planForStep("travel", map[string]scheduler.TaskSlotPlan{
+		"u1": {PlannedAt: cstAt(9, 0, 0).Unix(), Executed: true, SecondAt: cstAt(11, 0, 0).Unix()},
+	})
+	dispatched := maintenance.Step{Name: "travel", State: "pending", Total: 1, Accounts: []maintenance.AccountResult{
+		{UID: "u1", State: "waiting", Message: "已派出旅行，预计 11:00 回来领奖"},
+	}}
+	if got := resolveTaskDisplay(dispatched, plan, now); got.State != "waiting" || got.PlannedAt != cstAt(11, 0, 0).Unix() {
+		t.Fatalf("first dispatch display=%+v, want waiting at second leg", got)
+	}
+	if got := resolveTaskDisplay(dispatched, plan, cstAt(11, 30, 0)); got.State != "pending_run" {
+		t.Fatalf("second leg due display=%+v, want pending_run", got)
+	}
+	legacy := maintenance.Step{Name: "travel", State: "done", Completed: 1, Total: 1, Accounts: []maintenance.AccountResult{
+		{UID: "u1", State: "done", Message: "已派出旅行"},
+	}}
+	if got := resolveTaskDisplay(legacy, plan, now); got.State == "done" {
+		t.Fatalf("legacy first dispatch must not count done: %+v", got)
+	}
+	claimed := maintenance.Step{Name: "travel", State: "done", Completed: 1, Total: 1, Accounts: []maintenance.AccountResult{
+		{UID: "u1", State: "done", Message: "已领取旅行奖励 (+9)", TravelClaimed: true, TravelClaimedOn: "2026-12-12"},
+	}}
+	if got := resolveTaskDisplay(claimed, plan, now); got.State != "done" {
+		t.Fatalf("claimed display=%+v, want done", got)
+	}
+}
+
+func TestResolveTaskDisplayTravelingIsPendingNotSkipped(t *testing.T) {
+	now := cstAt(10, 0, 0)
+	step := maintenance.Step{Name: "travel", State: "skipped", Skipped: 1, Total: 1, Accounts: []maintenance.AccountResult{{
+		UID: "u1", State: "skipped", SkipReason: maintenance.OutcomeTraveling, Message: "旅行中 (record=42)",
+	}}}
+	plan := planForStep("travel", map[string]scheduler.TaskSlotPlan{
+		"u1": {PlannedAt: cstAt(9, 0, 0).Unix(), Executed: true, SecondAt: cstAt(11, 0, 0).Unix()},
+	})
+	if got := resolveTaskDisplay(step, plan, now); got.State != "waiting" {
+		t.Fatalf("traveling display=%+v, want waiting", got)
+	}
+	if got := resolveTaskDisplay(step, plan, cstAt(11, 30, 0)); got.State != "pending_run" {
+		t.Fatalf("arrived but unclaimed display=%+v, want pending_run", got)
 	}
 }
 
 func TestResolveTaskDisplayRunningKeepsState(t *testing.T) {
 	step := maintenance.Step{Name: "checkin", State: "running", Total: 2, Accounts: []maintenance.AccountResult{{UID: "u1", State: "running"}}}
-	if got := resolveTaskDisplay(step, nil, time.Now()); got.State != "running" {
+	if got := resolveTaskDisplay(step, nil, cstAt(10, 0, 0)); got.State != "running" {
 		t.Fatalf("display=%+v, want running", got)
+	}
+	step.State = "done"
+	step.Accounts = append(step.Accounts, maintenance.AccountResult{UID: "u2", State: "failed"})
+	if got := resolveTaskDisplay(step, nil, cstAt(10, 0, 0)); got.State != "running" {
+		t.Fatalf("running must outrank sibling error: %+v", got)
 	}
 }
 
@@ -92,27 +267,17 @@ func TestResolveTaskDisplayPreAccountsAreNotPending(t *testing.T) {
 		Accounts:    []maintenance.AccountResult{doneAccount("u1"), doneAccount("u2"), doneAccount("u3"), doneAccount("u4"), doneAccount("u5"), doneAccount("u6")},
 		PreAccounts: []maintenance.AccountResult{{UID: "p1", State: "skipped", SkipReason: "disabled"}, {UID: "p2", State: "skipped", SkipReason: "disabled"}, {UID: "p3", State: "skipped", SkipReason: "disabled"}},
 	}
-	if got := resolveTaskDisplay(step, nil, time.Now()); got.State != "done" {
+	if got := resolveTaskDisplay(step, nil, cstAt(10, 0, 0)); got.State != "done" {
 		t.Fatalf("display=%+v, want done", got)
 	}
 }
 
-func TestResolveTaskDisplayImportCooldownPreAccountIsNotCooldown(t *testing.T) {
+func TestResolveTaskDisplayNodeUnboundPreAccountIsCooldown(t *testing.T) {
 	step := maintenance.Step{
-		Name: "activity", State: "pending", Total: 6,
-		PreAccounts: []maintenance.AccountResult{{UID: "new", State: "skipped", SkipReason: "import_cooldown", DisabledSkipped: true, Message: "导入冷却跳过"}},
+		Name: "activity", State: "pending", Total: 1,
+		PreAccounts: []maintenance.AccountResult{{UID: "new", State: "skipped", SkipReason: maintenance.SkipReasonNodeUnbound, Message: maintenance.SkipMessageNodeUnbound}},
 	}
-	got := resolveTaskDisplay(step, nil, time.Now())
-	if got.State != "waiting" && got.State != "pending_run" {
-		t.Fatalf("display=%+v, want waiting/pending_run, not cooldown", got)
-	}
-}
-
-func TestResolveTaskDisplayRealCooldownStillCooldown(t *testing.T) {
-	step := maintenance.Step{Name: "activity", State: "done", Skipped: 3, Total: 3, Accounts: []maintenance.AccountResult{
-		skippedAccount("u1", "cooldown"), skippedAccount("u2", "cooldown"), skippedAccount("u3", "cooldown"),
-	}}
-	if got := resolveTaskDisplay(step, nil, time.Now()); got.State != "cooldown" {
+	if got := resolveTaskDisplay(step, nil, cstAt(10, 0, 0)); got.State != "cooldown" {
 		t.Fatalf("display=%+v, want cooldown", got)
 	}
 }

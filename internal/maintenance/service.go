@@ -10,19 +10,20 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 	"log"
+	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// Policy 配置维护执行器的冷却、停用跳过、断点检查点、收尾额度刷新与单轮汇总回调。
+// Policy 配置维护执行器的冷却、停用跳过、断点检查点与单轮汇总回调。
 type Policy struct {
-	Cooldown         *CooldownStore
-	SkipDisabled     bool
-	PostRoundRefresh func(context.Context)
-	OnRoundComplete  func(RoundSummary)
-	ResultAction     ResultAction
+	Cooldown        *CooldownStore
+	SkipDisabled    bool
+	OnRoundComplete func(RoundSummary)
+	ResultAction    ResultAction
 	// OnTravelArrive is invoked after a manual travel dispatch/observation so
 	// the scheduler can persist the automatic reclaim slot.
 	OnTravelArrive func(uid string, arriveAt time.Time)
@@ -44,39 +45,126 @@ type AccountResult struct {
 	FailureKind       string    `json:"failure_kind,omitempty"`
 	StartedAt         time.Time `json:"started_at,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at,omitempty"`
+	TravelClaimed     bool      `json:"travel_claimed,omitempty"`
+	TravelClaimedOn   string    `json:"travel_claimed_on,omitempty"`
+	TravelSecondAt    time.Time `json:"travel_second_at,omitempty"`
 }
 
-// failureKindForMessage distinguishes explicit upstream bans from recoverable
-// session/token isolation and ordinary execution failures.
-func failureKindForMessage(msg string) string {
+// FailureKind* 是下发给 Web/Android 的稳定失败类别；文案由类别决定，客户端不得依赖原文正则。
+const (
+	FailureKindFailed        = "failed"
+	FailureKindBanned        = "banned"
+	FailureKindIsolated      = "isolated"
+	FailureKindExpired       = "expired"
+	FailureKindNodeTimeout   = "node_timeout"
+	FailureKindUpstreamError = "upstream_error"
+	FailureKindRateLimited   = "rate_limited"
+)
+
+var isolatedFailureMarkers = []string{
+	"12153", "401", "unauthorized", "token_expired", "token expired",
+	"token isolated", "令牌隔离", "令牌已隔离", "re-login required",
+	"refresh token is invalid", "invalid refresh token", "refresh_failed",
+}
+
+var nodeTimeoutFailureMarkers = []string{
+	"account proxy connection failed", "account proxy transport is not initialized",
+	"no egress proxy configured", "managed account proxy unavailable",
+	"egress guard", "proxyconnect", "proxy connect", "tls handshake timeout",
+	"i/o timeout", "timed out", "timeout", "deadline exceeded",
+	"节点超时", "出口节点",
+}
+
+var rateLimitFailureMarkers = []string{
+	"429", "rate limit", "rate_limit", "too many requests", "限流",
+}
+
+var upstreamFailureMarkers = []string{
+	"upstream server", "bad gateway", "service unavailable", "gateway timeout",
+	"http 5", "status 5", "500", "501", "502", "503", "504",
+}
+
+// FailureKindForMessage classifies a human-readable failure reason. It is the
+// single fallback for callers that only retained the message text.
+func FailureKindForMessage(msg string) string {
 	clean := strings.TrimSpace(msg)
 	if clean == "" {
-		return "failed"
+		return FailureKindFailed
 	}
 	if upstream.IsExplicitBan(clean) || strings.Contains(clean, "封号") {
-		return "banned"
+		return FailureKindBanned
 	}
 	low := strings.ToLower(clean)
-	for _, marker := range []string{
-		"12153", "401", "unauthorized", "token_expired", "token expired",
-		"token isolated", "令牌隔离", "令牌已隔离", "re-login required",
-		"refresh token is invalid", "invalid refresh token", "refresh_failed",
-	} {
+	for _, marker := range isolatedFailureMarkers {
 		if strings.Contains(low, marker) {
-			return "isolated"
+			return FailureKindIsolated
 		}
 	}
-	return "failed"
+	for _, marker := range nodeTimeoutFailureMarkers {
+		if strings.Contains(low, marker) {
+			return FailureKindNodeTimeout
+		}
+	}
+	for _, marker := range rateLimitFailureMarkers {
+		if strings.Contains(low, marker) {
+			return FailureKindRateLimited
+		}
+	}
+	for _, marker := range upstreamFailureMarkers {
+		if strings.Contains(low, marker) {
+			return FailureKindUpstreamError
+		}
+	}
+	return FailureKindFailed
+}
+
+// FailureKindForError preserves typed upstream/auth classification before
+// falling back to the stable message markers above.
+func FailureKindForError(err error) string {
+	if err == nil {
+		return FailureKindFailed
+	}
+	var ue *upstream.Error
+	if errors.As(err, &ue) {
+		switch {
+		case ue.Kind == upstream.ErrSessionDead || ue.Status == http.StatusUnauthorized:
+			return FailureKindIsolated
+		case ue.Kind == upstream.ErrSoftRate || ue.Status == http.StatusTooManyRequests:
+			return FailureKindRateLimited
+		case ue.Kind == upstream.ErrServer || ue.Status >= 500:
+			return FailureKindUpstreamError
+		}
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return FailureKindNodeTimeout
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return FailureKindNodeTimeout
+	}
+	return FailureKindForMessage(err.Error())
+}
+
+// FailureKindFor combines the account's current pool state with the execution
+// error so a blocked/banned account never gets re-labelled as a node timeout.
+func FailureKindFor(st pool.Status, err error) string {
+	if st.Banned || st.State == "BANNED" {
+		return FailureKindBanned
+	}
+	if st.Blocked || st.State == "BLOCKED" || st.State == "TOKEN_EXPIRED" || st.State == "UNAUTHORIZED" {
+		return FailureKindIsolated
+	}
+	return FailureKindForError(err)
 }
 
 func failureKindForStatus(st pool.Status, msg string) string {
 	if st.Banned || st.State == "BANNED" || upstream.IsExplicitBan(msg) {
-		return "banned"
+		return FailureKindBanned
 	}
 	if st.Blocked || st.State == "BLOCKED" || st.State == "TOKEN_EXPIRED" || st.State == "UNAUTHORIZED" {
-		return "isolated"
+		return FailureKindIsolated
 	}
-	return failureKindForMessage(msg)
+	return FailureKindForMessage(msg)
 }
 
 // StepSnapshot 是步骤完成瞬间的可展示快照。LastAttempt 保存最近一次尝试，
@@ -378,6 +466,16 @@ func (s *Service) NotifyAccountsChanged() {
 // ReenableManualDisabled clears today's stale manual-pause skip rows and wakes
 // an active manual scan so the account can re-enter the live batch.
 func (s *Service) ReenableManualDisabled(uid string) []string {
+	return s.reenableSkipped(uid, removeDisabledSkipFromActiveStep, "manual re-enable reconciliation")
+}
+
+// ReenableNodeUnbound clears today's node-unbound skip rows after a successful
+// egress bind and returns the step names that can be rescheduled.
+func (s *Service) ReenableNodeUnbound(uid string) []string {
+	return s.reenableSkipped(uid, removeNodeUnboundSkipFromActiveStep, "node bind reconciliation")
+}
+
+func (s *Service) reenableSkipped(uid string, remove func(*Step, string) bool, logLabel string) []string {
 	if s == nil || strings.TrimSpace(uid) == "" {
 		return nil
 	}
@@ -394,7 +492,7 @@ func (s *Service) ReenableManualDisabled(uid string) []string {
 		if stepHasHistory(st) && stepPeriodKey(name, stepPeriodTime(st)) != stepPeriodKey(name, now) {
 			continue
 		}
-		if removeDisabledSkipFromActiveStep(st, uid) {
+		if remove(st, uid) {
 			reenabled = append(reenabled, name)
 			changed = true
 		}
@@ -402,7 +500,7 @@ func (s *Service) ReenableManualDisabled(uid string) []string {
 	if changed {
 		recomputeStatusSummary(&s.state)
 		if err := s.saveLocked(); err != nil {
-			log.Printf("maintenance: save manual re-enable reconciliation failed: %v", err)
+			log.Printf("maintenance: save %s failed: %v", logLabel, err)
 		}
 	}
 	s.mu.Unlock()
@@ -492,7 +590,7 @@ func (s *Service) StartStepsFrom(source string, steps []string) bool {
 			selected = append(selected, c)
 		}
 	}
-	s.reconcileImportCooldownSkips()
+	s.reconcileNodeUnboundSkips()
 	return s.startInternal(normalizeRunSource(source), nil, false, selected)
 }
 

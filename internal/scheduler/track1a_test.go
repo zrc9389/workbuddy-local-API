@@ -30,7 +30,7 @@ func TestRunCheckinCooldownSkipDoesNotRunStreakBonus(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	s := New(Config{
 		Pool:     p,
 		Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL},
@@ -80,7 +80,7 @@ func TestTravelSkippedOutcomesPersistPreciseCooldown(t *testing.T) {
 			srv := stub.server()
 			defer srv.Close()
 			p := pool.New("")
-			p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+			p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 			var summaries []maintenance.RoundSummary
 			s := New(Config{
 				Pool:     p,
@@ -122,7 +122,7 @@ func TestTravelAdoptCompoundDepartPersistsDepartedOutcome(t *testing.T) {
 	srv := stub.server()
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	var summary maintenance.RoundSummary
 	s := New(Config{
 		Pool:     p,
@@ -153,7 +153,7 @@ func TestScheduleSkipIgnoreAllManualDisabled(t *testing.T) {
 	slot := time.Date(2026, 11, 27, 9, 0, 0, 0, beijingLocation)
 	p := pool.New("")
 	for _, uid := range []string{"u-manual-1", "u-manual-2"} {
-		p.Add(&auth.Auth{UID: uid, AccessToken: "tok"})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, AccessToken: "tok"})
 		p.SetManualDisabled(uid, true)
 	}
 	called := 0

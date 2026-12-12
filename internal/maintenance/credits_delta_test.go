@@ -14,7 +14,7 @@ import (
 
 func TestPerStepCreditsDeltaPersistsAndAvoidsDoubleCounting(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-1", Nickname: "One"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-1", Nickname: "One"})
 	p.SetCredits("u-1", 100, 0)
 
 	increments := map[string]int64{

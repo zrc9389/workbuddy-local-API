@@ -56,6 +56,7 @@ func TestRealUpstreamActionsCoverAllAccounts(t *testing.T) {
 	up := &upstream.Client{HTTP: &http.Client{Transport: transport}, ChatBaseCN: "https://fixture.invalid", BillingBaseCN: "https://fixture.invalid"}
 	add := func(uid string) {
 		p.Add(&auth.Auth{UID: uid, AccessToken: "fixture", RefreshToken: uid, FilePath: filepath.Join(t.TempDir(), "auth.json")})
+		p.SetEgressBound(uid, true)
 	}
 	for i := 0; i < 7; i++ {
 		add(fmt.Sprintf("healthy%d", i))
@@ -120,10 +121,13 @@ func TestRealUpstreamActionsCoverAllAccounts(t *testing.T) {
 	}
 	for i := 0; i < 7; i++ {
 		uid := fmt.Sprintf("healthy%d", i)
-		for _, path := range []string{"/v2/billing/meter/daily-checkin", "/v2/billing/meter/get-user-resource", "/v2/report", "/activity/growth/streak", "/activity/growth/buddy/info", "/activity/growth/buddy/travel/status"} {
+		for _, path := range []string{"/v2/billing/meter/daily-checkin", "/v2/report", "/activity/growth/streak", "/activity/growth/buddy/info", "/activity/growth/buddy/travel/status"} {
 			if calls[uid][path] != 1 {
 				t.Errorf("%s %s calls=%d", uid, path, calls[uid][path])
 			}
+		}
+		if calls[uid]["/v2/billing/meter/get-user-resource"] != 0 {
+			t.Errorf("%s balance calls=%d want 0", uid, calls[uid]["/v2/billing/meter/get-user-resource"])
 		}
 		if calls[uid]["/v2/plugin/auth/token/refresh"] != 0 {
 			t.Errorf("%s token refresh calls=%d want 0 (system-only)", uid, calls[uid]["/v2/plugin/auth/token/refresh"])
@@ -147,6 +151,7 @@ func TestRealUpstreamActionsCoverAllAccounts(t *testing.T) {
 func TestActivityReportAcceptedButUnauthorizedVerificationFails(t *testing.T) {
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "expired", AccessToken: "fixture"})
+	p.SetEgressBound("expired", true)
 	var report, streak int
 	transport := maintenanceTransport(func(r *http.Request) (*http.Response, error) {
 		status, body := 200, `{"code":0,"data":{}}`

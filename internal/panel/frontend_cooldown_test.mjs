@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import { setupDOM } from './frontend_helpers_test.mjs';
 
 let dom, handleDataAction, rafCalls = [];
@@ -216,7 +217,7 @@ isolatedTest('node selection hides the normal-mode shortcut and shows real break
     globalThis.renderEditorialStage(false);
     let html = dom.$('editorial-stage-body').innerHTML;
     assert.doesNotMatch(html, /\[正常选号\]/);
-    assert.doesNotMatch(html, /\[恢复本机直连\]/);
+    assert.doesNotMatch(html, new RegExp('\\[恢复本机' + '直连\\]'));
     assert.match(html, /熔断 \d{2}\.\d{2} \d{2}:\d{2}:\d{2}/);
 
     globalThis.WBState.selectedAccountUid = null;
@@ -224,8 +225,9 @@ isolatedTest('node selection hides the normal-mode shortcut and shows real break
     globalThis.WBState.systemDefaultNode = 'n1';
     globalThis.renderEditorialStage(false);
     html = dom.$('editorial-stage-body').innerHTML;
-    assert.match(html, /\[恢复本机直连\]/);
+    assert.doesNotMatch(html, new RegExp('\\[恢复本机' + '直连\\]'));
     assert.doesNotMatch(html, /\[正常选号\]/);
+    assert.match(html, /系统默认出口/);
 });
 
 isolatedTest('cooldown refresh keeps button neutral while the math model shows busy', async () => {
@@ -233,12 +235,11 @@ isolatedTest('cooldown refresh keeps button neutral while the math model shows b
     globalThis.WBState.accounts = [{ uid: 'u-refresh', name: 'RefreshTarget', state: 'HEALTHY' }];
     globalThis.WBState.cooldownInspectUid = 'u-refresh';
     globalThis.WBState.ringState = 'idle';
-    globalThis.fetch = () => new Promise(() => {});
+    globalThis.fetch = async () => ({status: 200, ok: true, json: () => new Promise(() => {})});
 
     const button = dom.$('btn-page-chord');
     button.classes.clear();
-    globalThis.document.dispatchEvent({ type: 'click', target: button });
-    await button.fire('click', { target: button, preventDefault() {} });
+    void globalThis.refreshCooldownInspectedAccount('u-refresh');
 
     assert.equal(button.classList.contains('action-feedback-busy'), false);
     assert.equal(button.classList.contains('action-feedback-success'), false);
@@ -247,3 +248,72 @@ isolatedTest('cooldown refresh keeps button neutral while the math model shows b
     assert.equal(globalThis.WBState.ringState, 'busy');
 });
 
+
+isolatedTest('account detail registers single-account refresh and local overview sync', async () => {
+    resetAccountsStage();
+    const now = Date.now();
+    globalThis.syncOverviewData({accounts: [{
+        uid: 'u-single', nickname: 'SingleRefresh', realm: 'cn', state: 'HEALTHY',
+        credits: 100, credits_total: 1000, credits_known: true, credits_estimated: false,
+    }]});
+    globalThis.WBState.selectedAccountUid = 'u-single';
+    globalThis.renderEditorialStage(false);
+    let html = dom.$('editorial-stage-body').innerHTML;
+    assert.match(html, /data-action="refresh-single-account" data-uid="u-single">\[单独刷新\]<\/button>/);
+    assert.doesNotMatch(html, new RegExp('\\[恢复本机' + '直连\\]'));
+
+    assert.equal(typeof globalThis.refreshSingleAccount, 'function');
+    const source = readFileSync(new URL('./assets/geometric.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    assert.match(source, /window\.refreshSingleAccount = refreshSingleAccount/);
+    assert.match(source, /\/panel\/api\/accounts\/' \+ encodeURIComponent\(targetUid\) \+ '\/refresh'/);
+    assert.match(source, /body: '\{\}'[\s\S]*?30000, true/);
+    assert.match(source, /result\.skipped === true[\s\S]*?余额刷新已跳过/);
+    assert.match(source, /result\.ok !== true[\s\S]*?余额刷新失败/);
+    assert.match(source, /syncOverviewData\(overview\)[\s\S]*?余额已刷新/);
+
+    const button = {dataset: {action: 'refresh-single-account', uid: 'u-single'}, closest: () => null};
+    let forwarded = null;
+    const originalRefresh = globalThis.refreshSingleAccount;
+    globalThis.refreshSingleAccount = (uid, el) => { forwarded = {uid, el}; };
+    assert.equal(handleDataAction(button, {}), true);
+    assert.equal(forwarded.uid, 'u-single');
+    assert.equal(forwarded.el, button);
+    globalThis.refreshSingleAccount = originalRefresh;
+});
+
+isolatedTest('account balance shows estimated marker and unknown calibration state without extra badges', () => {
+    resetAccountsStage();
+    globalThis.syncOverviewData({accounts: [{
+        uid: 'u-estimate', nickname: 'EstimateAccount', realm: 'cn', state: 'HEALTHY',
+        credits: 769, credits_total: 1000, credits_known: true, credits_estimated: true,
+        credits_updated_at: Math.floor(Date.now() / 1000), balance_guard_low: 100,
+    }]});
+    globalThis.renderEditorialStage(false);
+    let html = dom.$('editorial-stage-body').innerHTML;
+    assert.match(html, /≈769/);
+    assert.match(html, /title="估算值 · 上次校准 \d{2}:\d{2}"/);
+    assert.doesNotMatch(html, /估算值<\/span>/);
+
+    globalThis.syncOverviewData({accounts: [{
+        uid: 'u-estimate', nickname: 'EstimateAccount', realm: 'cn', state: 'HEALTHY',
+        credits: 0, credits_total: 0, credits_known: false, credits_estimated: false,
+    }]});
+    globalThis.renderEditorialStage(false);
+    html = dom.$('editorial-stage-body').innerHTML;
+    assert.match(html, /title="尚未校准"/);
+    assert.doesNotMatch(html, /≈/);
+});
+
+isolatedTest('unbound node renders persistent cooldown with node_unbound tooltip', () => {
+    resetAccountsStage();
+    globalThis.syncOverviewData({accounts: [{
+        uid: 'u-unbound', nickname: 'UnboundAccount', realm: 'cn', state: 'HEALTHY',
+        credits: 500, credits_total: 1000, credits_known: true,
+        import_cooldown: true,
+    }]});
+    globalThis.renderEditorialStage(false);
+    const html = dom.$('editorial-stage-body').innerHTML;
+    assert.match(html, /tone-forced[^>]*title="未绑定节点">冷却<\/span>/);
+    assert.equal(globalThis.WBState.accounts[0].state, 'IMPORT_COOLDOWN');
+    assert.equal(globalThis.WBState.accounts[0].importCooldown, true);
+});

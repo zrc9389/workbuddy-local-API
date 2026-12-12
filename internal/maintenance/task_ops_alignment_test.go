@@ -16,7 +16,7 @@ func newTravelAlignmentService(t *testing.T, now *time.Time) (*Service, string) 
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: uid, Nickname: "Travel"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, Nickname: "Travel"})
 	svc := New(p, nil)
 	t.Cleanup(svc.Close)
 	svc.SetPolicy(Policy{Cooldown: cd})

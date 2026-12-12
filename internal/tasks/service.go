@@ -7,25 +7,25 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"strings"
+
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
-	"log"
 	"sync"
 	"time"
 )
 
 // Config dependencies are shared with the caller. New never starts background work.
 type Config struct {
-	Pool              *pool.Pool
-	Upstream          *upstream.Client
-	ScanConcurrency   int           // default 4; hard maximum 8, shared by scans and queue preparation
-	MaxActiveAccounts int           // default 4; hard maximum 8 across manual and queued execution
-	AccountStaggerMin time.Duration // 账号间随机错峰下界（0=关闭，供单测零耗时）
-	AccountStaggerMax time.Duration // 账号间随机错峰上界
-	Coordinator       *maintenance.AccountTaskCoordinator
+	Pool               *pool.Pool
+	Upstream           *upstream.Client
+	ScanConcurrency    int           // default 4; hard maximum 8, shared by scans and queue preparation
+	MaxActiveAccounts  int           // default 4; hard maximum 8 across manual and queued execution
+	AccountStaggerMin  time.Duration // 账号间随机错峰下界（0=关闭，供单测零耗时）
+	AccountStaggerMax  time.Duration // 账号间随机错峰上界
+	Coordinator        *maintenance.AccountTaskCoordinator
+	AccountRefreshHook func(uid string)
 }
 type Service struct {
 	cfg              Config
@@ -68,6 +68,28 @@ func (p *Service) SetCoordinator(c *maintenance.AccountTaskCoordinator) {
 	p.coordinator = c
 	p.cfg.Coordinator = c
 	p.taskMu.Unlock()
+}
+
+// SetAccountRefreshHook injects a scheduler-owned per-account refresh callback.
+func (p *Service) SetAccountRefreshHook(fn func(uid string)) {
+	if p == nil {
+		return
+	}
+	p.taskMu.Lock()
+	p.cfg.AccountRefreshHook = fn
+	p.taskMu.Unlock()
+}
+
+func (p *Service) scheduleAccountRefresh(uid string) {
+	if p == nil || strings.TrimSpace(uid) == "" {
+		return
+	}
+	p.taskMu.Lock()
+	fn := p.cfg.AccountRefreshHook
+	p.taskMu.Unlock()
+	if fn != nil {
+		fn(uid)
+	}
 }
 
 var taskSubCallPause = func(ctx context.Context) bool {
@@ -184,20 +206,6 @@ func (p *Service) ready() error {
 	return nil
 }
 
-// RefreshAccountCredits 回读账号最新余额并回写 pool，用于任务领奖后即时同步。
-func (p *Service) RefreshAccountCredits(a *auth.Auth) {
-	if p == nil || p.cfg.Pool == nil || p.cfg.Upstream == nil || a == nil {
-		return
-	}
-	rem, total, err := p.cfg.Upstream.UserResource(a)
-	if err != nil {
-		log.Printf("WARN: [tasks] refresh credits for account %s failed: %v", logfmt.UID8(a.UID), err)
-		return
-	}
-	p.cfg.Pool.SetCredits(a.UID, rem, total)
-	p.cfg.Pool.ReenableIfCredits(a.UID, rem, total)
-	log.Printf("[tasks] refreshed credits for account %s: rem=%d total=%d", logfmt.UID8(a.UID), rem, total)
-}
 func (p *Service) acquireScan(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

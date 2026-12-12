@@ -11,7 +11,7 @@ import (
 
 func TestTaskServiceInjectionSharesExecutionLock(t *testing.T) {
 	ap := pool.New("")
-	ap.Add(&auth.Auth{UID: "u", AccessToken: "fake"})
+	ap.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u", AccessToken: "fake"})
 	svc := tasks.New(tasks.Config{Pool: ap})
 	p := New(Config{Pool: ap, Tasks: svc})
 	if !svc.TryLockAccount("u") {

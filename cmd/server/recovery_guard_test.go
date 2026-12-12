@@ -16,7 +16,7 @@ func TestScheduleCrashRecoveryKeepsCheckpointWhenStartRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-left", Nickname: "LeftGuy"})
+	p.AddBound(&auth.Auth{UID: "u-left", Nickname: "LeftGuy"})
 	maint := maintenance.New(p, nil)
 	maint.Close()
 

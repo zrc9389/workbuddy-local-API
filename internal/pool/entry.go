@@ -2,6 +2,7 @@
 package pool
 
 import (
+	"math"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -13,10 +14,6 @@ import (
 // reason（"429 rate limit" / "waf 403 block" / "余额不足"）共用一个字段，
 // 运维在 /status 一处即可看到「为什么被降权/冷却」，不新增台账字段。
 const degradeReason = "consecutive failures"
-
-// DefaultImportCooldown 新导入账号的默认上游静默期。导入后的 90 秒内只允许
-// 调度器抽签/排程，不发起签到、保活、余额刷新、任务或聊天等上游请求。
-const DefaultImportCooldown = 90 * time.Second
 
 type CoolKind int
 
@@ -75,19 +72,23 @@ type Status struct {
 	// Blocked 是否属于隔离待授权（令牌失效 UNAUTHORIZED / TOKEN_EXPIRED）
 	Blocked bool `json:"blocked,omitempty"`
 	// Banned 上游明确封号/永久停用，与普通令牌隔离（Blocked）区分展示。
-	Banned          bool   `json:"banned,omitempty"`
-	DeletionPending bool   `json:"deletion_pending,omitempty"`
-	ManualDisabled  bool   `json:"manual_disabled"`
-	ForceEnabled    bool   `json:"force_enabled"`
-	BalanceKnown    bool   `json:"balance_known"`
-	BalanceBlocked  bool   `json:"balance_blocked"`
-	BalanceGuardLow int64  `json:"balance_guard_low"`
-	SystemBlocked   bool   `json:"system_blocked"`
-	UID             string `json:"uid"`
-	Nickname        string `json:"nickname,omitempty"`
-	TokenExpiresAt  int64  `json:"token_expires_at"`
-	Credits         int64  `json:"credits"`
-	CreditsTotal    int64  `json:"credits_total,omitempty"` // 积分总额度（各套餐聚合）；0 = 未知（旧 state/查询失败）
+	Banned           bool    `json:"banned,omitempty"`
+	DeletionPending  bool    `json:"deletion_pending,omitempty"`
+	ManualDisabled   bool    `json:"manual_disabled"`
+	ForceEnabled     bool    `json:"force_enabled"`
+	BalanceKnown     bool    `json:"balance_known"`
+	BalanceBlocked   bool    `json:"balance_blocked"`
+	BalanceGuardLow  int64   `json:"balance_guard_low"`
+	SystemBlocked    bool    `json:"system_blocked"`
+	UID              string  `json:"uid"`
+	Nickname         string  `json:"nickname,omitempty"`
+	TokenExpiresAt   int64   `json:"token_expires_at"`
+	Credits          int64   `json:"credits"`
+	CreditsTotal     int64   `json:"credits_total,omitempty"` // 积分总额度（各套餐聚合）；0 = 未知（旧 state/查询失败）
+	CreditsKnown     bool    `json:"credits_known"`
+	CreditsEstimated bool    `json:"credits_estimated"`
+	CreditsUpdatedAt int64   `json:"credits_updated_at"`
+	CreditsDeviation float64 `json:"credits_deviation"`
 	// CreditsExpiring / CreditsEarliestExpiry / CreditsEarliestRemaining 描述当前积分中
 	// 的到期压力。CreditsExpiring 是配置窗口内的剩余积分；后两者是全部未来到期批次中
 	// 最早的一批及其剩余量，供 WorkDaddy 同口径的“最早到期优先”路由使用。
@@ -97,12 +98,12 @@ type Status struct {
 	Cooling                  bool      `json:"cooling"`
 	CoolKind                 string    `json:"cool_kind,omitempty"`
 	CoolRemaining            int64     `json:"cool_remaining_sec,omitempty"`
-	// ImportCooldown 新导入账号的 90 秒上游静默期；仅未到期时输出截止时间。
-	ImportCooldown      bool      `json:"import_cooldown,omitempty"`
-	ImportCooldownUntil time.Time `json:"import_cooldown_until,omitempty"`
-	Until               time.Time `json:"until,omitempty"`
-	Reason              string    `json:"reason,omitempty"`
-	SoftStreak          int       `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
+	// ImportCooldown 账号未单独绑定出口节点时的持续冷却。
+	// 字段名保留是为了兼容既有 Web/移动端；语义已改为“未绑定节点”。
+	ImportCooldown bool      `json:"import_cooldown,omitempty"`
+	Until          time.Time `json:"until,omitempty"`
+	Reason         string    `json:"reason,omitempty"`
+	SoftStreak     int       `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
 	// RateLimitedModels 当前仍在限额的模型列表。
 	// 仅「带解析时间 6004」触发的模型级独立冷却（modelCooldowns 未到期条目）时非空，
 	// 每模型一行；运维据此看到"账号 A 的模型 X 还在限额中，预计 Z 时间恢复"。到期即消失（零回归）。
@@ -240,12 +241,19 @@ type entry struct {
 	guardLow     int64
 	// lowGuardNotified 低额保护状态跃迁去重（运行态）：仅在从未触发跃迁到已触发时
 	// 回调一次 WARN，后续余额刷新不重复触发；余额恢复后复位。
-	lowGuardNotified bool
-	a                *auth.Auth
-	credits          int64
-	creditsTotal     int64   // 积分总额度（UserResource 聚合；0 = 未知）
-	creditFrac       float64 // 小数积分累加器（0.0 ~ 1.0，防止 <0.5 积分扣费归零）
-	currentWeight    float64 // Nginx SWRR 平滑加权轮询当前运行态权重
+	lowGuardNotified  bool
+	a                 *auth.Auth
+	credits           int64
+	creditsTotal      int64 // 积分总额度（UserResource 聚合；0 = 未知）
+	creditsCalibrated int64
+	creditsSpent      float64
+	creditsKnown      bool
+	creditsUpdatedAt  time.Time
+	creditsDeviation  float64
+	pricedTokens      int64
+	pricedCredits     float64
+	creditsUnpriced   int64
+	currentWeight     float64 // Nginx SWRR 平滑加权轮询当前运行态权重
 	// creditsExpiring 配置窗口内即将过期的可用积分子集，是 credits 的一部分。
 	// creditsEarliestExpiry / creditsEarliestRemaining 是全部未来到期批次中的最早一批；
 	// 两者均由签到/余额刷新更新，供 earliest-expiry 路由和状态观测使用。
@@ -273,9 +281,9 @@ type entry struct {
 	paused   bool
 	reason   string
 	lastUsed time.Time // 最近被选中时刻（防并发撞号）
-	// importCooldownUntil 新导入账号的上游静默期截止；未到期时阻断选号与所有
-	// 非抽签上游动作。惰性持久化：仅 now.Before(until) 时写入 state.json。
-	importCooldownUntil time.Time
+	// egressBound 账号级出口绑定标记：绑定/解绑回调显式同步。
+	// 账号 ProxyURL 非空时始终视为已绑定；该标记用于代理为空但路由已确认的场景。
+	egressBound bool
 	// usedSeq 单调递增的选中序号：每次被 pick 选中时取 p.pickSeq 自增值。
 	// Windows 等平台 time.Now() 精度有限（~0.5ms），高并发/快速连续选号时多个
 	// 账号 lastUsed 完全相等，基于 wall-clock 的 LRU/防惊群判定失效。
@@ -342,6 +350,18 @@ func (e *entry) modelCostOf(model string, now time.Time) (modelCostEntry, bool) 
 	return mc, true
 }
 
+// nodeUnbound 报告账号是否没有自己的出口路由。系统默认出口不写入账号，
+// 因此这里为真时账号必须保持冷却，杜绝 VPS 直连上游。
+func (e *entry) nodeUnbound() bool {
+	if e == nil || e.a == nil {
+		return true
+	}
+	if strings.TrimSpace(e.a.ProxyURLValue()) != "" {
+		return false
+	}
+	return !e.egressBound
+}
+
 // healthy 报告账号当前是否可选（未禁用、未处于任一冷却/熔断/连败降权期）。
 // 连败降权与冷却/熔断同入本判定（取更长者不叠加：三个截止是并列的或门，
 // 只要任一未到期即不可选，天然「并存取更远者」——不需要显式比较长短）。
@@ -349,7 +369,7 @@ func (e *entry) healthy(now time.Time) bool {
 	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused {
 		return false
 	}
-	if !e.importCooldownUntil.IsZero() && now.Before(e.importCooldownUntil) {
+	if e.nodeUnbound() {
 		return false
 	}
 	if !e.until.IsZero() && now.Before(e.until) {
@@ -370,7 +390,7 @@ func (e *entry) healthy(now time.Time) bool {
 // healthyForModel 与 ServableNow 共用本谓词，保证 chat 选号与探活口径一致。
 // 调用方负责 now 与冷却有效性的判断（本方法只看形态，不看冷却是否已过期）。
 func (e *entry) modelExempt() bool {
-	if !e.importCooldownUntil.IsZero() && time.Now().Before(e.importCooldownUntil) {
+	if e.nodeUnbound() {
 		return false
 	}
 	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
@@ -410,7 +430,7 @@ func (e *entry) healthyForModel(now time.Time, reqModel string) bool {
 	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused {
 		return false
 	}
-	if !e.importCooldownUntil.IsZero() && now.Before(e.importCooldownUntil) {
+	if e.nodeUnbound() {
 		return false
 	}
 	if e.modelCooled(now, reqModel) {
@@ -497,20 +517,26 @@ func (e *entry) fallbackKind(now time.Time) string {
 
 // stateAccount 单个账号的持久化状态（JSON tag 全小写下划线，向后兼容：缺字段零值）。
 type stateAccount struct {
-	ManualDisabled bool  `json:"manual_disabled"`
-	ForceEnabled   bool  `json:"force_enabled,omitempty"`
-	BalanceKnown   bool  `json:"balance_known"`
-	Credits        int64 `json:"credits"`
-	CreditsTotal   int64 `json:"credits_total,omitempty"`
-	Disabled       bool  `json:"disabled"`
-	Banned         bool  `json:"banned,omitempty"`
-	Paused         bool  `json:"paused,omitempty"`
-	// ImportCooldownUntil 导入冷却截止；仅在仍有效时落盘/恢复。
-	ImportCooldownUntil *time.Time `json:"import_cooldown_until,omitempty"`
-	Reason              string     `json:"reason,omitempty"`
-	Until               time.Time  `json:"until,omitempty"`
-	CoolKind            CoolKind   `json:"cool_kind"`
-	SuccessCount        int64      `json:"success_count,omitempty"`
+	ManualDisabled    bool      `json:"manual_disabled"`
+	ForceEnabled      bool      `json:"force_enabled,omitempty"`
+	BalanceKnown      bool      `json:"balance_known"`
+	Credits           int64     `json:"credits"`
+	CreditsTotal      int64     `json:"credits_total,omitempty"`
+	CreditsCalibrated int64     `json:"credits_calibrated,omitempty"`
+	CreditsSpent      float64   `json:"credits_spent,omitempty"`
+	CreditsKnown      *bool     `json:"credits_known,omitempty"`
+	CreditsUpdatedAt  time.Time `json:"credits_updated_at,omitempty"`
+	CreditsDeviation  float64   `json:"credits_deviation,omitempty"`
+	PricedTokens      int64     `json:"priced_tokens,omitempty"`
+	PricedCredits     float64   `json:"priced_credits,omitempty"`
+	CreditsUnpriced   int64     `json:"credits_unpriced,omitempty"`
+	Disabled          bool      `json:"disabled"`
+	Banned            bool      `json:"banned,omitempty"`
+	Paused            bool      `json:"paused,omitempty"`
+	Reason            string    `json:"reason,omitempty"`
+	Until             time.Time `json:"until,omitempty"`
+	CoolKind          CoolKind  `json:"cool_kind"`
+	SuccessCount      int64     `json:"success_count,omitempty"`
 	// err_total 累计错误计数。旧版 err_count（连续错误）仍可读：加载时映射到 err_total，
 	// 仅作一次性迁移，不再回写 err_count。
 	ErrTotal    int64     `json:"err_total,omitempty"`
@@ -640,7 +666,32 @@ func (e *entry) balanceBlocked() bool {
 
 // balanceBelowGuard 仅判定余额是否落在低额保护区间，不受强行启用影响。
 func (e *entry) balanceBelowGuard() bool {
-	return e.guardLow > 0 && e.balanceKnown && e.creditsTotal != -1 && e.credits < e.guardLow
+	return e.guardLow > 0 && e.creditsKnown && e.creditsTotal != -1 && e.credits < e.guardLow
+}
+
+func (e *entry) recalibrateCredits(remain int64, now time.Time) {
+	if remain < 0 {
+		remain = 0
+	}
+	if e.creditsKnown {
+		e.creditsDeviation = float64(remain) - (float64(e.creditsCalibrated) - e.creditsSpent)
+	}
+	e.creditsCalibrated = remain
+	e.creditsSpent = 0
+	e.credits = remain
+	e.creditsKnown = true
+	e.creditsUpdatedAt = now
+}
+
+func (e *entry) recomputeCreditEstimate() {
+	if !e.creditsKnown {
+		return
+	}
+	estimate := math.Floor(float64(e.creditsCalibrated) - e.creditsSpent)
+	if estimate < 0 {
+		estimate = 0
+	}
+	e.credits = int64(estimate)
 }
 
 // isBlocked 判断该账号是否处于隔离待授权集合 (令牌失效、UNAUTHORIZED、TOKEN_EXPIRED 等)

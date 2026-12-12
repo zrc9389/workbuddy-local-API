@@ -190,7 +190,7 @@ test('refresh, account toggle and bind consume one response without redundant GE
     const toggleCalls = [];
     const state = { accounts: [{ uid: 'a', name: 'A', manualOn: true, state: 'HEALTHY' }], nodes: [] };
     let applied = 0;
-    const toggleSource = between('            window.toggleAccountManual = async (uid) => {', '            window.bindAccountEgress = async (uid, nodeName) => {');
+    const toggleSource = between('            window.toggleAccountManual = async (uid, el = feedbackTarget) => {', '            window.bindAccountEgress = async (uid, nodeName) => {');
     const { context: toggleContext } = runSource(toggleSource, 'null', {
         window: {}, WBState: state, feedbackTarget: null, revisionConflictEpoch: 0,
         beginActionFeedback: () => { const finish = () => {}; finish.locked = false; return finish; },
@@ -208,7 +208,7 @@ test('refresh, account toggle and bind consume one response without redundant GE
 test('account toggle falls back to overview and nodes only when the response snapshot is absent', async () => {
     const calls = [];
     const state = { accounts: [{ uid: 'a', name: 'A', manualOn: true, state: 'HEALTHY' }], nodes: [] };
-    const source = between('            window.toggleAccountManual = async (uid) => {', '            window.bindAccountEgress = async (uid, nodeName) => {');
+    const source = between('            window.toggleAccountManual = async (uid, el = feedbackTarget) => {', '            window.bindAccountEgress = async (uid, nodeName) => {');
     const { result: toggle } = runSource(source, 'window.toggleAccountManual', {
         window: {}, WBState: state, feedbackTarget: null, revisionConflictEpoch: 0,
         beginActionFeedback: () => { const finish = () => {}; finish.locked = false; return finish; },

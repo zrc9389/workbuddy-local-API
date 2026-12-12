@@ -50,7 +50,7 @@ func TestBlackcatCarrySurvivesMidnightRolloverAndExecutes(t *testing.T) {
 	}
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok"})
 	var listCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/v2/activity/growth/tasks") {
@@ -154,7 +154,7 @@ func TestBlackcatCarryUsesCSTNightCooldownGuard(t *testing.T) {
 	}
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok"})
 	var upstreamCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls.Add(1)

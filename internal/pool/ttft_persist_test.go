@@ -13,7 +13,7 @@ import (
 func TestModelTTFTPersistsWithoutOverwritingEndToEndLatency(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	p := New(path)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 
 	for i := 1; i <= 25; i++ {
 		p.RecordTokenUsage("u1", TokenUsageDelta{

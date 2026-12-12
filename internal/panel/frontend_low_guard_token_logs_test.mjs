@@ -36,10 +36,10 @@ function maintenanceStatus(token, extra = {}) {
     ...extra,
     steps: [
       token,
-      {name: 'checkin', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
-      {name: 'activity', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
-      {name: 'travel', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
-      {name: 'blackcat', state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []}
+      {name: 'checkin', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
+      {name: 'activity', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
+      {name: 'travel', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
+      {name: 'blackcat', state: 'dormant', display_state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []}
     ]
   };
 }
@@ -143,7 +143,7 @@ test('token empty state stays permission-less while system results render and re
   globalThis.WBState.tasks.scheduleEnabled = true;
   globalThis.WBState.tasks.selectedStepCode = null;
 
-  globalThis.syncMaintenanceData(maintenanceStatus({name: 'token', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []}));
+  globalThis.syncMaintenanceData(maintenanceStatus({name: 'token', state: 'pending', display_state: 'no_permission', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []}));
   globalThis.renderEditorialStage(false);
   let row = stepRow(dom.$('editorial-stage-body').innerHTML, '01');
   assert.match(row, /无权限/);
@@ -155,7 +155,7 @@ test('token empty state stays permission-less while system results render and re
   // With pool accounts present under daily lottery (0/4 before first slot runs),
   // 01 shows 0/4 and 0/0 counts matching other tasks while keeping duration "—" and "无权限".
   globalThis.syncMaintenanceData(maintenanceStatus({
-    name: 'token', state: 'no_permission', total: 0, pool_total: 4, eligible_total: 4,
+    name: 'token', state: 'no_permission', display_state: 'no_permission', total: 0, pool_total: 4, eligible_total: 4,
     completed: 0, skipped: 0, failed: 0, accounts: []
   }));
   globalThis.renderEditorialStage(false);
@@ -172,13 +172,13 @@ test('token empty state stays permission-less while system results render and re
     message: '有效期充足，剩余 6 天', token_expires_at: exp, token_remaining_sec: 6 * 86400
   }));
   globalThis.syncMaintenanceData(maintenanceStatus({
-    name: 'token', state: 'skipped', total: 5, completed: 0, skipped: 5, failed: 0,
+    name: 'token', state: 'skipped', display_state: 'skipped', total: 5, completed: 0, skipped: 5, failed: 0,
     duration_ms: 3200, accounts: skipAccounts
   }));
   globalThis.renderEditorialStage(false);
   row = stepRow(dom.$('editorial-stage-body').innerHTML, '01');
   assert.match(row, /data-empty-track="0"/);
-  assert.match(row, /已跳过/);
+  assert.match(row, />跳过<\/span>/);
   assert.match(row, /title="访问令牌续期仅允许系统自动执行，无手动执行权限"/);
   assert.match(plain(row), /5\/5/);
   assert.match(plain(row), /5\s*\/\s*0/);
@@ -197,7 +197,7 @@ test('token empty state stays permission-less while system results render and re
 
   globalThis.WBState.tasks.selectedStepCode = null;
   globalThis.syncMaintenanceData(maintenanceStatus({
-    name: 'token', state: 'done', total: 5, completed: 3, skipped: 2, failed: 0,
+    name: 'token', state: 'done', display_state: 'done', total: 5, completed: 3, skipped: 2, failed: 0,
     duration_ms: 3200, accounts: [
       ...Array.from({length: 3}, (_, idx) => ({uid: `d${idx}`, state: 'done', message: '有效期充足，剩余 6 天', token_expires_at: exp, token_remaining_sec: 6 * 86400})),
       ...Array.from({length: 2}, (_, idx) => ({uid: `s${idx}`, state: 'skipped', skip_reason: 'cooldown', message: '有效期充足，剩余 6 天', token_expires_at: exp, token_remaining_sec: 6 * 86400}))
@@ -212,7 +212,7 @@ test('token empty state stays permission-less while system results render and re
   assert.match(plain(row), /2\s*\/\s*0/);
 
   globalThis.syncMaintenanceData(maintenanceStatus({
-    name: 'token', state: 'failed', total: 5, completed: 3, skipped: 1, failed: 1,
+    name: 'token', state: 'failed', display_state: 'error', total: 5, completed: 3, skipped: 1, failed: 1,
     duration_ms: 4200, accounts: [
       ...Array.from({length: 3}, (_, idx) => ({uid: `d${idx}`, state: 'done', message: '有效期不足 48 小时，已刷新'})),
       {uid: 's0', state: 'skipped', skip_reason: 'cooldown', message: '有效期充足，剩余 6 天'},

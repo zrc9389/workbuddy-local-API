@@ -10,11 +10,11 @@ import (
 
 func TestMobileOverviewAvailableMatchesPoolHealthy(t *testing.T) {
 	pl := pool.New("")
-	pl.Add(&auth.Auth{UID: "u-healthy", AccessToken: "tok-h"})
+	pl.Add(&auth.Auth{UID: "u-healthy", AccessToken: "tok-h", ProxyURL: "http://127.0.0.1:19701"})
 	pl.Add(&auth.Auth{UID: "u-import", AccessToken: "tok-i"})
-	pl.Add(&auth.Auth{UID: "u-lowbal", AccessToken: "tok-l"})
-	pl.Add(&auth.Auth{UID: "u-del", AccessToken: "tok-d"})
-	pl.Add(&auth.Auth{UID: "u-model", AccessToken: "tok-m"})
+	pl.Add(&auth.Auth{UID: "u-lowbal", AccessToken: "tok-l", ProxyURL: "http://127.0.0.1:19702"})
+	pl.Add(&auth.Auth{UID: "u-del", AccessToken: "tok-d", ProxyURL: "http://127.0.0.1:19703"})
+	pl.Add(&auth.Auth{UID: "u-model", AccessToken: "tok-m", ProxyURL: "http://127.0.0.1:19704"})
 
 	pl.SetBalanceGuard(100)
 	pl.SetCredits("u-healthy", 200, 200)
@@ -23,7 +23,6 @@ func TestMobileOverviewAvailableMatchesPoolHealthy(t *testing.T) {
 	pl.SetCredits("u-del", 300, 300)
 	pl.SetCredits("u-model", 200, 200)
 
-	pl.SetImportCooldown("u-import", 90*time.Second)
 	pl.BeginAccountDeletion("u-del")
 	// Single-model cooldown leaves the account body healthy.
 	pl.CooldownSoftForModel("u-model", 10*time.Minute, time.Now().Add(10*time.Minute), "claude-sonnet", "6004 model rate limit")

@@ -1600,11 +1600,7 @@ export function accountImportNotice(result, baseMessage) {
             step.totalCount = Math.max(step.processedCount, Math.max(0, oldTotal - 1));
             const progressTotal = step.totalCount > 0 ? step.totalCount : 1;
             step.progress = step.backendState === 'dormant' ? 0 : Math.min(100, step.processedCount * 100 / progressTotal);
-            if (Number(step.runnableTotal) > 0) step.runnableTotal = Math.max(0, Number(step.runnableTotal) - 1);
-            if (Number(step.runnableCompleted) > 0) step.runnableCompleted = Math.max(0, Number(step.runnableCompleted) - 1);
-            if (Number(step.runnableSkipped) > 0) step.runnableSkipped = Math.max(0, Number(step.runnableSkipped) - 1);
-            if (Number(step.runnableFailed) > 0) step.runnableFailed = Math.max(0, Number(step.runnableFailed) - 1);
-            if (Number(step.runnableExpired) > 0) step.runnableExpired = Math.max(0, Number(step.runnableExpired) - 1);
+
         }
 
         function purgeDeletedUIDFromWBState(uid) {
@@ -2171,12 +2167,12 @@ export function accountImportNotice(result, baseMessage) {
                     const isBanned = raw.banned === true || raw.state === 'BANNED';
                     const forceEnabled = raw.force_enabled === true;
                     const importCooldown = raw.import_cooldown === true;
-                    const importCooldownUntilRaw = raw.import_cooldown_until || '';
-                    const parsedImportUntil = typeof importCooldownUntilRaw === 'number'
-                        ? importCooldownUntilRaw
-                        : Date.parse(importCooldownUntilRaw);
-                    const importCooldownUntilMs = Number.isFinite(parsedImportUntil) ? parsedImportUntil : 0;
-                    const importCooldownActive = importCooldown && (importCooldownUntilMs <= 0 || Date.now() < importCooldownUntilMs);
+                    const creditsKnown = typeof raw.credits_known === 'boolean'
+                        ? raw.credits_known
+                        : (typeof raw.balance_known === 'boolean' ? raw.balance_known : true);
+                    const creditsEstimated = raw.credits_estimated === true;
+                    const creditsUpdatedAt = typeof raw.credits_updated_at === 'number' ? raw.credits_updated_at : 0;
+                    const creditsDeviation = typeof raw.credits_deviation === 'number' ? raw.credits_deviation : 0;
                     const guardLow = typeof raw.balance_guard_low === 'number' ? raw.balance_guard_low : WBState.configThreshold;
                     const uidStr = String(raw.uid || ("acc-" + (idx + 1)));
                     const revision = rememberAccountRevision(uidStr, raw.revision) || previous?.revision || 0;
@@ -2193,7 +2189,11 @@ export function accountImportNotice(result, baseMessage) {
                         balanceBlocked: raw.balance_blocked === true,
                         disabled: raw.disabled === true,
                         balanceGuardLow: guardLow,
-                        balanceKnown: typeof raw.balance_known === 'boolean' ? raw.balance_known : true,
+                        balanceKnown: creditsKnown,
+                        creditsKnown,
+                        creditsEstimated,
+                        creditsUpdatedAt,
+                        creditsDeviation,
                         breakerUntil: raw.breaker_until || '',
                         coolUntil: raw.until || '',
                         coolKind: raw.cool_kind || '',
@@ -2202,10 +2202,8 @@ export function accountImportNotice(result, baseMessage) {
                         coolSec: raw.cool_remaining_sec || 0,
                         cooling: isCooling,
                         importCooldown,
-                        importCooldownUntil: importCooldownUntilRaw,
-                        importCooldownUntilMs,
                         breakerAt: '—',
-                        state: isBanned ? 'BANNED' : (raw.blocked ? 'BLOCKED' : (raw.deletion_pending ? 'DELETING' : ((raw.disabled || isManualOff) ? 'DISABLED' : (raw.paused ? 'PAUSED' : (importCooldownActive ? 'IMPORT_COOLDOWN' : (isCooling ? 'COOLING' : 'HEALTHY')))))),
+                        state: isBanned ? 'BANNED' : (raw.blocked ? 'BLOCKED' : (raw.deletion_pending ? 'DELETING' : ((raw.disabled || isManualOff) ? 'DISABLED' : (raw.paused ? 'PAUSED' : (importCooldown ? 'IMPORT_COOLDOWN' : (isCooling ? 'COOLING' : 'HEALTHY')))))),
                         blocked: Boolean(raw.blocked) || isBanned,
                         banned: isBanned,
                         paused: raw.paused === true,
@@ -2228,7 +2226,6 @@ export function accountImportNotice(result, baseMessage) {
                 WBState.accounts = typeof isDeletedAccountUID === 'function'
                     ? merged.filter(account => !isDeletedAccountUID(account.uid))
                     : merged;
-                scheduleImportCooldownOverviewRefresh();
             }
         }
 
@@ -3104,7 +3101,7 @@ export function accountImportNotice(result, baseMessage) {
             return clean.length >= 48 ? clean.slice(0, 46) + '…' : clean;
         }
 
-        function compactTaskDescription(value, state = 'done') {
+        function compactTaskDescription(value, state = 'done', failureKind = '') {
             const raw = String(value ?? '');
             const clean = stripDisplayedCreditsSuffix(raw).replace(/[，,。.!！\s]+$/g, '').trim();
             if (!clean) return state === 'done' ? '已完成' : (state === 'failed' ? '执行失败' : '已跳过');
@@ -3128,6 +3125,13 @@ export function accountImportNotice(result, baseMessage) {
                 return withTime(detail ? '已上报 · ' + detail : '已上报');
             }
             if (state === 'failed') {
+                const kind = String(failureKind || '').toLowerCase();
+                if (kind === 'node_timeout') return '节点超时';
+                if (kind === 'expired') return '任务超时';
+                if (kind === 'banned') return '账号被封禁';
+                if (kind === 'isolated') return '令牌失效需重登';
+                if (kind === 'upstream_error') return '上游服务异常';
+                if (kind === 'rate_limited') return '触发限流';
                 if (/任务超时|已过期|超出官方有效时间窗口/i.test(base)) return '任务超时';
                 if (/UNAUTHORIZED|token\s*expired|access\s*token.*(?:expired|invalid)|12153|refresh\s*token\s*is\s*invalid|令牌.*(?:失效|过期)|401/i.test(base)) return '令牌失效需重登';
                 if (/account\s*(?:is\s*)?blocked|account\s*(?:is\s*)?banned|blocked|banned|suspend(?:ed)?|封禁/i.test(base)) return '账号被封禁';
@@ -3230,9 +3234,12 @@ export function accountImportNotice(result, baseMessage) {
 
         function failureKindLabel(item) {
             const kind = String(item?.failureKind || item?.failure_kind || item?.failureKind || '').toLowerCase();
+            if (kind === 'node_timeout') return '节点超时';
             if (item?.expired === true || kind === 'expired') return '超时';
             if (kind === 'banned') return '封号';
             if (kind === 'isolated') return '令牌隔离';
+            if (kind === 'upstream_error') return '上游服务异常';
+            if (kind === 'rate_limited') return '触发限流';
             const msg = String(item?.reason || item?.message || '');
             if (/account banned by upstream|封号|永久停用/i.test(msg)) return '封号';
             if (/12153|refresh token is invalid|invalid refresh token|re-login required|unauthorized|令牌隔离|令牌已隔离|401|刷新令牌已失效|需要重新授权|令牌失效/i.test(msg)) return '令牌隔离';
@@ -3366,18 +3373,6 @@ export function accountImportNotice(result, baseMessage) {
                 && !['BANNED', 'BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED'].includes(account.state)).length;
         }
 
-        function taskRunnableAccountCount() {
-            const list = Array.isArray(WBState.accounts) ? WBState.accounts : [];
-            return list.filter(account => account
-                && !account.deletionPending
-                && !account.deleted
-                && !account.blocked
-                && !account.banned
-                && account.manualOn !== false
-                && account.paused !== true
-                && !['BANNED', 'BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED', 'DISABLED', 'PAUSED'].includes(account.state)).length;
-        }
-
         function buildTaskViewModel(step, index) {
             const accounts = Array.isArray(step?.accounts) ? step.accounts : [];
             const seenAccountUIDs = new Set(accounts.map(item => String(item?.uid || '')).filter(Boolean));
@@ -3427,64 +3422,8 @@ export function accountImportNotice(result, baseMessage) {
             } else if (tokenActive) {
                 totalCount = Math.max(totalCount, processedCount, eligibleTotal, poolTotal, pausedAccounts + isolatedAccounts + bannedAccounts);
             }
-            const liveAccounts = Array.isArray(WBState.accounts) ? WBState.accounts : [];
-            const knownNonRunnableUIDs = new Set(liveAccounts
-                .filter(account => account && (
-                    account.deletionPending
-                    || account.deleted
-                    || account.blocked
-                    || account.banned
-                    || account.manualOn === false
-                    || account.paused === true
-                    || ['BANNED', 'BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED', 'DISABLED', 'PAUSED'].includes(account.state)))
-                .map(account => String(account.uid)));
-            const liveAccountUIDs = new Set(liveAccounts.filter(Boolean).map(account => String(account.uid)));
-            let extraNonRunnableResults = 0;
-            for (const item of accounts) {
-                if (!item) continue;
-                const uid = String(item.uid);
-                const nonRunnableResult = item.disabled_skipped
-                    || item.skip_reason === 'disabled'
-                    || item.manual_disabled === true
-                    || item.paused === true
-                    || item.blocked === true
-                    || item.banned === true
-                    || ['BANNED', 'BLOCKED', 'TOKEN_EXPIRED', 'UNAUTHORIZED', 'DISABLED', 'PAUSED'].includes(String(item.state || ''));
-                if (!nonRunnableResult) continue;
-                if (liveAccountUIDs.has(uid) && !knownNonRunnableUIDs.has(uid)) extraNonRunnableResults++;
-                knownNonRunnableUIDs.add(uid);
-            }
-            const liveRunnableTotal = taskRunnableAccountCount();
-            const runnableTotal = liveRunnableTotal > 0
-                ? Math.max(0, liveRunnableTotal - extraNonRunnableResults)
-                : Math.max(0, totalCount - isolatedAccounts - bannedAccounts - pausedAccounts);
-            let runnableCompleted = 0;
-            let runnableSkipped = 0;
-            let runnableFailed = 0;
-            let runnableExpired = 0;
-            let sawAccountResult = false;
-            for (const item of accounts) {
-                if (!item) continue;
-                sawAccountResult = true;
-                if (knownNonRunnableUIDs.has(String(item.uid))) continue;
-                const itemState = String(item.state || '');
-                if (itemState === 'skipped' && (item.disabled_skipped || item.skip_reason === 'disabled')) continue;
-                if (itemState === 'done') runnableCompleted++;
-                else if (itemState === 'failed') {
-                    runnableFailed++;
-                    if (item.expired) runnableExpired++;
-                } else if (itemState === 'skipped') runnableSkipped++;
-            }
-            if (!sawAccountResult) {
-                runnableCompleted = Math.min(runnableTotal, okCount);
-                runnableFailed = failedCount;
-                runnableSkipped = Math.max(0, skippedCount - details.disabledSkippedCount);
-                runnableExpired = expiredCount;
-            }
             const directCredits = Number(step?.credits_gained);
-            const creditsGained = Number.isFinite(directCredits) && directCredits > 0
-                ? directCredits
-                : accounts.reduce((sum, item) => sum + maintenanceCreditsDelta(item), 0);
+            const creditsGained = Number.isFinite(directCredits) && directCredits > 0 ? directCredits : 0;
             const progress = ((backendState === 'pending' && processedCount === 0) || backendState === 'dormant')
                 ? 0
                 : (totalCount > 0 ? Math.min(100, processedCount * 100 / totalCount) : 0);
@@ -3538,11 +3477,6 @@ export function accountImportNotice(result, baseMessage) {
                 pausedAccounts,
                 isolatedAccounts,
                 bannedAccounts,
-                runnableTotal,
-                runnableCompleted,
-                runnableSkipped,
-                runnableFailed,
-                runnableExpired,
                 failures,
                 failedCount,
                 expiredCount,
@@ -7462,16 +7396,8 @@ export function accountImportNotice(result, baseMessage) {
             return acc.manualOn && isRawLowBalance(acc) && !acc.forceOverride;
         }
 
-        function importCooldownUntilMs(acc) {
-            const raw = acc?.importCooldownUntilMs ?? acc?.importCooldownUntil ?? 0;
-            const parsed = typeof raw === 'number' ? raw : Date.parse(raw);
-            return Number.isFinite(parsed) ? parsed : 0;
-        }
-
-        function isImportCooldownActive(acc, nowMs = Date.now()) {
-            if (!acc || acc.importCooldown !== true) return false;
-            const untilMs = importCooldownUntilMs(acc);
-            return untilMs <= 0 || nowMs < untilMs;
+        function isImportCooldownActive(acc) {
+            return acc?.importCooldown === true;
         }
 
         function effectiveAccountState(acc) {
@@ -7488,34 +7414,6 @@ export function accountImportNotice(result, baseMessage) {
 
         function isAccountRoutable(acc) {
             return acc.manualOn && effectiveAccountState(acc) === 'HEALTHY' && !isImportCooldownActive(acc) && (!isRawLowBalance(acc) || acc.forceOverride);
-        }
-
-        let importCooldownOverviewTimer = null;
-        let importCooldownOverviewAt = 0;
-        function scheduleImportCooldownOverviewRefresh() {
-            if (typeof setTimeout !== 'function' || typeof safeApiFetch !== 'function') return;
-            const nowMs = Date.now();
-            let untilMs = 0;
-            for (const acc of (WBState.accounts || [])) {
-                if (!isImportCooldownActive(acc, nowMs)) continue;
-                const candidate = importCooldownUntilMs(acc);
-                if (candidate > nowMs && (!untilMs || candidate < untilMs)) untilMs = candidate;
-            }
-            if (!untilMs) {
-                if (importCooldownOverviewTimer) clearTimeout(importCooldownOverviewTimer);
-                importCooldownOverviewTimer = null;
-                importCooldownOverviewAt = 0;
-                return;
-            }
-            if (importCooldownOverviewTimer && importCooldownOverviewAt === untilMs) return;
-            if (importCooldownOverviewTimer) clearTimeout(importCooldownOverviewTimer);
-            importCooldownOverviewAt = untilMs;
-            importCooldownOverviewTimer = setTimeout(async () => {
-                importCooldownOverviewTimer = null;
-                importCooldownOverviewAt = 0;
-                const overview = await safeApiFetch('/panel/api/overview', {}, 10000).catch(() => null);
-                if (overview) syncOverviewData(overview);
-            }, Math.max(250, untilMs - nowMs + 250));
         }
 
         function getAccountNameByUid(uid) {
@@ -7748,24 +7646,6 @@ export function accountImportNotice(result, baseMessage) {
             const expiredCnt = getTaskStepExpiredCount(st);
             const baseFailCnt = Math.max(0, Number(st.failedCount || 0), st.failures ? st.failures.length : 0, expiredCnt);
             const failCnt = baseFailCnt + Math.max(0, Number(st.isolatedAccounts || 0)) + Math.max(0, Number(st.bannedAccounts || 0));
-            const skippedCnt = Math.max(0, Number(st.skippedCount || 0));
-            const processedCount = Math.max(0, Number(st.processedCount || 0));
-            const runnableTotal = Math.max(0, Number(st.runnableTotal || 0));
-            const runnableCompleted = Math.max(0, Number(st.runnableCompleted || 0));
-            const runnableFailed = Math.max(0, Number(st.runnableFailed || 0));
-            const runnableExpired = Math.max(0, Number(st.runnableExpired || 0));
-            const runnableSkipped = Math.max(0, Number(st.runnableSkipped || 0));
-            const processedRunnable = runnableCompleted + runnableSkipped;
-            const allRunnableSkipped = runnableTotal > 0
-                && runnableCompleted === 0
-                && runnableFailed === 0
-                && runnableSkipped >= runnableTotal
-                || runnableTotal === 0
-                    && st.backendState === 'skipped'
-                    && Math.max(0, Number(st.okCount || 0)) === 0
-                    && failCnt === 0
-                    && skippedCnt > 0;
-
             let stateLabel = '正常';
             let stateCls = 'tone-normal';
             let stateHint = '';
@@ -7801,55 +7681,9 @@ export function accountImportNotice(result, baseMessage) {
                 if (displayState === 'pending_run' && st.plannedAt > 0) {
                     stateHint = `排程时间 ${new Date(st.plannedAt * 1000).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'})} 已到，等待执行`;
                 }
-                return { stateLabel, stateCls, isEmpty, failCnt, stateHint };
-            }
-            if (isEmpty && st.key === 'token') {
-                stateLabel = '无权限';
-                stateCls = 'text-white/48';
-            } else if (WBState.tasks.pausedAll || WBState.tasks.scheduleEnabled === false) {
-                stateLabel = WBState.tasks.pausedAll ? '已暂停' : '排程停用';
-                stateCls = 'tone-paused';
-            } else if (st.backendState === 'running') {
-                stateLabel = '执行中';
-                stateCls = 'text-white';
-            } else if (st.backendState === 'dormant') {
-                stateLabel = '休眠';
-                stateCls = 'text-white/48';
-            } else if (runnableExpired > 0 || ((expiredCnt > 0) && (runnableTotal === 0 || processedRunnable >= runnableTotal))) {
-                stateLabel = '超时';
-                stateCls = 'tone-fault';
-            } else if (runnableFailed > 0
-                || (st.key === 'token' && !isEmpty && baseFailCnt > 0)
-                || (failCnt > 0 && (runnableTotal === 0 || processedRunnable >= runnableTotal || st.backendState === 'failed'))) {
-                stateLabel = '报错';
-                stateCls = 'tone-fault';
-            } else if (st.key === 'token' && Number(st.totalCount || 0) > 0
-                && processedRunnable === 0 && baseFailCnt === 0
-                && Math.max(0, Number(st.okCount || 0)) === 0 && skippedCnt === 0) {
-                stateLabel = '无权限';
-                stateCls = 'text-white/48';
-            } else if (allRunnableSkipped) {
-                stateLabel = '已跳过';
-                stateCls = 'tone-guard';
-            } else if (processedRunnable === 0 && runnableFailed === 0) {
-                stateLabel = '待执行';
-                stateCls = 'text-white/48';
-            } else if (st.backendState === 'cancelled') {
-                stateLabel = '已取消';
-                stateCls = 'text-white/48';
-            } else if (runnableCompleted < runnableTotal
-                && runnableFailed === 0
-                && !['running', 'dormant'].includes(st.backendState)
-                && !(st.backendState === 'no_permission' && isEmpty)) {
-                stateLabel = '待完成';
-                stateCls = 'tone-guard';
-            } else if (st.key === 'token') {
-                stateLabel = '正常';
-                stateCls = 'tone-normal';
             }
             return { stateLabel, stateCls, isEmpty, failCnt, stateHint };
         }
-
         function buildTaskRowRatioHtml(st, isEmpty) {
             const processed = st.processedCount ?? st.okCount ?? 0;
             return isEmpty
@@ -8238,16 +8072,8 @@ export function accountImportNotice(result, baseMessage) {
                     : (WBState.usageView === 'CURVE' ? '[ MODEL RANK ]' : '[ TIME CURVE ]');
                 t2 = WBState.usageRange === '6H' ? '[ TIME: 6H ]' : '[ TIME: 24H ]';
             } else if (ch === "packages") {
-                if (WBState.selectedPackageUid) {
-                    t1 = "[ PACKAGE DETAIL ]";
-                    t2 = "[ <- ACCOUNTS ]";
-                } else if (WBState.packageView === "MODEL") {
-                    t1 = "[ <- PACKAGES ]";
-                    t2 = WBState.packageModelMode === "ACCOUNT" ? "[ SWITCH: EXPIRY ]" : "[ SWITCH: ACCOUNT ]";
-                } else {
-                    t1 = "[ EXPIRY MODEL ]";
-                    t2 = WBState.packageListSort === "USAGE" ? "[ SORT: NAME ]" : "[ SORT: USAGE ]";
-                }
+                t1 = WBState.selectedPackageUid ? "[ <- SNAPSHOT ]" : "[ LOCAL SNAPSHOT ]";
+                t2 = "[ READ ONLY ]";
             } else if (ch === 'logs') {
                 rebuildErrorModelSeries();
                 const hasSelectedLog = WBState.logView !== 'MODEL' && Boolean(
@@ -9066,7 +8892,7 @@ export function accountImportNotice(result, baseMessage) {
                         targetTitle = '系统全局默认出口';
                         targetRegion = 'CN / GLOBAL';
                         const defN = WBState.nodes.find(n => n.id === WBState.systemDefaultNode);
-                        targetEgress = defN ? defN.name : (WBState.systemDefaultNode ? '已配置出口' : '未指定（本机直连）');
+                        targetEgress = defN ? defN.name : (WBState.systemDefaultNode ? '已配置出口' : '未指定（严禁直连）');
                         curModeLabel = '全局出网';
                         targetUid = '__SYSTEM__';
                     } else {
@@ -9181,9 +9007,6 @@ export function accountImportNotice(result, baseMessage) {
                         `;
                     }).join('');
 
-                    const topActionHtml = isSystemDefault
-                        ? `<button class="editorial-text-btn text-white" data-action="select-default-egress" data-node="">[恢复本机直连]</button>`
-                        : '';
 
                     commitStageMarkup(container, `
                         <div class="space-y-3 text-left">
@@ -9192,8 +9015,8 @@ export function accountImportNotice(result, baseMessage) {
                                     <span class="text-white font-medium">${escapeDisplayText(targetTitle)}</span>
                                     <span class="text-white/40 text-[11px]">${escapeDisplayText(targetRegion)}</span>
                                     ${(!isSystemDefault && (acc.state === 'BLOCKED' || acc.state === 'TOKEN_EXPIRED' || acc.state === 'UNAUTHORIZED')) ? '' : (!isSystemDefault ? `<span class="text-white/42 text-[11px] tabular-nums-left">熔断 ${escapeDisplayText(acc.breakerAt || '—')}</span>` : '')}
-                                    ${topActionHtml}
                                 </div>
+                                ${!isSystemDefault ? `<button class="editorial-text-btn shrink-0 text-white" data-action="refresh-single-account" data-uid="${escapeDisplayText(acc.uid)}">[单独刷新]</button>` : ''}
                             </div>
                             <div class="flex items-center min-w-0 text-[10px] tracking-[0.12em] text-white/40" style="padding:2px 0;">
                                 <span class="min-w-0 block fade-truncate">${isSystemDefault ? '系统默认出口' : '账号绑定出口'}（当前：<strong class="text-white font-normal">${escapeDisplayText(targetEgress)}</strong>）</span>
@@ -9245,7 +9068,7 @@ export function accountImportNotice(result, baseMessage) {
                                     <div class="mt-2 p-3 bg-white/[0.03] border border-white/10 rounded-sm space-y-2 max-w-xl">
                                         <div class="flex justify-between items-center text-[10.5px] text-white/50 tracking-wider">
                                             <span>选择系统默认出网节点（仅用于登录授权与未指定账号）</span>
-                                <button class="editorial-text-btn text-white/40 tone-fault-hover" data-action="select-default-egress" data-node="">[ 恢复本机直连 ]</button>
+
                                         </div>
                                         <div class="grid grid-cols-3 gap-2 pt-1">
                                             ${WBState.nodes.slice(0, 9).map(n => {
@@ -9298,18 +9121,31 @@ export function accountImportNotice(result, baseMessage) {
                     const forcedOn = acc.manualOn && rawLow && acc.forceOverride;
                     const importCooling = isImportCooldownActive(acc);
                     const hasModelCooldown = activeModelCooldowns(acc).length > 0;
-                    const quotaStr = acc.unlimited ? 'UNLIMITED' : acc.balance.toLocaleString();
+                    let quotaStr = 'UNLIMITED';
+                    let quotaTitle = '';
+                    if (!acc.unlimited) {
+                        if (acc.creditsKnown === false) {
+                            quotaStr = '—';
+                            quotaTitle = '尚未校准';
+                        } else {
+                            const updatedAtSec = Number(acc.creditsUpdatedAt || 0);
+                            const updatedLabel = updatedAtSec > 0
+                                ? new Date(updatedAtSec * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+                                : '';
+                            quotaStr = `${acc.creditsEstimated ? '≈' : ''}${acc.balance.toLocaleString()}`;
+                            if (acc.creditsEstimated) quotaTitle = updatedLabel ? `估算值 · 上次校准 ${updatedLabel}` : '估算值';
+                        }
+                    }
 
                     let statusText = '正常';
                     let statusCls = 'tone-normal';
                     let actionLabel = '停用';
 
-                    // 明确封号优先于普通令牌隔离展示；封号账号不得被启用/切换。
+                    // 封号优先于令牌隔离展示；封号/令牌隔离账号点「启用」只报错提示，不发请求。
                     const isBanned = acc.banned === true || acc.state === 'BANNED';
                     const isTokenBlocked = (acc.state === 'BLOCKED' || acc.state === 'TOKEN_EXPIRED' || acc.state === 'UNAUTHORIZED');
                     const isPaused = acc.paused === true || acc.state === 'PAUSED';
                     const isSystemDisabled = acc.state === 'DISABLED' && acc.manualOn !== false;
-                    const actionLocked = isBanned || isTokenBlocked || isSystemDisabled || acc.blocked === true;
                     if (isBanned) {
                         statusText = acc.deletionPending ? '封号·删除挂起' : '封号';
                         statusCls = 'tone-fault';
@@ -9354,7 +9190,7 @@ export function accountImportNotice(result, baseMessage) {
 
                     const statusCellHtml = statusText === '限流冷却'
                         ? `<button type="button" class="wb-cooldown-trigger text-[11px] tone-guard text-left tracking-tight" data-action="view-account-cooldowns" data-uid="${escapeDisplayText(acc.uid)}" title="点击查看限流冷却模型与到期时间">限流冷却</button>`
-                        : `<span class="text-[11px] ${statusCls} text-left tracking-tight">${statusText}</span>`;
+                        : `<span class="text-[11px] ${statusCls} text-left tracking-tight"${statusText === '冷却' ? ' title="未绑定节点"' : ''}>${statusText}</span>`;
 
                     // 出口检测连通性着色：出口变色而非账号归属地变色 (通=绿色, 不通=红色, 相同地区=黄色)
                     let regionCls = 'text-white/45';
@@ -9381,16 +9217,14 @@ export function accountImportNotice(result, baseMessage) {
                                  data-action="select-account-egress" data-uid="${escapeDisplayText(acc.uid)}" data-name="${escapeDisplayText(acc.name)}">
                                 <span class="text-white font-mono text-[11.5px] tracking-tight text-left truncate" title="${escapeDisplayText(acc.name)}">${escapeDisplayText(acc.name)}</span>
                                 <span class="${regionCls} text-[10.5px] font-['Space_Grotesk'] text-left tracking-wider" title="地区状态">${escapeDisplayText(acc.region)}</span>
-                                <span class="text-white/90 font-['Space_Grotesk'] tabular-nums text-left">${quotaStr}</span>
+                                <span class="text-white/90 font-['Space_Grotesk'] tabular-nums text-left"${quotaTitle ? ` title="${escapeDisplayText(quotaTitle)}"` : ''}>${quotaStr}</span>
                                 ${statusCellHtml}
                                 <span class="text-[11px] ${tokenExpiry.cls} font-['Space_Grotesk'] tabular-nums-left" title="访问令牌剩余有效期">${tokenExpiry.text}</span>
                             </div>
                             <div class="flex items-center shrink-0 ml-4">
                                 <button class="editorial-text-btn w-[86px] max-w-[86px] text-left truncate ${egressCls}" title="${acc.egressMissing ? '绑定节点已失联，当前路由 REJECT，点击更换出口' : '点击更换绑定出口'}"
                                         data-action="select-account-egress" data-uid="${escapeDisplayText(acc.uid)}" data-name="${escapeDisplayText(acc.name)}">${escapeDisplayText(acc.egress)}</button>
-                                ${actionLocked
-                                    ? `<button class="editorial-text-btn w-[30px] text-left shrink-0 ml-5 text-white/25 cursor-not-allowed" disabled aria-disabled="true" title="封号/令牌隔离账号需重新授权，不能直接启用">不可启用</button>`
-                                    : `<button class="editorial-text-btn w-[30px] text-left shrink-0 ml-5" data-action="toggle-account-manual" data-uid="${escapeDisplayText(acc.uid)}">${actionLabel}</button>`}
+                                ${`<button class="editorial-text-btn w-[30px] text-left shrink-0 ml-5" data-action="toggle-account-manual" data-uid="${escapeDisplayText(acc.uid)}">${actionLabel}</button>`}
                                 <button class="editorial-text-btn w-[30px] text-left shrink-0 ml-2.5 text-white/35 tone-fault-hover transition-colors" title="永久删除该账号" data-action="delete-account" data-uid="${escapeDisplayText(acc.uid)}">删除</button>
                             </div>
                         </div>
@@ -9651,7 +9485,7 @@ export function accountImportNotice(result, baseMessage) {
                                     ? (isDisabledSkip
                                         ? {text: '停用跳过', cls: 'text-white/45'}
                                         : {text: '跳过', cls: 'tone-guard'})
-                                    : {text: credits > 0 ? `+${credits}` : '—', cls: 'tone-forced'};
+                                    : {text: credits > 0 ? `+${credits}` : '收益待校准', cls: credits > 0 ? 'tone-forced' : 'text-white/45'};
                             return `
                             <div class="editorial-row py-1.5 grid items-center gap-x-2.5 text-xs text-left w-full min-w-0" style="${detailGrid}">
                                 <span class="text-white/88 font-medium truncate">${escapeDisplayText(item.name || item.uid || '—')}</span>
@@ -9678,8 +9512,8 @@ export function accountImportNotice(result, baseMessage) {
                             const baseText = item.reason || item.message || '执行失败';
                             const titleText = step.key === 'token' ? withTokenValidity(item, baseText) : baseText;
                             const description = step.key === 'token'
-                                ? withTokenValidity(item, compactTaskDescription(baseText, 'failed'))
-                                : compactTaskDescription(baseText, 'failed');
+                                ? withTokenValidity(item, compactTaskDescription(baseText, 'failed', item.failureKind))
+                                : compactTaskDescription(baseText, 'failed', item.failureKind);
                             return {rank: taskDetailRank(item, 'failed'), html: detailRow(item, 'failed', description, titleText)};
                         });
                         const doneRows = (step.doneAccounts || []).map(item => {
@@ -9713,8 +9547,8 @@ export function accountImportNotice(result, baseMessage) {
                                 const baseText = item.reason || item.message || '执行失败';
                                 const titleText = step.key === 'token' ? withTokenValidity(item, baseText) : baseText;
                                 const description = step.key === 'token'
-                                    ? withTokenValidity(item, compactTaskDescription(baseText, 'failed'))
-                                    : compactTaskDescription(baseText, 'failed');
+                                    ? withTokenValidity(item, compactTaskDescription(baseText, 'failed', item.failureKind))
+                                    : compactTaskDescription(baseText, 'failed', item.failureKind);
                                 return {rank: taskDetailRank(item, 'failed'), html: detailRow(item, 'failed', description, titleText)};
                             }),
                             ...prev.doneAccounts.map(item => {
@@ -9736,7 +9570,7 @@ export function accountImportNotice(result, baseMessage) {
                             ? (prevRows ? renderFlatRows(prevRows) : '<div class="py-2 text-xs text-white/45 text-left">上一次执行暂无账号明细。</div>')
                             : '';
                         const prevHeader = prev
-                            ? `${formatMaintenanceExecutedAt(prev.finishedAt)} · 成 ${prev.completed} / 跳 ${prev.skipped} / 败 ${prev.failed} · ${prev.durationMs > 0 ? formatTaskDuration({duration_ms: prev.durationMs, state: 'done'}) : '—'}${prev.creditsGained > 0 ? ` · +${prev.creditsGained} 积分` : ''}`
+                            ? `${formatMaintenanceExecutedAt(prev.finishedAt)} · 成 ${prev.completed} / 跳 ${prev.skipped} / 败 ${prev.failed} · ${prev.durationMs > 0 ? formatTaskDuration({duration_ms: prev.durationMs, state: 'done'}) : '—'}${prev.creditsGained > 0 ? ` · +${prev.creditsGained} 积分` : ' · 收益待校准'}`
                             : '暂无上一次执行记录';
 
                         const detailTotal = step.totalCount || 0;
@@ -9756,7 +9590,9 @@ export function accountImportNotice(result, baseMessage) {
                                         <span class="text-[11px] ${detailFail > 0 ? 'tone-fault' : 'text-white/45'}">
                                             已处理 ${detailProcessed}/${detailTotal}，成功 ${detailOk}，失败 ${detailFail}，跳过 ${detailSkip}
                                         </span>
-                                        ${Number(step.creditsGained) > 0 ? `<span class="font-['Space_Grotesk'] tabular-nums-left text-[11px]" style="color:#98dfc2">+${step.creditsGained} 积分</span>` : ''}
+                                        ${Number(step.creditsGained) > 0
+                                            ? `<span class="font-['Space_Grotesk'] tabular-nums-left text-[11px]" style="color:#98dfc2">+${step.creditsGained} 积分</span>`
+                                            : `<span class="text-[11px] text-white/45">收益待校准</span>`}
                                         ${step.key !== 'token' ? `<button class="editorial-text-btn text-[11px] text-white/70 hover:text-white" data-action="run-task-step" data-step-key="${escapeDisplayText(step.key)}">[ 单步执行 ]</button>` : ''}
                                     </div>
                                 </div>
@@ -9947,6 +9783,13 @@ export function accountImportNotice(result, baseMessage) {
             // - 支持账号持包列表、单号生效包明细分页、以及互斥到期区间分桶 / 账号额度统计双数学模型
             // - 列表态底部右按钮支持“按账号名称排序 (NAME)”与“按积分用量最少排序 (USAGE)”切换
             if (ch === 'packages') {
+                const packageNotice = `<div class="text-[11px] text-white/45 text-left mb-2">积分构成已停止向上游拉取，仅显示最近一次快照</div>`;
+                const hasPackageSnapshot = WBState.accounts.some(acc => getAccountActivePackages(acc).length > 0);
+                if (!hasPackageSnapshot) {
+                    commitStageMarkup(container, `<div>${packageNotice}</div>`, animate);
+                    renderPagerControls(0, 1, '');
+                    return;
+                }
                 if (WBState.selectedPackageUid) {
                     const accIdx = WBState.accounts.findIndex(a => a.uid === WBState.selectedPackageUid);
                     const acc = WBState.accounts[accIdx];
@@ -9976,6 +9819,7 @@ export function accountImportNotice(result, baseMessage) {
 
                         commitStageMarkup(container, `
                             <div>
+                                ${packageNotice}
                                 <div class="flex justify-between items-center border-b border-white/10 pb-2 mb-1">
                                     <div class="flex items-center space-x-2.5 text-left">
                                         <span class="text-white text-xs font-medium">${escapeDisplayText(acc.name)}</span>
@@ -10030,18 +9874,9 @@ export function accountImportNotice(result, baseMessage) {
                         `;
                     }).join('');
 
-                    const sortHint = WBState.packageListSort === 'USAGE' ? '积分最少优先' : '账号名 1-9 A-Z';
                     commitStageMarkup(container, `
                         <div>
-                            <div class="flex justify-between items-center space-x-5 mb-2.5 text-left border-b border-white/10 pb-2">
-                                <div class="flex items-center space-x-5 text-left">
-                                    <button class="editorial-tab active" data-action="set-package-view" data-view="LIST">按账号查看</button>
-                                    
-                                </div>
-                                <div class="flex items-center space-x-3">
-                                    <span class="text-[10px] text-white/38 font-mono">${sortHint}</span>
-                                </div>
-                            </div>
+                            ${packageNotice}
                             <div>${accPackRows}</div>
                         </div>
                     `, animate);
@@ -10092,6 +9927,7 @@ export function accountImportNotice(result, baseMessage) {
 
                         commitStageMarkup(container, `
                             <div id="packages-chart-stage" class="flex flex-col justify-start space-y-4 pt-1">
+                                ${packageNotice}
                                 <div>
                                     <div class="flex justify-between items-center gap-3 text-[10px] tracking-[0.15em] text-white/42 mb-3">
                                         <span id="pkg-model-readout" class="min-w-0 truncate">账号 ${escapeDisplayText(initP.acc.name)} — 积分 ${initP.bal.toLocaleString()} / 额度 ${initP.quota.toLocaleString()} / 独立包 ${initPacks.length}</span>
@@ -10130,6 +9966,7 @@ export function accountImportNotice(result, baseMessage) {
 
                     commitStageMarkup(container, `
                         <div id="packages-chart-stage" class="flex flex-col justify-start space-y-4 pt-1">
+                            ${packageNotice}
                             <div>
                                 <div class="flex justify-between items-center gap-3 text-[10px] tracking-[0.15em] text-white/42 mb-3">
                                     <span id="pkg-model-readout" class="min-w-0 truncate">时段 ${initP.rangeLabel || `${initP.day}天`} — 到期 ${initP.packs ?? 0} 包 / ${initP.expAcc ?? 0} 账号</span>
@@ -10180,7 +10017,7 @@ export function accountImportNotice(result, baseMessage) {
                         { label: '8 - 30 天月度常规包', cnt: monthCnt, sum: monthSum, cls: 'text-white/85', ratio: 0.65 },
                         { label: '30 天以上远期储备包', cnt: longCnt, sum: longSum, cls: 'text-white/65', ratio: 0.88 }
                     ];
-                    const bucketRows = buckets.map((b, i) => `
+                    const bucketRows = buckets.filter(b => b.cnt > 0).map((b, i) => `
                         <div class="editorial-row py-3 grid items-center gap-x-4 text-xs text-left"
                              style="grid-template-columns: 168px 80px 140px 80px;"
                              data-hover-vertex="${i * 6 + 2}" data-hover-label='BUCKET // ${b.cnt} PACKS'>
@@ -10190,76 +10027,19 @@ export function accountImportNotice(result, baseMessage) {
                                 <span class="${b.cls} font-['Space_Grotesk'] tabular-nums-left w-[76px] shrink-0">${b.sum.toLocaleString()}</span>
                                 ${renderHairlineMeter(b.ratio, 42)}
                             </div>
-                            <button class="editorial-text-btn text-left" data-action="set-package-view" data-view="ACCOUNTS" data-expiring="${i===0}">查看账号 &rarr;</button>
+                            <button class="editorial-text-btn text-left" data-action="set-package-view" data-view="ACCOUNTS">查看账号 &rarr;</button>
                         </div>
                     `).join('');
 
                     commitStageMarkup(container, `
                         <div>
-                            <div class="flex items-center space-x-5 mb-2 text-left">
-                                <button class="editorial-tab" data-action="set-package-view" data-view="ACCOUNTS">按账号查看</button>
-                                
-                            </div>
+                            ${packageNotice}
                             <div>${bucketRows}</div>
                         </div>
                     `, animate);
                     renderPagerControls(0, 1, '');
                     return;
                 }
-
-                // 账号列表根据 WBState.packageSort 排序 (EXPIRY=临期时间升序, ACCOUNT=账号名顺位)
-                const accCandidates = (WBState.packageExpiringOnly
-                    ? WBState.accounts.filter(acc => getAccountActivePackages(acc).some(p => p.days != null && p.days <= 7))
-                    : WBState.accounts.slice()).sort((a, b) => {
-                        if (WBState.packageSort === 'EXPIRY') {
-                            const minA = getAccountActivePackages(a)[0]?.days ?? 999;
-                            const minB = getAccountActivePackages(b)[0]?.days ?? 999;
-                            return minA - minB;
-                        }
-                        return a.name.localeCompare(b.name);
-                    });
-
-                const pageSize = 4;
-                const totalPages = Math.max(1, Math.ceil(accCandidates.length / pageSize));
-                if (WBState.packageAccountPage >= totalPages) WBState.packageAccountPage = totalPages - 1;
-                const slice = accCandidates.slice(WBState.packageAccountPage * pageSize, (WBState.packageAccountPage + 1) * pageSize);
-
-                const accPackRows = slice.map((acc, idx) => {
-                    const activePacks = getAccountActivePackages(acc);
-                    const minDays = activePacks.length ? activePacks[0].days : 0;
-                    const tone = expiryTone(minDays);
-                    const balStr = acc.unlimited ? 'UNLIMITED' : acc.balance.toLocaleString();
-                    const ratio = acc.unlimited ? 1 : (acc.balance / Math.max(1, acc.quota));
-                    return `
-                        <div class="editorial-row py-2.5 grid items-center gap-x-3 text-xs text-left cursor-pointer"
-                             style="grid-template-columns: minmax(0, 1.4fr) 68px 136px 86px 46px;"
-                             data-action="select-package-uid" data-uid="${escapeDisplayText(acc.uid)}"
-                             data-hover-vertex="${idx * 5 + 2}" data-hover-label="${escapeDisplayText(String(acc.name || '').toUpperCase())} // ${activePacks.length} PACKS"
-                             >
-                            <span class="text-white font-medium max-w-[130px] fade-truncate text-left">${escapeDisplayText(acc.name)}</span>
-                            <span class="text-white/52 text-[11px] tabular-nums-left">${activePacks.length} 个包</span>
-                            <div class="flex items-center space-x-2.5">
-                                <span class="text-white/90 font-['Space_Grotesk'] tabular-nums-left w-[76px] shrink-0">${balStr}</span>
-                                ${renderHairlineMeter(ratio, 38)}
-                            </div>
-                            <span class="text-[11px] ${tone} tabular-nums-left">${minDays ? minDays + ' 天到期' : '无生效包'}</span>
-                            <span class="editorial-text-btn text-left">查看 &rarr;</span>
-                        </div>
-                    `;
-                }).join('');
-
-                commitStageMarkup(container, `
-                    <div>
-                        <!-- 去掉 (12)，固定 Tab 标题且避免切换跳动 -->
-                        <div class="flex items-center space-x-5 mb-2 text-left">
-                            <button class="editorial-tab active" data-action="set-package-view" data-view="ACCOUNTS">按账号查看</button>
-                            
-                        </div>
-                        <div>${accPackRows || '<div class="py-6 text-xs text-white/35 text-left">暂无 7 天内含临期积分包的账号</div>'}</div>
-                    </div>
-                `, animate);
-                renderPagerControls(WBState.packageAccountPage, totalPages, 'changePackageAccPage', true);
-                return;
             }
 
             // 8. 错误记录 (logs)：
@@ -10453,7 +10233,7 @@ export function accountImportNotice(result, baseMessage) {
                                 : '<div class="py-3 text-xs text-white/45">本轮全部账号正常完成，无失败或跳过。</div>';
                             extraDetailHtml = `
                                 <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:6px 0;margin-top:2px;border-bottom:1px solid rgba(255,255,255,0.1);" class="text-xs tabular-nums-left">
-                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">获得积分</span><div style="color:#98dfc2;font-weight:600;margin-top:2px;">+${escapeDisplayText(item.creditsGained || 0)}</div></div>
+                                    <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">获得积分</span><div style="color:${(Number(item.creditsGained) || 0) > 0 ? '#98dfc2' : 'rgba(255,255,255,0.55)'};font-weight:600;margin-top:2px;">${(Number(item.creditsGained) || 0) > 0 ? `+${escapeDisplayText(item.creditsGained)}` : '收益待校准'}</div></div>
                                     <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">成功数</span><div class="text-white" style="margin-top:2px;">${escapeDisplayText(item.succeeded || 0)}</div></div>
                                     <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">跳过数</span><div style="color:${(item.skipped || 0) > 0 ? '#f0c987' : 'rgba(255,255,255,0.75)'};margin-top:2px;">${escapeDisplayText(item.skipped || 0)}</div></div>
                                     <div><span style="color:rgba(255,255,255,0.45);font-size:10px;">失败数</span><div style="color:${failedTotal > 0 ? '#ff5c74' : '#ffffff'};margin-top:2px;">${escapeDisplayText(failedTotal)}</div></div>
@@ -14764,8 +14544,9 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 renderEditorialStage(true);
             } else if (ch === 'packages') {
                 WBState.selectedPackageUid = null;
-                WBState.packageView = (WBState.packageView === 'MODEL' ? 'LIST' : 'MODEL');
-                notifyEditorialStatus(WBState.packageView === 'MODEL' ? 'VIEW -> MATHEMATICAL MODEL' : 'VIEW -> ACCOUNT PACKAGE LIST');
+                WBState.packageView = 'ACCOUNTS';
+                WBState.packageExpiringOnly = false;
+                notifyEditorialStatus('积分构成仅显示最近一次本地快照');
                 renderEditorialStage(true);
             } else if (ch === 'logs') {
                 if (WBState.logView !== 'MODEL' && WBState.selectedLogId) {
@@ -15338,17 +15119,10 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 setUsageRange((WBState.usageRange === '6H') ? '24H' : '6H');
             } else if (ch === 'packages') {
                 WBState.selectedPackageUid = null;
-                if (WBState.packageView === 'MODEL') {
-                    // 数学模型页面：切换到另外一个数学模型 (互斥到期区间分桶 <-> 按账号额度统计)
-                    WBState.packageModelMode = (WBState.packageModelMode === 'ACCOUNT' ? 'EXPIRY' : 'ACCOUNT');
-                    notifyEditorialStatus(WBState.packageModelMode === 'ACCOUNT' ? 'MODEL -> ACCOUNT QUOTA CURVE (1-9 TO A-Z)' : 'MODEL -> EXPIRY INTERVAL BUCKETS');
-                    renderEditorialStage(true);
-                } else {
-                    // 非数学模型页面：切换“按账号名称排序”与“按积分用量最少排序”
-                    WBState.packageListSort = (WBState.packageListSort === 'USAGE' ? 'NAME' : 'USAGE');
-                    notifyEditorialStatus(WBState.packageListSort === 'USAGE' ? 'SORT -> LEAST USAGE / BALANCE' : 'SORT -> ACCOUNT NAME (1-9 TO A-Z)');
-                    renderEditorialStage(true);
-                }
+                WBState.packageView = 'ACCOUNTS';
+                WBState.packageExpiringOnly = false;
+                notifyEditorialStatus('积分构成仅显示最近一次本地快照');
+                renderEditorialStage(true);
             } else if (ch === 'logs') {
                 if (WBState.logView === 'MODEL') {
                     WBState.logModelMode = WBState.logModelMode === 'SEPARATE' ? 'COMBINED' : 'SEPARATE';
@@ -15638,8 +15412,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             initialMuteLabel.textContent = 'Unmute';
         }
 
-        // 顶栏全局数据刷新（刷新账号池、用量、积分构成、错误记录）
-        // 顶栏轻量快速刷新：仅刷新账号池额度、用量积分、构成和错误记录（不测速出口、不全量重置）
+        // 顶栏本地数据同步：只读取本地快照，不请求上游余额或出口
         async function triggerGlobalDataRefresh() {
             if (triggerGlobalDataRefresh._inflight) return;
             const finishFeedback = beginActionFeedback(null, null, 'global:refresh');
@@ -15671,7 +15444,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 if (result.ok !== true) {
                     const failedNames = Object.entries(result.components || {})
                         .filter(([, value]) => value?.ok !== true)
-                        .map(([name]) => ({balance:'账号额度或出口', nodes:'账号池或节点', usage:'用量存储', errors:'日志记录', logs:'日志记录', packages:'积分构成'})[name] || name);
+                        .map(([name]) => ({nodes:'账号池或节点', usage:'用量存储', errors:'日志记录', logs:'日志记录', packages:'积分构成'})[name] || name);
                     finishFeedback('error');
                     notifyEditorialStatus(failedNames.length ? '刷新失败 // 请检查 ' + failedNames.join('、') : '刷新失败 // 服务连接异常');
                     return;
@@ -15694,23 +15467,16 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 const usage6 = await safeApiFetch('/panel/api/usage?hours=6', {}, 10000);
                 if (usage6 && usageSeq === usageRangeRequestSeq) syncUsageData(usage6, '6H');
             }
-            const failedEntries = Object.entries(result.components || {}).filter(([, value]) => value?.ok !== true);
-            const componentLabels = {balance:'账号额度或出口', nodes:'账号池或节点', usage:'用量存储', errors:'日志记录', logs:'日志记录', packages:'积分构成'};
+            const failedEntries = Object.entries(result.components || {}).filter(([name, value]) => name !== 'balance' && value?.ok !== true);
+            const componentLabels = {nodes:'账号池或节点', usage:'用量存储', errors:'日志记录', logs:'日志记录', packages:'积分构成'};
             const failedNames = failedEntries.map(([name]) => componentLabels[name] || name);
-            const failedAccounts = Array.isArray(result.components?.balance?.failed_accounts)
-                ? result.components.balance.failed_accounts.slice(0, 4).map(item => {
-                    if (typeof item === 'string') return item;
-                    return item?.name || item?.nickname || item?.uid || '';
-                }).filter(Boolean)
-                : [];
             const partial = result.ok !== true || result.partial === true;
             const missing = !overview || !egress || !packages || !logs || !usage;
             if (partial || failedNames.length) {
                 const failedHint = failedNames.length ? `；失败：${failedNames.join('、')}` : '';
-                const accountHint = failedAccounts.length ? `；失败账号：${failedAccounts.join('、')}` : '';
-                notifyEditorialStatus(`刷新部分成功 // 快照已更新${failedHint}${accountHint}`);
+                notifyEditorialStatus(`本地数据部分同步 // 快照已更新${failedHint}`);
             } else {
-                notifyEditorialStatus('REFRESHED // QUOTA, TELEMETRY & LOGS SYNCED');
+                notifyEditorialStatus('LOCAL DATA SYNCED // ACCOUNTS, USAGE & LOGS');
             }
             if (pageTransition.state === 'IN_PAGE') renderEditorialStage(false, true);
             if (typeof sampleTelemetryNow === 'function') void sampleTelemetryNow();
@@ -15721,41 +15487,62 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         }
         document.getElementById('btn-refresh-all')?.addEventListener('click', triggerGlobalDataRefresh);
 
-        async function refreshCooldownInspectedAccount(uid) {
+        async function refreshSingleAccount(uid, el = feedbackTarget) {
             const targetUid = String(uid || '').trim();
             if (!targetUid) return;
-            const finishFeedback = beginActionFeedback(null, null, `account:${targetUid}:cooldown_refresh`);
+            const finishFeedback = beginActionFeedback(el, null, `account:${targetUid}:refresh`);
             if (finishFeedback.locked) return;
             soundscape.triggerTileNote(7);
-            const acc = WBState.accounts.find(item => item.uid === targetUid);
-            const label = (acc?.name || targetUid).toUpperCase();
             if (!IS_PROD_ENV) {
                 finishFeedback('success');
-                notifyEditorialStatus(`REFRESHED ACCOUNT // ${label}`);
+                notifyEditorialStatus(`REFRESHED ACCOUNT // ${targetUid.toUpperCase()}`);
                 updateEditorialKeyFigures(false);
                 renderEditorialStage(false, true);
                 return;
             }
             try {
-                await safeApiFetch('/panel/api/accounts/' + encodeURIComponent(targetUid) + '/balance', {
+                const result = await safeApiFetch('/panel/api/accounts/' + encodeURIComponent(targetUid) + '/refresh', {
                     method: 'POST',
                     body: '{}'
-                }, 15000).catch(() => null);
-                const overview = await safeApiFetch('/panel/api/overview', {}, 10000).catch(() => null);
-                if (overview) {
-                    syncOverviewData(overview);
-                    finishFeedback('success');
-                    notifyEditorialStatus(`REFRESHED ACCOUNT // ${label}`);
-                } else {
+                }, 30000, true);
+                if (!result || typeof result !== 'object') {
                     finishFeedback('error');
-                    notifyEditorialStatus(`REFRESH FAILED // ${label}`);
+                    notifyEditorialStatus('余额刷新失败：服务连接异常');
+                    return;
                 }
+                if (result.skipped === true) {
+                    const skipLabels = {
+                        node_unbound: '未绑定节点',
+                        cooldown: '冷却中',
+                        disabled: '已停用',
+                        concurrent: '并发执行中',
+                        deletion_pending: '删除挂起'
+                    };
+                    const reason = result.message || skipLabels[result.skip_reason] || result.skip_reason || '未知原因';
+                    finishFeedback('idle');
+                    notifyEditorialStatus(`余额刷新已跳过：${reason}`);
+                    return;
+                }
+                if (result.ok !== true) {
+                    finishFeedback('error');
+                    notifyEditorialStatus(`余额刷新失败：${result.error || '服务连接异常'}`);
+                    return;
+                }
+                const overview = await safeApiFetch('/panel/api/overview', {}, 10000).catch(() => null);
+                if (overview) syncOverviewData(overview);
+                finishFeedback('success');
+                notifyEditorialStatus(`余额已刷新：${Number(result.credits || 0)}`);
                 updateEditorialKeyFigures(false);
-                renderEditorialStage(false, true);
+                renderEditorialStage(false);
             } catch (_) {
                 finishFeedback('error');
-                notifyEditorialStatus(`REFRESH FAILED // ${label}`);
+                notifyEditorialStatus('余额刷新失败：服务连接异常');
             }
+        }
+        window.refreshSingleAccount = refreshSingleAccount;
+
+        async function refreshCooldownInspectedAccount(uid) {
+            return refreshSingleAccount(uid, null);
         }
         window.refreshCooldownInspectedAccount = refreshCooldownInspectedAccount;
 
@@ -16003,12 +15790,16 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             setupCrispPreviewCanvas();
         }
         if (IS_PROD_ENV) {
-            window.toggleAccountManual = async (uid) => {
+            window.toggleAccountManual = async (uid, el = feedbackTarget) => {
                 const account = WBState.accounts.find(item => item.uid === uid);
                 if (!account) return;
                 if (account.deletionPending) { return window.deleteAccountItem(uid); }
-                if (account.banned || account.state === 'BANNED') { beginActionFeedback()('error'); notifyEditorialStatus('账号已封号，无法启用'); return; }
-                if (account.state === 'BLOCKED') { beginActionFeedback()('error'); notifyEditorialStatus('令牌已隔离，请重新授权'); return; }
+                if (account.banned || account.state === 'BANNED') { beginActionFeedback(el)('error'); notifyEditorialStatus('账号已封号，无法启用'); return; }
+                if (account.state === 'BLOCKED' || account.state === 'TOKEN_EXPIRED' || account.state === 'UNAUTHORIZED' || account.blocked === true) {
+                    beginActionFeedback(el)('error');
+                    notifyEditorialStatus('令牌已隔离，请重新授权');
+                    return;
+                }
                 const finishFeedback = beginActionFeedback(feedbackTarget, null, `account:${uid}:toggle`);
                 if (finishFeedback.locked) return;
                 const conflictEpoch = revisionConflictEpoch;
@@ -16731,20 +16522,19 @@ window.resetOAuthLoginLink = () => {
         window.refreshAccountPickerSubs = refreshAccountPickerSubs;
 
         window.selectSystemDefaultEgress = async (nodeID) => {
-            if (nodeID) {
-                const node = WBState.nodes.find(item => item.id === nodeID);
-                if (isEgressNodeUnavailable(node)) {
-                    beginActionFeedback()('error');
-                    notifyEditorialStatus('节点超时或不可用，请前往账号出口刷新测速');
-                    return;
-                }
+            if (!nodeID) return;
+            const node = WBState.nodes.find(item => item.id === nodeID);
+            if (isEgressNodeUnavailable(node)) {
+                beginActionFeedback()('error');
+                notifyEditorialStatus('节点超时或不可用，请前往账号出口刷新测速');
+                return;
             }
             const finishFeedback = beginActionFeedback();
             const conflictEpoch = revisionConflictEpoch;
             try {
                 const res = await safeApiFetch('/panel/api/egress/default', {
                     method: 'POST',
-                    body: JSON.stringify({ node: nodeID || '' })
+                    body: JSON.stringify({ node: nodeID })
                 }, 35000, true);
                 if (!res?.ok) {
                     const conflictHandled = conflictEpoch !== revisionConflictEpoch;
@@ -16752,12 +16542,12 @@ window.resetOAuthLoginLink = () => {
                     if (!conflictHandled) notifyEditorialStatus('设置默认出口失败 // ' + formatEgressErrorMessage(res?.error, '网络超时'));
                     return;
                 }
-                WBState.systemDefaultNode = nodeID || '';
+                WBState.systemDefaultNode = nodeID;
                 WBState.systemDefaultNodeName = res.node_name || '';
                 WBState.pickingDefaultEgress = false;
                 clearAccountNodeOrderCache();
                 finishFeedback('success');
-                notifyEditorialStatus(nodeID ? ('DEFAULT EGRESS SET -> ' + (res.node_name || nodeID).toUpperCase()) : 'DEFAULT EGRESS CLEARED // DIRECT');
+                notifyEditorialStatus('DEFAULT EGRESS SET -> ' + (res.node_name || nodeID).toUpperCase());
                 renderEditorialStage(false);
             } catch (err) {
                 finishFeedback('error');

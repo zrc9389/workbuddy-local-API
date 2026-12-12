@@ -14,9 +14,9 @@ import (
 
 func TestMaintenanceStatusExposesGrowthAsFifthStep(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "healthy"})
-	accounts.Add(&auth.Auth{UID: "manual-disabled"})
-	accounts.Add(&auth.Auth{UID: "system-disabled"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "healthy"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "manual-disabled"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "system-disabled"})
 	accounts.SetManualDisabled("manual-disabled", true)
 	accounts.Disable("system-disabled", "quota exhausted")
 	svc := maintenance.New(accounts, nil)
@@ -47,8 +47,8 @@ func TestMaintenanceStatusExposesGrowthAsFifthStep(t *testing.T) {
 func TestMobileDoesNotBackfillStaleLastAttemptIntoPendingStep(t *testing.T) {
 	now := time.Now()
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "a"})
-	accounts.Add(&auth.Auth{UID: "b"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "b"})
 	svc := maintenance.New(accounts, nil)
 	defer svc.Close()
 	if err := svc.SeedStatusIfEmpty(maintenance.Status{

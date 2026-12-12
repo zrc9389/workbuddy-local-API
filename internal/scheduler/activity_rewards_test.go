@@ -96,7 +96,7 @@ func newSchedulerActivityFixture(t *testing.T) (*schedulerActivityStub, *pool.Po
 	srv := httptest.NewServer(stub.handler())
 	t.Cleanup(srv.Close)
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-activity", Nickname: "ActiveUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-activity", Nickname: "ActiveUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.SetCredits("u-activity", 100, 400)
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	return stub, p, up
@@ -125,20 +125,23 @@ func TestScheduledActivityRunsFullRewardChainAndCredits(t *testing.T) {
 		t.Fatalf("summaries=%+v", summaries)
 	}
 	ret := summaries[0].AccountReturns[0]
-	if summaries[0].Task != "activity" || summaries[0].CreditsGained != 250 || ret.CreditsDelta != 250 {
-		t.Fatalf("summary=%+v ret=%+v want activity credits=250", summaries[0], ret)
+	if summaries[0].Task != "activity" || summaries[0].CreditsGained != 0 || ret.CreditsDelta != 0 {
+		t.Fatalf("summary=%+v ret=%+v want no balance-derived credits", summaries[0], ret)
 	}
-	for _, part := range []string{"连登 7 天", "礼包+100", "补偿+50", "兑换 7d", "抽奖 2 次", "(+250)"} {
+	for _, part := range []string{"连登 7 天", "礼包+100", "补偿+50", "兑换 7d", "抽奖 2 次"} {
 		if !strings.Contains(ret.Message, part) {
 			t.Fatalf("message=%q missing %q", ret.Message, part)
 		}
 	}
-	if got := maintenance.AccountCredits(p, "u-activity"); got != 350 {
-		t.Fatalf("pool credits=%d want 350", got)
+	if got := maintenance.AccountCredits(p, "u-activity"); got != 100 {
+		t.Fatalf("pool credits=%d want unchanged 100", got)
+	}
+	if got := stub.count("balance"); got != 0 {
+		t.Fatalf("activity must not query balance, got %d calls", got)
 	}
 
 	before := map[string]int{}
-	for _, name := range []string{"report", "heatmap", "makeup", "gift", "compensation", "streak", "redeem", "lottery_summary", "lottery_draw", "balance"} {
+	for _, name := range []string{"report", "heatmap", "makeup", "gift", "compensation", "streak", "redeem", "lottery_summary", "lottery_draw"} {
 		before[name] = stub.count(name)
 	}
 	s.runActivity(context.Background(), true)
@@ -164,7 +167,7 @@ func TestRunCheckinNoLongerTriggersStreakRewards(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-checkin", Nickname: "CheckinUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-checkin", Nickname: "CheckinUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.SetCredits("u-checkin", 100, 200)
 	var summaries []maintenance.RoundSummary
 	s := New(Config{
@@ -178,8 +181,8 @@ func TestRunCheckinNoLongerTriggersStreakRewards(t *testing.T) {
 	if got := rewardCalls.Load(); got != 0 {
 		t.Fatalf("checkin triggered %d streak reward requests, want 0", got)
 	}
-	if len(summaries) != 1 || len(summaries[0].AccountReturns) != 1 || summaries[0].AccountReturns[0].CreditsDelta != 50 {
-		t.Fatalf("checkin summary=%+v want delta=50", summaries)
+	if len(summaries) != 1 || len(summaries[0].AccountReturns) != 1 || summaries[0].AccountReturns[0].CreditsDelta != 0 {
+		t.Fatalf("checkin summary=%+v want no immediate credits delta", summaries)
 	}
 }
 
@@ -197,9 +200,9 @@ func TestActivitySkipsNeverHitRewardUpstream(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-cool", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u-dis", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u-del", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-cool", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-dis", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-del", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.SetManualDisabled("u-dis", true)
 	p.BeginAccountDeletion("u-del")
 	s := New(Config{

@@ -23,7 +23,7 @@ func TestExecutePlanEventRechecksStatusAfterAcquire(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at"})
 	summaries := make(chan maintenance.RoundSummary, 1)
 	s := New(Config{
 		Pool:     p,
@@ -67,7 +67,7 @@ func TestExecutePlanEventFinishesMaintenanceBeforeConsumingSlot(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at"})
 	var executedAtCallback bool
 	s := New(Config{
 		Pool:          p,
@@ -105,7 +105,7 @@ func TestRetryDoneIsNotMarkedWhenAcquireCancels(t *testing.T) {
 		}},
 	})
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at"})
 	s := New(Config{Pool: p, DailyPlanPath: path})
 	s.acquireSlotFn = func(context.Context, string, time.Duration, time.Duration, time.Time) (func(), error) {
 		return nil, errors.New("canceled while waiting")

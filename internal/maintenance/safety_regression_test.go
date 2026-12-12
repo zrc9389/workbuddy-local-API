@@ -21,7 +21,7 @@ func TestManualActivityReportedReadbackFailureStaysDoneAndCoolsDown(t *testing.T
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-active", AccessToken: "at"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-active", AccessToken: "at"})
 	s := New(p, nil)
 	defer s.Close()
 	s.SetPolicy(Policy{Cooldown: cd, ResultAction: func(context.Context, string, string) (StepResult, error) {
@@ -59,7 +59,7 @@ func TestCheckinGateClosesWhenAccountDeletedDuringRun(t *testing.T) {
 	}
 	manualWaitFn = nil
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "victim", Nickname: "Victim"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "victim", Nickname: "Victim"})
 	var calls int
 	s := New(p, func(context.Context, string, string) (string, error) {
 		calls++
@@ -109,7 +109,7 @@ func TestCheckinGateCoversMidRunAddedAccount(t *testing.T) {
 	}
 	manualWaitFn = nil
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "base", Nickname: "Base"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "base", Nickname: "Base"})
 	var mu sync.Mutex
 	order := []string{}
 	s := New(p, func(_ context.Context, step, uid string) (string, error) {
@@ -123,7 +123,7 @@ func TestCheckinGateCoversMidRunAddedAccount(t *testing.T) {
 		t.Fatal("start rejected")
 	}
 	time.Sleep(60 * time.Millisecond)
-	p.Add(&auth.Auth{UID: "new", Nickname: "New"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "new", Nickname: "New"})
 	s.NotifyAccountsChanged()
 	waitFinished(t, s)
 	mu.Lock()
@@ -191,7 +191,7 @@ func TestStorageAddsGrowthToLegacyFourAndFiveStepSnapshots(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := pool.New("")
-			p.Add(&auth.Auth{UID: "u1"})
+			p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 			s := New(p, nil)
 			defer s.Close()
 			if err := s.SetStorage(path); err != nil {
@@ -213,7 +213,7 @@ func TestRecoveredStartSaveFailurePreservesOldCheckpoint(t *testing.T) {
 	}
 	cd.StartCheckpoint("old-run", "manual", []PendingItem{{Step: "checkin", UID: "u1", Name: "U1"}})
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	s := New(p, func(context.Context, string, string) (string, error) { return "ok", nil })
 	defer s.Close()
 	s.SetPolicy(Policy{Cooldown: cd})

@@ -49,7 +49,7 @@ func jitterTestEnv(t *testing.T, uids ...string) (*pool.Pool, *upstream.Client, 
 
 	p := pool.New("")
 	for _, uid := range uids {
-		p.Add(&auth.Auth{
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL,
 			UID:          uid,
 			AccessToken:  "at-" + uid,
 			RefreshToken: "rt-" + uid,
@@ -136,8 +136,8 @@ func TestRunBatchAppliesWakeupJitterAndAccountStagger(t *testing.T) {
 	// 3 个账号 -> 每轮多账号任务有 2 次账号间错峰；
 	// 覆盖 checkin(2) + travel(2) + balanceRefresh(2) + activity(2) + keepalive(2) + blackcat(2) = 12 次。
 	// 连登奖励链已并入 activity，不再在 checkin 后单独产生一轮 stagger。
-	if staggerCount != 12 {
-		t.Fatalf("expected 12 per-account stagger sleeps across 6 account loops, got %d (all sleeps=%v)", staggerCount, sleeps)
+	if staggerCount != 10 {
+		t.Fatalf("expected 10 per-account stagger sleeps across 5 account loops, got %d (all sleeps=%v)", staggerCount, sleeps)
 	}
 }
 
@@ -249,69 +249,11 @@ func TestManualRunNowDoesNotBlockOnAutoJitter(t *testing.T) {
 	s.RunActivityNow()
 	s.RunKeepaliveNow()
 	s.RunBlackcatNow()
-	s.RunBalanceRefreshNow()
 
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("manual Run*Now blocked too long: %v", elapsed)
 	}
 	if hits.Load() == 0 {
 		t.Fatal("expected manual Run*Now calls to hit upstream")
-	}
-}
-
-// TestStartBalanceRefreshAppliesCappedWakeupAndStagger 验证后台周期余额刷新同样施加
-// 封顶唤醒抖动（<= interval/4）与账号间随机错峰。
-func TestStartBalanceRefreshAppliesCappedWakeupAndStagger(t *testing.T) {
-	p, up, hits := jitterTestEnv(t, "u1", "u2")
-	s := New(Config{
-		Pool:     p,
-		Upstream: up,
-	})
-
-	var mu sync.Mutex
-	var sleeps []time.Duration
-	fired := make(chan struct{}, 1)
-	s.sleepFn = func(ctx context.Context, d time.Duration) bool {
-		mu.Lock()
-		sleeps = append(sleeps, d)
-		if len(sleeps) >= 2 {
-			select {
-			case fired <- struct{}{}:
-			default:
-			}
-		}
-		mu.Unlock()
-		return ctx.Err() == nil
-	}
-	s.randInt63n = func(n int64) int64 { return n / 2 }
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s.StartBalanceRefresh(ctx, 40*time.Millisecond)
-
-	select {
-	case <-fired:
-	case <-time.After(time.Second):
-		t.Fatal("StartBalanceRefresh did not trigger within 1s")
-	}
-	cancel()
-
-	// 等一下本轮余额刷新 goroutine 写完 hits
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for hits.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(sleeps) < 2 {
-		t.Fatalf("expected wakeup + stagger sleeps, got %v", sleeps)
-	}
-	if sleeps[0] <= 0 || sleeps[0] > 10*time.Millisecond {
-		t.Fatalf("expected balance wakeup jitter in (0, 10ms], got %v", sleeps[0])
-	}
-	if sleeps[1] < defaultAccountStaggerMin || sleeps[1] > defaultAccountStaggerMax {
-		t.Fatalf("expected balance per-account stagger in [%v, %v], got %v",
-			defaultAccountStaggerMin, defaultAccountStaggerMax, sleeps[1])
 	}
 }

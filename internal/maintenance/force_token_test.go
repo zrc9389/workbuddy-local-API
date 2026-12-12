@@ -13,7 +13,7 @@ import (
 
 func TestSyncExternalStepQueuesDuringRunAndPersistsTokenResult(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "Alpha"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "Alpha"})
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var startOnce sync.Once
@@ -41,7 +41,7 @@ func TestSyncExternalStepQueuesDuringRunAndPersistsTokenResult(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("activity run did not reach blocking action")
 	}
-	p.Add(&auth.Auth{UID: "u2", Nickname: "Beta"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", Nickname: "Beta"})
 
 	now := time.Date(2026, 12, 1, 22, 0, 0, 0, CSTZone)
 	clockStore, err := NewCooldownStoreWithNow("", func() time.Time { return now })
@@ -93,7 +93,7 @@ func TestSyncExternalStepQueuesDuringRunAndPersistsTokenResult(t *testing.T) {
 
 func TestManualEntrypointsNeverRunToken(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	var mu sync.Mutex
 	var calls []string
 	svc := New(p, func(_ context.Context, step, _ string) (string, error) {
@@ -128,7 +128,7 @@ func TestManualEntrypointsNeverRunToken(t *testing.T) {
 
 func TestStartAutoBundleExcludesBlackcatUntilExplicit(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at"})
 	var mu sync.Mutex
 	var calls []string
 	svc := New(p, func(_ context.Context, step, _ string) (string, error) {

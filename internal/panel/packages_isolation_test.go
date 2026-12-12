@@ -2,126 +2,78 @@ package panel
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
-func TestPackagesExcludesBlockedAndUsesMilliseconds(t *testing.T) {
+func TestPackagesDoesNotQueryUpstream(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		fmt.Fprintf(w, "{\"code\":0,\"data\":{\"Response\":{\"Data\":{\"Accounts\":[{\"PackageName\":\"test\",\"CycleCapacitySize\":100,\"CycleCapacityRemain\":80,\"DeductionEndTime\":%d}]}}}}", time.Now().Add(23*time.Hour).UnixMilli())
+		http.Error(w, "must not be called", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
+
 	accounts := pool.New("")
-	for _, uid := range []string{"available", "blocked"} {
-		accounts.Add(&auth.Auth{UID: uid, AccessToken: "fixture", ExpiresAt: 9999999999})
-	}
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "available", AccessToken: "fixture", ExpiresAt: 9999999999})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "blocked", AccessToken: "fixture", ExpiresAt: 9999999999})
 	accounts.NoteUnauthorized("blocked", "UNAUTHORIZED: fixture")
 	p := New(Config{Pool: accounts, Upstream: &upstream.Client{HTTP: srv.Client(), BillingBaseCN: srv.URL}})
+
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/packages", nil))
-	var result struct {
-		Accounts              []struct{ UID string }
-		ExpiringPackagesCount int
-		ExpiringCreditsTotal  int
-	}
-	var body map[string]json.RawMessage
-	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	json.Unmarshal(body["accounts"], &result.Accounts)
-	json.Unmarshal(body["expiring_packages_count"], &result.ExpiringPackagesCount)
-	json.Unmarshal(body["expiring_credits_total"], &result.ExpiringCreditsTotal)
-	if calls.Load() != 1 || len(result.Accounts) != 1 || result.Accounts[0].UID != "available" || result.ExpiringPackagesCount != 1 || result.ExpiringCreditsTotal != 80 {
-		t.Fatalf("calls=%d result=%+v", calls.Load(), result)
+	if rec.Code != http.StatusOK || calls.Load() != 0 {
+		t.Fatalf("status=%d upstream calls=%d body=%s", rec.Code, calls.Load(), rec.Body.String())
 	}
 }
 
-func TestPackagesTransient401RefreshesAndDoesNotIsolate(t *testing.T) {
-	var resourceCalls, refreshCalls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
-			refreshCalls.Add(1)
-			_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`))
-			return
-		}
-		if strings.HasSuffix(r.URL.Path, "/get-user-resource") {
-			if resourceCalls.Add(1) == 1 {
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(`<html><title>401 Authorization Required</title></html>`))
-				return
-			}
-			_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"PackageName":"test","CycleCapacitySize":100,"CycleCapacityRemain":77}]}}}}`))
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
+func TestPackagesUsesEmptyInMemorySnapshot(t *testing.T) {
 	accounts := pool.New("")
-	a := &auth.Auth{UID: "transient", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999}
-	accounts.Add(a)
-	p := New(Config{Pool: accounts, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "available", AccessToken: "fixture", ExpiresAt: 9999999999})
+	p := New(Config{Pool: accounts})
 
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/packages", nil))
-	if rec.Code != http.StatusOK || resourceCalls.Load() != 2 || refreshCalls.Load() != 1 {
-		t.Fatalf("status=%d resourceCalls=%d refreshCalls=%d body=%s", rec.Code, resourceCalls.Load(), refreshCalls.Load(), rec.Body.String())
+	var body struct {
+		Accounts        []map[string]any `json:"accounts"`
+		LocalOnly       bool             `json:"local_only"`
+		FetchedAt       any              `json:"packages_fetched_at"`
+		TotalPackages   int              `json:"total_packages_count"`
+		ExpiringCount   int              `json:"expiring_packages_count"`
+		ExpiringCredits int              `json:"expiring_credits_total"`
 	}
-	st, _ := accounts.Status("transient")
-	if st.Disabled || st.Blocked {
-		t.Fatalf("transient 401 isolated account: %+v", st)
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(rec.Body.String(), "77") {
-		t.Fatalf("packages response missing refreshed credits: %s", rec.Body.String())
+	if rec.Code != http.StatusOK || !body.LocalOnly || len(body.Accounts) != 0 || body.FetchedAt != nil || body.TotalPackages != 0 || body.ExpiringCount != 0 || body.ExpiringCredits != 0 {
+		t.Fatalf("body=%+v raw=%s", body, rec.Body.String())
 	}
 }
 
-func TestPackagesRepeatedPostRefresh401UsesThreeStrikeThreshold(t *testing.T) {
-	var resourceCalls, refreshCalls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
-			refreshCalls.Add(1)
-			_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`))
-			return
-		}
-		if strings.HasSuffix(r.URL.Path, "/get-user-resource") {
-			resourceCalls.Add(1)
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`<html><title>401 Authorization Required</title></html>`))
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
+func TestPackagesTotalsUsePoolCredits(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "persistent-401", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 9999999999})
-	p := New(Config{Pool: accounts, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "fixture", ExpiresAt: 9999999999})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", AccessToken: "fixture", ExpiresAt: 9999999999})
+	accounts.SetCredits("u1", 80, 100)
+	accounts.SetCredits("u2", 20, 100)
+	p := New(Config{Pool: accounts})
 
-	for i := 0; i < 2; i++ {
-		rec := httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/packages", nil))
-		st, _ := accounts.Status("persistent-401")
-		if st.Disabled || st.Blocked {
-			t.Fatalf("request %d isolated too early: code=%d status=%+v body=%s", i+1, rec.Code, st, rec.Body.String())
-		}
-	}
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/packages", nil))
-	st, _ := accounts.Status("persistent-401")
-	if !st.Disabled || !st.Blocked {
-		t.Fatalf("third repeated post-refresh 401 should isolate: code=%d status=%+v body=%s", rec.Code, st, rec.Body.String())
+	var body struct {
+		TotalRemainCredits int64 `json:"total_remain_credits"`
+		Accounts           []any `json:"accounts"`
 	}
-	if resourceCalls.Load() != 6 || refreshCalls.Load() != 3 {
-		t.Fatalf("resource calls=%d refresh calls=%d want 6/3", resourceCalls.Load(), refreshCalls.Load())
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.TotalRemainCredits != 100 || len(body.Accounts) != 0 {
+		t.Fatalf("body=%+v raw=%s", body, rec.Body.String())
 	}
 }

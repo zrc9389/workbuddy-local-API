@@ -14,7 +14,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
-func TestStartBalanceRefreshColdStartHotActivate(t *testing.T) {
+func TestRefreshQueueProcessesTicket(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -24,7 +24,7 @@ func TestStartBalanceRefreshColdStartHotActivate(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-cold-1", AccessToken: "tok-1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-cold-1", AccessToken: "tok-1"})
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 
 	s := New(Config{
@@ -41,13 +41,12 @@ func TestStartBalanceRefreshColdStartHotActivate(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Cold start with interval=0 (disabled at boot), then hot-enable via SetBalanceInterval.
-	s.StartBalanceRefresh(ctx, 0)
-	time.Sleep(30 * time.Millisecond)
+	s.StartRefreshQueue(ctx)
+	time.Sleep(10 * time.Millisecond)
 	if hits.Load() != 0 {
-		t.Fatalf("expected 0 hits while interval=0, got %d", hits.Load())
+		t.Fatalf("expected 0 hits before scheduling, got %d", hits.Load())
 	}
-	s.SetBalanceInterval(20 * time.Millisecond)
+	s.ScheduleAccountRefresh("u-cold-1", 0)
 
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for time.Now().Before(deadline) {
@@ -56,7 +55,7 @@ func TestStartBalanceRefreshColdStartHotActivate(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Fatal("expected hot-activated balance refresh to fire after cold start with interval=0")
+	t.Fatal("expected queued refresh to fire")
 }
 
 func TestScheduledTasksSkipBlockedAccounts(t *testing.T) {
@@ -69,7 +68,7 @@ func TestScheduledTasksSkipBlockedAccounts(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-blocked-1", AccessToken: "tok-b1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-blocked-1", AccessToken: "tok-b1"})
 	p.Disable("u-blocked-1", "invalid token")
 	st, ok := p.Status("u-blocked-1")
 	if !ok || !st.Blocked {
@@ -83,7 +82,7 @@ func TestScheduledTasksSkipBlockedAccounts(t *testing.T) {
 	}
 	defer func() { nowForNightWindow = origNow }()
 
-	p.Add(&auth.Auth{UID: "u-manual-1", AccessToken: "tok-m1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-manual-1", AccessToken: "tok-m1"})
 	p.SetManualDisabled("u-manual-1", true)
 
 	var summaries []maintenance.RoundSummary

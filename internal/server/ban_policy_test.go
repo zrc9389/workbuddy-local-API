@@ -11,8 +11,8 @@ import (
 
 func TestApplyErrorPolicySeparatesBanFromTokenIsolation(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "banned"})
-	p.Add(&auth.Auth{UID: "isolated"})
+	p.AddBound(&auth.Auth{UID: "banned"})
+	p.AddBound(&auth.Auth{UID: "isolated"})
 	h := NewHandler(Config{Pool: p, SoftCooldown: time.Minute})
 
 	h.applyErrorPolicy("banned", upstream.ErrAccountFault, "account banned by upstream", "", nil)
@@ -36,7 +36,7 @@ func TestApplyErrorPolicySeparatesBanFromTokenIsolation(t *testing.T) {
 
 func TestApplyErrorPolicyBanUsesUpstreamMessageSummary(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.AddBound(&auth.Auth{UID: "u1"})
 	h := NewHandler(Config{Pool: p})
 	h.applyErrorPolicy("u1", upstream.ErrAccountFault, "", "", &upstream.Error{Kind: upstream.ErrAccountFault, Status: 403, Msg: "account suspended permanently"})
 	st, _ := p.Status("u1")

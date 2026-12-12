@@ -76,8 +76,8 @@ func TestConversationIsolationOnCrossAccountRetry(t *testing.T) {
 	}
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "acct-a", AccessToken: "at-a", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "acct-b", AccessToken: "at-b", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-a", AccessToken: "at-a", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-b", AccessToken: "at-b", ExpiresAt: 9999999999})
 
 	sessRouter := session.New(session.Config{
 		Available: p.AvailableUIDs,
@@ -160,8 +160,8 @@ func TestStreamRetryBeforeFirstByte(t *testing.T) {
 	}
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "acct-empty", AccessToken: "at-empty", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "acct-good", AccessToken: "at-good", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-empty", AccessToken: "at-empty", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-good", AccessToken: "at-good", ExpiresAt: 9999999999})
 
 	sessRouter := session.New(session.Config{Available: p.AvailableUIDs})
 	sessRouter.Bind("test-sess", "acct-empty")
@@ -226,8 +226,8 @@ func TestConversationIsolation_LargeRequestCrossAccountBlocked(t *testing.T) {
 	}
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "acct-spool-a", AccessToken: "at-spool-a", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "acct-spool-b", AccessToken: "at-spool-b", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-spool-a", AccessToken: "at-spool-a", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-spool-b", AccessToken: "at-spool-b", ExpiresAt: 9999999999})
 
 	sessRouter := session.New(session.Config{Available: p.AvailableUIDs})
 	sessRouter.Bind("user-bound-spool-sess", "acct-spool-a")
@@ -325,8 +325,8 @@ func TestConversationIsolation_LargeRequestWithoutConvIDCanRetry(t *testing.T) {
 
 	p := pool.New("")
 	p.SetRandomSource(func(n int64) int64 { return 0 })
-	p.Add(&auth.Auth{UID: "acct-clean-a", AccessToken: "at-clean-a", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "acct-clean-b", AccessToken: "at-clean-b", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-clean-a", AccessToken: "at-clean-a", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-clean-b", AccessToken: "at-clean-b", ExpiresAt: 9999999999})
 
 	h := NewHandler(Config{
 		Pool:         p,

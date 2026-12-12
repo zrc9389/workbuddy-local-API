@@ -291,6 +291,9 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		if e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused {
 			continue // 禁用/暂停选号的账号永不参与兜底
 		}
+		if e.nodeUnbound() {
+			continue // 未绑定节点：绝不进入兜底，防止绕过健康检查直连上游
+		}
 		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {
 			continue // 余额耗尽号（处于有效 hard 冷却期）不参与兜底：等签到恢复，调了必 402
 		}

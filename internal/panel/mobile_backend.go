@@ -531,12 +531,6 @@ func mobileAccount(st pool.Status, revision int64, boundNode string, binding ...
 		breakerUntil = st.BreakerUntil.Format(time.RFC3339)
 		breakerUntilMs = st.BreakerUntil.UnixMilli()
 	}
-	importCooldownUntil := ""
-	importCooldownUntilMs := int64(0)
-	if st.ImportCooldown && !st.ImportCooldownUntil.IsZero() {
-		importCooldownUntil = st.ImportCooldownUntil.Format(time.RFC3339)
-		importCooldownUntilMs = st.ImportCooldownUntil.UnixMilli()
-	}
 	modelCooldowns := make([]map[string]any, 0, len(st.RateLimitedModels))
 	for _, item := range st.RateLimitedModels {
 		effective := item.Until
@@ -572,45 +566,47 @@ func mobileAccount(st pool.Status, revision int64, boundNode string, binding ...
 	// callers distinguish partial cooldown via partial_model_cooldown and model_cooldowns.
 	hasModelCooldown := len(modelCooldowns) > 0
 	out := map[string]any{
-		"uid":                      st.UID,
-		"alias":                    alias,
-		"nickname":                 alias,
-		"name":                     alias,
-		"status":                   status,
-		"state":                    st.State,
-		"balance":                  fmt.Sprintf("%d 积分", st.Credits),
-		"credits":                  st.Credits,
-		"credits_total":            st.CreditsTotal,
-		"credits_expiring":         st.CreditsExpiring,
-		"expiry":                   expiry,
-		"low_guard":                lowGuard,
-		"force_enabled":            st.ForceEnabled,
-		"manual_disabled":          st.ManualDisabled,
-		"disabled":                 st.Disabled,
-		"paused":                   st.Paused,
-		"enabled":                  !(st.Disabled || st.ManualDisabled || st.Paused || st.Blocked || st.DeletionPending || st.ImportCooldown),
-		"blocked":                  st.Blocked,
-		"banned":                   st.Banned,
-		"cooling":                  st.Cooling,
-		"import_cooldown":          st.ImportCooldown,
-		"import_cooldown_until":    importCooldownUntil,
-		"import_cooldown_until_ms": importCooldownUntilMs,
-		"reason":                   st.Reason,
-		"balance_blocked":          st.BalanceBlocked,
-		"bound_node":               boundNode,
-		"bound_node_name":          bound.name,
-		"bound_node_provider":      bound.provider,
-		"bound_node_missing":       bound.missing,
-		"revision":                 revision,
-		"until":                    until,
-		"until_ms":                 untilMs,
-		"breaker_until":            breakerUntil,
-		"breaker_until_ms":         breakerUntilMs,
-		"cool_kind":                st.CoolKind,
-		"cool_remaining_sec":       st.CoolRemaining,
-		"model_cooldowns":          modelCooldowns,
-		"has_model_cooldown":       hasModelCooldown,
-		"partial_model_cooldown":   !st.Cooling && hasModelCooldown,
+		"uid":                    st.UID,
+		"alias":                  alias,
+		"nickname":               alias,
+		"name":                   alias,
+		"status":                 status,
+		"state":                  st.State,
+		"balance":                fmt.Sprintf("%d 积分", st.Credits),
+		"credits":                st.Credits,
+		"credits_total":          st.CreditsTotal,
+		"credits_known":          st.CreditsKnown,
+		"credits_estimated":      st.CreditsEstimated,
+		"credits_updated_at":     st.CreditsUpdatedAt,
+		"credits_deviation":      st.CreditsDeviation,
+		"credits_expiring":       st.CreditsExpiring,
+		"expiry":                 expiry,
+		"low_guard":              lowGuard,
+		"force_enabled":          st.ForceEnabled,
+		"manual_disabled":        st.ManualDisabled,
+		"disabled":               st.Disabled,
+		"paused":                 st.Paused,
+		"enabled":                !(st.Disabled || st.ManualDisabled || st.Paused || st.Blocked || st.DeletionPending || st.ImportCooldown),
+		"blocked":                st.Blocked,
+		"banned":                 st.Banned,
+		"cooling":                st.Cooling,
+		"import_cooldown":        st.ImportCooldown,
+		"reason":                 st.Reason,
+		"balance_blocked":        st.BalanceBlocked,
+		"bound_node":             boundNode,
+		"bound_node_name":        bound.name,
+		"bound_node_provider":    bound.provider,
+		"bound_node_missing":     bound.missing,
+		"revision":               revision,
+		"until":                  until,
+		"until_ms":               untilMs,
+		"breaker_until":          breakerUntil,
+		"breaker_until_ms":       breakerUntilMs,
+		"cool_kind":              st.CoolKind,
+		"cool_remaining_sec":     st.CoolRemaining,
+		"model_cooldowns":        modelCooldowns,
+		"has_model_cooldown":     hasModelCooldown,
+		"partial_model_cooldown": !st.Cooling && hasModelCooldown,
 	}
 	if bound.missing {
 		out["egress_warning"] = boundNode
@@ -693,9 +689,9 @@ func (b *panelMobileBackend) Tasks() map[string]any {
 				total = finished
 			}
 		}
-		tokenHasActivity := name == "token" && (finished > 0 || len(step.Accounts) > 0 || bd.total > 0 || bd.isolated+bd.banned+bd.paused > 0)
+		tokenHasActivity := name == "token" && (finished > 0 || len(step.Accounts) > 0 || bd.total > 0 || bd.isolated+bd.banned+bd.paused+bd.cooldown > 0)
 		if name == "token" && tokenHasActivity {
-			preRendered := bd.isolated + bd.banned + bd.paused
+			preRendered := bd.isolated + bd.banned + bd.paused + bd.cooldown
 			if bd.total > total {
 				total = bd.total
 			}
@@ -759,7 +755,7 @@ func (b *panelMobileBackend) Tasks() map[string]any {
 		if activeSkipped < 0 {
 			activeSkipped = 0
 		}
-		runnableTotal := bd.total - bd.paused - bd.isolated - bd.banned
+		runnableTotal := bd.total - bd.paused - bd.cooldown - bd.isolated - bd.banned
 		if runnableTotal < 0 {
 			runnableTotal = 0
 		}
@@ -791,6 +787,7 @@ func (b *panelMobileBackend) Tasks() map[string]any {
 			"eligible_total":     eligibleTotal,
 			"pool_total":         bd.total,
 			"paused_accounts":    bd.paused,
+			"cooldown_accounts":  bd.cooldown,
 			"isolated_accounts":  bd.isolated,
 			"banned_accounts":    bd.banned,
 			"detail":             step.PrevSummary,
@@ -883,14 +880,18 @@ func (b *panelMobileBackend) mobileStepAccounts(accounts []maintenance.AccountRe
 			}
 		}
 		if failureKind == "" && strings.EqualFold(state, "failed") && !account.Expired {
-			switch {
-			case isBanned || strings.Contains(account.Message, "封号") || strings.Contains(strings.ToLower(account.Message), "account banned by upstream"):
-				failureKind = "banned"
+			switch inferred := maintenance.FailureKindForMessage(account.Message); {
+			case isBanned || inferred == maintenance.FailureKindBanned:
+				failureKind = maintenance.FailureKindBanned
 				isBanned = true
-			case isIsolated || strings.Contains(account.Message, "令牌已隔离") || strings.Contains(account.Message, "令牌隔离"):
-				failureKind = "isolated"
+			case isIsolated || inferred == maintenance.FailureKindIsolated:
+				failureKind = maintenance.FailureKindIsolated
 				isIsolated = true
 				isBlocked = true
+			case inferred == maintenance.FailureKindNodeTimeout,
+				inferred == maintenance.FailureKindUpstreamError,
+				inferred == maintenance.FailureKindRateLimited:
+				failureKind = inferred
 			}
 		}
 		name := ""
@@ -900,6 +901,10 @@ func (b *panelMobileBackend) mobileStepAccounts(accounts []maintenance.AccountRe
 		nextAvailableAt := any(nil)
 		if !account.NextAvailableAt.IsZero() {
 			nextAvailableAt = account.NextAvailableAt.Format(time.RFC3339)
+		}
+		travelSecondAt := any(nil)
+		if !account.TravelSecondAt.IsZero() {
+			travelSecondAt = account.TravelSecondAt.In(maintenance.CSTZone).Format(time.RFC3339)
 		}
 		out = append(out, map[string]any{
 			"uid":                 account.UID,
@@ -919,6 +924,9 @@ func (b *panelMobileBackend) mobileStepAccounts(accounts []maintenance.AccountRe
 			"token_remaining_sec": account.TokenRemainingSec,
 			"expired":             account.Expired,
 			"failure_kind":        failureKind,
+			"travel_claimed":      account.TravelClaimed,
+			"travel_claimed_on":   account.TravelClaimedOn,
+			"travel_second_at":    travelSecondAt,
 		})
 	}
 	return out
@@ -1630,9 +1638,19 @@ func (b *panelMobileBackend) AccountAction(uid, action string, body json.RawMess
 		}
 		payload, _ := json.Marshal(input)
 		return invokePanelHandler(b.p.forceEnable, http.MethodPost, "/panel/api/accounts/"+uid+"/force_enable", map[string]string{"uid": uid}, payload)
+	case "refresh":
+		return invokePanelHandler(b.p.accountRefresh, http.MethodPost, "/panel/api/accounts/"+uid+"/refresh", map[string]string{"uid": uid}, payloadOrEmpty(input))
 	default:
 		return http.StatusNotFound, map[string]any{"ok": false, "error": "unknown account action"}
 	}
+}
+
+func payloadOrEmpty(input map[string]any) json.RawMessage {
+	if len(input) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	payload, _ := json.Marshal(input)
+	return payload
 }
 
 func (b *panelMobileBackend) Rebind(uid string, body json.RawMessage) (int, map[string]any) {

@@ -34,9 +34,9 @@ func TestTokenDailyScanPersistsAndOnlyRefreshesUnder24h(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "healthy", AccessToken: "at", RefreshToken: "rt", ExpiresAt: base.Add(25 * time.Hour).Unix()})
-	p.Add(&auth.Auth{UID: "due", AccessToken: "at", RefreshToken: "rt", ExpiresAt: base.Add(23 * time.Hour).Unix()})
-	p.Add(&auth.Auth{UID: "unknown", AccessToken: "at", RefreshToken: "rt"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "healthy", AccessToken: "at", RefreshToken: "rt", ExpiresAt: base.Add(25 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "due", AccessToken: "at", RefreshToken: "rt", ExpiresAt: base.Add(23 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "unknown", AccessToken: "at", RefreshToken: "rt"})
 	var summaries []maintenance.RoundSummary
 	s := New(Config{
 		Pool:     p,
@@ -102,7 +102,7 @@ func TestBlackcatNightlyScanPersistsSkipState(t *testing.T) {
 	}
 	p := pool.New("")
 	for _, uid := range []string{"night-a", "night-b"} {
-		p.Add(&auth.Auth{UID: uid, AccessToken: "at", RefreshToken: "rt"})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, AccessToken: "at", RefreshToken: "rt"})
 		p.SetManualDisabled(uid, true)
 	}
 	var summaries []maintenance.RoundSummary

@@ -112,25 +112,6 @@ func (p *Panel) tasksRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	started, total, seq, msg := p.cfg.Tasks.StartGrowthQueue(concurrency, growth)
-	if started && p.cfg.Scheduler != nil {
-		go func() {
-			deadline := time.NewTimer(30 * time.Minute)
-			defer deadline.Stop()
-			ticker := time.NewTicker(1 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-deadline.C:
-					return
-				case <-ticker.C:
-					if !p.cfg.Tasks.QueueStatus().Running {
-						p.cfg.Scheduler.RunBalanceRefreshNow()
-						return
-					}
-				}
-			}
-		}()
-	}
 	if seq == -1 {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"ok":    false,
@@ -206,9 +187,9 @@ func (p *Panel) tasksToggle(w http.ResponseWriter, r *http.Request) {
 // growth-queue gate, and from /maintenance/pause, which pauses only an
 // already-running four-step maintenance batch.
 // GET returns the current state (including per-task schedules);
-// POST accepts {`enabled`:true|false} (toggles all 6 scheduled tasks + balance_refresh)
+// POST accepts {`enabled`:true|false} (toggles all 6 scheduled tasks)
 // and/or optional granular keys (`checkin_enabled`, `travel_enabled`, `activity_enabled`,
-// `keepalive_enabled`, `blackcat_enabled`, `growth_enabled`, `balance_refresh_enabled`).
+// `keepalive_enabled`, `blackcat_enabled`, `growth_enabled`).
 func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Scheduler == nil {
 		writeErr(w, http.StatusServiceUnavailable, "scheduler unavailable")
@@ -216,15 +197,14 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		var req struct {
-			Enabled               *bool `json:"enabled"`
-			CheckinEnabled        *bool `json:"checkin_enabled"`
-			TravelEnabled         *bool `json:"travel_enabled"`
-			ActivityEnabled       *bool `json:"activity_enabled"`
-			KeepaliveEnabled      *bool `json:"keepalive_enabled"`
-			BlackcatEnabled       *bool `json:"blackcat_enabled"`
-			GrowthEnabled         *bool `json:"growth_enabled"`
-			BalanceRefreshEnabled *bool `json:"balance_refresh_enabled"`
-			ExpectedRevision      int64 `json:"expected_revision"`
+			Enabled          *bool `json:"enabled"`
+			CheckinEnabled   *bool `json:"checkin_enabled"`
+			TravelEnabled    *bool `json:"travel_enabled"`
+			ActivityEnabled  *bool `json:"activity_enabled"`
+			KeepaliveEnabled *bool `json:"keepalive_enabled"`
+			BlackcatEnabled  *bool `json:"blackcat_enabled"`
+			GrowthEnabled    *bool `json:"growth_enabled"`
+			ExpectedRevision int64 `json:"expected_revision"`
 		}
 		if err := decodeJSONBodyStrict(w, r, 2048, &req, false); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -239,7 +219,6 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 			schedPatch["keepalive_enabled"] = v
 			schedPatch["blackcat_enabled"] = v
 			schedPatch["growth_enabled"] = v
-			schedPatch["balance_refresh_enabled"] = v
 		}
 		if req.CheckinEnabled != nil {
 			schedPatch["checkin_enabled"] = *req.CheckinEnabled
@@ -258,9 +237,6 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.GrowthEnabled != nil {
 			schedPatch["growth_enabled"] = *req.GrowthEnabled
-		}
-		if req.BalanceRefreshEnabled != nil {
-			schedPatch["balance_refresh_enabled"] = *req.BalanceRefreshEnabled
 		}
 		if len(schedPatch) == 0 {
 			writeErr(w, http.StatusBadRequest, "enabled boolean required")
@@ -317,7 +293,7 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 }
 
 // poolRefresh 账号池状态刷新接口 (/panel/api/pool/refresh)
-// 统一支持可选 JSON 请求体，触发状态/余额全量刷新，并以结构化 JSON 返回最新快照
+// 只返回本地账号池快照，不请求上游余额。
 func (p *Panel) poolRefresh(w http.ResponseWriter, r *http.Request) {
 	var req map[string]any
 	if err := decodeJSONBodyStrict(w, r, 4096, &req, true); err != nil {
@@ -330,11 +306,6 @@ func (p *Panel) poolRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var refreshResult any
-	if p.cfg.Scheduler != nil {
-		refreshResult = p.cfg.Scheduler.RunBalanceRefreshNow()
-	}
-
 	total, healthy, cooling, disabled, paused, inFlightFull := p.cfg.Pool.CountsDetailedWithPaused()
 	data := map[string]any{
 		"total":          total,
@@ -344,7 +315,11 @@ func (p *Panel) poolRefresh(w http.ResponseWriter, r *http.Request) {
 		"paused":         paused,
 		"in_flight_full": inFlightFull,
 		"refreshed_at":   time.Now().Unix(),
-		"result":         refreshResult,
+		"local_only":     true,
+		"result": map[string]any{
+			"ok": true, "local_only": true, "upstream_refresh": "disabled",
+			"total": total, "completed": 0, "failed": 0, "isolated": 0, "failed_accounts": []any{},
+		},
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

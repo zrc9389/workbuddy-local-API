@@ -55,7 +55,7 @@ func maintenanceStepByName(st maintenance.Status, name string) maintenance.Step 
 
 func TestForceEnableThreeStateAPIAndAuditLogs(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "Alpha"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "Alpha"})
 	p.SetBalanceGuard(100)
 	p.SetCredits("u1", 20, 1000)
 	store := opslog.New(t.TempDir())
@@ -161,7 +161,7 @@ func TestForceEnableThreeStateAPIAndAuditLogs(t *testing.T) {
 
 func TestTokenManualEndpointsAreLocked(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	maint := maintenance.New(p, nil)
 	defer maint.Close()
 	panel := New(Config{Version: "test", Pool: p, Maintenance: maint})
@@ -186,7 +186,7 @@ func TestTokenManualEndpointsAreLocked(t *testing.T) {
 
 func TestAutoLowGuardWarnIsFilteredAndDeduplicated(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "Alpha"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "Alpha"})
 	store := opslog.New(t.TempDir())
 	p.SetOnBalanceGuard(func(uid, name string, credits, low int64) {
 		RecordAccountStateOps(store, opslog.StatusWarn, "system",
@@ -215,7 +215,7 @@ func TestAutoLowGuardWarnIsFilteredAndDeduplicated(t *testing.T) {
 
 func TestScheduleToggleAuditAndNeverRunsToken(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "Alpha"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "Alpha"})
 	store := opslog.New(t.TempDir())
 	var tokenCalls int
 	maint := maintenance.New(p, func(_ context.Context, step, _ string) (string, error) {

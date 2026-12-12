@@ -13,9 +13,8 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
-// TestBalanceRefreshOnlyUpdatesAccountData 锁定手动「刷新」只刷新余额等账号数据：
-// 不得回查 /console/account 覆盖昵称（昵称同步死代码已移除）。
-func TestBalanceRefreshOnlyUpdatesAccountData(t *testing.T) {
+// TestBalanceAllReturnsLocalOnlySnapshot 全量刷新入口只返回本地快照。
+func TestBalanceAllReturnsLocalOnlySnapshot(t *testing.T) {
 	var balanceCalls, profileCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -32,7 +31,8 @@ func TestBalanceRefreshOnlyUpdatesAccountData(t *testing.T) {
 	defer srv.Close()
 
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "refresh-one", Nickname: "本地昵称", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "refresh-one", Nickname: "本地昵称", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	accounts.SetCredits("refresh-one", 321, 1000)
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	p := New(Config{Pool: accounts, Upstream: up, Scheduler: scheduler.New(scheduler.Config{Pool: accounts, Upstream: up})})
 
@@ -41,8 +41,8 @@ func TestBalanceRefreshOnlyUpdatesAccountData(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("balance refresh status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if got := balanceCalls.Load(); got != 1 {
-		t.Fatalf("balance calls=%d want 1", got)
+	if got := balanceCalls.Load(); got != 0 {
+		t.Fatalf("balance calls=%d want 0", got)
 	}
 	if got := profileCalls.Load(); got != 0 {
 		t.Fatalf("profile calls=%d want 0: refresh must not sync nicknames", got)
@@ -54,7 +54,10 @@ func TestBalanceRefreshOnlyUpdatesAccountData(t *testing.T) {
 	if st.Nickname != "本地昵称" {
 		t.Fatalf("nickname=%q want unchanged 本地昵称", st.Nickname)
 	}
-	if st.Credits != 500 {
-		t.Fatalf("credits=%d want 500", st.Credits)
+	if st.Credits != 321 {
+		t.Fatalf("credits=%d want unchanged 321", st.Credits)
+	}
+	if !strings.Contains(rec.Body.String(), `"local_only":true`) {
+		t.Fatalf("response=%s want local-only marker", rec.Body.String())
 	}
 }

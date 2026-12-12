@@ -15,7 +15,7 @@ func TestApplyExternalStepPreservesDoneOnAutoSkip(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	svc := New(p, nil)
 	defer svc.Close()
 	svc.SetPolicy(Policy{Cooldown: cd})

@@ -64,8 +64,8 @@ type ActivityAccountResult struct {
 	CreditsDelta int64
 }
 
-// StreakRewardResult 记录连登奖励链的领取明细。CreditsDelta 优先取执行前后
-// 余额差分；余额回读失败时用上游返回的奖励积分兜底，且永不为负。
+// StreakRewardResult 记录连登奖励链的领取明细。本地刷新模型下活动链不再
+// 查余额，因此 CreditsDelta 保持 0；奖励明细仍来自上游返回的真实领取结果。
 type StreakRewardResult struct {
 	Days                int
 	MakeupDate          string
@@ -78,22 +78,7 @@ type StreakRewardResult struct {
 	LotteryDraws        int
 	LotteryCredits      int64
 	LotteryEnergy       int64
-	CreditsBefore       int64
-	CreditsAfter        int64
 	CreditsDelta        int64
-	ResourceRefreshed   bool
-}
-
-func (r StreakRewardResult) returnedCredits() int64 {
-	total := r.GiftCredits + r.CompensationCredits + r.RedeemedCredits + r.LotteryCredits
-	if total < 0 {
-		return 0
-	}
-	return total
-}
-
-func (r StreakRewardResult) hasGrant() bool {
-	return r.GiftCredits > 0 || r.CompensationCredits > 0 || len(r.RedeemedTiers) > 0 || r.LotteryDraws > 0
 }
 
 // RunActivityAccount 执行单账号完整活跃链：/v2/report 后接连登补签、礼包、
@@ -147,21 +132,6 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 	if a == nil {
 		return res, fmt.Errorf("account not found")
 	}
-	res.CreditsBefore = AccountCredits(p, a.UID)
-	defer func() {
-		if res.hasGrant() {
-			refreshActivityRewardCredits(ctx, p, up, a, &res)
-		} else {
-			res.CreditsAfter = AccountCredits(p, a.UID)
-		}
-		res.CreditsDelta = PositiveCreditsDelta(res.CreditsBefore, res.CreditsAfter)
-		if !res.ResourceRefreshed || res.CreditsBefore < 0 {
-			if returned := res.returnedCredits(); returned > res.CreditsDelta {
-				res.CreditsDelta = returned
-			}
-		}
-	}()
-
 	// 0. 昨日漏签且有补签卡则补上，避免连登断档后重新攒 7 天。
 	if e := ctx.Err(); e != nil {
 		return res, e
@@ -309,28 +279,6 @@ func RunStreakRewardsAccount(ctx context.Context, p *pool.Pool, up *upstream.Cli
 		log.Printf("streak-bonus %s: 🎲 第%d抽 %s", logfmt.Label(a.UID, a.NicknameValue()), i+1, compactRewardJSON(raw))
 	}
 	return res, nil
-}
-
-func refreshActivityRewardCredits(ctx context.Context, p *pool.Pool, up *upstream.Client, a *auth.Auth, res *StreakRewardResult) {
-	if !pauseActivity(ctx) {
-		res.CreditsAfter = AccountCredits(p, a.UID)
-		return
-	}
-	var remain, total int64
-	err := maintenanceCall(ctx, up, a, "activity-balance", func() error {
-		var e error
-		remain, total, e = up.UserResource(a)
-		return e
-	})
-	if err != nil {
-		log.Printf("activity %s: reward balance refresh: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
-		res.CreditsAfter = AccountCredits(p, a.UID)
-		return
-	}
-	p.SetCredits(a.UID, remain, total)
-	p.ReenableIfCredits(a.UID, remain, total)
-	res.CreditsAfter = remain
-	res.ResourceRefreshed = true
 }
 
 func formatActivityMessage(res StreakRewardResult) string {

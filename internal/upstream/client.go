@@ -1666,8 +1666,8 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	defCache := make(map[string]string, len(out))
 	maxOutCache := make(map[string]int64, len(out))
 	for _, mi := range out {
-		if len(mi.Efforts) > 0 {
-			cache[mi.ID] = mi.Efforts
+		if caps := requestEffortsFor(a.Realm(), mi); len(caps) > 0 {
+			cache[mi.ID] = caps
 		}
 		if mi.DefaultEffort != "" {
 			defCache[mi.ID] = mi.DefaultEffort
@@ -1709,8 +1709,8 @@ func (c *Client) PrimeModelCatalog(realm string, infos []ModelInfo, fetched time
 			continue
 		}
 		names = append(names, mi.ID)
-		if len(mi.Efforts) > 0 {
-			efforts[mi.ID] = append([]string(nil), mi.Efforts...)
+		if caps := requestEffortsFor(realm, mi); len(caps) > 0 {
+			efforts[mi.ID] = append([]string(nil), caps...)
 		}
 		if mi.DefaultEffort != "" {
 			defaults[mi.ID] = mi.DefaultEffort
@@ -1993,6 +1993,21 @@ func applyModelPromotions(out map[string]ModelInfo, promos []v3ModelPromotion) {
 		}
 		out[id] = mi
 	}
+}
+
+// requestEffortsFor 选择请求改写用的档位集合：多档 supportedEfforts 优先；
+// CN 域下 Efforts 为空但上游声明了单一 reasoning.effort 时，以该单档作为
+// 支持表（只影响请求取档，不回写 ModelInfo，避免改变 /v1/models 曝光）。
+func requestEffortsFor(realm string, mi ModelInfo) []string {
+	if len(mi.Efforts) > 0 {
+		return mi.Efforts
+	}
+	if realmKey(realm) != "global" {
+		if single := strings.TrimSpace(mi.ReasoningEffort); single != "" {
+			return []string{single}
+		}
+	}
+	return nil
 }
 
 // storeEfforts 按 realm 写入 effort 能力缓存桶（efforts + defaultEfforts），并发安全。

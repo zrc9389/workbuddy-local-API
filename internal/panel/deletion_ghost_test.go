@@ -34,7 +34,7 @@ func TestDeletionCoordinatorLockForContextDoesNotWaitForever(t *testing.T) {
 func TestStepPoolBreakdownSkipsPendingAndBlacklistedAccounts(t *testing.T) {
 	accounts := pool.New("")
 	for _, uid := range []string{"live", "pending", "blacklisted"} {
-		accounts.Add(&auth.Auth{UID: uid})
+		accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid})
 	}
 	accounts.BeginAccountDeletion("pending")
 	p := New(Config{Pool: accounts})
@@ -61,7 +61,7 @@ func TestStepPoolBreakdownSkipsPendingAndBlacklistedAccounts(t *testing.T) {
 
 func TestMobileTasksFiltersDeletedAndVanishedAccounts(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "alive"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "alive"})
 	svc := maintenance.New(nil, nil)
 	defer svc.Close()
 	now := time.Now()

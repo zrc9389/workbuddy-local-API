@@ -108,7 +108,7 @@ func newActivityChainFixture(t *testing.T) (*activityChainStub, *httptest.Server
 	srv := httptest.NewServer(stub.handler())
 	t.Cleanup(srv.Close)
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-activity", Nickname: "ActiveUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-activity", Nickname: "ActiveUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.SetCredits("u-activity", 100, 400)
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	return stub, srv, p, up
@@ -121,18 +121,18 @@ func TestRunActivityAccountFullRewardChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunActivityAccount: %v", err)
 	}
-	if !res.Reported || !res.Verified || res.Days != 7 || res.CreditsDelta != 250 {
-		t.Fatalf("result=%+v want reported/verified/days=7/delta=250", res)
+	if !res.Reported || !res.Verified || res.Days != 7 || res.CreditsDelta != 0 {
+		t.Fatalf("result=%+v want reported/verified/days=7/delta=0", res)
 	}
-	for _, part := range []string{"活跃已上报", "连登 7 天", "补签", "礼包+100", "补偿+50", "兑换 7d", "抽奖 2 次", "(+250)"} {
+	for _, part := range []string{"活跃已上报", "连登 7 天", "补签", "礼包+100", "补偿+50", "兑换 7d", "抽奖 2 次"} {
 		if !strings.Contains(res.Message, part) {
 			t.Fatalf("message=%q missing %q", res.Message, part)
 		}
 	}
-	if got := AccountCredits(p, "u-activity"); got != 350 {
-		t.Fatalf("pool credits=%d want 350", got)
+	if got := AccountCredits(p, "u-activity"); got != 100 {
+		t.Fatalf("pool credits=%d want unchanged 100", got)
 	}
-	wantHits := map[string]int{"report": 1, "heatmap": 1, "makeup": 1, "gift": 1, "compensation": 1, "streak": 2, "redeem": 1, "lottery_summary": 1, "lottery_draw": 2, "balance": 1}
+	wantHits := map[string]int{"report": 1, "heatmap": 1, "makeup": 1, "gift": 1, "compensation": 1, "streak": 2, "redeem": 1, "lottery_summary": 1, "lottery_draw": 2, "balance": 0}
 	for name, want := range wantHits {
 		if got := stub.count(name); got != want {
 			t.Fatalf("%s hits=%d want %d", name, got, want)
@@ -170,7 +170,7 @@ func TestRunActivityAccountNoRewardsKeepsStreakMessage(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-idle", Nickname: "IdleUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-idle", Nickname: "IdleUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.SetCredits("u-idle", 100, 400)
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	res, err := RunActivityAccount(context.Background(), p, up, p.AuthByUID("u-idle"), "cid-idle", "rid-idle")
@@ -204,7 +204,7 @@ func TestRunActivityAccountGlobalOnlyReports(t *testing.T) {
 		_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
 	}))
 	defer srv.Close()
-	a := &auth.Auth{UID: "u-global", Nickname: "GlobalUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-global", Nickname: "GlobalUser", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
 	if _, err := auth.BackfillRealmFor(a, "global"); err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestRunActivityAccountEnterpriseMakesNoUpstreamCall(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-ent", Nickname: "EntUser", EnterpriseID: "ent-1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ent", Nickname: "EntUser", EnterpriseID: "ent-1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	res, err := RunActivityAccount(context.Background(), p, up, p.AuthByUID("u-ent"), "cid-ent", "rid-ent")
 	if err != nil {
@@ -249,7 +249,7 @@ func TestRunActivityAccountEnterpriseMakesNoUpstreamCall(t *testing.T) {
 	}
 }
 
-func TestRunActivityAccountFallsBackToReturnedCredits(t *testing.T) {
+func TestRunActivityAccountNeverQueriesBalance(t *testing.T) {
 	stub, _, p, up := newActivityChainFixture(t)
 	stub.balanceErr = true
 	a := p.AuthByUID("u-activity")
@@ -257,18 +257,18 @@ func TestRunActivityAccountFallsBackToReturnedCredits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunActivityAccount: %v", err)
 	}
-	if res.CreditsDelta != 290 {
-		t.Fatalf("fallback credits_delta=%d want 290", res.CreditsDelta)
+	if res.CreditsDelta != 0 {
+		t.Fatalf("credits_delta=%d want 0", res.CreditsDelta)
 	}
 	if got := AccountCredits(p, "u-activity"); got != 100 {
 		t.Fatalf("balance refresh failed, pool credits=%d want unchanged 100", got)
 	}
-	if !strings.Contains(res.Message, "(+290)") {
-		t.Fatalf("message=%q should carry fallback credits", res.Message)
+	if strings.Contains(res.Message, "(+") || stub.count("balance") != 0 {
+		t.Fatalf("message=%q balance calls=%d should not carry balance-derived credits", res.Message, stub.count("balance"))
 	}
 }
 
-func TestMaintenanceActivityRunsSharedChainAndWritesCredits(t *testing.T) {
+func TestMaintenanceActivityRunsSharedChainWithoutWritingCredits(t *testing.T) {
 	stub, _, p, up := newActivityChainFixture(t)
 	cd, err := NewCooldownStoreWithNow(filepath.Join(t.TempDir(), "cooldown.json"), time.Now)
 	if err != nil {
@@ -301,14 +301,14 @@ func TestMaintenanceActivityRunsSharedChainAndWritesCredits(t *testing.T) {
 		t.Fatalf("activity accounts=%+v want 1", activity.Accounts)
 	}
 	acct := activity.Accounts[0]
-	if acct.State != "done" || acct.CreditsDelta != 250 || !strings.Contains(acct.Message, "连登 7 天") {
-		t.Fatalf("activity account=%+v want done/delta=250/streak message", acct)
+	if acct.State != "done" || acct.CreditsDelta != 0 || !strings.Contains(acct.Message, "连登 7 天") {
+		t.Fatalf("activity account=%+v want done/delta=0/streak message", acct)
 	}
-	if len(summaries) != 1 || summaries[0].Task != "activity" || summaries[0].CreditsGained != 250 || len(summaries[0].AccountReturns) != 1 {
-		t.Fatalf("summaries=%+v want one activity round with credits=250", summaries)
+	if len(summaries) != 1 || summaries[0].Task != "activity" || summaries[0].CreditsGained != 0 || len(summaries[0].AccountReturns) != 1 {
+		t.Fatalf("summaries=%+v want one activity round without fabricated credits", summaries)
 	}
-	if got := summaries[0].AccountReturns[0].CreditsDelta; got != 250 {
-		t.Fatalf("round return credits_delta=%d want 250", got)
+	if got := summaries[0].AccountReturns[0].CreditsDelta; got != 0 {
+		t.Fatalf("round return credits_delta=%d want 0", got)
 	}
 
 	before := map[string]int{}
@@ -340,9 +340,9 @@ func TestMaintenanceActivitySkipsNeverHitRewardUpstream(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-cool", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u-dis", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "u-del", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-cool", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-dis", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-del", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.SetManualDisabled("u-dis", true)
 	p.BeginAccountDeletion("u-del")
 	svc := New(p, nil)

@@ -657,7 +657,7 @@ func TestWriteDefault(t *testing.T) {
 	if c.Listen != "127.0.0.1:7863" || c.AuthDir != "./auths" || c.StateFile != "./data/state.json" {
 		t.Errorf("generated defaults off: %+v", c)
 	}
-	if len(c.Schedule.CheckinHours) == 0 || len(c.Schedule.BlackcatHours) != 1 || c.Schedule.BlackcatHours[0] != 1 || !c.Schedule.CheckinEnabled || !c.Schedule.TravelEnabled || !c.Schedule.ActivityEnabled || !c.Schedule.KeepaliveEnabled || !c.Schedule.GrowthEnabled || !c.Schedule.BlackcatEnabled || c.Schedule.BalanceRefreshEnabled {
+	if len(c.Schedule.CheckinHours) == 0 || len(c.Schedule.BlackcatHours) != 1 || c.Schedule.BlackcatHours[0] != 1 || !c.Schedule.CheckinEnabled || !c.Schedule.TravelEnabled || !c.Schedule.ActivityEnabled || !c.Schedule.KeepaliveEnabled || !c.Schedule.GrowthEnabled || !c.Schedule.BlackcatEnabled {
 		t.Errorf("generated schedule off: %+v", c.Schedule)
 	}
 	// 已存在的文件不覆盖：二次写入同一路径必须报错
@@ -666,43 +666,16 @@ func TestWriteDefault(t *testing.T) {
 	}
 }
 
-func TestBalanceRefreshDefaults(t *testing.T) {
-	// 缺省：关闭定时轮询（按需查询）
-	c := Default()
-	if err := c.normalize(); err != nil {
-		t.Fatal(err)
-	}
-	if c.Schedule.BalanceRefreshEnabled || c.BalanceRefreshInterval != 0 {
-		t.Errorf("default balance refresh: enabled=%v interval=%v", c.Schedule.BalanceRefreshEnabled, c.BalanceRefreshInterval)
-	}
-	// 显式开启 + 10 分钟
+func TestLegacyBalanceRefreshKeysAreSilentlyIgnored(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
-	os.WriteFile(fp, []byte(`{"schedule":{"balance_refresh_enabled":true,"balance_refresh_minutes":10}}`), 0o600)
-	c2, err := Load(fp)
+	os.WriteFile(fp, []byte(`{"schedule":{"checkin_enabled":true,"balance_refresh_enabled":true,"balance_refresh_minutes":10,"include_disabled_in_tasks":true}}`), 0o600)
+	c, err := Load(fp)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("legacy balance refresh keys must be ignored: %v", err)
 	}
-	if !c2.Schedule.BalanceRefreshEnabled || c2.BalanceRefreshInterval != 10*time.Minute {
-		t.Errorf("interval=%v want 10m", c2.BalanceRefreshInterval)
-	}
-	// 显式关闭：interval 归零（不启动）
-	os.WriteFile(fp, []byte(`{"schedule":{"balance_refresh_enabled":false}}`), 0o600)
-	c3, err := Load(fp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c3.BalanceRefreshInterval != 0 {
-		t.Errorf("disabled interval=%v want 0", c3.BalanceRefreshInterval)
-	}
-	// 启用但 minutes<=0 → 回落默认 5 分钟
-	os.WriteFile(fp, []byte(`{"schedule":{"balance_refresh_enabled":true,"balance_refresh_minutes":-5}}`), 0o600)
-	c4, err := Load(fp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c4.BalanceRefreshInterval != 5*time.Minute {
-		t.Errorf("fallback interval=%v want 5m", c4.BalanceRefreshInterval)
+	if !c.Schedule.CheckinEnabled {
+		t.Fatal("known schedule keys must still load")
 	}
 }
 

@@ -27,9 +27,9 @@ func TestPickHighestCredits(t *testing.T) {
 	// 三因子加权（credits 比例×10 + 闲置 + 成功率）：积分悬殊时高积分账号应被多数选中，
 	// 但不再像纯 credits 加权那样接近 99%（闲置补偿 + 成功率中性 1.5 拉平了基线）。
 	p := New("")
-	a1 := &auth.Auth{UID: "u1"}
-	a2 := &auth.Auth{UID: "u2"}
-	a3 := &auth.Auth{UID: "u3"}
+	a1 := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"}
+	a2 := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"}
+	a3 := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u3"}
 	p.Add(a1)
 	p.Add(a2)
 	p.Add(a3)
@@ -47,8 +47,8 @@ func TestPickHighestCredits(t *testing.T) {
 
 func TestPickSkipsCooling(t *testing.T) {
 	p := New("")
-	a1 := &auth.Auth{UID: "u1"}
-	a2 := &auth.Auth{UID: "u2"}
+	a1 := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"}
+	a2 := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"}
 	p.Add(a1)
 	p.Add(a2)
 	p.SetCredits("u1", 100, 0)
@@ -62,7 +62,7 @@ func TestPickSkipsCooling(t *testing.T) {
 
 func TestPickExpiredCooldownReturnsToHealthy(t *testing.T) {
 	p := New("")
-	a1 := &auth.Auth{UID: "u1"}
+	a1 := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"}
 	p.Add(a1)
 	p.SetCredits("u1", 100, 0)
 	p.Cooldown("u1", CoolSoft, time.Millisecond, "429")
@@ -76,7 +76,7 @@ func TestPickExpiredCooldownReturnsToHealthy(t *testing.T) {
 func TestPickNilWhenAllDisabled(t *testing.T) {
 	// 全禁用 → 兜底不参与（禁用账号永不参与兜底）→ 返回 nil。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Disable("u1", "session dead")
 	if got := p.Pick(); got != nil {
 		t.Fatalf("want nil (all disabled), got %+v", got)
@@ -85,8 +85,8 @@ func TestPickNilWhenAllDisabled(t *testing.T) {
 
 func TestPickExcluding(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.SetCredits("u1", 100, 0)
 	p.SetCredits("u2", 50, 0)
 	tried := map[string]bool{"u1": true}
@@ -104,8 +104,8 @@ func TestPickExcludingStaysWithinHealthy(t *testing.T) {
 	withNoPickGap(t)
 	// 加权随机不能选出冷却/禁用账号。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u-cold"})
-	p.Add(&auth.Auth{UID: "u-hot"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-cold"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-hot"})
 	p.SetCredits("u-cold", 9999, 0)
 	p.SetCredits("u-hot", 1, 0)
 	p.Cooldown("u-cold", CoolHard, time.Hour, "x")
@@ -122,7 +122,7 @@ func TestPickWeightedSkewTowardHighCredits(t *testing.T) {
 	// Top5 三因子加权：单账号 credits 占比足够高时，多数挑中它。
 	p := New("")
 	for _, u := range []string{"w1", "w2", "w3", "w4", "w5", "w6"} {
-		p.Add(&auth.Auth{UID: u})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: u})
 		p.SetCredits(u, 1, 0)
 	}
 	p.SetCredits("w1", 1000, 0)
@@ -146,7 +146,7 @@ func TestPickWeightedUniformWhenAllZero(t *testing.T) {
 	// credits 全为 0 → 退化为均匀随机，不能只挑固定一个。
 	p := New("")
 	for _, u := range []string{"z1", "z2", "z3"} {
-		p.Add(&auth.Auth{UID: u})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: u})
 	}
 	seen := map[string]bool{}
 	for i := 0; i < 30; i++ {
@@ -164,7 +164,7 @@ func TestPickWeightedTopFiveOnly(t *testing.T) {
 	// a1..a5 应获得绝大多数配额（>98%），且 a6 按其权重正常参与轮转，绝不被 100% 饿死。
 	p := New("")
 	for _, u := range []string{"a1", "a2", "a3", "a4", "a5", "a6"} {
-		p.Add(&auth.Auth{UID: u})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: u})
 	}
 	p.SetCredits("a1", 1000, 0)
 	p.SetCredits("a2", 1000, 0)
@@ -198,10 +198,10 @@ func TestPickTopFiveByIdleNotCredits(t *testing.T) {
 	p := New("")
 	now := time.Now()
 	for _, u := range []string{"a1", "a2", "a3", "a4", "a5"} {
-		p.Add(&auth.Auth{UID: u})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: u})
 		p.SetCredits(u, 100, 0)
 	}
-	p.Add(&auth.Auth{UID: "a6"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a6"})
 	p.SetCredits("a6", 90, 0)
 	p.SetRandomSource(func(n int64) int64 { return 0 })
 	// a1..a5 全部"刚被用过"，闲置补偿归零；a6 从未使用 → 闲置满分。
@@ -220,8 +220,8 @@ func TestPickDeterministicViaSetRandomSource(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")
 	p.SetRandomSource(func(n int64) int64 { return 0 })
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.SetCredits("u1", 100, 0)
 	p.SetCredits("u2", 50, 0)
 	// r=0 ∈ [0,50) → 命中 u1。注入源应使选号完全确定。
@@ -246,7 +246,7 @@ func TestPickAntiThunderingHerd(t *testing.T) {
 
 	p := New("")
 	for i := 0; i < 10; i++ {
-		p.Add(&auth.Auth{UID: fmt.Sprintf("c%02d", i)})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: fmt.Sprintf("c%02d", i)})
 	}
 	// 关键：验证并发中任意瞬间不会全选同一账号。
 	const N = 100
@@ -288,7 +288,7 @@ func TestPickLRUFallbackWhenTopAllRecentlyUsed(t *testing.T) {
 
 	p := New("")
 	for i := 0; i < 5; i++ {
-		p.Add(&auth.Auth{UID: fmt.Sprintf("a%d", i)})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: fmt.Sprintf("a%d", i)})
 	}
 	// 直接构造 lastUsed：不经过 Pick（避免 Pick 改写 lastUsed）。
 	order := []string{"a4", "a3", "a2", "a1", "a0"}
@@ -311,11 +311,11 @@ func TestCooldownPersists(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Cooldown("u1", CoolHard, time.Hour, "余额不足")
 	p.Flush() // 状态变更走 dirty 标志，落盘由 Flush / 后台 goroutine 负责
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, ok := p2.Status("u1")
 	if !ok || !st.Cooling || st.Reason != "余额不足" {
 		t.Fatalf("cooldown lost after reload: %+v ok=%v", st, ok)
@@ -326,11 +326,11 @@ func TestDisablePersists(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Disable("u1", "12153 session dead")
 	p.Flush()
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	if p2.Pick() != nil {
 		t.Fatal("disabled account picked after reload")
 	}
@@ -342,7 +342,7 @@ func TestDisablePersists(t *testing.T) {
 
 func TestReenableIfCredits(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Cooldown("u1", CoolHard, time.Hour, "余额不足")
 	p.ReenableIfCredits("u1", 500, 0)
 	got := p.Pick()
@@ -353,7 +353,7 @@ func TestReenableIfCredits(t *testing.T) {
 
 func TestReenableZeroCreditsKeepsCooling(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Cooldown("u1", CoolHard, time.Hour, "余额不足")
 	p.ReenableIfCredits("u1", 0, 0)
 	st, _ := p.Status("u1")
@@ -364,7 +364,7 @@ func TestReenableZeroCreditsKeepsCooling(t *testing.T) {
 
 func TestReenableDoesNotTouchDisabled(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Disable("u1", "session dead")
 	p.ReenableIfCredits("u1", 500, 0)
 	if p.Pick() != nil {
@@ -376,7 +376,7 @@ func TestNoteErrorAccumulatesErrTotal(t *testing.T) {
 	// NoteError 语义变更：不再有独立的 err 冷却（CoolErr 已并入熔断器），
 	// 只累计 errTotal（不清零，供成功率权重）并喂熔断器 fails。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.NoteError("u1")
 	p.NoteError("u1")
 	st, _ := p.Status("u1")
@@ -394,7 +394,7 @@ func TestNoteErrorAccumulatesErrTotal(t *testing.T) {
 func TestNoteSuccessResetsBreakerNotErrTotal(t *testing.T) {
 	// NoteSuccess 清 fails/熔断（运行态），但不清 errTotal（累计值）。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetBreaker(2, time.Hour, 2*time.Hour)
 	p.NoteError("u1")
 	p.NoteError("u1") // 触发熔断
@@ -413,7 +413,7 @@ func TestNoteSuccessResetsBreakerNotErrTotal(t *testing.T) {
 
 func TestNoteSuccessIncrementsAndRecords(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	before := time.Now()
 	p.NoteSuccess("u1")
 	p.NoteSuccess("u1")
@@ -434,7 +434,7 @@ func TestReenableClearsCoolingNotBreaker(t *testing.T) {
 	// （fails/retryCount/breakerUntil）。签到成功只证明余额与 billing 通道恢复，
 	// 不证明 chat 通道健康——熔断仍按 breakerUntil 退避到期或 NoteSuccess 恢复。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.CooldownUntilTomorrow4AM("u1", "余额不足") // 硬冷却（喂 fails，但此时阈值默认 3，不熔断）
 	p.SetBreaker(1, time.Hour, time.Hour)
 	p.NoteError("u1") // 触发熔断（fails→阈值1→fails=0, retryCount=1, breakerUntil 非零）
@@ -458,7 +458,7 @@ func TestReenableClearsCoolingNotBreaker(t *testing.T) {
 func TestReenableKeepsBreaker(t *testing.T) {
 	// C5 回归锁定新语义：仅熔断（无冷却）的账号，签到解冻不得清熔断。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetBreaker(1, time.Hour, time.Hour)
 	p.NoteError("u1") // 触发熔断
 	if bt, _ := p.breakerUntil("u1"); bt.IsZero() {
@@ -477,13 +477,13 @@ func TestCoolKindPersistsAcrossReload(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Cooldown("u1", CoolHard, time.Hour, "余额不足")
 	p.Flush()
 
 	// 旧文件缺新字段时零值 → 冷却应仍工作（向后兼容）。
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, ok := p2.Status("u1")
 	if !ok || !st.Cooling {
 		t.Fatalf("cooldown state lost after reload: %+v ok=%v", st, ok)
@@ -497,7 +497,7 @@ func TestStateRoundTripExtendedFields(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Cooldown("u1", CoolHard, time.Hour, "余额不足")
 	p.NoteSuccess("u1") // successCount=1，last_success 非零
 	p.NoteSuccess("u1") // successCount=2
@@ -520,7 +520,7 @@ func TestStateRoundTripExtendedFields(t *testing.T) {
 
 	// 重载后字段保留
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, ok := p2.Status("u1")
 	if !ok {
 		t.Fatal("no status")
@@ -545,7 +545,7 @@ func TestLoadLegacyErrCountMigratesToErrTotal(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, ok := p.Status("u1")
 	if !ok {
 		t.Fatal("legacy account should load")
@@ -559,7 +559,7 @@ func TestLoadLegacyErrCountMigratesToErrTotal(t *testing.T) {
 		t.Fatal(err)
 	}
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	if st2, _ := p2.Status("u1"); st2.ErrTotal != 9 {
 		t.Errorf("err_total=%d want 9 (new field wins over legacy)", st2.ErrTotal)
 	}
@@ -567,7 +567,7 @@ func TestLoadLegacyErrCountMigratesToErrTotal(t *testing.T) {
 
 func TestStatusCoolKindDefaultsWhenNotCooling(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, _ := p.Status("u1")
 	if st.CoolKind != "" || st.CoolRemaining != 0 {
 		t.Errorf("non-cooling portrait=%+v", st)
@@ -612,7 +612,7 @@ func TestNextDay4AMBoundaries(t *testing.T) {
 
 func TestCooldownUntilTomorrow4AM(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	before := time.Now()
 	p.CooldownUntilTomorrow4AM("u1", "余额不足")
 	after := time.Now()
@@ -647,11 +647,11 @@ func TestCooldownUntilTomorrow4AMPersists(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.CooldownUntilTomorrow4AM("u1", "余额不足")
 	p.Flush()
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, ok := p2.Status("u1")
 	if !ok || st.Until.In(poolCST).Hour() != 4 || st.Reason != "余额不足" {
 		t.Errorf("status after reload=%+v ok=%v", st, ok)
@@ -691,7 +691,7 @@ func TestCooldownSoftExponentialBackoff(t *testing.T) {
 	// 同一账号**跨冷却期**连续软限流 → 时长按 2 倍指数增长（吸收上游：冷却中的
 	// 兜底探测不再堆加，堆加只发生在到期后的新一轮限流）。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetSoftRateMax(time.Hour) // 封顶 1h：本用例三步（600/1200/2400）都不触及
 
 	for i, want := range []int64{600, 1200, 2400} {
@@ -707,7 +707,7 @@ func TestCooldownSoftExponentialBackoff(t *testing.T) {
 func TestCooldownSoftCappedBySoftRateMax(t *testing.T) {
 	// 注入封顶：streak 3 的 400s 被压到 250s（跨冷却期堆加）。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetSoftRateMax(250 * time.Second)
 
 	p.CooldownSoftRate("u1", 100*time.Second, time.Time{}, "x")
@@ -723,7 +723,7 @@ func TestCooldownSoftCappedBySoftRateMax(t *testing.T) {
 func TestCooldownSoftDefaultCapWhenUnset(t *testing.T) {
 	// 未注入 softRateMax → 按 2h 封顶（避免裸用池时退避无上限）。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	for i, want := range []int64{600, 1200, 2400, 4800, 7200} {
 		p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
 		wantCoolSec(t, p, "u1", want, 3)
@@ -737,7 +737,7 @@ func TestCooldownSoftDefaultCapWhenUnset(t *testing.T) {
 func TestSetSoftRateMaxIgnoresNonPositive(t *testing.T) {
 	// 非正值保留原值（风格同 SetBreaker）：0 不应把封顶清零导致无上限。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetSoftRateMax(0)
 	p.SetSoftRateMax(-time.Second)
 	for i := 0; i < 6; i++ {
@@ -752,7 +752,7 @@ func TestSetSoftRateMaxIgnoresNonPositive(t *testing.T) {
 func TestCooldownSoftStreakResetBySuccess(t *testing.T) {
 	// 成功即证明账号恢复 → streak 归零，下次软冷却回到基数。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
 	expireCooldown(p, "u1")
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
@@ -773,7 +773,7 @@ func TestCooldownSoftKeptByReenable(t *testing.T) {
 	// 不是余额恢复（余额刷新每 5 分钟一次，若在此清冷却域，限流保护实际寿命被压到
 	// 一个刷新周期内）。熔断域（fails/retryCount/breakerUntil）不动，与既有 C5 语义一致。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
 	expireCooldown(p, "u1") // 跨冷却期第二次限流，streak 累计到 2（冷却中重复触发不堆叠，#152）
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
@@ -800,7 +800,7 @@ func TestCooldownSoftKeptByReenable(t *testing.T) {
 func TestCooldownHardDoesNotAdvanceSoftStreak(t *testing.T) {
 	// 硬冷却（余额耗尽）时长由签到时点决定，不参与软退避指数。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.CooldownUntilTomorrow4AM("u1", "余额不足")
 	if st, _ := p.Status("u1"); st.SoftStreak != 0 {
 		t.Fatalf("hard cooldown must not touch soft_streak, got %d", st.SoftStreak)
@@ -813,7 +813,7 @@ func TestSoftStreakPersistsAcrossReload(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
 	expireCooldown(p, "u1")
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
@@ -828,7 +828,7 @@ func TestSoftStreakPersistsAcrossReload(t *testing.T) {
 	}
 
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	if st, _ := p2.Status("u1"); st.SoftStreak != 2 {
 		t.Fatalf("soft_streak after reload=%d want 2", st.SoftStreak)
 	}
@@ -846,7 +846,7 @@ func TestSoftStreakMissingInLegacyStateFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	if st, _ := p.Status("u1"); st.SoftStreak != 0 {
 		t.Fatalf("legacy file should load soft_streak=0, got %d", st.SoftStreak)
 	}
@@ -865,7 +865,7 @@ func TestCooldownSoftForModelParsedUntil(t *testing.T) {
 	// 新语义：只写 modelCooldowns（不写账号级 until）→ 账号不 cooling、台账单行。
 	reset := time.Now().Add(5 * time.Minute)
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.CooldownSoftForModel("u1", 600*time.Second, reset, "glm-5.3", "429 rate limit")
 	st, ok := p.Status("u1")
 	if !ok {
@@ -886,7 +886,7 @@ func TestCooldownSoftForModelParsedUntil(t *testing.T) {
 func TestCooldownSoftForModelCappedBySoftRateMax(t *testing.T) {
 	// 解析时间超出 soft_rate_max → 截断到 soft_rate_max（不无限期拉黑）。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetSoftRateMax(10 * time.Minute)
 	reset := time.Now().Add(2 * time.Hour) // 远超过封顶 10m
 	before := time.Now()
@@ -905,7 +905,7 @@ func TestCooldownSoftForModelNoResetFallbackBackoff(t *testing.T) {
 	// **不推进 streak、不延长**（吸收上游：旧「每次探测都翻倍」正是全池被推到
 	// 2h 封顶的元凶）。
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetSoftRateMax(time.Hour)
 	p.CooldownSoftForModel("u1", 600*time.Second, time.Time{}, "", "429 rate limit")
 	wantCoolSec(t, p, "u1", 600, 3)
@@ -917,8 +917,8 @@ func TestCooldownSoftForModelNoResetFallbackBackoff(t *testing.T) {
 // 已记录模型）+ 同 model 请求 → 仍不可选（现状语义保持）。
 func TestPickExcludingForModelSkipsSoftCoolingSameModel(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.SetCredits("u1", 1000, 0)
 	p.SetCredits("u2", 1, 0)
 	p.SetRandomSource(func(n int64) int64 { return 0 }) // r=0 → 最高分 u1
@@ -933,9 +933,9 @@ func TestPickExcludingForModelSkipsSoftCoolingSameModel(t *testing.T) {
 // → 视为可用，可选到该号（真·单模型限流，切模型立即可用）。
 func TestPickExcludingForModelAllowsDifferentModel(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetCredits("u1", 1000, 0)
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.SetCredits("u2", 1, 0)
 	p.SetRandomSource(func(n int64) int64 { return 0 }) // r=0 → 最高分 u1
 	p.CooldownSoftForModel("u1", time.Minute, time.Now().Add(5*time.Minute), "glm-5.3", "429 rate limit")
@@ -949,8 +949,8 @@ func TestPickExcludingForModelAllowsDifferentModel(t *testing.T) {
 // 不记录 softRateModel）→ 不因模型切换而豁免（现状语义）。
 func TestCooldownSoftWithoutModelRecordsNone(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.SetCredits("u1", 1000, 0)
 	p.SetCredits("u2", 1, 0)
 	p.SetRandomSource(func(n int64) int64 { return 0 })
@@ -966,8 +966,8 @@ func TestCooldownSoftWithoutModelRecordsNone(t *testing.T) {
 // 熔断（breakerUntil）仍拦截：6004 冷却 + 熔断中的账号，切模型也不可选。
 func TestPickExcludingForModelBreakerStillBlocks(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.SetCredits("u1", 1000, 0)
 	p.SetCredits("u2", 1, 0)
 	p.SetRandomSource(func(n int64) int64 { return 0 })
@@ -986,8 +986,8 @@ func TestPickExcludingForModelBreakerStillBlocks(t *testing.T) {
 func TestSoftRateModelClearedByPlainCooldown(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.SetCredits("u1", 1000, 0)
 	p.SetCredits("u2", 1, 0)
 	p.SetRandomSource(func(n int64) int64 { return 0 })
@@ -1017,7 +1017,7 @@ func TestSoftRateModelPersistsToState(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	// resetAt 必须显著晚于 now：传 time.Now 会走"重置时间已过"分支把冷却压到 1ms。
 	p.CooldownSoftForModel("u1", time.Minute, time.Now().Add(10*time.Minute), "glm-5.3", "429 rate limit")
 	p.Flush()
@@ -1029,7 +1029,7 @@ func TestSoftRateModelPersistsToState(t *testing.T) {
 		t.Errorf("state.json 应持久化 model_cooldowns: %s", raw)
 	}
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, ok := p2.Status("u1")
 	if !ok {
 		t.Fatalf("account missing after reload")
@@ -1044,8 +1044,8 @@ func TestSoftRateModelPersistsToState(t *testing.T) {
 
 func TestList(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "nick1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "nick1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.SetCredits("u1", 42, 0)
 	p.Cooldown("u2", CoolSoft, time.Minute, "429")
 	list := p.List()
@@ -1071,9 +1071,9 @@ func TestList(t *testing.T) {
 
 func TestRemoveMissingFromDir(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
-	p.SyncToDir([]*auth.Auth{{UID: "u2"}})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
+	p.SyncToDir([]*auth.Auth{{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"}})
 	if p.Pick() == nil || p.Pick().UID != "u2" {
 		t.Fatal("u1 should be removed")
 	}
@@ -1086,11 +1086,11 @@ func TestFlushPersistsCredits(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetCredits("u1", 42, 0)
 	p.Flush()
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, ok := p2.Status("u1")
 	if !ok || st.Credits != 42 {
 		t.Fatalf("flush not persisted: %+v ok=%v", st, ok)
@@ -1105,7 +1105,7 @@ func TestAutoFlush(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetCredits("u1", 77, 0)
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -1119,7 +1119,7 @@ func TestAutoFlush(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, ok := p2.Status("u1")
 	if !ok || st.Credits != 77 {
 		t.Fatalf("auto flush not persisted: %+v ok=%v", st, ok)
@@ -1130,7 +1130,7 @@ func TestFlushIdempotentWhenClean(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Flush() // 无 dirty，不应写盘
 	if _, err := os.Stat(fp); !os.IsNotExist(err) {
 		t.Fatalf("flush on clean pool should not write: %v", err)
@@ -1146,7 +1146,7 @@ func TestSaveFailureRecordedAndRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := New(filepath.Join(block, "state.json"))
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetCredits("u1", 42, 0)
 	p.Flush()
 	if p.persistFails == 0 {
@@ -1156,7 +1156,7 @@ func TestSaveFailureRecordedAndRecovers(t *testing.T) {
 	// 换回可写目录 → 成功后 persistFails 归零（恢复日志由零值门槛触发）。
 	good := filepath.Join(t.TempDir(), "state.json")
 	p2 := New(good)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p2.SetCredits("u1", 42, 0)
 	p2.Flush()
 	if p2.persistFails != 0 {
@@ -1174,7 +1174,7 @@ func TestRemoveCheckedRestoresOnPersistFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := New(filepath.Join(block, "state.json"))
-	a := &auth.Auth{UID: "u-remove", AccessToken: "a"}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-remove", AccessToken: "a"}
 	p.Add(a)
 	if _, err := p.RemoveChecked("u-remove"); err == nil {
 		t.Fatal("expected persistence failure")
@@ -1219,7 +1219,7 @@ func (p *Pool) internalHealthy(uid string) bool {
 
 func TestBreakerTripsAtThreshold(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetBreaker(3, time.Hour, 6*time.Hour)
 	for i := 0; i < 2; i++ {
 		p.NoteError("u1") // NoteError 只驱动熔断（不再有单独 err 冷却）
@@ -1236,7 +1236,7 @@ func TestBreakerTripsAtThreshold(t *testing.T) {
 
 func TestBreakerSuccessClears(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetBreaker(3, time.Hour, 6*time.Hour)
 	p.NoteError("u1")
 	p.NoteError("u1")
@@ -1255,7 +1255,7 @@ func TestBreakerSuccessClears(t *testing.T) {
 
 func TestBreakerExponentialBackoffCapped(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetBreaker(3, time.Minute, 4*time.Minute) // threshold=3：连续 3 次失败熔断一次
 	// 连续 9 次失败（无成功）→ 熔断 3 次，retryCount 1→2→3，退避 1m→2m→4m(封顶)。
 	for i := 0; i < 3; i++ {
@@ -1275,7 +1275,7 @@ func TestBreakerExponentialBackoffCapped(t *testing.T) {
 
 	// 对比第 1 次熔断（新账号重新来）：退避应更短。
 	p2 := New("")
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p2.SetBreaker(3, time.Minute, 4*time.Minute)
 	for j := 0; j < 3; j++ {
 		p2.NoteError("u1")
@@ -1288,8 +1288,8 @@ func TestBreakerExponentialBackoffCapped(t *testing.T) {
 
 func TestFallbackPicksEarliestExpiry(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "late"})
-	p.Add(&auth.Auth{UID: "early"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "late"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "early"})
 	// 两个都软冷却；early 更早到期 → 兜底选 early。
 	p.Cooldown("late", CoolSoft, 2*time.Hour, "x")
 	p.Cooldown("early", CoolSoft, time.Hour, "x")
@@ -1301,8 +1301,8 @@ func TestFallbackPicksEarliestExpiry(t *testing.T) {
 
 func TestFallbackSkipsDisabled(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "cooled"})
-	p.Add(&auth.Auth{UID: "dead"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "cooled"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "dead"})
 	p.Cooldown("cooled", CoolSoft, time.Hour, "x")
 	p.Disable("dead", "session dead") // 禁用不参与兜底
 	got := p.Pick()
@@ -1314,7 +1314,7 @@ func TestFallbackSkipsDisabled(t *testing.T) {
 func TestFallbackSkipsHardCooldown(t *testing.T) {
 	// D3：余额耗尽（CoolHard）号不参与兜底——调了必 402，浪费轮换并产生噪音日志。
 	p := New("")
-	p.Add(&auth.Auth{UID: "hard"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "hard"})
 	p.Cooldown("hard", CoolHard, time.Hour, "余额不足")
 	if got := p.Pick(); got != nil {
 		t.Fatalf("hard-cooled account must not be fallback-picked, got %+v", got)
@@ -1324,8 +1324,8 @@ func TestFallbackSkipsHardCooldown(t *testing.T) {
 func TestFallbackAllHardReturnsNil(t *testing.T) {
 	// 全 hard 冷却 → 无软冷却/熔断号可兜底 → 返回 nil。
 	p := New("")
-	p.Add(&auth.Auth{UID: "h1"})
-	p.Add(&auth.Auth{UID: "h2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "h1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "h2"})
 	p.Cooldown("h1", CoolHard, time.Hour, "x")
 	p.Cooldown("h2", CoolHard, 2*time.Hour, "x")
 	if got := p.Pick(); got != nil {
@@ -1336,8 +1336,8 @@ func TestFallbackAllHardReturnsNil(t *testing.T) {
 func TestFallbackSoftAndBreakerParticipate(t *testing.T) {
 	// D3：soft 与 breaker 冷却号允许参与兜底，取最早到期者。
 	p := New("")
-	p.Add(&auth.Auth{UID: "soft"})
-	p.Add(&auth.Auth{UID: "brk"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "soft"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "brk"})
 	p.Cooldown("soft", CoolSoft, 10*time.Minute, "429") // soft: until=10m, fails=1
 	p.SetBreaker(2, 5*time.Minute, 5*time.Minute)       // 阈值 2：soft 的 1 次失败不熔断
 	p.NoteError("brk")                                  // brk: fails=1
@@ -1353,7 +1353,7 @@ func TestFallbackSoftAndBreakerParticipate(t *testing.T) {
 
 func TestFallbackNilWhenAllDisabled(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Disable("u1", "session dead")
 	if got := p.Pick(); got != nil {
 		t.Fatalf("want nil when all disabled, got %+v", got)
@@ -1380,8 +1380,8 @@ func (p *Pool) entryWeight(uid string) float64 {
 
 func TestWeightHighCreditsDominates(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "hi"})
-	p.Add(&auth.Auth{UID: "lo"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "hi"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "lo"})
 	p.SetCredits("hi", 1000, 0)
 	p.SetCredits("lo", 10, 0)
 	wHi, wLo := p.entryWeight("hi"), p.entryWeight("lo")
@@ -1392,8 +1392,8 @@ func TestWeightHighCreditsDominates(t *testing.T) {
 
 func TestWeightIdleCompensation(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "used"})
-	p.Add(&auth.Auth{UID: "idle"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "used"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "idle"})
 	p.SetCredits("used", 100, 0)
 	p.SetCredits("idle", 100, 0)
 	// used 1 小时前被选中过、idle 从未使用 → idle 权重更高（闲置补偿）。
@@ -1409,8 +1409,8 @@ func TestWeightIdleCompensation(t *testing.T) {
 func TestWeightAllZeroCreditsStillWeighted(t *testing.T) {
 	// credits 全 0：权重完全由 idle+successRate 决定，不退化均匀随机（仍可选出更高分者）。
 	p := New("")
-	p.Add(&auth.Auth{UID: "idle"})
-	p.Add(&auth.Auth{UID: "bursty"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "idle"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "bursty"})
 	// idle 从未使用、bursty 半分钟前刚用过 → idle 权重更高。
 	p.mu.Lock()
 	p.byUID["bursty"].lastUsed = time.Now().Add(-30 * time.Second)
@@ -1427,7 +1427,7 @@ func TestWeightTopFiveSelectionChanges(t *testing.T) {
 	// 即使 credits 排序里 b 在前（Top5 内权重排序可与 credits 排序不同）。
 	p := New("")
 	for _, u := range []string{"a", "b"} {
-		p.Add(&auth.Auth{UID: u})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: u})
 	}
 	p.SetCredits("a", 90, 0) // a credits 略低，但久置
 	p.SetCredits("b", 100, 0)
@@ -1446,7 +1446,7 @@ func TestWeightTopFiveSelectionChanges(t *testing.T) {
 
 func TestAcquireReleaseLifecycle(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetMaxInFlight(2)
 	if !p.Acquire("u1") {
 		t.Fatal("first acquire should succeed")
@@ -1465,7 +1465,7 @@ func TestAcquireReleaseLifecycle(t *testing.T) {
 
 func TestAcquireUnlimited(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	// max=0 不限：连续 acquire 永不拒绝。
 	for i := 0; i < 100; i++ {
 		if !p.Acquire("u1") {
@@ -1485,8 +1485,8 @@ func TestAcquireUnknownUID(t *testing.T) {
 func TestPickSkipsInFlightFull(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")
-	p.Add(&auth.Auth{UID: "full"})
-	p.Add(&auth.Auth{UID: "free"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "full"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "free"})
 	p.SetCredits("full", 1000, 0)
 	p.SetCredits("free", 1, 0)
 	p.SetMaxInFlight(1)
@@ -1507,7 +1507,7 @@ func TestPickSkipsInFlightFull(t *testing.T) {
 
 func TestInFlightCountNotExceedLimit(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetMaxInFlight(2)
 
 	// 并发 50 次 acquire：CAS 保证任一时刻在途数不超上限；每次成功后立即 release。
@@ -1551,7 +1551,7 @@ func TestLoadLegacyStateFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "legacy"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "legacy"})
 	st, ok := p.Status("legacy")
 	if !ok {
 		t.Fatal("legacy account should load")
@@ -1598,7 +1598,7 @@ func TestSaveMirrorsSnapshot(t *testing.T) {
 	p := New(fp)
 	ms := &memStore{}
 	p.SetStore(ms)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetCredits("u1", 42, 0)
 	p.Flush()
 	ms.mu.Lock()
@@ -1676,7 +1676,7 @@ func TestRestoreNoRedisUsesLocal(t *testing.T) {
 func TestStatusExposesRuntimeFields(t *testing.T) {
 	p := New("")
 	expiresAt := time.Now().Add(2 * time.Hour).Unix()
-	p.Add(&auth.Auth{UID: "u1", ExpiresAt: expiresAt})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", ExpiresAt: expiresAt})
 	p.SetMaxInFlight(2)
 	p.Acquire("u1") // in_flight=1
 	st, _ := p.Status("u1")
@@ -1701,7 +1701,7 @@ func TestStatusExposesRuntimeFields(t *testing.T) {
 
 func TestRecordTokenUsage(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	before := time.Now()
 	p.RecordTokenUsage("u1", TokenUsageDelta{
 		Model:               "glm-5.2",
@@ -1739,7 +1739,7 @@ func TestTokenUsagePersistsAcrossReload(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.RecordTokenUsage("u1", TokenUsageDelta{
 		Model:               "deepseek-v4",
 		HasPromptTokens:     true,
@@ -1755,7 +1755,7 @@ func TestTokenUsagePersistsAcrossReload(t *testing.T) {
 	})
 	p.Flush()
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, ok := p2.Status("u1")
 	if !ok {
 		t.Fatal("account missing after reload")
@@ -1781,9 +1781,9 @@ func TestTokenUsagePersistsAcrossReload(t *testing.T) {
 func TestPickPrefersExpiringByVirtualWeight(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")
-	p.Add(&auth.Auth{UID: "later"})
-	p.Add(&auth.Auth{UID: "soon"})
-	p.Add(&auth.Auth{UID: "none"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "later"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "soon"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "none"})
 
 	now := time.Now()
 	p.SetCreditsDetailed("later", 100, 100, 100, now.Add(48*time.Hour), 100)
@@ -1811,8 +1811,8 @@ func TestPickPrefersExpiringByVirtualWeight(t *testing.T) {
 func TestPickExpiringTieUsesExistingWeight(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")
-	p.Add(&auth.Auth{UID: "small"})
-	p.Add(&auth.Auth{UID: "large"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "small"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "large"})
 	p.SetRandomSource(func(n int64) int64 { return 0 })
 
 	at := time.Now().Add(time.Hour)
@@ -1827,8 +1827,8 @@ func TestPickExpiringTieUsesExistingWeight(t *testing.T) {
 
 func TestPreferExpiringDisabledRestoresWeight(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "a"})
-	p.Add(&auth.Auth{UID: "b"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "b"})
 	now := time.Now()
 	p.SetCreditsDetailed("a", 100, 100, 50, now.Add(time.Hour), 50)
 	p.SetCreditsDetailed("b", 100, 100, 0, time.Time{}, 0)
@@ -1854,7 +1854,7 @@ func TestPreferExpiringDisabledRestoresWeight(t *testing.T) {
 
 func TestCreditExpirySnapshotConsumptionAndClear(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	now := time.Now()
 	p.SetCreditsDetailed("u1", 100, 100, 50, now.Add(time.Hour), 40)
 
@@ -1865,13 +1865,19 @@ func TestCreditExpirySnapshotConsumptionAndClear(t *testing.T) {
 
 	p.NoteModelCost("u1", "m", 10, 1000)
 	st, _ = p.Status("u1")
-	if st.Credits != 90 || st.CreditsExpiring != 40 || st.CreditsEarliestRemaining != 30 {
+	if st.Credits != 100 || st.CreditsExpiring != 50 || st.CreditsEarliestRemaining != 40 {
+		t.Fatalf("cost ledger alone must not mutate snapshot=%+v", st)
+	}
+
+	p.RecordCreditSpend("u1", 10, true, 1000)
+	st, _ = p.Status("u1")
+	if st.Credits != 90 || st.CreditsExpiring != 50 || st.CreditsEarliestRemaining != 40 {
 		t.Fatalf("after consume=%+v", st)
 	}
 
-	p.NoteModelCost("u1", "m", 40, 1000)
+	p.RecordCreditSpend("u1", 40, true, 1000)
 	st, _ = p.Status("u1")
-	if st.Credits != 50 || st.CreditsExpiring != 0 || st.CreditsEarliestRemaining != 0 || !st.CreditsEarliestExpiry.IsZero() {
+	if st.Credits != 50 || st.CreditsExpiring != 50 || st.CreditsEarliestRemaining != 40 || st.CreditsEarliestExpiry.IsZero() {
 		t.Fatalf("after exhaustion=%+v", st)
 	}
 
@@ -1891,7 +1897,7 @@ func TestCreditExpirySnapshotConsumptionAndClear(t *testing.T) {
 // TestPauseExitsRouting 暂停号退出选号（Pick 含全冷却兜底都不参与）。
 func TestPauseExitsRouting(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	if !p.Pause("u1") {
 		t.Fatal("Pause 对存在的账号应返回 true")
 	}
@@ -1910,7 +1916,7 @@ func TestPauseExitsRouting(t *testing.T) {
 // TestPauseExcludesFromFallback 全冷却兜底同样不捞回暂停号（与 disabled 同口径）。
 func TestPauseExcludesFromFallback(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Pause("u1")
 	p.Cooldown("u1", CoolSoft, time.Hour, "429 rate limited") // 迫使命中兜底路径
 	if got := p.Pick(); got != nil {
@@ -1921,7 +1927,7 @@ func TestPauseExcludesFromFallback(t *testing.T) {
 // TestResumeRestoresRouting 解除暂停后立刻回到池子（无需重登或解冻）。
 func TestResumeRestoresRouting(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Pause("u1")
 	if !p.Resume("u1") {
 		t.Fatal("Resume 对存在的账号应返回 true")
@@ -1938,7 +1944,7 @@ func TestResumeRestoresRouting(t *testing.T) {
 // disable 是终态故清冷却，pause 是临时态故保留观测（恢复后仍有效）。
 func TestPauseDoesNotTouchCoolingDomain(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Cooldown("u1", CoolSoft, time.Hour, "429 rate limited")
 	p.Pause("u1")
 	st, _ := p.Status("u1")
@@ -1950,7 +1956,7 @@ func TestPauseDoesNotTouchCoolingDomain(t *testing.T) {
 // TestDisableClearsPaused 禁用是比暂停更强的终态：二者不叠加。
 func TestDisableClearsPaused(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Pause("u1")
 	p.Disable("u1", "12153 session dead")
 	st, _ := p.Status("u1")
@@ -1965,7 +1971,7 @@ func TestDisableClearsPaused(t *testing.T) {
 // TestReviveClearsPaused 运维「解冻」是全清：paused 一并解除。
 func TestReviveClearsPaused(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Pause("u1")
 	if !p.Revive("u1") {
 		t.Fatal("Revive 应返回 true")
@@ -1983,12 +1989,12 @@ func TestPausePersists(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	p := New(fp)
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Pause("u1")
 	p.Flush()
 
 	p2 := New(fp)
-	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	if st, _ := p2.Status("u1"); !st.Paused {
 		t.Errorf("重载后 Paused 应保持: %+v", st)
 	}
@@ -2011,7 +2017,7 @@ func TestPauseUnknownUIDReturnsFalse(t *testing.T) {
 // TestResumeIdempotent 对未暂停账号 Resume 是空操作（幂等，不改变状态）。
 func TestResumeIdempotent(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	if !p.Resume("u1") {
 		t.Fatal("Resume 幂等应返回 true")
 	}
@@ -2022,7 +2028,7 @@ func TestResumeIdempotent(t *testing.T) {
 
 func TestAccountHardConcurrencyCap3(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u_cap"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u_cap"})
 
 	// 启用账号级硬并发 3
 	p.EnforceHardConcurrency()
@@ -2099,8 +2105,8 @@ func TestAccountHardConcurrencyCap3(t *testing.T) {
 
 func TestDeletionFencePreventsNewLeases(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "deleting"})
-	p.Add(&auth.Auth{UID: "other"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "deleting"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "other"})
 	if !p.Acquire("deleting") {
 		t.Fatal("initial lease rejected")
 	}

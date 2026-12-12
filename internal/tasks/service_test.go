@@ -20,7 +20,7 @@ func serviceFixture(t *testing.T, n int, fn mockTransport) *Service {
 	t.Helper()
 	p := pool.New("")
 	for i := 0; i < n; i++ {
-		p.Add(&auth.Auth{UID: strings.Repeat("u", i+1), AccessToken: "fake"})
+		p.AddBound(&auth.Auth{UID: strings.Repeat("u", i+1), AccessToken: "fake"})
 	}
 	c := upstream.New()
 	c.HTTP.Transport = fn
@@ -116,9 +116,9 @@ func TestScanCancellationAndEligibility(t *testing.T) {
 		calls.Add(1)
 		return taskResponse(`{"code":0,"data":{"tasks":[]}}`), nil
 	})
-	s.cfg.Pool.Add(&auth.Auth{UID: "global", AccessToken: "fake", Domain: "workbuddy.ai"})
-	s.cfg.Pool.Add(&auth.Auth{UID: "enterprise", AccessToken: "fake", EnterpriseID: "ent"})
-	s.cfg.Pool.Add(&auth.Auth{UID: "disabled", AccessToken: "fake"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "global", AccessToken: "fake", Domain: "workbuddy.ai"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "enterprise", AccessToken: "fake", EnterpriseID: "ent"})
+	s.cfg.Pool.AddBound(&auth.Auth{UID: "disabled", AccessToken: "fake"})
 	s.cfg.Pool.Disable("disabled", "test")
 	if _, err := s.Scan(context.Background()); err != nil || calls.Load() != 0 {
 		t.Fatal("ineligible account contacted upstream", err)

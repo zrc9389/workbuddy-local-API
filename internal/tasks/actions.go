@@ -202,7 +202,7 @@ var mpTaskCodes = map[string]bool{
 	"Sequential_Tasks_2": true, // 小程序选中专家并完成有效对话（mp 指纹 expert_actual_use）
 	"Sequential_Tasks_3": true, // 小程序完成 5 次对话（与 Tasks_1 同形状，target=5 逐条累加）
 	// Tasks_4..7 存在性已实测（accept 返回 prerequisite not met 链式依赖；Tasks_8 not
-	// found 封顶）。链条每日零点解锁一环（task locked until 次日），判据为 
+	// found 封顶）。链条每日零点解锁一环（task locked until 次日），判据为
 	// 描述 + mpsrc 事件形状预置，解锁后逐个实测校正。
 	"Sequential_Tasks_4": true,
 	"Sequential_Tasks_5": true,
@@ -1015,7 +1015,7 @@ func runExpertBatch(p *Service, a *auth.Auth, expertType string, count int) (str
 // 再逐项执行行为链路。accept 不是进度产生的必要条件，但让后续状态流转规范。
 func (p *Service) runAutoAll(a *auth.Auth) []map[string]any {
 	var out []map[string]any
-	var anyCreditClaimed bool
+	var anyTaskDone bool
 
 	// 阶段 0：批量接受尚未接受的任务（失败不阻塞——行为事件才是进度唯一判据）。
 	if tasks, err := p.cfg.Upstream.ListTasks(a); err == nil {
@@ -1110,6 +1110,7 @@ func (p *Service) runAutoAll(a *auth.Auth) []map[string]any {
 			after, _ = p.taskByCodeWaiting(a, act.TaskCode)
 		}
 		item["status"] = "done"
+		anyTaskDone = true
 		item["message"] = msg
 		item["progress_after"] = taskProgressText(after)
 		// 进度达标即自动领奖（mp 任务走 chat 域 mp 口径，其余 Web 端接口）。
@@ -1129,9 +1130,6 @@ func (p *Service) runAutoAll(a *auth.Auth) []map[string]any {
 				item["energy"] = energy
 				if credit > 0 || energy > 0 {
 					item["message"] = msg + fmt.Sprintf("；已自动领奖 +%d 分 +%d 能", credit, energy)
-					if credit > 0 {
-						anyCreditClaimed = true
-					}
 				} else {
 					item["message"] = msg + "；奖励此前已领取"
 				}
@@ -1143,9 +1141,8 @@ func (p *Service) runAutoAll(a *auth.Auth) []map[string]any {
 		out = append(out, item)
 		time.Sleep(reportGap) // 项间节流
 	}
-	if anyCreditClaimed {
-		time.Sleep(500 * time.Millisecond)
-		p.RefreshAccountCredits(a)
+	if anyTaskDone {
+		p.scheduleAccountRefresh(a.UID)
 	}
 	return out
 }

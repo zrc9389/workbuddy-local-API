@@ -47,11 +47,11 @@ test('04 top-level pure-skip result renders active skips yellow and disabled ski
         running: false,
         paused: false,
         steps: [
-            { name: 'token', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
-            { name: 'checkin', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
-            { name: 'activity', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'token', state: 'pending', display_state: 'no_permission', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'checkin', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'activity', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
             {
-                name: 'travel', state: 'skipped', total: 5, completed: 0, skipped: 5, failed: 0,
+                name: 'travel', state: 'skipped', display_state: 'skipped', total: 5, completed: 0, skipped: 5, failed: 0,
                 duration_ms: 240, finished_at: '2026-11-30T08:06:00Z', accounts,
                 last_attempt: {
                     state: 'failed', finished_at: '2026-11-30T07:33:00Z', duration_ms: 18000,
@@ -59,7 +59,7 @@ test('04 top-level pure-skip result renders active skips yellow and disabled ski
                     accounts: [{ uid: 'u5', state: 'failed', message: 'proxy error' }]
                 }
             },
-            { name: 'blackcat', state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] }
+            { name: 'blackcat', state: 'dormant', display_state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] }
         ]
     });
     const step = globalThis.WBState.tasks.steps.find(item => item.code === '04');
@@ -84,7 +84,7 @@ test('04 top-level pure-skip result renders active skips yellow and disabled ski
     assert.match(travelRow, /style="color:#f0c987;font-weight:500;">4<\/span><span[^>]*>\/<\/span><span class="text-white\/45">0<\/span>/);
     assert.match(travelRow, /<span style="color:#fff">5<\/span><span[^>]*>\/5<\/span>/);
     assert.match(travelRow, /<1s/);
-    assert.match(travelRow, /tone-guard[^>]*>已跳过<\/span>/);
+    assert.match(travelRow, /tone-guard[^>]*>跳过<\/span>/);
     assert.doesNotMatch(travelRow, /tone-fault[^>]*>报错<\/span>/);
 
     globalThis.WBState.tasks.selectedStepCode = '04';
@@ -151,9 +151,9 @@ test('task failures use compact Chinese labels while logs keep the original erro
     globalThis.syncMaintenanceData({
         running: false, paused: false,
         steps: [
-            { name: 'token', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'token', state: 'pending', display_state: 'no_permission', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
             {
-                name: 'checkin', state: 'failed', total: 5, completed: 0, skipped: 0, failed: 5,
+                name: 'checkin', state: 'failed', display_state: 'error', total: 5, completed: 0, skipped: 0, failed: 5,
                 accounts: [
                     { uid: 'proxy', state: 'failed', message: 'account proxy connection failed' },
                     { uid: 'deadline', state: 'failed', message: 'context deadline exceeded' },
@@ -162,9 +162,9 @@ test('task failures use compact Chinese labels while logs keep the original erro
                     { uid: 'disabled', state: 'failed', message: 'account disabled' },
                 ]
             },
-            { name: 'activity', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
-            { name: 'travel', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
-            { name: 'blackcat', state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'activity', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'travel', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'blackcat', state: 'dormant', display_state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
         ]
     });
     const checkin = globalThis.WBState.tasks.steps.find(step => step.name.includes('签到'));
@@ -198,18 +198,18 @@ test('step detail uses one flat priority-sorted group without subgroup headings'
     globalThis.syncMaintenanceData({
         running: false, paused: false,
         steps: [
-            { name: 'token', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'token', state: 'pending', display_state: 'no_permission', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
             {
-                name: 'checkin', state: 'failed', total: 3, completed: 1, skipped: 1, failed: 1,
+                name: 'checkin', state: 'failed', display_state: 'error', total: 3, completed: 1, skipped: 1, failed: 1,
                 accounts: [
                     { uid: 'fail', state: 'failed', message: 'account proxy connection failed' },
                     { uid: 'ok', state: 'done', message: '签到成功' },
                     { uid: 'skip', state: 'skipped', skip_reason: 'cooldown', message: '冷却中' },
                 ]
             },
-            { name: 'activity', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
-            { name: 'travel', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
-            { name: 'blackcat', state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'activity', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'travel', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'blackcat', state: 'dormant', display_state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
         ]
     });
     const checkin = globalThis.WBState.tasks.steps.find(step => step.name.includes('签到'));
@@ -220,4 +220,71 @@ test('step detail uses one flat priority-sorted group without subgroup headings'
     assert.match(detailHtml, /border-b border-white\/10 pb-2\.5/);
     assert.doesNotMatch(detailHtml, /失败账号及原因|已完成账号明细|跳过账号明细/);
     assert.ok(detailHtml.indexOf('account proxy connection failed') < detailHtml.indexOf('签到成功'));
+});
+
+test('node_timeout failure_kind drives the detail state before message regex', () => {
+    globalThis.WBState.accounts = ['node-a', 'node-b'].map(uid => ({ uid, name: `${uid}-user`, region: 'CN' }));
+    globalThis.WBState.currentChapter = 'tasks';
+    globalThis.WBState.tasks.selectedStepCode = null;
+    globalThis.syncMaintenanceData({
+        running: false, paused: false,
+        steps: [
+            { name: 'token', state: 'pending', display_state: 'no_permission', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            {
+                name: 'checkin', state: 'failed', display_state: 'error', total: 2, completed: 0, skipped: 0, failed: 2, expired: 0,
+                accounts: [
+                    { uid: 'node-a', state: 'failed', expired: false, failure_kind: 'node_timeout', message: '出口链路异常（重试后仍失败）' },
+                    { uid: 'node-b', state: 'failed', expired: false, failure_kind: 'node_timeout', message: '429 too many requests · 任务超时（超出官方有效时间窗口）' },
+                ]
+            },
+            { name: 'activity', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'travel', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'blackcat', state: 'dormant', display_state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+        ]
+    });
+    const checkin = globalThis.WBState.tasks.steps.find(step => step.name.includes('签到'));
+    assert.ok(checkin, 'missing checkin step');
+    assert.equal(checkin.failures.length, 2);
+    assert.equal(checkin.failures[0].failureKind, 'node_timeout');
+    assert.equal(checkin.failedCount, 2);
+    assert.equal(checkin.expiredCount, 0);
+    assert.equal(checkin.processedCount, 2);
+
+    globalThis.WBState.tasks.selectedStepCode = checkin.code;
+    globalThis.renderEditorialStage(false);
+    const html = dom.$('editorial-stage-body').innerHTML;
+    assert.equal((html.match(/tone-fault[^>]*>节点超时<\/span>/g) || []).length, 2);
+    assert.match(html, /title="出口链路异常（重试后仍失败）">节点超时<\/span>/);
+    assert.match(html, /title="429 too many requests · 任务超时（超出官方有效时间窗口）">节点超时<\/span>/);
+    assert.doesNotMatch(html, /tone-fault[^>]*>报错<\/span>/);
+    assert.doesNotMatch(html, />触发限流<\/span>/);
+    assert.doesNotMatch(html, />令牌隔离<\/span>/);
+    assert.doesNotMatch(html, />超时<\/span>/);
+});
+
+test('legacy failed kind still uses the proxy message fallback for the detail text', () => {
+    globalThis.WBState.accounts = [{ uid: 'node-old', name: 'node-old-user', region: 'CN' }];
+    globalThis.WBState.currentChapter = 'tasks';
+    globalThis.WBState.tasks.selectedStepCode = null;
+    globalThis.syncMaintenanceData({
+        running: false, paused: false,
+        steps: [
+            { name: 'token', state: 'pending', display_state: 'no_permission', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            {
+                name: 'checkin', state: 'failed', display_state: 'error', total: 1, completed: 0, skipped: 0, failed: 1, expired: 0,
+                accounts: [{ uid: 'node-old', state: 'failed', expired: false, failure_kind: 'failed', message: 'Post "https://upstream.invalid/v2/billing/meter/daily-checkin": account proxy connection failed' }]
+            },
+            { name: 'activity', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'travel', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+            { name: 'blackcat', state: 'dormant', display_state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [] },
+        ]
+    });
+    const checkin = globalThis.WBState.tasks.steps.find(step => step.name.includes('签到'));
+    globalThis.WBState.tasks.selectedStepCode = checkin.code;
+    globalThis.renderEditorialStage(false);
+    const html = dom.$('editorial-stage-body').innerHTML;
+    assert.match(html, /tone-fault[^>]*>报错<\/span>/);
+    assert.match(html, /title="Post &quot;https:\/\/upstream\.invalid\/v2\/billing\/meter\/daily-checkin&quot;: account proxy connection failed">节点超时<\/span>/);
+    assert.doesNotMatch(html, />触发限流<\/span>/);
+    assert.doesNotMatch(html, />令牌隔离<\/span>/);
 });

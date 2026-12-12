@@ -37,7 +37,7 @@ func TestExpiredSlotSkipsCleanlyWhenManualAlreadyDone(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "tok1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok1"})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	roundCh := make(chan maintenance.RoundSummary, 4)

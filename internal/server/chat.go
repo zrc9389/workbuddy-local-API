@@ -281,6 +281,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		h.cfg.Pool.RecordTokenUsage(uid, delta)
+		usageTokens := int64(0)
+		if delta.HasTotalTokens {
+			usageTokens = delta.TotalTokens
+		} else if delta.HasPromptTokens || delta.HasCompletionTokens {
+			usageTokens = delta.PromptTokens + delta.CompletionTokens
+		}
+		if hasCredit || delta.HasTotalTokens || delta.HasPromptTokens || delta.HasCompletionTokens {
+			h.cfg.Pool.RecordCreditSpend(uid, credit, hasCredit, usageTokens)
+		}
 
 		// 用量时序记录。ok 以「上游是否给了 usage」判定：空 delta 意味着这次尝试
 		// 没拿到任何 token 统计（传输错误 / >=400 / 解析失败），计为失败尝试。

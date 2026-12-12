@@ -81,8 +81,8 @@ func TestNextPlanEventSkipsDeletionPendingAndVanishedUIDs(t *testing.T) {
 		},
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "deleting"})
-	p.Add(&auth.Auth{UID: "alive"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "deleting"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "alive"})
 	p.BeginAccountDeletion("deleting")
 	s := New(Config{Pool: p})
 	if event, has, _ := s.nextPlanEvent(plan, now); has {

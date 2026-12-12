@@ -263,10 +263,10 @@ func (p *Pool) NoteSuccess(uid string) {
 	}
 }
 
-// NoteModelCost 记录一次实测扣费观测，更新该 (账号, 模型) 的成本账本，并顺带
-// 扣减账号余额（credits/creditsExpiring/最早到期批次）。credit 为上游 usage.credit（本次真实
-// 扣费=消耗量），tokens 为本次请求的 token 总数（prompt+completion，用于折算单位
-// 成本）。tokens<=0 时不记录：无法折算单价，记进去会污染账本。
+// NoteModelCost 记录一次实测扣费观测，更新该 (账号, 模型) 的成本账本。credit 为
+// 上游 usage.credit（本次真实扣费=消耗量），tokens 为本次请求的 token 总数
+// （prompt+completion，用于折算单位成本）。tokens<=0 时不记录：无法折算单价，
+// 记进去会污染账本。余额扣减统一由 RecordCreditSpend 负责，避免同一请求双扣。
 //
 // 用 EMA 平滑（alpha=0.3，约 5 次观测收敛）：单次异常值不主导选号决策。
 // 账本持久化到 state.json（stateAccount.ModelCosts）：重启后成本知识保留，
@@ -274,13 +274,6 @@ func (p *Pool) NoteSuccess(uid string) {
 // 惰性过滤——陈旧价格（时段性优惠）不跨 TTL 复活。
 // 限免结束事件：tier 0 观测（per1k≤0）被 credit>0 观测覆盖时打一条明确日志
 // （运维据此知道"免费午餐结束了"），判定在写入口做、只看覆盖前值。
-//
-// credits 签到外回写：credit 是本次请求的**消耗量**，不是剩余余额。顺手扣减
-// credits 与到期快照，让选号余额因子随消耗实时收敛——旧口径只在签到
-// （每天 09:00/21:00 两次）刷新，两次签到之间（最长 12h）高消耗号持续高权重直到
-// 打空撞 402；global 账号不签到，credits 曾是终身冻结。签到仍定期覆盖
-// （ReenableIfCredits/SetCreditsDetailed 以 authoritative 余额重置），扣减只是
-// 两次签到之间的内插估计；credit=0（免费请求）不动余额。
 func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	if uid == "" || model == "" || tokens <= 0 {
 		return
@@ -295,32 +288,6 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	e, ok := p.byUID[uid]
 	if !ok {
 		return
-	}
-	if credit > 0 {
-		e.creditFrac += credit
-		d := int64(e.creditFrac)
-		if d > 0 {
-			e.creditFrac -= float64(d)
-			if d > e.credits {
-				d = e.credits // 钳 0：扣穿（对账延迟/消费早于记账）不产生负余额
-			}
-			e.credits -= d
-			if e.creditsExpiring > 0 {
-				if d > e.creditsExpiring {
-					e.creditsExpiring = 0
-				} else {
-					e.creditsExpiring -= d
-				}
-			}
-			if e.creditsEarliestRemaining > 0 {
-				if d >= e.creditsEarliestRemaining {
-					e.creditsEarliestRemaining = 0
-					e.creditsEarliestExpiry = time.Time{}
-				} else {
-					e.creditsEarliestRemaining -= d
-				}
-			}
-		}
 	}
 	if e.modelCost == nil {
 		e.modelCost = make(map[string]modelCostEntry)
@@ -342,6 +309,45 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 		}
 	}
 	p.dirty.Store(true) // 账本已持久化：写入口统一置脏
+}
+
+// RecordCreditSpend 记录一次上游尝试的真实积分消耗或按历史 token 速率估算的消耗。
+// 未校准账号不参与估算；有真实 credit 时同步喂入每 token 速率样本。调用方保证
+// 每次拿到上游用量的尝试只调用一次。
+func (p *Pool) RecordCreditSpend(uid string, credit float64, hasCredit bool, tokens int64) {
+	if uid == "" {
+		return
+	}
+	if tokens < 0 {
+		tokens = 0
+	}
+	p.mu.Lock()
+	e, ok := p.byUID[uid]
+	if !ok || !e.creditsKnown {
+		p.mu.Unlock()
+		return
+	}
+	switch {
+	case hasCredit:
+		if credit <= 0 {
+			p.mu.Unlock()
+			return
+		}
+		e.creditsSpent += credit
+		if tokens > 0 {
+			e.pricedTokens += tokens
+			e.pricedCredits += credit
+		}
+	case tokens > 0 && e.pricedTokens > 0:
+		e.creditsSpent += e.pricedCredits / float64(e.pricedTokens) * float64(tokens)
+	default:
+		e.creditsUnpriced++
+	}
+	e.recomputeCreditEstimate()
+	ev := p.refreshBalanceGuardLocked(uid, e)
+	p.dirty.Store(true)
+	p.mu.Unlock()
+	dispatchBalanceGuardEvent(ev)
 }
 
 // RecordTokenUsage 记录一次实际发起的聊天账号尝试及上游返回的 usage 增量。
@@ -615,8 +621,12 @@ func (p *Pool) List() []Status {
 }
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
+	creditsUpdatedAt := int64(0)
+	if !e.creditsUpdatedAt.IsZero() {
+		creditsUpdatedAt = e.creditsUpdatedAt.Unix()
+	}
 	isCooling := now.Before(e.until) || now.Before(e.breakerUntil)
-	isImportCooling := !e.importCooldownUntil.IsZero() && now.Before(e.importCooldownUntil)
+	nodeUnbound := e.nodeUnbound()
 	isBlocked := e.isBlocked()
 	isBanned := e.isBanned()
 	var state string
@@ -630,7 +640,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		state = "DISABLED"
 	} else if e.paused {
 		state = "PAUSED"
-	} else if isImportCooling {
+	} else if nodeUnbound {
 		state = "IMPORT_COOLDOWN"
 	} else if isCooling {
 		state = "COOLING"
@@ -654,17 +664,20 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Nickname:                 e.a.NicknameValue(),
 		Credits:                  e.credits,
 		CreditsTotal:             e.creditsTotal,
+		CreditsKnown:             e.creditsKnown,
+		CreditsEstimated:         e.creditsKnown && e.creditsSpent > 0,
+		CreditsUpdatedAt:         creditsUpdatedAt,
+		CreditsDeviation:         e.creditsDeviation,
 		CreditsExpiring:          e.creditsExpiring,
 		CreditsEarliestExpiry:    e.creditsEarliestExpiry,
 		CreditsEarliestRemaining: e.creditsEarliestRemaining,
-		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil),
-		ImportCooldown:           isImportCooling,
-		ImportCooldownUntil:      importCooldownUntilStatusValue(e.importCooldownUntil, isImportCooling),
+		Cooling:                  isCooling || nodeUnbound,
+		ImportCooldown:           nodeUnbound,
 		Reason:                   e.reason,
 		Disabled:                 e.disabled || e.manualDisabled,
 		ManualDisabled:           e.manualDisabled, ForceEnabled: e.forceEnabled, BalanceKnown: e.balanceKnown,
 		BalanceBlocked: e.balanceBlocked(), BalanceGuardLow: e.guardLow,
-		SystemBlocked:    e.disabled || e.balanceBlocked() || isImportCooling || now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
+		SystemBlocked:    e.disabled || e.balanceBlocked() || nodeUnbound || now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
 		Paused:           e.paused,
 		SuccessCount:     e.successCount,
 		ErrTotal:         e.errTotal,
@@ -711,13 +724,6 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 	}
 	st.CanonicalStatus = st.PrimaryStatus()
 	return st
-}
-
-func importCooldownUntilStatusValue(until time.Time, active bool) time.Time {
-	if !active {
-		return time.Time{}
-	}
-	return until
 }
 
 // modelCostsStatusLocked 收集账号的有效成本台账行（P1-anti-monopoly 可观测性）。

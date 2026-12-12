@@ -17,7 +17,7 @@ import (
 func TestExecutePlanEventBacksOffOnNonExpiredAcquireFailure(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, cstZone)
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok"})
 	s := New(Config{Pool: p})
 	s.nowFn = func() time.Time { return now }
 	s.acquireSlotFn = func(context.Context, string, time.Duration, time.Duration, time.Time) (func(), error) {

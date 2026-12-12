@@ -225,9 +225,9 @@ test('Todo #12: tasks KPI slots order and Beijing absolute last-executed timesta
         last_executed_at: '2026-11-25T10:07:15Z',
         today_credits_gained: 240,
         steps: [
-            { name: 'token', state: 'done', completed: 3, total: 3, accounts: [] },
-            { name: 'checkin', state: 'pending', prev_summary: '昨日 0/2', completed: 0, total: 0, accounts: [] },
-            { name: 'blackcat', state: 'dormant', prev_summary: '昨夜 3/3', completed: 0, total: 0, accounts: [] }
+            { name: 'token', state: 'done', display_state: 'done', completed: 3, total: 3, accounts: [] },
+            { name: 'checkin', state: 'pending', display_state: 'waiting', prev_summary: '昨日 0/2', completed: 0, total: 0, accounts: [] },
+            { name: 'blackcat', state: 'dormant', display_state: 'dormant', prev_summary: '昨夜 3/3', completed: 0, total: 0, accounts: [] }
         ]
     });
     assert.equal(changed1, true);
@@ -680,6 +680,7 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
             {
                 name: 'checkin',
                 state: 'partial',
+                display_state: 'error',
                 total: 4,
                 completed: 2,
                 skipped: 1,
@@ -733,7 +734,7 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
         running: false,
         paused: false,
         steps: [
-            { name: 'checkin', state: 'partial', total: 5, completed: 1, skipped: 2, failed: 1, accounts: [
+            { name: 'checkin', state: 'partial', display_state: 'error', total: 5, completed: 1, skipped: 2, failed: 1, accounts: [
                 { uid: 'u1', state: 'done', message: '已领取旅行奖励 (+5)' },
                 { uid: 'u2', state: 'skipped', skip_reason: 'disabled', message: '停用跳过 (手动停用)' },
                 { uid: 'u3', state: 'failed', message: 'upstream 429 too many requests' },
@@ -899,6 +900,7 @@ test('03 activity detail shows streak bonus +N credits and keeps four columns', 
             {
                 name: 'activity',
                 state: 'done',
+                display_state: 'done',
                 total: 1,
                 completed: 1,
                 skipped: 0,

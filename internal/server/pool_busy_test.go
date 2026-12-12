@@ -15,7 +15,7 @@ import (
 func TestChatReturns429PoolBusyWhenAllHealthyAccountsAtMaxInFlight(t *testing.T) {
 	p := pool.New("")
 	p.SetMaxInFlight(1)
-	p.Add(&auth.Auth{UID: "u-busy-1", AccessToken: "at-1", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "u-busy-1", AccessToken: "at-1", ExpiresAt: 9999999999})
 	if !p.Acquire("u-busy-1") {
 		t.Fatal("failed to acquire initial in-flight slot")
 	}

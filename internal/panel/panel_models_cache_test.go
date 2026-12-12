@@ -25,7 +25,7 @@ func newModelsCacheTestPanel(t *testing.T, handler http.HandlerFunc) *Panel {
 	t.Cleanup(srv.Close)
 
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL,
 		UID:          "models-cache-cn",
 		Nickname:     "models-cache-cn",
 		AccessToken:  "at",

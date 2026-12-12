@@ -14,7 +14,7 @@ import (
 
 func TestLastExecutedComparesManualVsAuto(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	s := New(p, func(context.Context, string, string) (string, error) {
 		return "done", nil
 	})
@@ -74,7 +74,7 @@ func TestLastExecutedComparesManualVsAuto(t *testing.T) {
 func TestLastExecutedPersistsAcrossSetStorage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "maintenance-status.json")
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "a"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
 
 	s := New(p, func(context.Context, string, string) (string, error) { return "done", nil })
 	defer s.Close()

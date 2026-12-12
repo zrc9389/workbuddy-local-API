@@ -14,8 +14,7 @@ function slice(startMarker, endMarker) {
 }
 
 const runtime = [
-  slice('        function taskEligibleAccountCount() {', '        function taskRunnableAccountCount() {'),
-  slice('        function taskRunnableAccountCount() {', '        function buildTaskViewModel('),
+  slice('        function taskEligibleAccountCount() {', '        function buildTaskViewModel('),
   slice('        function buildTaskViewModel(step, index) {', '        function syncMaintenanceData('),
   slice('        function isTaskStepEmptyTrack(step) {', '        function getTaskStepExpiredCount('),
   slice('        function getTaskStepExpiredCount(step) {', '        function computeTaskTrackMetrics('),
@@ -55,7 +54,7 @@ function approx(actual, expected, label) {
 test('paused/isolated/banned accounts pre-render on a zero-progress track', () => {
   const h = harness([]);
   const step = h.buildTaskViewModel({
-    name: 'activity', state: 'pending', total: 10, completed: 0, skipped: 0, failed: 0,
+    name: 'activity', state: 'pending', display_state: 'waiting', total: 10, completed: 0, skipped: 0, failed: 0,
     paused_accounts: 2, isolated_accounts: 1, banned_accounts: 1, pool_total: 10,
     accounts: [],
   }, 1);
@@ -76,7 +75,7 @@ test('non-runnable failures do not turn a runnable pending step into 报错', ()
   ];
   const h = harness(accounts);
   const step = h.buildTaskViewModel({
-    name: 'checkin', state: 'pending', total: 9, completed: 1, skipped: 1, failed: 0,
+    name: 'checkin', state: 'pending', display_state: 'pending_run', total: 9, completed: 1, skipped: 1, failed: 0,
     paused_accounts: 2, isolated_accounts: 1, banned_accounts: 1, pool_total: 9,
     accounts: [
       {uid: 'a', state: 'done'},
@@ -103,7 +102,7 @@ test('single isolated account stays count 1 (never 3) and marks completed steps 
   ];
   const h = harness(accounts);
   const finishedDone = h.buildTaskViewModel({
-    name: 'checkin', state: 'done', total: 5, completed: 4, skipped: 0, failed: 0,
+    name: 'checkin', state: 'done', display_state: 'error', total: 5, completed: 4, skipped: 0, failed: 0,
     isolated_accounts: 1, banned_accounts: 0, pool_total: 5,
     accounts: [
       {uid: 'a1', state: 'done'}, {uid: 'a2', state: 'done'},
@@ -121,7 +120,7 @@ test('single isolated account stays count 1 (never 3) and marks completed steps 
   assert.doesNotMatch(skipFailHtml, />3<\/span>/);
 
   const tokenSkippedWithIso = h.buildTaskViewModel({
-    name: 'token', state: 'no_permission', total: 5, completed: 0, skipped: 4, failed: 0,
+    name: 'token', state: 'no_permission', display_state: 'error', total: 5, completed: 0, skipped: 4, failed: 0,
     isolated_accounts: 1, banned_accounts: 0, pool_total: 5,
     accounts: [
       {uid: 'a1', state: 'skipped'}, {uid: 'a2', state: 'skipped'},

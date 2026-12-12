@@ -60,8 +60,8 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-ok", Nickname: "Alice", AccessToken: "tok", RefreshToken: "rt", ExpiresAt: base.Add(12 * time.Hour).Unix()})
-	p.Add(&auth.Auth{UID: "u-dis", Nickname: "Stopped", AccessToken: "tok2", RefreshToken: "rt2", ExpiresAt: base.Add(12 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ok", Nickname: "Alice", AccessToken: "tok", RefreshToken: "rt", ExpiresAt: base.Add(12 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-dis", Nickname: "Stopped", AccessToken: "tok2", RefreshToken: "rt2", ExpiresAt: base.Add(12 * time.Hour).Unix()})
 	p.SetCredits("u-ok", 600, 1000)
 	p.SetManualDisabled("u-dis", true)
 
@@ -84,7 +84,7 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 	if checkinHits.Load() != 1 || len(summaries) != 1 {
 		t.Fatalf("checkinHits=%d summaries=%d", checkinHits.Load(), len(summaries))
 	}
-	if summaries[0].CreditsGained != 20 || summaries[0].Succeeded != 1 || summaries[0].Skipped != 1 {
+	if summaries[0].CreditsGained != 0 || summaries[0].Succeeded != 1 || summaries[0].Skipped != 1 {
 		t.Fatalf("unexpected checkin summary: %+v", summaries[0])
 	}
 	for _, ar := range summaries[0].AccountReturns {
@@ -144,7 +144,7 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 	}
 
 	// First attempt fails, the single system retry succeeds; the same ExpiresAt stays locked.
-	p.Add(&auth.Auth{UID: "u-retry-ok", Nickname: "RetryOK", AccessToken: "tok-retry", RefreshToken: "rt-retry", ExpiresAt: cur.Add(20 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-retry-ok", Nickname: "RetryOK", AccessToken: "tok-retry", RefreshToken: "rt-retry", ExpiresAt: cur.Add(20 * time.Hour).Unix()})
 	failRefresh.Store(false)
 	failOnce.Store(true)
 	beforeRetryOK := refreshHits.Load()
@@ -194,7 +194,7 @@ func TestKeepalive12153DisablesOnThirdAttemptDespiteCooldownBudget(t *testing.T)
 	defer srv.Close()
 
 	p := pool.New("")
-	a := &auth.Auth{
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL,
 		UID:          "u-12153",
 		Nickname:     "SessionDead",
 		AccessToken:  "tok",

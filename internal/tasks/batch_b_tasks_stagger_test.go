@@ -20,9 +20,9 @@ func TestBatchBTasksScanAccountStagger(t *testing.T) {
 	defer ts.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "t-u1", AccessToken: "a1"})
-	p.Add(&auth.Auth{UID: "t-u2", AccessToken: "a2"})
-	p.Add(&auth.Auth{UID: "t-u3", AccessToken: "a3"})
+	p.AddBound(&auth.Auth{UID: "t-u1", AccessToken: "a1"})
+	p.AddBound(&auth.Auth{UID: "t-u2", AccessToken: "a2"})
+	p.AddBound(&auth.Auth{UID: "t-u3", AccessToken: "a3"})
 
 	up := &upstream.Client{HTTP: ts.Client(), ChatBaseCN: ts.URL, BillingBaseCN: ts.URL}
 	svc := New(Config{

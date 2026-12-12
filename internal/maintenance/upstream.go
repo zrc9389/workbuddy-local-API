@@ -62,15 +62,18 @@ func noteExplicitBanError(p *pool.Pool, uid string, err error) {
 // StepResult 是维护动作的结构化结果：Done / Skipped / Failed 与 outcome 分离，
 // 避免调用方再靠中文消息猜测是否应记成功或进入何种冷却。
 type StepResult struct {
-	State        string    `json:"state"`
-	Message      string    `json:"message,omitempty"`
-	Outcome      string    `json:"outcome,omitempty"`
-	SkipReason   string    `json:"skip_reason,omitempty"`
-	NextAt       time.Time `json:"next_at,omitempty"`
-	ArriveAt     time.Time `json:"arrive_at,omitempty"`
-	CreditsDelta int64     `json:"credits_delta,omitempty"`
-	Reported     bool      `json:"reported,omitempty"`
-	Confirmed    bool      `json:"confirmed,omitempty"`
+	State               string    `json:"state"`
+	Message             string    `json:"message,omitempty"`
+	Outcome             string    `json:"outcome,omitempty"`
+	SkipReason          string    `json:"skip_reason,omitempty"`
+	NextAt              time.Time `json:"next_at,omitempty"`
+	ArriveAt            time.Time `json:"arrive_at,omitempty"`
+	TravelSecondAt      time.Time `json:"travel_second_at,omitempty"`
+	TravelClaimed       bool      `json:"travel_claimed,omitempty"`
+	CreditsDelta        int64     `json:"credits_delta,omitempty"`
+	Reported            bool      `json:"reported,omitempty"`
+	Confirmed           bool      `json:"confirmed,omitempty"`
+	RefreshAfterSuccess bool      `json:"-"`
 }
 
 type ResultAction func(context.Context, string, string) (StepResult, error)
@@ -180,9 +183,8 @@ func upstreamTravelResult(ctx context.Context, p *pool.Pool, up *upstream.Client
 			}
 			return StepResult{State: "failed", Message: fe.Error()}, fe
 		}
-		refreshMaintenanceCredits(p, up, a)
 		log.Printf("[maintenance] account=%s travel adopt ok (+300 credits)", logfmt.UID8(uid))
-		return upstreamAdoptDepartResult(ctx, up, a, uid)
+		return upstreamAdoptDepartResult(ctx, up, a, uid, now)
 	}
 	var st *upstream.TravelState
 	if e := maintenanceCall(ctx, up, a, "travel-status", func() error {
@@ -205,13 +207,12 @@ func upstreamTravelResult(ctx context.Context, p *pool.Pool, up *upstream.Client
 		}); e != nil {
 			return StepResult{State: "failed", Message: e.Error()}, e
 		}
-		refreshMaintenanceCredits(p, up, a)
 		base := "已领取旅行奖励"
 		if reward > 0 {
 			base = fmt.Sprintf("已领取旅行奖励 (+%d)", reward)
 		}
 		if st.DailyLimitReached {
-			return StepResult{State: "done", Message: base, Outcome: OutcomeDailyExhausted, NextAt: nextCSTDayStart(now())}, nil
+			return StepResult{State: "done", Message: base, Outcome: OutcomeDailyExhausted, NextAt: nextCSTDayStart(now()), TravelClaimed: true, RefreshAfterSuccess: true}, nil
 		}
 		if depErr := maintenanceCall(ctx, up, a, "travel-depart", func() error {
 			return up.TravelDepart(a, 4)
@@ -220,9 +221,14 @@ func upstreamTravelResult(ctx context.Context, p *pool.Pool, up *upstream.Client
 			if reward > 0 {
 				msg = fmt.Sprintf("已领奖 (+%d) 并已派出旅行", reward)
 			}
-			return StepResult{State: "done", Message: msg, Outcome: OutcomeDeparted, ArriveAt: activeTravelArriveAt(up, a)}, nil
+			arriveAt := activeTravelArriveAt(up, a)
+			second := TravelSecondAt(arriveAt, now())
+			if !second.IsZero() {
+				msg = fmt.Sprintf("%s，预计 %s 回来领奖", msg, second.In(CSTZone).Format("15:04"))
+			}
+			return StepResult{State: "done", Message: msg, Outcome: OutcomeDeparted, ArriveAt: arriveAt, TravelSecondAt: second, TravelClaimed: true, RefreshAfterSuccess: true}, nil
 		}
-		return StepResult{State: "done", Message: base, Outcome: OutcomeClaimed, ArriveAt: activeTravelArriveAt(up, a)}, nil
+		return StepResult{State: "done", Message: base, Outcome: OutcomeClaimed, ArriveAt: activeTravelArriveAt(up, a), TravelClaimed: true, RefreshAfterSuccess: true}, nil
 	case "idle":
 		if st.DailyLimitReached {
 			return StepResult{
@@ -238,7 +244,13 @@ func upstreamTravelResult(ctx context.Context, p *pool.Pool, up *upstream.Client
 		}); e != nil {
 			return StepResult{State: "failed", Message: e.Error()}, e
 		}
-		return StepResult{State: "done", Message: "已派出旅行", Outcome: OutcomeDeparted, ArriveAt: activeTravelArriveAt(up, a)}, nil
+		arriveAt := activeTravelArriveAt(up, a)
+		second := TravelSecondAt(arriveAt, now())
+		msg := "已派出旅行"
+		if !second.IsZero() {
+			msg = fmt.Sprintf("已派出旅行，预计 %s 回来领奖", second.In(CSTZone).Format("15:04"))
+		}
+		return StepResult{State: "done", Message: msg, Outcome: OutcomeDeparted, ArriveAt: arriveAt, TravelSecondAt: second}, nil
 	case "traveling":
 		arriveAt := time.Time{}
 		if st.ArriveAt > 0 {
@@ -272,7 +284,7 @@ func activeTravelArriveAt(up *upstream.Client, a *auth.Auth) time.Time {
 	return time.Unix(st.ArriveAt, 0)
 }
 
-func upstreamAdoptDepartResult(ctx context.Context, up *upstream.Client, a *auth.Auth, uid string) (StepResult, error) {
+func upstreamAdoptDepartResult(ctx context.Context, up *upstream.Client, a *auth.Auth, uid string, now func() time.Time) (StepResult, error) {
 	var st *upstream.TravelState
 	if e := maintenanceCall(ctx, up, a, "travel-status", func() error {
 		var e error
@@ -286,22 +298,16 @@ func upstreamAdoptDepartResult(ctx context.Context, up *upstream.Client, a *auth
 			return up.TravelDepart(a, 4)
 		}); depErr == nil {
 			log.Printf("[maintenance] account=%s travel adopt+depart ok location=4", logfmt.UID8(uid))
-			return StepResult{State: "done", Message: "已领养并已派出旅行", Outcome: OutcomeDeparted, ArriveAt: activeTravelArriveAt(up, a)}, nil
+			arriveAt := activeTravelArriveAt(up, a)
+			second := TravelSecondAt(arriveAt, now())
+			msg := "已领养并已派出旅行"
+			if !second.IsZero() {
+				msg = fmt.Sprintf("已领养并已派出旅行，预计 %s 回来领奖", second.In(CSTZone).Format("15:04"))
+			}
+			return StepResult{State: "done", Message: msg, Outcome: OutcomeDeparted, ArriveAt: arriveAt, TravelSecondAt: second}, nil
 		}
 	}
 	return StepResult{State: "done", Message: "已提交领养", Outcome: OutcomeAdoptSubmitted}, nil
-}
-
-func refreshMaintenanceCredits(p *pool.Pool, up *upstream.Client, a *auth.Auth) {
-	var rem, total int64
-	if err := maintenanceCall(context.Background(), up, a, "travel-balance", func() error {
-		var e error
-		rem, total, e = up.UserResource(a)
-		return e
-	}); err == nil {
-		p.SetCredits(a.UID, rem, total)
-		p.ReenableIfCredits(a.UID, rem, total)
-	}
 }
 
 func upstreamActionAt(p *pool.Pool, up *upstream.Client, now func() time.Time) Action {
@@ -336,17 +342,7 @@ func upstreamActionAt(p *pool.Pool, up *upstream.Client, now func() time.Time) A
 				}
 				p.NoteCheckinDone(uid)
 			}
-			var rem, total int64
-			if e := maintenanceCall(ctx, up, a, "checkin-balance", func() error {
-				var e error
-				rem, total, e = up.UserResource(a)
-				return e
-			}); e != nil {
-				return "", e
-			}
-			p.SetCredits(uid, rem, total)
-			p.ReenableIfCredits(uid, rem, total)
-			return "余额已回读", nil
+			return "签到成功", nil
 		case "activity":
 			id := fmt.Sprintf("local-%d", now().UnixNano())
 			res, e := RunActivityAccount(ctx, p, up, a, id, id)
@@ -403,17 +399,6 @@ func upstreamActionAt(p *pool.Pool, up *upstream.Client, now func() time.Time) A
 					return e
 				}); e != nil {
 					return "已领取旅行奖励", e
-				}
-				var rem, total int64
-				rerr := maintenanceCall(ctx, up, a, "travel-balance", func() error {
-					var e error
-					rem, total, e = up.UserResource(a)
-					return e
-				})
-				if rerr == nil {
-					p.SetCredits(uid, rem, total)
-					p.ReenableIfCredits(uid, rem, total)
-					log.Printf("[maintenance] account=%s travel claimed: balance updated rem=%d total=%d", logfmt.UID8(uid), rem, total)
 				}
 				// 复合推进：领奖完成后若今日尚未达到派出上限，立即派出新一趟。
 				if !st.DailyLimitReached {

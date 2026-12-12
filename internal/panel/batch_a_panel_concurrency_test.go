@@ -71,7 +71,7 @@ func TestBatchAConcurrencyRaceSafety(t *testing.T) {
 	}
 	var saveMu sync.Mutex
 	pl := pool.New("")
-	a := &auth.Auth{UID: "race-u1", AccessToken: "tok", Nickname: "init", FilePath: filepath.Join(dir, "workbuddy-race-u1.json")}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "race-u1", AccessToken: "tok", Nickname: "init", FilePath: filepath.Join(dir, "workbuddy-race-u1.json")}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}

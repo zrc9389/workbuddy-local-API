@@ -10,8 +10,8 @@ import (
 
 func TestNoteExplicitBanErrorOnlyMarksExplicitBans(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "ban"})
-	p.Add(&auth.Auth{UID: "illegal"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "ban"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "illegal"})
 	noteExplicitBanError(p, "ban", errors.New("upstream account banned"))
 	noteExplicitBanError(p, "illegal", errors.New(`{"code":11140,"msg":"request illegal"}`))
 

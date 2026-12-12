@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/opslog"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"io"
 	"net/http"
 	"os"
@@ -42,6 +42,7 @@ func (p *Panel) eligibleMaintenanceAccounts() int {
 
 type stepPoolBreakdown struct {
 	paused      int
+	cooldown    int
 	isolated    int
 	banned      int
 	total       int
@@ -219,8 +220,11 @@ func (p *Panel) stepPoolBreakdown(step maintenance.Step, eligibleTotal int) step
 			seen[res.UID] = struct{}{}
 		}
 		skipReason := strings.TrimSpace(res.SkipReason)
-		if res.DisabledSkipped || strings.EqualFold(skipReason, "disabled") || strings.EqualFold(skipReason, "import_cooldown") {
+		switch {
+		case res.DisabledSkipped || strings.EqualFold(skipReason, "disabled"):
 			out.paused++
+		case strings.EqualFold(skipReason, maintenance.SkipReasonNodeUnbound):
+			out.cooldown++
 		}
 	}
 	for _, st := range poolStates {
@@ -258,13 +262,12 @@ func (p *Panel) stepPoolBreakdown(step maintenance.Step, eligibleTotal int) step
 				Message:         "停用跳过 (手动停用)",
 			})
 		case st.ImportCooldown || st.State == "IMPORT_COOLDOWN":
-			out.paused++
+			out.cooldown++
 			out.preAccounts = append(out.preAccounts, maintenance.AccountResult{
-				UID:             st.UID,
-				State:           "skipped",
-				SkipReason:      "import_cooldown",
-				DisabledSkipped: true,
-				Message:         "导入冷却跳过",
+				UID:        st.UID,
+				State:      "skipped",
+				SkipReason: maintenance.SkipReasonNodeUnbound,
+				Message:    maintenance.SkipMessageNodeUnbound,
 			})
 		}
 	}

@@ -110,7 +110,7 @@ func newTravelScheduler(t *testing.T, srv *httptest.Server, uids ...string) (*Sc
 	t.Helper()
 	p := pool.New("")
 	for _, uid := range uids {
-		p.Add(&auth.Auth{UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	}
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	return New(Config{Pool: p, Upstream: up, CheckinHours: []int{9, 21}, KeepaliveHours: []int{22}}), p
@@ -208,6 +208,7 @@ func TestRunTravelStateMachine(t *testing.T) {
 		wantAgree    int32
 		wantLocation int64
 		wantRecord   int64
+		wantRefresh  bool
 	}{
 		{
 			name: "无猫-领养成功", buddy: "null",
@@ -243,15 +244,17 @@ func TestRunTravelStateMachine(t *testing.T) {
 			wantDepart:   1,
 			wantLocation: 4,
 			wantRecord:   42,
+			wantRefresh:  true,
 		},
 		{
 			name: "有猫-arrived-今日已派满只领奖", buddy: buddyPresent,
-			state:      `{"state":"arrived","record_id":42,"reward_credit":9,"daily_limit_reached":false}`,
-			postClaim:  `{"state":"idle","daily_limit_reached":true}`,
-			wantInfo:   1,
-			wantStatus: 2,
-			wantClaim:  1,
-			wantRecord: 42,
+			state:       `{"state":"arrived","record_id":42,"reward_credit":9,"daily_limit_reached":false}`,
+			postClaim:   `{"state":"idle","daily_limit_reached":true}`,
+			wantInfo:    1,
+			wantStatus:  2,
+			wantClaim:   1,
+			wantRecord:  42,
+			wantRefresh: true,
 		},
 		{
 			name: "有猫-arrived-缺record_id-跳过领奖", buddy: buddyPresent,
@@ -295,6 +298,10 @@ func TestRunTravelStateMachine(t *testing.T) {
 			}
 			if tc.wantClaim > 0 && stub.record.Load() != tc.wantRecord {
 				t.Errorf("record_id=%d want %d", stub.record.Load(), tc.wantRecord)
+			}
+			_, hasRefresh := s.refreshTicketDue("u1")
+			if hasRefresh != tc.wantRefresh {
+				t.Errorf("refresh ticket=%v want %v", hasRefresh, tc.wantRefresh)
 			}
 		})
 	}

@@ -24,7 +24,7 @@ test('task buttons enable and run immediately, disable future schedules, and sto
   globalThis.fetch = async (url, options = {}) => {
     calls.push({url, options});
     if (url === '/panel/api/tasks/schedule' && failSchedule) return {status: 500, ok: false, json: async () => ({})};
-    if (url === '/panel/api/maintenance/run') return {status: 200, ok: true, json: async () => ({running: true, steps: [{name:'token', state:'running', total:16, completed:7, skipped:1, failed:8, accounts:[...Array.from({length:7}, (_, i) => ({uid:'ok'+i, state:'done'})), ...Array.from({length:8}, (_, i) => ({uid:'bad'+i, state:'failed', message:'401'})), {uid:'off', state:'skipped'}]}]})};
+    if (url === '/panel/api/maintenance/run') return {status: 200, ok: true, json: async () => ({running: true, steps: [{name:'token', state:'running', display_state:'running', total:16, completed:7, skipped:1, failed:8, accounts:[...Array.from({length:7}, (_, i) => ({uid:'ok'+i, state:'done'})), ...Array.from({length:8}, (_, i) => ({uid:'bad'+i, state:'failed', message:'401'})), {uid:'off', state:'skipped'}]}]})};
     if (url === '/panel/api/maintenance/pause') {
       const paused = JSON.parse(options.body).paused;
       return {status:200, ok:true, json:async () => ({running:true, paused, steps:[]})};
@@ -123,12 +123,12 @@ test('task buttons enable and run immediately, disable future schedules, and sto
 
   // 系统未执行 token 时显示无权限；休眠轨道仍使用统一浅灰满轨。
   const dormantStatus = {running: true, paused: false, steps: [
-    {name:'token', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'checkin', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'activity', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'travel', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'growth', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'blackcat', state:'dormant', total:3, completed:2, skipped:0, failed:0, accounts:[]}
+    {name:'token', state:'pending', display_state:'no_permission', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'checkin', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'activity', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'travel', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'growth', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'blackcat', state:'dormant', display_state:'dormant', total:3, completed:2, skipped:0, failed:0, accounts:[]}
   ]};
   globalThis.syncMaintenanceData(dormantStatus);
   globalThis.WBState.tasks.running = false;
@@ -146,12 +146,12 @@ test('task buttons enable and run immediately, disable future schedules, and sto
 
   // Token pending uses 无权限 while other steps stay 待执行/休眠.
   const pendingStatus = {running: false, paused: false, steps: [
-    {name:'token', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'checkin', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'activity', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'travel', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'growth', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'blackcat', state:'dormant', total:2, completed:1, failed:0, accounts:[]}
+    {name:'token', state:'pending', display_state:'no_permission', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'checkin', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'activity', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'travel', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'growth', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'blackcat', state:'dormant', display_state:'dormant', total:2, completed:1, failed:0, accounts:[]}
   ]};
   globalThis.syncMaintenanceData(pendingStatus);
   globalThis.renderEditorialStage(false);
@@ -164,14 +164,14 @@ test('task buttons enable and run immediately, disable future schedules, and sto
 
   // Token 仍无手动权限，但自动执行有明细时必须展示真实进度与计数。
   const tokenDoneStatus = {running: false, paused: false, steps: [
-    {name:'token', state:'done', total:4, completed:3, skipped:1, failed:0, accounts:[
+    {name:'token', state:'done', display_state:'pending_run', total:4, completed:3, skipped:1, failed:0, accounts:[
       {uid:'a', state:'done'}, {uid:'b', state:'done'}, {uid:'c', state:'done'}, {uid:'d', state:'skipped', skip_reason:'cooldown', message:'Token 本周期已刷新成功'}
     ]},
-    {name:'checkin', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'activity', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'travel', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'growth', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'blackcat', state:'dormant', total:0, completed:0, skipped:0, failed:0, accounts:[]}
+    {name:'checkin', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'activity', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'travel', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'growth', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'blackcat', state:'dormant', display_state:'dormant', total:0, completed:0, skipped:0, failed:0, accounts:[]}
   ]};
   globalThis.syncMaintenanceData(tokenDoneStatus);
   globalThis.renderEditorialStage(false);
@@ -185,15 +185,15 @@ test('task buttons enable and run immediately, disable future schedules, and sto
 
   // Token 自动执行有失败时必须显示红色报错与真实比例计数。
   const tokenFaultStatus = {running: false, paused: false, steps: [
-    {name:'token', state:'done', total:4, completed:2, skipped:1, failed:1, accounts:[
+    {name:'token', state:'done', display_state:'error', total:4, completed:2, skipped:1, failed:1, accounts:[
       {uid:'a', state:'done'}, {uid:'b', state:'done'}, {uid:'c', state:'skipped', skip_reason:'cooldown', message:'冷却跳过'},
       {uid:'d', state:'failed', message:'upstream 500'}
     ]},
-    {name:'checkin', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'activity', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'travel', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'growth', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-    {name:'blackcat', state:'dormant', total:0, completed:0, skipped:0, failed:0, accounts:[]}
+    {name:'checkin', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'activity', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'travel', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'growth', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+    {name:'blackcat', state:'dormant', display_state:'dormant', total:0, completed:0, skipped:0, failed:0, accounts:[]}
   ]};
   globalThis.syncMaintenanceData(tokenFaultStatus);
   globalThis.renderEditorialStage(false);
@@ -208,6 +208,7 @@ test('task buttons enable and run immediately, disable future schedules, and sto
   // Schedule disabled: all six tracks, including dormant/empty, show a full gray bar.
   globalThis.WBState.tasks.scheduleEnabled = false;
   globalThis.WBState.tasks.pausedAll = false;
+  globalThis.WBState.tasks.steps.forEach(step => { step.displayState = 'paused'; });
   dom.$('editorial-stage-body').innerHTML = '';
   globalThis.renderEditorialStage(false);
   const disabledHTML = dom.$('editorial-stage-body').innerHTML;
@@ -215,10 +216,10 @@ test('task buttons enable and run immediately, disable future schedules, and sto
     const code = String(i).padStart(2, '0');
     const row = disabledHTML.split('data-step-code="').find(part => part.startsWith(code)) || '';
     if (code === '01') {
-      assert.match(row, /tone-paused[^>]*>排程停用<\/span>/);
+      assert.match(row, /tone-paused[^>]*>已暂停<\/span>/);
       assert.match(row, /title="访问令牌续期仅允许系统自动执行，无手动执行权限"/);
     } else {
-      assert.match(row, /tone-paused[^>]*>排程停用<\/span>/, `disabled task ${code} must show 排程停用`);
+      assert.match(row, /tone-paused[^>]*>已暂停<\/span>/, `disabled task ${code} must show 已暂停`);
     }
     assert.match(row, /task-gray-track[^>]*right:0[^>]*width:100%/, `disabled task ${code} must fill its right-anchored gray track`);
     assert.match(row, /task-gray-track[^>]*box-shadow:-2\.5px 0 0 0 #050605/, `disabled task ${code} must use the original gray bar shadow`);
@@ -297,12 +298,12 @@ test('account token expiry column and skipped-deleted import notice', () => {
 test('token row stays a light-grey empty track when it did not execute, and empty maintenance clears stale rows', () => {
   const localDom = setupDOM();
   const steps = [
-    {name: 'token', state: 'done', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
-    {name: 'checkin', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
-    {name: 'activity', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
-    {name: 'travel', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
-    {name: 'growth', state: 'pending', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
-    {name: 'blackcat', state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []}
+    {name: 'token', state: 'done', display_state: 'no_permission', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
+    {name: 'checkin', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
+    {name: 'activity', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
+    {name: 'travel', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
+    {name: 'growth', state: 'pending', display_state: 'waiting', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []},
+    {name: 'blackcat', state: 'dormant', display_state: 'dormant', total: 0, completed: 0, skipped: 0, failed: 0, accounts: []}
   ];
   globalThis.WBState.currentChapter = 'tasks';
   globalThis.WBState.tasks.scheduleEnabled = true;
@@ -632,7 +633,7 @@ test('task step detail uses four clean columns, fail-done-skip order, concise te
     cstNow.getUTCFullYear(), cstNow.getUTCMonth(), cstNow.getUTCDate() + 1, 23, 0, 0
   ) - 8 * 3600000).toISOString();
   const emptyStep = (name, index) => ({
-    name, state: 'done', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [], credits_gained: 0,
+    name, state: 'done', display_state: 'done', total: 0, completed: 0, skipped: 0, failed: 0, accounts: [], credits_gained: 0,
     __testMarker: `batch-b-detail-${index}`
   });
   const steps = [
@@ -640,7 +641,7 @@ test('task step detail uses four clean columns, fail-done-skip order, concise te
     emptyStep('checkin', 1),
     emptyStep('activity', 2),
     {
-      name: 'travel', state: 'partial', total: 6, completed: 4, skipped: 1, failed: 1, credits_gained: 25,
+      name: 'travel', state: 'partial', display_state: 'error', total: 6, completed: 4, skipped: 1, failed: 1, credits_gained: 25,
       accounts: [
         {uid: 'u1', state: 'done', message: '已领取旅行奖励 (+5)'},
         {uid: 'u2', state: 'done', message: '已领奖 (+10) 并已派出旅行'},
@@ -688,7 +689,7 @@ test('task step detail uses four clean columns, fail-done-skip order, concise te
   assert.match(detailHtml, /\+25 积分/);
   assert.match(detailHtml, /tone-forced[^>]*>\+5<\/span>/);
   assert.match(detailHtml, /tone-forced[^>]*>\+10<\/span>/);
-  assert.match(detailHtml, /tone-forced[^>]*>—<\/span>/);
+  assert.match(detailHtml, /text-white\/45[^>]*>收益待校准<\/span>/);
   assert.doesNotMatch(detailHtml, /tone-forced[^>]*>\+99<\/span>/);
   assert.doesNotMatch(detailHtml, /暂无失败记录/);
   const tailwind = readFileSync(new URL('./assets/tailwind.css', import.meta.url), 'utf8');

@@ -20,7 +20,7 @@ func newTaskOpsAlignmentHarness(t *testing.T, now *time.Time) (*maintenance.Serv
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: alignmentTravelUID, Nickname: "Travel"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: alignmentTravelUID, Nickname: "Travel"})
 	svc := maintenance.New(p, nil)
 	t.Cleanup(svc.Close)
 	svc.SetPolicy(maintenance.Policy{Cooldown: cd})
@@ -165,7 +165,7 @@ func TestTravelTaskAndAutoDailyAgreeOnNewerFailureAndRetry(t *testing.T) {
 }
 
 func TestTravelTaskAndAutoDailyPreserveDoneOnBenignSkips(t *testing.T) {
-	reasons := []string{"cooldown", "daily_exhausted", "already_executed", "traveling", "disabled", "import_cooldown", "adopt_incomplete"}
+	reasons := []string{"cooldown", "daily_exhausted", "already_executed", "traveling", "disabled", "node_unbound", "adopt_incomplete"}
 	for _, reason := range reasons {
 		t.Run(reason, func(t *testing.T) {
 			now := time.Date(2026, 12, 11, 11, 2, 12, 0, maintenance.CSTZone)
@@ -173,7 +173,7 @@ func TestTravelTaskAndAutoDailyPreserveDoneOnBenignSkips(t *testing.T) {
 			recordAutoAlignment(t, svc, store, alignmentTravelSummary("done", now.Add(-2*time.Second), now, "travel claimed"))
 			now = now.Add(2 * time.Hour)
 			skip := alignmentTravelSummary("skipped", now.Add(-time.Second), now, reason)
-			skip.AccountReturns[0].DisabledSkipped = reason == "disabled" || reason == "import_cooldown"
+			skip.AccountReturns[0].DisabledSkipped = reason == "disabled"
 			recordAutoAlignment(t, svc, store, skip)
 			assertTravelBothDone(t, svc, store, now)
 		})

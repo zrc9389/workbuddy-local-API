@@ -42,8 +42,8 @@ func TestEgressGuardTimeoutDoesNotPenalizeAndReturnsEgressBusy(t *testing.T) {
 
 	pl := pool.New("")
 	pl.SetDegrade(1, time.Minute, time.Minute) // 只要调用 1 次 NoteFailures 就会触发降权
-	pl.Add(a1)
-	pl.Add(a2)
+	pl.AddBound(a1)
+	pl.AddBound(a2)
 
 	h := NewHandler(Config{
 		Pool:      pl,
@@ -119,9 +119,9 @@ func TestEgressGuardTimeoutSkipsSameEgressAndRotatesToUnblockedEgress(t *testing
 
 	pl := pool.New("")
 	pl.SetDegrade(1, time.Minute, time.Minute)
-	pl.Add(a1)
-	pl.Add(a2)
-	pl.Add(a3)
+	pl.AddBound(a1)
+	pl.AddBound(a2)
+	pl.AddBound(a3)
 
 	// MaxRotate=2：如果没跳过同阻塞 egressKey 的 u-blocked-2，2 次轮转将全浪费在阻塞出口上导致失败！
 	// 跳过同阻塞 egressKey 后，第 2 跳直接命中 u-free-3 并 200 成功。

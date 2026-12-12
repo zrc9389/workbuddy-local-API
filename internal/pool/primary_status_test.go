@@ -44,8 +44,8 @@ func TestStatusPrimaryStatusPrecedenceAndModelIsolation(t *testing.T) {
 
 func TestPoolStatusPopulatesCanonicalStatus(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u-healthy", AccessToken: "tok1"})
-	p.Add(&auth.Auth{UID: "u-disabled-paused", AccessToken: "tok2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-healthy", AccessToken: "tok1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-disabled-paused", AccessToken: "tok2"})
 	p.Pause("u-disabled-paused")
 	p.Disable("u-disabled-paused", "manual")
 	p.CooldownSoftForModel("u-healthy", 10*time.Minute, time.Now().Add(10*time.Minute), "glm-5", "429")

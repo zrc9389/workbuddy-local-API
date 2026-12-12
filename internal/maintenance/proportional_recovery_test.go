@@ -16,7 +16,7 @@ import (
 func testPool(uids ...string) *pool.Pool {
 	p := pool.New("")
 	for _, uid := range uids {
-		p.Add(&auth.Auth{UID: uid})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid})
 	}
 	return p
 }
@@ -72,7 +72,7 @@ func TestMidDayAddAndDeleteReconcileTotalsAndFailures(t *testing.T) {
 		t.Fatalf("initial 2/2 step = %+v", step)
 	}
 
-	p.Add(&auth.Auth{UID: "c"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "c"})
 	step := findStep(t, s.Status(), "checkin")
 	if step.Completed != 2 || step.Total != 3 || step.State != "pending" {
 		t.Fatalf("mid-day add must turn 2/2 into 2/3 pending, got %+v", step)

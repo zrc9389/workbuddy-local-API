@@ -32,7 +32,6 @@ function createHarness() {
     resolveAccountDisplayName: (nick, uid, fb) => nick || uid || fb,
     formatCooldownStamp: () => '—',
     effectiveAccountCooldownMs: () => 0,
-    scheduleImportCooldownOverviewRefresh: () => {},
     isImportCooldownActive: (acc) => Boolean(acc && acc._importActive),
     activeModelCooldowns: (acc) => (acc && Array.isArray(acc.modelCooldowns) ? acc.modelCooldowns : []),
   });

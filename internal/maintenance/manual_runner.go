@@ -180,6 +180,9 @@ func (st *manualRunStats) add(res AccountResult, acctName, step string) {
 		FailureKind:       res.FailureKind,
 		StartedAt:         res.StartedAt,
 		UpdatedAt:         res.UpdatedAt,
+		TravelClaimed:     res.TravelClaimed,
+		TravelClaimedOn:   res.TravelClaimedOn,
+		TravelSecondAt:    res.TravelSecondAt,
 	})
 }
 
@@ -209,7 +212,7 @@ func (s *Service) appendStepAccountLocked(stepIdx int, res AccountResult) error 
 		if prev.UpdatedAt.IsZero() && st.LastSubstantive != nil {
 			prev.UpdatedAt = st.LastSubstantive.FinishedAt
 		}
-		if preserveDoneResult(prev, res.State, res.Expired, res.StartedAt, res.UpdatedAt) {
+		if !isUnclaimedTravelDispatch(st.Name, prev, res.State) && preserveDoneResult(prev, res.State, res.Expired, res.StartedAt, res.UpdatedAt) {
 			if !prev.UpdatedAt.IsZero() {
 				st.Accounts[i].UpdatedAt = prev.UpdatedAt
 			}
@@ -372,9 +375,6 @@ func (s *Service) run(done chan struct{}, source string, onlyItems []PendingItem
 		emptyRun := completedCleanly && succeeded == 0 && skipped == 0 && failed == 0 && expired == 0
 		finishedAt := s.policyNow(pol)
 		if completedCleanly && s.ctx.Err() == nil {
-			if pol.PostRoundRefresh != nil && (succeeded > 0 || failed > 0) {
-				pol.PostRoundRefresh(s.ctx)
-			}
 			if pol.Cooldown != nil {
 				pol.Cooldown.ClearCheckpoint(runID)
 			}
@@ -608,9 +608,8 @@ func (s *Service) runManualStep(stepIdx int, name string, accts []pool.Status, n
 			res.Message = "停用跳过 (手动停用)"
 		case cur.ImportCooldown:
 			res.State = "skipped"
-			res.SkipReason = "import_cooldown"
-			res.DisabledSkipped = true
-			res.Message = "导入冷却跳过"
+			res.SkipReason = SkipReasonNodeUnbound
+			res.Message = SkipMessageNodeUnbound
 		default:
 			if blocked, reason := blockedOrSystemDisabledReason(cur); blocked {
 				res.State = "failed"
@@ -721,7 +720,7 @@ func (s *Service) runManualStep(stepIdx int, name string, accts []pool.Status, n
 				if stepIdx >= 0 && stepIdx < len(s.state.Steps) {
 					removed = removeDisabledSkipFromActiveStep(&s.state.Steps[stepIdx], uid)
 					if !removed && !cur.ImportCooldown {
-						removed = removeImportCooldownSkipFromActiveStep(&s.state.Steps[stepIdx], uid)
+						removed = removeNodeUnboundSkipFromActiveStep(&s.state.Steps[stepIdx], uid)
 					}
 				}
 				s.mu.Unlock()
@@ -897,7 +896,7 @@ waitLoop:
 		}
 		if latest.ImportCooldown {
 			releaseCoord()
-			queueResult(AccountResult{UID: slot.UID, State: "skipped", SkipReason: "import_cooldown", DisabledSkipped: true, Message: "导入冷却跳过"})
+			queueResult(AccountResult{UID: slot.UID, State: "skipped", SkipReason: SkipReasonNodeUnbound, Message: SkipMessageNodeUnbound})
 			continue
 		}
 		if blocked, reason := blockedOrSystemDisabledReason(latest); blocked {
@@ -968,6 +967,9 @@ waitLoop:
 	}
 	st.State = "done"
 	st.FinishedAt = completionNow
+	if st.Completed == 0 && st.Failed == 0 && hasWaitingAccountResults(st.Accounts) {
+		st.State = "pending"
+	}
 	if name == "blackcat" && st.Completed == 0 && st.Failed == 0 && len(st.Accounts) > 0 {
 		hasOutsideWindow := false
 		allDormant := true
@@ -1059,6 +1061,11 @@ func (s *Service) executeManualAction(pol Policy, name string, a pool.Status, no
 		res.State = stepRes.State
 		res.SkipReason = stepRes.SkipReason
 		res.CreditsDelta = stepRes.CreditsDelta
+		res.TravelClaimed = stepRes.TravelClaimed
+		res.TravelSecondAt = stepRes.TravelSecondAt
+		if stepRes.TravelClaimed {
+			res.TravelClaimedOn = CSTDate(nowTs)
+		}
 		if !stepRes.NextAt.IsZero() {
 			res.NextAvailableAt = stepRes.NextAt.In(CSTZone)
 			res.NextAvailableText = FormatNextAvailableCST(nowTs, stepRes.NextAt)
@@ -1078,6 +1085,12 @@ func (s *Service) executeManualAction(pol Policy, name string, a pool.Status, no
 		if res.SkipReason == "" {
 			res.SkipReason = classifyTravelSkipReason(name, msg)
 		}
+	}
+	if name == "travel" && res.State == "done" && !res.TravelClaimed &&
+		!strings.Contains(msg, "不适用旅行") &&
+		((hasStepRes && (stepRes.Outcome == OutcomeDeparted || stepRes.Outcome == OutcomeAdoptSubmitted)) ||
+			strings.Contains(msg, "已派出旅行") || strings.Contains(msg, "已提交领养")) {
+		res.State = "waiting"
 	}
 	if res.State == "skipped" {
 		if hasStepRes && stepRes.Outcome != "" && pol.Cooldown != nil {
@@ -1107,7 +1120,7 @@ func (s *Service) executeManualAction(pol Policy, name string, a pool.Status, no
 		if latest, ok := s.p.Status(a.UID); ok {
 			res.FailureKind = failureKindForStatus(latest, res.Message)
 		} else {
-			res.FailureKind = failureKindForMessage(res.Message)
+			res.FailureKind = FailureKindForMessage(res.Message)
 		}
 	}
 	if name == "travel" && !stepRes.ArriveAt.IsZero() && pol.OnTravelArrive != nil {

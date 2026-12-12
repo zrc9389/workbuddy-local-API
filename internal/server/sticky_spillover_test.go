@@ -17,10 +17,10 @@ import (
 )
 
 // TestStickyBusySpilloverAndLongSession 验证：
-// 1. 同一 12h 显式会话并发时，第 2 个并发请求检测到原粘性号正处于忙态（inFlight > minPoolInFlight），
-//    自动溢出分发给另一空闲高余额账号，且不解绑原粘性记录，成功时不重写绑定；
-// 2. 并发结束释放后，后续单线请求自动稳回原粘性号继续享受 12h 缓存命中；
-// 3. 连续 15 轮单线请求稳定由原粘性号服务，不触发硬轮数踢号限制。
+//  1. 同一 12h 显式会话并发时，第 2 个并发请求检测到原粘性号正处于忙态（inFlight > minPoolInFlight），
+//     自动溢出分发给另一空闲高余额账号，且不解绑原粘性记录，成功时不重写绑定；
+//  2. 并发结束释放后，后续单线请求自动稳回原粘性号继续享受 12h 缓存命中；
+//  3. 连续 15 轮单线请求稳定由原粘性号服务，不触发硬轮数踢号限制。
 func TestStickyBusySpilloverAndLongSession(t *testing.T) {
 	var mu sync.Mutex
 	var callLog []string
@@ -55,8 +55,8 @@ func TestStickyBusySpilloverAndLongSession(t *testing.T) {
 
 	p := pool.New("")
 	p.SetMaxInFlight(3)
-	p.Add(&auth.Auth{UID: "acct-a", AccessToken: "at-a", ExpiresAt: 9999999999})
-	p.Add(&auth.Auth{UID: "acct-b", AccessToken: "at-b", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-a", AccessToken: "at-a", ExpiresAt: 9999999999})
+	p.AddBound(&auth.Auth{UID: "acct-b", AccessToken: "at-b", ExpiresAt: 9999999999})
 	p.SetCredits("acct-a", 2500, 2500)
 	p.SetCredits("acct-b", 2500, 2500)
 

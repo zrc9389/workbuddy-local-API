@@ -117,15 +117,6 @@ type Config struct {
 		BlackcatEnabled  bool `json:"blackcat_enabled"`  // 缺省 true；false = 关夜猫子
 		GrowthEnabled    bool `json:"growth_enabled"`    // 缺省 true；false = 关成长任务自动排程
 
-		// IncludeDisabledInTasks 仅控制后台余额刷新（RunBalanceRefresh）是否包含
-		// 手动停用（disabled）账号；01–06 日常自动化任务由 SkipDisabledInTasks（默认 true）
-		// 独立控制，手动停用账号不会执行日常任务，也不参与选号。
-		IncludeDisabledInTasks bool `json:"include_disabled_in_tasks"`
-
-		// 余额后台周期刷新：两次签到时点之间 credits 也能保持新鲜（面板/状态观测用）。
-		// 解冻语义同签到（余额 > 0 的冷却账号自动解冻），但不做签到不刷 token。
-		BalanceRefreshEnabled bool `json:"balance_refresh_enabled"` // 缺省 false；true = 开启
-		BalanceRefreshMinutes int  `json:"balance_refresh_minutes"` // 缺省 5；<=0 回落 5
 	} `json:"schedule"`
 
 	Global struct {
@@ -238,16 +229,15 @@ type Config struct {
 	} `json:"session_sticky"`
 
 	// 解析后
-	SoftRateDur            time.Duration `json:"-"`
-	SoftRateMaxDur         time.Duration `json:"-"`
-	BreakerCooldownDur     time.Duration `json:"-"`
-	BreakerCooldownMaxD    time.Duration `json:"-"`
-	DegradeCooldownDur     time.Duration `json:"-"`
-	DegradeCooldownMaxD    time.Duration `json:"-"`
-	SessionTTL             time.Duration `json:"-"`
-	SessionGCInterval      time.Duration `json:"-"`
-	BalanceRefreshInterval time.Duration `json:"-"` // 0 = 不启动（enabled=false）
-	ExpiringSoonDur        time.Duration `json:"-"`
+	SoftRateDur         time.Duration `json:"-"`
+	SoftRateMaxDur      time.Duration `json:"-"`
+	BreakerCooldownDur  time.Duration `json:"-"`
+	BreakerCooldownMaxD time.Duration `json:"-"`
+	DegradeCooldownDur  time.Duration `json:"-"`
+	DegradeCooldownMaxD time.Duration `json:"-"`
+	SessionTTL          time.Duration `json:"-"`
+	SessionGCInterval   time.Duration `json:"-"`
+	ExpiringSoonDur     time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口；0 = 关停。
 	CostExploreIntervalDur time.Duration `json:"-"`
 	// ServerReadTimeoutDur 解析后的入站请求读取上限；0 = 不限制。
@@ -295,8 +285,6 @@ func Default() *Config {
 	c.Schedule.ActivityEnabled = true
 	c.Schedule.KeepaliveEnabled = true
 	c.Schedule.BlackcatEnabled = true
-	c.Schedule.BalanceRefreshEnabled = false
-	c.Schedule.BalanceRefreshMinutes = 5
 	c.Panel.SubscriptionRefreshHours = 12
 	c.Upstream.TimeoutSeconds = 120
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize。
@@ -709,13 +697,6 @@ func (c *Config) normalize() error {
 	}
 	if len(c.Schedule.GrowthHours) == 0 {
 		c.Schedule.GrowthHours = []int{11}
-	}
-	// 余额后台刷新：启用时 minutes<=0 回落默认 5；关闭时 interval 保持 0（不启动）。
-	if c.Schedule.BalanceRefreshEnabled {
-		if c.Schedule.BalanceRefreshMinutes <= 0 {
-			c.Schedule.BalanceRefreshMinutes = 5
-		}
-		c.BalanceRefreshInterval = time.Duration(c.Schedule.BalanceRefreshMinutes) * time.Minute
 	}
 	if err := c.validateScheduleHours(); err != nil {
 		return err

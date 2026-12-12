@@ -36,7 +36,7 @@ func TestDeletionDiskFailuresAndRetry(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			dir := t.TempDir()
 			credential := filepath.Join(dir, "auth.json")
-			a := &auth.Auth{UID: "u", FilePath: credential, AccessToken: "secret"}
+			a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u", FilePath: credential, AccessToken: "secret"}
 			if err := a.SaveAtomic(); err != nil {
 				t.Fatal(err)
 			}
@@ -118,7 +118,7 @@ func TestAccountDeletionIsolatesStores(t *testing.T) {
 	dir := t.TempDir()
 	pl := pool.New(filepath.Join(dir, "pool.json"))
 	for _, id := range []string{"account-a", "account-b"} {
-		a := &auth.Auth{UID: id, FilePath: filepath.Join(dir, id+".json"), AccessToken: "secret-" + id}
+		a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: id, FilePath: filepath.Join(dir, id+".json"), AccessToken: "secret-" + id}
 		if err := a.SaveAtomic(); err != nil {
 			t.Fatal(err)
 		}

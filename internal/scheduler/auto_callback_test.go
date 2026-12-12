@@ -22,7 +22,7 @@ func TestRunBatchInvokesOnAutoTaskExecuted(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-auto-1", AccessToken: "tok-1", RefreshToken: "rt-1", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-auto-1", AccessToken: "tok-1", RefreshToken: "rt-1", ExpiresAt: 9999999999})
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 
 	var mu sync.Mutex

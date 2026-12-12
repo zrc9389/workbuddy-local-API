@@ -14,8 +14,8 @@ import (
 func TestCompletedResultsRestoreDeleteAndExpire(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "status.json")
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "a"})
-	p.Add(&auth.Auth{UID: "b"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "b"})
 	s := New(p, func(context.Context, string, string) (string, error) { return "done", nil })
 	defer s.Close()
 	if err := s.SetStorage(path); err != nil {
@@ -65,7 +65,7 @@ func TestCompletedResultsRestoreDeleteAndExpire(t *testing.T) {
 
 func TestDeletionDuringExecutionCannotReintroduceAccount(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "a"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "a"})
 	started := make(chan struct{})
 	release := make(chan struct{})
 	s := New(p, func(context.Context, string, string) (string, error) {

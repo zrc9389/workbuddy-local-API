@@ -546,12 +546,12 @@ func removeDisabledSkipFromActiveStep(st *Step, uid string) bool {
 	return removeSkipFromActiveStep(st, uid, isDisabledSkipResult)
 }
 
-func isImportCooldownSkipResult(a AccountResult) bool {
-	return strings.EqualFold(strings.TrimSpace(a.SkipReason), "import_cooldown")
+func isNodeUnboundSkipResult(a AccountResult) bool {
+	return strings.EqualFold(strings.TrimSpace(a.SkipReason), SkipReasonNodeUnbound)
 }
 
-func removeImportCooldownSkipFromActiveStep(st *Step, uid string) bool {
-	return removeSkipFromActiveStep(st, uid, isImportCooldownSkipResult)
+func removeNodeUnboundSkipFromActiveStep(st *Step, uid string) bool {
+	return removeSkipFromActiveStep(st, uid, isNodeUnboundSkipResult)
 }
 
 func removeSkipFromActiveStep(st *Step, uid string, match func(AccountResult) bool) bool {
@@ -942,13 +942,16 @@ func (s *Service) applyExternalStepLocked(sum RoundSummary) {
 				FailureKind:       ar.FailureKind,
 				StartedAt:         startedAt,
 				UpdatedAt:         updatedAt,
+				TravelClaimed:     ar.TravelClaimed,
+				TravelClaimedOn:   ar.TravelClaimedOn,
+				TravelSecondAt:    ar.TravelSecondAt,
 			}
 			if existed && autoResult {
 				prevForCheck := prev
 				if prevForCheck.UpdatedAt.IsZero() {
 					prevForCheck.UpdatedAt = prevStepFinishedAt
 				}
-				if preserveDoneResult(prevForCheck, ar.State, ar.Expired, startedAt, updatedAt) {
+				if !isUnclaimedTravelDispatch(stepName, prevForCheck, ar.State) && preserveDoneResult(prevForCheck, ar.State, ar.Expired, startedAt, updatedAt) {
 					next = prevForCheck
 				}
 			}
@@ -975,7 +978,11 @@ func (s *Service) applyExternalStepLocked(sum RoundSummary) {
 	if st.Total == 0 {
 		st.Total = len(st.Accounts)
 	}
-	st.State = terminalStepState("done", st.Completed, st.Failed, st.Skipped, st.Expired)
+	if hasWaitingAccountResults(st.Accounts) && st.Completed == 0 && st.Failed == 0 && st.Skipped == 0 {
+		st.State = "pending"
+	} else {
+		st.State = terminalStepState("done", st.Completed, st.Failed, st.Skipped, st.Expired)
+	}
 	if ms, ok := stepDurationMS(st.StartedAt, st.FinishedAt); ok {
 		st.DurationMS = ms
 	}
@@ -992,6 +999,10 @@ func (s *Service) applyExternalStepLocked(sum RoundSummary) {
 
 func preserveDoneAccountResult(prev AccountResult, ar AccountReturnSummary) bool {
 	return preserveDoneResult(prev, ar.State, ar.Expired, ar.StartedAt, ar.UpdatedAt)
+}
+
+func isUnclaimedTravelDispatch(stepName string, prev AccountResult, nextState string) bool {
+	return CanonicalStep(stepName) == "travel" && prev.State == "done" && !prev.TravelClaimed && nextState == "waiting"
 }
 
 // preserveDoneResult keeps a confirmed done row against benign skips and true
@@ -1049,6 +1060,15 @@ func recountStepAccounts(st *Step) {
 		}
 	}
 	st.Total = len(st.Accounts)
+}
+
+func hasWaitingAccountResults(accounts []AccountResult) bool {
+	for _, ar := range accounts {
+		if strings.EqualFold(strings.TrimSpace(ar.State), "waiting") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) poolStatusesByUID() map[string]pool.Status {
@@ -1153,10 +1173,10 @@ func (s *Service) purgeDeletedAccountsFromStep(st *Step) bool {
 	return removeAccountsFromStep(st, drop)
 }
 
-// reconcileImportCooldownSkips clears import-cooldown skip rows after the pool
-// reports the account is selectable again. This lets a later manual run or a
-// re-enabled account re-enter the live batch without waiting for a new scan.
-func (s *Service) reconcileImportCooldownSkips() {
+// reconcileNodeUnboundSkips clears node-unbound skip rows after the account has
+// its own egress binding again. This lets a later manual run or the binding
+// callback re-enter the live batch without waiting for a new scan.
+func (s *Service) reconcileNodeUnboundSkips() {
 	if s == nil || s.p == nil {
 		return
 	}
@@ -1167,12 +1187,12 @@ func (s *Service) reconcileImportCooldownSkips() {
 		st := &s.state.Steps[i]
 		seen := map[string]bool{}
 		for _, a := range st.Accounts {
-			if !isImportCooldownSkipResult(a) || a.UID == "" || seen[a.UID] {
+			if !isNodeUnboundSkipResult(a) || a.UID == "" || seen[a.UID] {
 				continue
 			}
 			seen[a.UID] = true
 			cur, ok := s.p.Status(a.UID)
-			if ok && !cur.ImportCooldown && removeImportCooldownSkipFromActiveStep(st, a.UID) {
+			if ok && !cur.ImportCooldown && removeNodeUnboundSkipFromActiveStep(st, a.UID) {
 				changed = true
 			}
 		}
@@ -1182,6 +1202,6 @@ func (s *Service) reconcileImportCooldownSkips() {
 	}
 	recomputeStatusSummary(&s.state)
 	if err := s.saveLocked(); err != nil {
-		log.Printf("maintenance: save import-cooldown reconciliation failed: %v", err)
+		log.Printf("maintenance: save node-unbound reconciliation failed: %v", err)
 	}
 }

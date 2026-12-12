@@ -14,7 +14,7 @@ import (
 
 func TestStartStepsPreservesUntouchedStepStates(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "Alpha"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "Alpha"})
 
 	var mu sync.Mutex
 	var calls []string

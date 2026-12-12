@@ -28,7 +28,7 @@ func TestAccountCheckinGuardsBeforeUpstream(t *testing.T) {
 
 	newPanel := func(uid string) (*Panel, *pool.Pool) {
 		p := pool.New("")
-		p.Add(&auth.Auth{UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 		return New(Config{Pool: p, Upstream: up}), p
 	}
 
@@ -41,7 +41,7 @@ func TestAccountCheckinGuardsBeforeUpstream(t *testing.T) {
 		}
 		cd.RecordOutputConfirmed("checkin", "u-cool", "签到与余额已更新", now)
 		pl := pool.New("")
-		pl.Add(&auth.Auth{UID: "u-cool", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		pl.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-cool", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 		p := New(Config{Pool: pl, Upstream: up, Cooldown: cd})
 		rec, body := callAccountCheckin(t, p, "u-cool")
 		if rec.Code != http.StatusOK || body["skipped"] != true || body["skip_reason"] != "cooldown" {
@@ -105,7 +105,7 @@ func TestAccountCheckinSystemDisabledAndSkipOpsLog(t *testing.T) {
 		hits.Store(0)
 		ops := opslog.New(t.TempDir())
 		pl := pool.New("")
-		pl.Add(&auth.Auth{UID: "u-system", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		pl.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-system", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 		pl.Disable("u-system", "system disabled for test")
 		p := New(Config{Pool: pl, Upstream: up, OpsLog: ops})
 		rec, _ := callAccountCheckin(t, p, "u-system")
@@ -125,7 +125,7 @@ func TestAccountCheckinSystemDisabledAndSkipOpsLog(t *testing.T) {
 		hits.Store(0)
 		ops := opslog.New(t.TempDir())
 		pl := pool.New("")
-		pl.Add(&auth.Auth{UID: "u-manual", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		pl.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-manual", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 		pl.SetManualDisabled("u-manual", true)
 		p := New(Config{Pool: pl, Upstream: up, OpsLog: ops})
 		rec, body := callAccountCheckin(t, p, "u-manual")
@@ -152,7 +152,7 @@ func TestAccountCheckinSystemDisabledAndSkipOpsLog(t *testing.T) {
 		}
 		defer release()
 		pl := pool.New("")
-		pl.Add(&auth.Auth{UID: "u-busy", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		pl.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-busy", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 		p := New(Config{Pool: pl, Upstream: up, Cooldown: cd, OpsLog: ops})
 		rec, body := callAccountCheckin(t, p, "u-busy")
 		if rec.Code != http.StatusOK || body["skip_reason"] != "concurrent" || hits.Load() != 0 {

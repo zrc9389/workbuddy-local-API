@@ -123,17 +123,16 @@ func NewDailyPlanManager(path string) *DailyPlanManager {
 // EnsurePlan 确保 plan_date == now 所在 CST 自然日，并返回计划与是否发生变更。
 // 日切时丢弃旧 Accounts，但把 08:00 截止线前仍未完成的 blackcat 槽位持久化到
 // CarryBlackcat；同一天新增 UID 只补抽该 UID，不改动已有槽位。
-func (m *DailyPlanManager) EnsurePlan(now time.Time, activeUIDs []string, cooldownUntil ...map[string]time.Time) (*DailyPlan, bool, error) {
-	plan, changed, _, err := m.ensurePlan(now, activeUIDs, cooldownUntil...)
+func (m *DailyPlanManager) EnsurePlan(now time.Time, activeUIDs []string) (*DailyPlan, bool, error) {
+	plan, changed, _, err := m.ensurePlan(now, activeUIDs)
 	return plan, changed, err
 }
 
 // ensurePlan additionally reports whether a brand-new day plan was generated.
 // Restart-time reloads of the same day's persisted plan must not look like a rollover.
-func (m *DailyPlanManager) ensurePlan(now time.Time, activeUIDs []string, cooldownUntil ...map[string]time.Time) (*DailyPlan, bool, bool, error) {
+func (m *DailyPlanManager) ensurePlan(now time.Time, activeUIDs []string) (*DailyPlan, bool, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cooldowns := firstCooldownMap(cooldownUntil)
 
 	if !m.loaded {
 		plan, err := loadDailyPlanFile(m.path)
@@ -164,10 +163,6 @@ func (m *DailyPlanManager) ensurePlan(now time.Time, activeUIDs []string, cooldo
 		}
 		floor := cstNow.Add(30 * time.Second)
 		clampNewPlan(floor, next)
-		nextDay := cstDayStart(cstNow)
-		for uid, acc := range next.Accounts {
-			clampNewAccount(nextDay, importCooldownFloor(uid, floor, cooldowns), acc)
-		}
 		m.plan = next
 		changed = true
 		rolledOver = true
@@ -231,7 +226,7 @@ func (m *DailyPlanManager) ensurePlan(now time.Time, activeUIDs []string, cooldo
 			if err != nil {
 				return nil, false, false, err
 			}
-			clampNewAccount(day, importCooldownFloor(uid, cstNow.Add(30*time.Second), cooldowns), acc)
+			clampNewAccount(day, cstNow.Add(30*time.Second), acc)
 			additions[uid] = acc
 		}
 		if len(additions) > 0 {
@@ -240,25 +235,8 @@ func (m *DailyPlanManager) ensurePlan(now time.Time, activeUIDs []string, cooldo
 			}
 			changed = true
 		}
-		if backfillMissingDaySlots(m.plan, cstNow, cooldowns) {
+		if backfillMissingDaySlots(m.plan, cstNow) {
 			changed = true
-		}
-		if len(cooldowns) > 0 {
-			day := cstDayStart(cstNow)
-			floor := cstNow.Add(30 * time.Second)
-			for uid, until := range cooldowns {
-				acc := m.plan.Accounts[uid]
-				if acc == nil {
-					continue
-				}
-				clampFloor := importCooldownFloor(uid, floor, map[string]time.Time{uid: until})
-				if !accountHasSlotBefore(acc, clampFloor) {
-					continue
-				}
-				if clampNewAccount(day, clampFloor, acc) {
-					changed = true
-				}
-			}
 		}
 	}
 
@@ -270,44 +248,17 @@ func (m *DailyPlanManager) ensurePlan(now time.Time, activeUIDs []string, cooldo
 	return m.plan, changed, rolledOver, nil
 }
 
-func firstCooldownMap(values []map[string]time.Time) map[string]time.Time {
-	if len(values) == 0 {
-		return nil
-	}
-	return values[0]
-}
-
-func importCooldownFloor(uid string, floor time.Time, cooldowns map[string]time.Time) time.Time {
-	if c, ok := cooldowns[uid]; ok && c.After(floor) {
-		return c
-	}
-	return floor
-}
-
-func accountHasSlotBefore(acc *AccountDayPlan, floor time.Time) bool {
-	if acc == nil {
-		return false
-	}
-	for _, slot := range acc.Slots {
-		if !slot.Executed && slot.PlannedAt > 0 && time.Unix(slot.PlannedAt, 0).In(cstZone).Before(floor) {
-			return true
-		}
-	}
-	return false
-}
-
 // backfillMissingDaySlots repairs already-loaded plans after upgrades. It only
 // adds a missing slot when a future minute still exists before its deadline,
 // and never rewrites existing executed/expired slots.
-func backfillMissingDaySlots(plan *DailyPlan, now time.Time, cooldownUntil ...map[string]time.Time) bool {
+func backfillMissingDaySlots(plan *DailyPlan, now time.Time) bool {
 	if plan == nil || len(plan.Accounts) == 0 {
 		return false
 	}
-	cooldowns := firstCooldownMap(cooldownUntil)
 	day := cstDayStart(now)
 	floor := now.Add(30 * time.Second)
 	changed := false
-	for uid, acc := range plan.Accounts {
+	for _, acc := range plan.Accounts {
 		if acc == nil {
 			continue
 		}
@@ -330,7 +281,7 @@ func backfillMissingDaySlots(plan *DailyPlan, now time.Time, cooldownUntil ...ma
 				occupied = append(occupied, time.Unix(slot.PlannedAt, 0).In(cstZone))
 			}
 		}
-		accFloor := importCooldownFloor(uid, floor, cooldowns)
+		accFloor := floor
 		for _, step := range dailyTaskSteps {
 			if _, ok := acc.Slots[step]; ok {
 				continue
@@ -590,32 +541,40 @@ func (m *DailyPlanManager) RescheduleMissedOnResume(now time.Time, activeUIDs []
 			missed = append(missed, step)
 		}
 
+		// Reserve room for every later missed step before placing the current
+		// one. Without this backward bound a travel fallback at 23:59 would
+		// leave no legal slot for growth after the mandatory 30m gap.
+		latest := make(map[string]time.Time, len(missed))
+		nextLatest := time.Time{}
+		for i := len(missed) - 1; i >= 0; i-- {
+			step := missed[i]
+			own := resumeLatestForSlot(step, acc.Slots[step], day, now)
+			if !nextLatest.IsZero() {
+				bound := nextLatest.Add(-dailyPlanMinSlotGap - time.Second)
+				if own.IsZero() || bound.Before(own) {
+					own = bound
+				}
+			}
+			latest[step] = own
+			if own.After(now) {
+				nextLatest = own
+			} else {
+				// This later step is already impossible; do not let it squeeze
+				// an earlier step that can still run.
+				nextLatest = time.Time{}
+			}
+		}
+
 		floor := now
 		for _, step := range missed {
 			slot := acc.Slots[step]
-			start, end := dailySlotWindow(step, day)
+			start, _ := dailySlotWindow(step, day)
+			upper := latest[step]
 			lower := floor
 			if start.After(lower) {
 				lower = start
 			}
-			lower = lower.Add(time.Duration(15+dailyCryptoInt64n(76)) * time.Second)
-			upper := end
-			if slot.DeadlineAt > 0 {
-				deadline := time.Unix(slot.DeadlineAt, 0).In(cstZone)
-				limit := deadline.Add(-2 * time.Minute)
-				if upper.IsZero() || limit.Before(upper) {
-					upper = limit
-				}
-			}
-			if upper.Before(lower) || !upper.After(now) {
-				if slot.DeadlineAt > 0 {
-					deadline := time.Unix(slot.DeadlineAt, 0).In(cstZone)
-					latest := deadline.Add(-time.Minute)
-					if latest.After(now) {
-						upper = latest
-					}
-				}
-			}
+			lower = lower.Add(resumeJitter(lower, upper))
 			if upper.Before(lower) || !upper.After(now) {
 				markExpired(uid, step, &slot)
 				acc.Slots[step] = slot
@@ -648,19 +607,70 @@ func pickResumeMinute(start, end time.Time, occupied []time.Time) time.Time {
 		return start
 	}
 	minutes := int(end.Sub(start)/time.Minute) + 1
-	for i := 0; i < 96; i++ {
-		at := start.Add(time.Duration(dailyCryptoInt64n(int64(minutes))) * time.Minute)
+	candidates := make([]time.Time, 0, minutes)
+	for i := 0; i < minutes; i++ {
+		at := randomSecondWithin(start.Add(time.Duration(i)*time.Minute), end)
 		if separatedFromAll(at, occupied) {
-			return at
+			candidates = append(candidates, at)
 		}
 	}
-	for i := 0; i < minutes; i++ {
-		at := start.Add(time.Duration(i) * time.Minute)
-		if separatedFromAll(at, occupied) {
-			return at
-		}
+	if len(candidates) > 0 {
+		return candidates[int(dailyCryptoInt64n(int64(len(candidates))))]
 	}
 	return start
+}
+
+// resumeLatestForSlot returns the latest placeable time for one missed slot.
+// If its own window has already closed, the official deadline is the fallback;
+// otherwise it is capped by the deadline safety margin.
+func resumeLatestForSlot(step string, slot TaskSlotPlan, day, now time.Time) time.Time {
+	_, end := dailySlotWindow(step, day)
+	latest := end
+	deadline := time.Time{}
+	if slot.DeadlineAt > 0 {
+		deadline = time.Unix(slot.DeadlineAt, 0).In(cstZone)
+	} else if at := slotDeadline(step, day); at > 0 {
+		deadline = time.Unix(at, 0).In(cstZone)
+	}
+	if !deadline.IsZero() {
+		if limit := deadline.Add(-2 * time.Minute); latest.IsZero() || !latest.After(now) || limit.Before(latest) {
+			latest = limit
+		}
+	}
+	if latest.IsZero() || !latest.After(now) {
+		if !deadline.IsZero() {
+			latest = deadline.Add(-time.Minute)
+		} else {
+			latest = end
+		}
+	}
+	return latest
+}
+
+const (
+	resumeJitterMin = 15 * time.Second
+	resumeJitterMax = 90 * time.Second
+)
+
+// resumeJitter returns a random 15..90s stagger, clamped to the room left
+// before upper so it can never make a still-placeable step expire.
+func resumeJitter(lower, upper time.Time) time.Duration {
+	room := upper.Sub(lower)
+	if room <= 0 {
+		return 0
+	}
+	maxJitter := int64(room / time.Second)
+	if maxSec := int64(resumeJitterMax / time.Second); maxJitter > maxSec {
+		maxJitter = maxSec
+	}
+	if maxJitter <= 0 {
+		return 0
+	}
+	minJitter := int64(resumeJitterMin / time.Second)
+	if maxJitter <= minJitter {
+		return time.Duration(dailyCryptoInt64n(maxJitter+1)) * time.Second
+	}
+	return time.Duration(minJitter+dailyCryptoInt64n(maxJitter-minJitter+1)) * time.Second
 }
 
 // UpdateCarrySlot applies fn to a carried blackcat slot and persists the result.
@@ -1107,17 +1117,15 @@ func pickFreeMinute(start, end time.Time, occupied []time.Time) time.Time {
 	if minuteCount <= 0 {
 		return start
 	}
-	for i := 0; i < 64; i++ {
-		at := start.Add(time.Duration(dailyCryptoInt64n(int64(minuteCount))) * time.Minute)
+	candidates := make([]time.Time, 0, minuteCount)
+	for i := 0; i < minuteCount; i++ {
+		at := randomSecondWithin(start.Add(time.Duration(i)*time.Minute), end)
 		if separatedFromAll(at, occupied) {
-			return at
+			candidates = append(candidates, at)
 		}
 	}
-	for i := 0; i < minuteCount; i++ {
-		at := start.Add(time.Duration(i) * time.Minute)
-		if separatedFromAll(at, occupied) {
-			return at
-		}
+	if len(candidates) > 0 {
+		return candidates[int(dailyCryptoInt64n(int64(len(candidates))))]
 	}
 	return start
 }
@@ -1459,7 +1467,8 @@ func pickSpacedSlot(step string, day time.Time, occupied []time.Time, prev *Acco
 		return time.Time{}, fmt.Errorf("daily plan: invalid %s window", step)
 	}
 	candidates := make([]time.Time, 0, 900)
-	for at := start; !at.After(end); at = at.Add(time.Minute) {
+	for minute := start; !minute.After(end); minute = minute.Add(time.Minute) {
+		at := randomSecondWithin(minute, end)
 		if separatedFromAll(at, occupied) {
 			candidates = append(candidates, at)
 		}
@@ -1510,6 +1519,43 @@ func dailySlotWindow(step string, day time.Time) (time.Time, time.Time) {
 	}
 }
 
+// displaySlotWindow shares the dispatch window constants but widens travel and
+// growth to the user-visible window: travel's second leg may claim until 22:30,
+// and growth is valid until 24:00.
+func displaySlotWindow(step string, day time.Time) (time.Time, time.Time) {
+	start, end := dailySlotWindow(step, day)
+	switch maintenance.CanonicalStep(step) {
+	case "travel":
+		end = day.Add(22*time.Hour + 30*time.Minute)
+	case "growth":
+		end = day.AddDate(0, 0, 1)
+	}
+	return start, end
+}
+
+// TaskWindowAt reports whether now falls inside the task's display window.
+// Token renewal has no official window and never sleeps. Blackcat crosses
+// midnight, so both the previous day's and today's sessions are checked.
+func TaskWindowAt(step string, now time.Time) (start, end time.Time, inWindow bool) {
+	name := maintenance.CanonicalStep(step)
+	if name == "token" {
+		return time.Time{}, time.Time{}, true
+	}
+	day := cstDayStart(now.In(cstZone))
+	if name == "blackcat" {
+		for _, d := range []time.Time{day.AddDate(0, 0, -1), day} {
+			s, e := displaySlotWindow(name, d)
+			if !now.Before(s) && !now.After(e) {
+				return s, e, true
+			}
+		}
+		s, e := displaySlotWindow(name, day)
+		return s, e, false
+	}
+	s, e := displaySlotWindow(name, day)
+	return s, e, !now.Before(s) && !now.After(e)
+}
+
 func slotDeadline(step string, day time.Time) int64 {
 	switch step {
 	case "checkin", "activity", "travel", "growth":
@@ -1529,6 +1575,22 @@ func separatedFromAll(at time.Time, occupied []time.Time) bool {
 		}
 	}
 	return true
+}
+
+// randomSecondWithin keeps the minute-level choice but adds a crypto-random
+// 0..59s offset without crossing end (a window/deadline boundary).
+func randomSecondWithin(at, end time.Time) time.Time {
+	if !end.After(at) {
+		return at
+	}
+	maxSec := int64(end.Sub(at) / time.Second)
+	if maxSec > 59 {
+		maxSec = 59
+	}
+	if maxSec <= 0 {
+		return at
+	}
+	return at.Add(time.Duration(dailyCryptoInt64n(maxSec+1)) * time.Second)
 }
 
 func scorePrevMap(prev *AccountPrevRecord, times map[string]time.Time) (int, int64) {
@@ -1570,15 +1632,10 @@ func circularSeconds(a, b int64) int64 {
 }
 
 // ComputeTravelSecondAt 在到站时刻后真随机延迟 15m~150m，并钳位到 now 所在 CST
-// 自然日的 22:30，避免二趟领奖跨出安全窗。
+// 自然日的 22:30，避免二趟领奖跨出安全窗。实现由 maintenance 共用，保证手动
+// 批次与自动排程写出同一口径的第二趟时间点。
 func ComputeTravelSecondAt(arriveAt, now time.Time) time.Time {
-	cstNow := now.In(cstZone)
-	cap := time.Date(cstNow.Year(), cstNow.Month(), cstNow.Day(), 22, 30, 0, 0, cstZone)
-	at := arriveAt.Add(dailyRandDurationSeconds(15*time.Minute, 150*time.Minute)).In(cstZone)
-	if at.After(cap) {
-		return cap
-	}
-	return at
+	return maintenance.TravelSecondAt(arriveAt, now)
 }
 
 func newPlanNonce() string {

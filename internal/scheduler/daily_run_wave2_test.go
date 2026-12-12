@@ -81,8 +81,8 @@ func TestRunDailyPlanExecutesSingleAccountSlotAndLogsNonce(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "tok1"})
-	p.Add(&auth.Auth{UID: "u2", AccessToken: "tok2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", AccessToken: "tok2"})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var roundCh = make(chan maintenance.RoundSummary, 4)
@@ -128,7 +128,7 @@ func TestRunDailyPlanExecutesSingleAccountSlotAndLogsNonce(t *testing.T) {
 func TestActivePlanUIDsExcludesBlockedAndSystemDisabled(t *testing.T) {
 	p := pool.New("")
 	for _, uid := range []string{"healthy", "blocked", "system-disabled", "manual-disabled"} {
-		p.Add(&auth.Auth{UID: uid, AccessToken: "at"})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, AccessToken: "at"})
 	}
 	p.Disable("blocked", "UNAUTHORIZED: token expired")
 	p.Disable("system-disabled", "quota exhausted")
@@ -152,7 +152,7 @@ func TestRunDailyPlanRollsOverMidnightCSTAndLogsNewPlan(t *testing.T) {
 	oldNow := time.Date(2026, 12, 8, 0, 0, 4, 0, cstZone)
 	path := newPlanFile(t, "2026-12-07", "fedcba9876543210fedcba9876543210", map[string]*AccountDayPlan{})
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	rolled := make(chan [3]any, 1)
@@ -215,7 +215,7 @@ func TestRunDailyPlanSchedulesTravelSecondAtFromArriveAt(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok"})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := New(Config{

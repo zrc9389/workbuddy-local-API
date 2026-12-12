@@ -24,7 +24,7 @@ func TestTokenCarryFollowupExecutesInside24hWindowAcrossMidnight(t *testing.T) {
 	// 10:00 CST check sees remain = 27h (>=24h), window opens tomorrow 01:00 CST.
 	cur := time.Date(2026, 12, 9, 10, 0, 0, 0, cstZone)
 	exp := time.Date(2026, 12, 11, 1, 0, 0, 0, cstZone)
-	p.Add(&auth.Auth{UID: "u-carry", AccessToken: "tok-0", RefreshToken: "rt-0", ExpiresAt: exp.Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-carry", AccessToken: "tok-0", RefreshToken: "rt-0", ExpiresAt: exp.Unix()})
 
 	var refreshHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,8 +44,8 @@ func TestTokenCarryFollowupExecutesInside24hWindowAcrossMidnight(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(Config{
-		Pool:          p,
-		Upstream:      &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL},
+		Pool:             p,
+		Upstream:         &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL},
 		Cooldown:         cd,
 		DailyPlanPath:    planPath,
 		BlackcatDisabled: true,
@@ -112,7 +112,7 @@ func TestTokenDailySlotSchedulesRecoverableRetryDespiteZeroDeadline(t *testing.T
 	cur := time.Date(2026, 12, 9, 10, 0, 0, 0, cstZone)
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-ret", AccessToken: "tok-0", RefreshToken: "rt-0", ExpiresAt: cur.Add(18 * time.Hour).Unix()})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ret", AccessToken: "tok-0", RefreshToken: "rt-0", ExpiresAt: cur.Add(18 * time.Hour).Unix()})
 
 	var refreshHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -136,9 +136,9 @@ func TestTokenDailySlotSchedulesRecoverableRetryDespiteZeroDeadline(t *testing.T
 	}
 	var summaries []maintenance.RoundSummary
 	s := New(Config{
-		Pool:          p,
-		Upstream:      &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL},
-		Cooldown:      cd,
+		Pool:            p,
+		Upstream:        &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL},
+		Cooldown:        cd,
 		DailyPlanPath:   planPath,
 		OnRoundComplete: func(rs maintenance.RoundSummary) { summaries = append(summaries, rs) },
 	})

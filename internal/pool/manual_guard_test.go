@@ -10,7 +10,7 @@ import (
 
 func TestWholeAccountGuardKnownBalanceAndManual(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u"})
 	p.SetBalanceGuard(100)
 	if p.Pick() == nil {
 		t.Fatal("unknown balance blocked")
@@ -36,14 +36,14 @@ func TestWholeAccountGuardKnownBalanceAndManual(t *testing.T) {
 func TestManualAndKnownBalancePersist(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.json")
 	p := New(path)
-	p.Add(&auth.Auth{UID: "u"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u"})
 	p.SetBalanceGuard(100)
 	p.SetCredits("u", 0, 1000)
 	p.SetManualDisabled("u", true)
 	p.Close()
 	q := New(path)
 	defer q.Close()
-	q.Add(&auth.Auth{UID: "u"})
+	q.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u"})
 	q.SetBalanceGuard(100)
 	s, _ := q.Status("u")
 	if !s.ManualDisabled || !s.BalanceKnown || !s.BalanceBlocked {
@@ -54,7 +54,7 @@ func TestManualAndKnownBalancePersist(t *testing.T) {
 func TestForceEnabledThreeStatePersistAndRecovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	p := New(path)
-	p.Add(&auth.Auth{UID: "u", Nickname: "Alpha"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u", Nickname: "Alpha"})
 	p.SetBalanceGuard(100)
 	p.SetCredits("u", 50, 1000)
 
@@ -88,7 +88,7 @@ func TestForceEnabledThreeStatePersistAndRecovery(t *testing.T) {
 
 	q := New(path)
 	defer q.Close()
-	q.Add(&auth.Auth{UID: "u", Nickname: "Alpha"})
+	q.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u", Nickname: "Alpha"})
 	q.SetBalanceGuard(100)
 	s, _ = q.Status("u")
 	if !s.ForceEnabled || s.BalanceBlocked {
@@ -107,7 +107,7 @@ func TestForceEnabledThreeStatePersistAndRecovery(t *testing.T) {
 
 	r := New(path)
 	defer r.Close()
-	r.Add(&auth.Auth{UID: "u", Nickname: "Alpha"})
+	r.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u", Nickname: "Alpha"})
 	r.SetBalanceGuard(100)
 	s, _ = r.Status("u")
 	if s.ForceEnabled {
@@ -117,7 +117,7 @@ func TestForceEnabledThreeStatePersistAndRecovery(t *testing.T) {
 
 func TestLowGuardWarnCallbackDeduplicatesUntilRecovery(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u", Nickname: "Alpha"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u", Nickname: "Alpha"})
 	var got []int64
 	p.SetOnBalanceGuard(func(_, _ string, credits, _ int64) { got = append(got, credits) })
 	p.SetBalanceGuard(100)
@@ -137,7 +137,7 @@ func TestLowGuardWarnCallbackDeduplicatesUntilRecovery(t *testing.T) {
 
 func TestForceEnabledSuppressesAutoLowGuardWarn(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u"})
 	p.SetBalanceGuard(100)
 	p.SetCredits("u", 10, 1000)
 	if err := p.SetForceEnabled("u", true); err != nil {

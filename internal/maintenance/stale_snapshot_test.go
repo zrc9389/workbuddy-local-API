@@ -16,7 +16,7 @@ func TestStartStepsResetsStaleUnselectedSnapshotWhileRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "acct-1", Nickname: "Alice"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "acct-1", Nickname: "Alice"})
 	started := make(chan struct{})
 	release := make(chan struct{})
 	s := New(p, func(ctx context.Context, step, _ string) (string, error) {
@@ -73,8 +73,8 @@ func TestStartStepsResetsStaleUnselectedSnapshotWhileRunning(t *testing.T) {
 
 func TestRunSkipsDeletionPendingAccounts(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "active", Nickname: "Active"})
-	p.Add(&auth.Auth{UID: "deleting", Nickname: "Deleting"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "active", Nickname: "Active"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "deleting", Nickname: "Deleting"})
 	p.BeginAccountDeletion("deleting")
 
 	var calls []string

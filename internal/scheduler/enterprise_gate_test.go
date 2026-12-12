@@ -71,7 +71,7 @@ func enterpriseTestScheduler(t *testing.T, enterprise bool) (*Scheduler, *record
 	srv := r.server()
 	t.Cleanup(srv.Close)
 
-	a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * time.Hour).Unix()}
 	if enterprise {
 		a.EnterpriseID = "ent-1"
 	}
@@ -132,15 +132,13 @@ func TestEnterpriseGateSkipsGrowthTasks(t *testing.T) {
 	}
 }
 
-// TestEnterpriseCheckinStillRefreshesCredits 企业号虽跳过签到，但**必须继续刷新额度**
-// （否则额度永远不更新，面板与 credit_floor 都失去数据源）——这正是只 skip 签到、
-// 不 continue 整轮的原因。
-func TestEnterpriseCheckinStillRefreshesCredits(t *testing.T) {
+// TestEnterpriseCheckinDoesNotQueryBalance 企业号跳过签到，也不再借签到查额度。
+func TestEnterpriseCheckinDoesNotQueryBalance(t *testing.T) {
 	s, r := enterpriseTestScheduler(t, true)
 	s.RunCheckinNow()
 
-	if !r.has("/get-enterprise-user-usage") {
-		t.Fatalf("企业号应走企业口径额度查询，实际请求=%v", r.snapshot())
+	if r.has("/get-enterprise-user-usage") {
+		t.Fatalf("企业号不应再查企业额度，实际请求=%v", r.snapshot())
 	}
 	if r.has("/billing/meter/get-user-resource") {
 		t.Errorf("企业号不应再走个人资源包端点，实际请求=%v", r.snapshot())
@@ -149,9 +147,8 @@ func TestEnterpriseCheckinStillRefreshesCredits(t *testing.T) {
 	if !ok {
 		t.Fatal("status not found")
 	}
-	// limitNum - round(credit) = 2000 - 812 = 1188。
-	if st.Credits != 1188 || st.CreditsTotal != 2000 {
-		t.Errorf("企业额度映射错误：credits=%d total=%d want 1188/2000", st.Credits, st.CreditsTotal)
+	if st.Credits != 0 || st.CreditsTotal != 0 {
+		t.Errorf("企业额度不应被签到更新：credits=%d total=%d", st.Credits, st.CreditsTotal)
 	}
 }
 

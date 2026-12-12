@@ -38,7 +38,7 @@ func (s *Scheduler) RunBlackcatAccount(ctx context.Context, uid string) (string,
 		return "账号不适用夜猫子", nil
 	}
 	if st, ok := s.cfg.Pool.Status(uid); ok && st.ImportCooldown {
-		return "导入冷却跳过", nil
+		return maintenance.SkipMessageNodeUnbound, nil
 	}
 	need, err := s.cfg.Upstream.BlackcatNeed(a)
 	if err != nil {
@@ -51,6 +51,7 @@ func (s *Scheduler) RunBlackcatAccount(ctx context.Context, uid string) (string,
 	if err != nil {
 		return "", err
 	}
+	s.ScheduleAccountRefreshAfterTask(uid)
 	return fmt.Sprintf("完成 %d 次夜间对话", ok), nil
 }
 
@@ -131,7 +132,6 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 			release()
 			break
 		}
-		creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 		need, err := s.cfg.Upstream.BlackcatNeed(a)
 		if err != nil {
 			log.Printf("blackcat %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
@@ -151,9 +151,9 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 			release()
 			continue
 		}
-		s.refreshSingleAccountCredits(a)
+		s.ScheduleAccountRefreshAfterTask(st.UID)
 		log.Printf("blackcat %s: 完成 %d 次夜间对话", logfmt.Label(a.UID, a.NicknameValue()), ok)
-		rt.recordSuccessCredits(st, fmt.Sprintf("完成 %d 次夜间对话", ok), true, maintenance.PositiveCreditsDelta(creditsBefore, maintenance.AccountCredits(s.cfg.Pool, st.UID)))
+		rt.recordSuccess(st, fmt.Sprintf("完成 %d 次夜间对话", ok), true)
 		release()
 		if !auto && !s.sleep(ctx, activityAccountDelay) {
 			return

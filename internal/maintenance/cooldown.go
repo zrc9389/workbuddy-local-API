@@ -193,6 +193,9 @@ type AccountReturnSummary struct {
 	FailureKind       string    `json:"failure_kind,omitempty"`
 	StartedAt         time.Time `json:"started_at,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at,omitempty"`
+	TravelClaimed     bool      `json:"travel_claimed,omitempty"`
+	TravelClaimedOn   string    `json:"travel_claimed_on,omitempty"`
+	TravelSecondAt    time.Time `json:"travel_second_at,omitempty"`
 }
 
 // skipDecision 是冷却判定唯一结果，Reason/Tag/NextAt 与 Skip 同步产生，避免调用方二次推导。

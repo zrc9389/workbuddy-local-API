@@ -25,7 +25,7 @@ import (
 func TestAccountDeletionRemovesDurableStoresAndJournal(t *testing.T) {
 	dir := t.TempDir()
 	authPath := filepath.Join(dir, "auth.json")
-	a := &auth.Auth{UID: "u1", Nickname: "A", AccessToken: "access", RefreshToken: "refresh", FilePath: authPath}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "A", AccessToken: "access", RefreshToken: "refresh", FilePath: authPath}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestAccountDeletionFailureCanRetryAfterRestart(t *testing.T) {
 	journal := filepath.Join(dir, "deletions.json")
 	authPath := filepath.Join(dir, "auth.json")
 	pl := pool.New(filepath.Join(dir, "state.json"))
-	a := &auth.Auth{UID: "u2", Nickname: "B", AccessToken: "access", RefreshToken: "refresh", FilePath: authPath}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", Nickname: "B", AccessToken: "access", RefreshToken: "refresh", FilePath: authPath}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestAccountDeletionFailureCanRetryAfterRestart(t *testing.T) {
 func TestAccountDeletionPreservesUnresolvedSpool(t *testing.T) {
 	dir := t.TempDir()
 	authPath := filepath.Join(dir, "auth.json")
-	a := &auth.Auth{UID: "u-spool", FilePath: authPath, AccessToken: "access", RefreshToken: "refresh"}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-spool", FilePath: authPath, AccessToken: "access", RefreshToken: "refresh"}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestCredentialQuarantinePrunesOnlyAfterSevenDays(t *testing.T) {
 func TestAccountDeletionPreservesUnattributableLegacyArchive(t *testing.T) {
 	dir := t.TempDir()
 	authPath := filepath.Join(dir, "auth.json")
-	a := &auth.Auth{UID: "u3", Nickname: "C", AccessToken: "access", RefreshToken: "refresh", FilePath: authPath}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u3", Nickname: "C", AccessToken: "access", RefreshToken: "refresh", FilePath: authPath}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func (failingDeleteSink) DeleteAccount(string) error { return os.ErrPermission }
 func TestConcurrentAccountDeletionDoesNotRestartCompletedDeletion(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "auth.json")
-	a := &auth.Auth{UID: "concurrent", FilePath: path, AccessToken: "secret-token"}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "concurrent", FilePath: path, AccessToken: "secret-token"}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestConcurrentAccountDeletionDoesNotRestartCompletedDeletion(t *testing.T) 
 func TestAccountDeletionDoesNotExposeStageError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "auth.json")
-	a := &auth.Auth{UID: "redact", FilePath: path, AccessToken: "secret-token"}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "redact", FilePath: path, AccessToken: "secret-token"}
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}

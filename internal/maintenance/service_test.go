@@ -15,7 +15,7 @@ import (
 func TestSixteenAccountsIncludeIsolatedAndManuallyDisabled(t *testing.T) {
 	p := pool.New("")
 	for i := 0; i < 16; i++ {
-		p.Add(&auth.Auth{UID: fmt.Sprintf("u%02d", i)})
+		p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: fmt.Sprintf("u%02d", i)})
 	}
 	p.Disable("u07", "invalid token")
 	p.SetManualDisabled("u07", true)
@@ -80,7 +80,7 @@ func TestSixteenAccountsIncludeIsolatedAndManuallyDisabled(t *testing.T) {
 
 func TestUnifiedRunReportsRealOutcomesAndRejectsOverlap(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u"})
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	calls := 0
@@ -148,7 +148,7 @@ func TestInitialStatusContainsPendingTasks(t *testing.T) {
 
 func TestPauseWaitsForCurrentAccountAndResumes(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "test-account"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "test-account"})
 	started := make(chan string, 4)
 	release := make(chan struct{})
 	s := New(p, func(ctx context.Context, step, _ string) (string, error) {

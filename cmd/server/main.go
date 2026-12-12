@@ -125,6 +125,15 @@ func newRestartTrigger(requested *atomic.Bool, cancel context.CancelFunc, delay 
 	}
 }
 
+func scheduleMaintenanceRefresh(step, uid string, result maintenance.StepResult, err error, schedule func(string)) {
+	if schedule == nil || err != nil || result.State != "done" {
+		return
+	}
+	if maintenance.CanonicalStep(step) == "checkin" || result.RefreshAfterSuccess {
+		schedule(uid)
+	}
+}
+
 func main() {
 	if err := run(); err != nil {
 		if errors.Is(err, errRestartRequested) {
@@ -277,7 +286,7 @@ func run() error {
 	p.SetDegrade(cfg.Pool.DegradeThreshold, cfg.DegradeCooldownDur, cfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(cfg.SoftRateMaxDur)                 // 软冷却指数退避封顶（soft_rate_max，默认 2h）
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
-	p.SetBalanceGuard(cfg.Pool.CreditFloor) // 积分保底（默认 0 = 关闭）
+	p.SetBalanceGuard(cfg.Pool.CreditFloor)              // 积分保底（默认 0 = 关闭）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
 
@@ -363,6 +372,9 @@ func run() error {
 		if e := demo.Seed(p, cfg.AuthDir); e != nil {
 			log.Fatalf("demo seed: %v", e)
 		}
+		for _, st := range p.List() {
+			p.SetEgressBound(st.UID, true)
+		}
 	}
 	p.SetOnAutoDisable(func(uid, name, reason string) {
 		label := strings.TrimSpace(name)
@@ -408,20 +420,18 @@ func run() error {
 			return cfg.Schedule.GrowthHours
 		}(),
 		// 快过期积分优先消耗：签到/余额刷新按此窗口分桶（issue:积分过期）。
-		ExpiringSoonWindow: cfg.ExpiringSoonDur,
-		CheckinDisabled:    !cfg.Schedule.CheckinEnabled,
-		TravelDisabled:     !cfg.Schedule.TravelEnabled,
-		ActivityDisabled:   !cfg.Schedule.ActivityEnabled,
-		KeepaliveDisabled:  !cfg.Schedule.KeepaliveEnabled,
-		BlackcatDisabled:   !cfg.Schedule.BlackcatEnabled,
-		GrowthDisabled:     !cfg.Schedule.GrowthEnabled,
-		// 定时保号与余额刷新任务是否覆盖手动禁用账号（缺省 false = 禁用即跳过；401 隔离账号恒跳过）。
-		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
-		Cooldown:               cooldownStore,
-		SkipDisabledInTasks:    true,
-		SignedWakeupOffsetMax:  5 * time.Minute,
-		DailyPlanPath:          stateSibling(cfg.StateFile, "scheduler-daily-plan.json"),
-		Coordinator:            coordinator,
+		ExpiringSoonWindow:    cfg.ExpiringSoonDur,
+		CheckinDisabled:       !cfg.Schedule.CheckinEnabled,
+		TravelDisabled:        !cfg.Schedule.TravelEnabled,
+		ActivityDisabled:      !cfg.Schedule.ActivityEnabled,
+		KeepaliveDisabled:     !cfg.Schedule.KeepaliveEnabled,
+		BlackcatDisabled:      !cfg.Schedule.BlackcatEnabled,
+		GrowthDisabled:        !cfg.Schedule.GrowthEnabled,
+		Cooldown:              cooldownStore,
+		SkipDisabledInTasks:   true,
+		SignedWakeupOffsetMax: 5 * time.Minute,
+		DailyPlanPath:         stateSibling(cfg.StateFile, "scheduler-daily-plan.json"),
+		Coordinator:           coordinator,
 		OnScheduleSkipped: func(kind string, slot time.Time, pending int) {
 			cstSlot := slot.In(maintenance.CSTZone)
 			opsLog.Record(opslog.Event{
@@ -461,7 +471,7 @@ func run() error {
 		panel.EnsureDailyAutoTaskOps(opsLog, time.Now())
 		opsLog.Record(dailyPlanRolloverEvent(planDate, planNonce, accounts, time.Now()))
 	})
-	log.Print("维护任务按 schedule 配置定时执行；余额刷新按配置间隔运行")
+	log.Print("维护任务按 schedule 配置定时执行；余额刷新仅由任务成功后的单账号延迟票与手动接口触发")
 
 	// 管理面板日志镜像：标准 log（stderr）与 chat 表格日志（stdout）双路复制进
 	// 面板环形缓冲，供 /panel/api/logs 读取；控制台输出行为完全不变。
@@ -500,6 +510,7 @@ func run() error {
 		AccountStaggerMax: 2200 * time.Millisecond,
 		Coordinator:       coordinator,
 	})
+	taskService.SetAccountRefreshHook(sch.ScheduleAccountRefreshAfterTask)
 	maintenanceResultAction := maintenance.UpstreamResultAction(p, up)
 	maint := maintenance.New(p, nil)
 	if deletedBlacklist != nil {
@@ -519,6 +530,7 @@ func run() error {
 				return maintenance.StepResult{Message: msg}, err
 			}
 			result, err := maintenanceResultAction(ctx, step, uid)
+			scheduleMaintenanceRefresh(step, uid, result, err, sch.ScheduleAccountRefreshAfterTask)
 			if err != nil && step == "token" {
 				if status, ok := p.Status(uid); ok && status.Blocked {
 					requestLog.Begin()
@@ -526,9 +538,6 @@ func run() error {
 				}
 			}
 			return result, err
-		},
-		PostRoundRefresh: func(ctx context.Context) {
-			sch.RunBalanceRefreshContext(ctx)
 		},
 		OnRoundComplete: func(sum maintenance.RoundSummary) {
 			panel.RecordTaskRoundOps(opsLog, sum)
@@ -921,25 +930,18 @@ func run() error {
 		demo.SeedAudit(opsLog, maint)
 		go demo.Feed(ctx, p, rec, requestLog)
 	}
-	// 后台维护任务由 scheduler 统一按配置时点执行；余额刷新独立按分钟间隔运行。
-	// 两个循环都绑定服务 ctx，收到 SIGTERM 时会及时退出。
-	go watchImportCooldowns(ctx, p, sch, maint)
+	// 后台维护任务与单账号余额刷新队列都绑定服务 ctx，收到 SIGTERM 时及时退出。
 	go sch.Run(ctx)
-	// 无条件启动余额刷新协程：初始间隔 <= 0 时内部会安全阻塞等待 rearmBalance，
-	// 解决开机关闭、运行期热开启 balance_refresh_enabled 后无法激活的冷启动死锁。
-	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
+	sch.StartRefreshQueue(ctx)
 
 	// 绑定轻量只读遥测快照数据源：供未登录开屏阶段高频（1秒）滑动采样
 	if localAuth != nil && pn != nil {
 		localAuth.SetTelemetryProvider(pn.TelemetrySnapshot)
 	}
 
-	// 绑定开机真预加载：当用户访问首页加载动画（69%~100%）时，
-	// 后台并发刷新所有可用账号的最新余额并落盘，用优雅的动画掩盖上游网络耗时，
-	// 并提前预热用量聚合与错误日志快照
+	// 绑定开机真预加载：只预热本地用量聚合与错误日志快照，不请求上游。
 	if up != nil && sch != nil && localAuth != nil && localAuth.Preload() != nil {
 		localAuth.SetOnLoginSuccess(func() {
-			sch.RunBalanceRefreshNow()
 			if rec != nil {
 				rec.Rollup(time.Now())
 			}
@@ -981,44 +983,6 @@ func installPreloadProvider(pm *localauth.PreloadManager) {
 	pm.SetProvider(func() ([]byte, error) {
 		return pm.DefaultSensitiveData()
 	})
-}
-
-// watchImportCooldowns 用绑定服务 ctx 的轻量轮询发现导入冷却到期，唤醒调度器与
-// 维护服务刷新计划/状态。它不发起上游请求，避免 90 秒结束时形成额外流量。
-func watchImportCooldowns(ctx context.Context, p *pool.Pool, sch *scheduler.Scheduler, maint *maintenance.Service) {
-	if p == nil || sch == nil {
-		return
-	}
-	known := map[string]time.Time{}
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		now := time.Now()
-		for _, st := range p.List() {
-			if st.UID != "" && st.ImportCooldown && !st.ImportCooldownUntil.IsZero() {
-				known[st.UID] = st.ImportCooldownUntil
-			}
-		}
-		expired := false
-		for uid, until := range known {
-			if !now.Before(until) {
-				delete(known, uid)
-				expired = true
-			}
-		}
-		if expired {
-			sch.NotifyPoolChanged()
-			if maint != nil {
-				maint.NotifyAccountsChanged()
-			}
-		}
-		timer.Reset(time.Second)
-	}
 }
 
 // scheduleCrashRecovery 检测上次异常中断遗留的断点任务：立即记录 B2 异常中断事件，延迟后自动补跑未执行项。
@@ -1149,7 +1113,7 @@ func panelListenPath(listen string) string {
 // 热生效范围（设计取舍）：
 //   - cooldown.soft_rate / features.sanitize_blacklist_fingerprints → livecfg 快照
 //   - pool.* → pool.SetBreaker/SetMaxInFlight/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring/SetCreditFloor
-//   - schedule.* → scheduler.Reconfigure/SetBalanceInterval/SetExpiringSoonWindow
+//   - schedule.* → scheduler.Reconfigure/SetExpiringSoonWindow
 //
 // 需重启（涉及监听地址、HTTP client 超时、auth_dir 等装配期依赖）：
 //   - listen / auth_dir / state_file / upstream.* / upstash.* / session_sticky.*（TTL 类）
@@ -1242,7 +1206,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetDegrade(newCfg.Pool.DegradeThreshold, newCfg.DegradeCooldownDur, newCfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(newCfg.SoftRateMaxDur)
 	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
-	p.SetBalanceGuard(newCfg.Pool.CreditFloor) // 积分保底热生效（0 = 关闭）
+	p.SetBalanceGuard(newCfg.Pool.CreditFloor)              // 积分保底热生效（0 = 关闭）
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
@@ -1253,9 +1217,6 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		!newCfg.Schedule.CheckinEnabled, !newCfg.Schedule.TravelEnabled,
 		!newCfg.Schedule.ActivityEnabled, !newCfg.Schedule.KeepaliveEnabled, !newCfg.Schedule.BlackcatEnabled,
 		!newCfg.Schedule.GrowthEnabled)
-	sch.SetBalanceInterval(newCfg.BalanceRefreshInterval)
-	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
-
 	return restartRequiredFields(newCfg), nil
 }
 

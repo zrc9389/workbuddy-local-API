@@ -88,6 +88,9 @@ func (p *Panel) AccountSetProxy(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "could not persist account proxy")
 		return
 	}
+	if p.cfg.Pool != nil {
+		p.cfg.Pool.SetEgressBound(a.UID, strings.TrimSpace(*v.Proxy) != "")
+	}
 	if p.cfg.Upstream != nil {
 		p.cfg.Upstream.ForgetTransport(a.UID)
 	}

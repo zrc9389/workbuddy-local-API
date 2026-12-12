@@ -8,9 +8,10 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 )
 
-// 任务展示终态：由后端统一判定，Web 与移动端共用同一口径，避免双端各算各的。
+// 任务展示终态：由后端统一判定，Web 与移动端共用同一口径。
 //
-// 优先级：报错 > 全冷却/全停用/全跳过 > 正常(全部终态) > 待完成(到点未跑完) > 待执行(未到点) > 执行中。
+// 单个账号按顺序判定，命中即停：执行中 > 报错 > 今日完成 > 冷却/停用/跳过 >
+// 窗口外休眠 > 窗口内未到抽签点待执行 > 已到点未跑完待完成。
 type taskDisplay struct {
 	State     string `json:"display_state,omitempty"`
 	Reason    string `json:"state_reason,omitempty"`
@@ -20,19 +21,28 @@ type taskDisplay struct {
 }
 
 type taskDisplayCounts struct {
-	done     int
-	cooldown int
-	disabled int
-	skipped  int
-	failed   int
-	pending  int
+	running    int
+	failed     int
+	done       int
+	cooldown   int
+	disabled   int
+	skipped    int
+	dormant    int
+	waiting    int
+	pendingRun int
+	pending    int
+	total      int
+	plannedAt  int64
+	inWindow   bool
 }
 
 func accountSkipKind(acct maintenance.AccountResult) (cooldown, disabled, skipped bool) {
 	reason := strings.ToLower(strings.TrimSpace(acct.SkipReason))
-	// 导入冷却属于预渲染的不可执行状态，不能计入「冷却」，否则未执行任务会整行显示冷却。
-	if acct.DisabledSkipped || reason == "disabled" || reason == "import_cooldown" || strings.Contains(acct.Message, "导入冷却") {
+	if acct.DisabledSkipped || reason == "disabled" {
 		return false, true, false
+	}
+	if reason == maintenance.SkipReasonNodeUnbound || strings.TrimSpace(acct.Message) == maintenance.SkipMessageNodeUnbound {
+		return true, false, false
 	}
 	if reason == "cooldown" || strings.Contains(acct.Message, "冷却") {
 		return true, false, false
@@ -40,30 +50,114 @@ func accountSkipKind(acct maintenance.AccountResult) (cooldown, disabled, skippe
 	return false, false, true
 }
 
-func classifyStepAccounts(step maintenance.Step) taskDisplayCounts {
-	var counts taskDisplayCounts
-	accounts := step.Accounts
-	if len(accounts) == 0 {
-		// 本轮尚无执行结果：只按聚合计数推导，预渲染账号（暂停/停用/导入冷却）不计入终态，
-		// 否则刚导入的账号会让整行任务误显示「冷却」。
-		counts.done = maxInt(step.Completed, 0)
-		counts.failed = maxInt(step.Failed, 0)
-		counts.skipped = maxInt(step.Skipped, 0)
-		total := maxInt(step.Total, counts.done+counts.failed+counts.skipped+len(step.PreAccounts))
-		counts.pending = maxInt(total-counts.done-counts.failed-counts.skipped-len(step.PreAccounts), 0)
-		return counts
+func travelClaimedToday(acct maintenance.AccountResult, now time.Time) bool {
+	today := maintenance.CSTDate(now)
+	if acct.TravelClaimed {
+		return acct.TravelClaimedOn == "" || acct.TravelClaimedOn == today
 	}
-	for _, acct := range accounts {
+	// Legacy snapshots predate the explicit marker. Claim messages are stable
+	// and keep a truly claimed row from regressing after an upgrade.
+	msg := acct.Message
+	if !strings.Contains(msg, "已领取旅行奖励") && !strings.Contains(msg, "已领奖") {
+		return false
+	}
+	if acct.UpdatedAt.IsZero() {
+		return true
+	}
+	return maintenance.CSTDate(acct.UpdatedAt) == today
+}
+
+func travelNotApplicable(acct maintenance.AccountResult) bool {
+	return strings.Contains(acct.Message, "不适用旅行")
+}
+
+func travelStillRunning(acct maintenance.AccountResult) bool {
+	return strings.EqualFold(strings.TrimSpace(acct.SkipReason), maintenance.OutcomeTraveling) ||
+		strings.Contains(acct.Message, "旅行中")
+}
+
+func accountTerminalForStep(stepName string, acct maintenance.AccountResult, now time.Time) bool {
+	state := strings.ToLower(strings.TrimSpace(acct.State))
+	switch {
+	case state == "failed" || acct.Expired:
+		return true
+	case state == "done":
+		return stepName != "travel" || travelClaimedToday(acct, now) || travelNotApplicable(acct)
+	case state == "skipped":
+		if stepName == "travel" && travelStillRunning(acct) {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func planSlot(plan *scheduler.DailyPlan, uid, step string) (scheduler.TaskSlotPlan, bool) {
+	if plan == nil || strings.TrimSpace(uid) == "" {
+		return scheduler.TaskSlotPlan{}, false
+	}
+	day := plan.Accounts[uid]
+	if day == nil {
+		return scheduler.TaskSlotPlan{}, false
+	}
+	slot, ok := day.Slots[step]
+	return slot, ok
+}
+
+func accountPendingPlannedAt(stepName string, plan *scheduler.DailyPlan, uid string, acct maintenance.AccountResult) int64 {
+	slot, ok := planSlot(plan, uid, stepName)
+	if !ok {
+		return 0
+	}
+	state := strings.ToLower(strings.TrimSpace(acct.State))
+	if stepName == "travel" && slot.SecondAt > 0 && (slot.Executed || state == "waiting" || state == "done" || state == "skipped") {
+		return slot.SecondAt
+	}
+	return slot.PlannedAt
+}
+
+func classifyPending(counts *taskDisplayCounts, now time.Time, plannedAt int64) {
+	counts.pending++
+	if plannedAt > 0 && (counts.plannedAt == 0 || plannedAt < counts.plannedAt) {
+		counts.plannedAt = plannedAt
+	}
+	switch {
+	case !counts.inWindow:
+		counts.dormant++
+	case plannedAt > 0 && now.Unix() >= plannedAt:
+		counts.pendingRun++
+	default:
+		counts.waiting++
+	}
+}
+
+func classifyStepAccounts(step maintenance.Step, plan *scheduler.DailyPlan, now time.Time) taskDisplayCounts {
+	stepName := maintenance.CanonicalStep(step.Name)
+	_, _, inWindow := scheduler.TaskWindowAt(stepName, now)
+	counts := taskDisplayCounts{inWindow: inWindow}
+	known := make(map[string]bool, len(step.Accounts)+len(step.PreAccounts))
+
+	add := func(acct maintenance.AccountResult) {
+		uid := strings.TrimSpace(acct.UID)
+		if uid != "" {
+			if known[uid] {
+				return
+			}
+			known[uid] = true
+		}
+		counts.total++
 		state := strings.ToLower(strings.TrimSpace(acct.State))
-		if state == "done" {
-			counts.done++
-			continue
-		}
-		if state == "failed" || acct.Expired {
+		switch {
+		case state == "running":
+			counts.running++
+		case state == "failed" || acct.Expired:
 			counts.failed++
-			continue
-		}
-		if state == "skipped" {
+		case state == "done" && (stepName != "travel" || travelClaimedToday(acct, now) || travelNotApplicable(acct)):
+			counts.done++
+		case state == "skipped" && stepName == "travel" && travelStillRunning(acct):
+			classifyPending(&counts, now, accountPendingPlannedAt(stepName, plan, uid, acct))
+		case state == "skipped":
 			cooldown, disabled, skipped := accountSkipKind(acct)
 			switch {
 			case cooldown:
@@ -73,20 +167,33 @@ func classifyStepAccounts(step maintenance.Step) taskDisplayCounts {
 			case skipped:
 				counts.skipped++
 			}
-			continue
+		default:
+			classifyPending(&counts, now, accountPendingPlannedAt(stepName, plan, uid, acct))
 		}
-		counts.pending++
 	}
-	if step.Expired > 0 {
-		counts.failed = maxInt(counts.failed, step.Expired)
+
+	if len(step.Accounts) == 0 {
+		counts.done = maxInt(step.Completed, 0)
+		counts.failed = maxInt(step.Failed, 0)
+		counts.skipped = maxInt(step.Skipped, 0)
+		counts.total = counts.done + counts.failed + counts.skipped
 	}
-	// 账号明细可能只含本轮已处理账号；用 step.Total 补齐未处理数量，避免误判为已全部完成。
-	if step.Total > 0 {
-		terminal := counts.done + counts.cooldown + counts.disabled + counts.skipped + counts.failed
-		// PreAccounts 是本轮不参与执行的预渲染账号（暂停/隔离/封禁），不计入待执行。
-		preRendered := len(step.PreAccounts)
-		if extra := step.Total - terminal - preRendered; extra > counts.pending {
-			counts.pending = extra
+	for _, acct := range step.Accounts {
+		add(acct)
+	}
+	for _, acct := range step.PreAccounts {
+		add(acct)
+	}
+	if step.Expired > counts.failed {
+		counts.failed = step.Expired
+	}
+
+	unknown := maxInt(step.Total-counts.total, 0)
+	if unknown > 0 {
+		plannedAt := earliestPendingPlannedAt(step, plan, now)
+		for i := 0; i < unknown; i++ {
+			counts.total++
+			classifyPending(&counts, now, plannedAt)
 		}
 	}
 	return counts
@@ -95,68 +202,81 @@ func classifyStepAccounts(step maintenance.Step) taskDisplayCounts {
 // resolveTaskDisplay 计算 step 的展示终态与排程上下文。
 func resolveTaskDisplay(step maintenance.Step, plan *scheduler.DailyPlan, now time.Time) taskDisplay {
 	switch step.State {
-	case "paused", "dormant", "no_permission", "cancelled":
+	case "paused", "dormant", "cancelled":
 		return taskDisplay{State: step.State}
+	case "no_permission":
+		// An empty token row has no permission; a token row with account results
+		// must still be judged by account order (waiting/pending_run/done).
+		if maintenance.CanonicalStep(step.Name) != "token" || (len(step.Accounts) == 0 && len(step.PreAccounts) == 0 && step.Total == 0) {
+			return taskDisplay{State: step.State}
+		}
 	case "running":
 		return taskDisplay{State: "running"}
 	}
-	counts := classifyStepAccounts(step)
-	if counts.failed > 0 {
-		return taskDisplay{State: "error", Pending: counts.pending}
-	}
-	total := counts.done + counts.cooldown + counts.disabled + counts.skipped + counts.failed + counts.pending
-	if counts.pending == 0 {
-		if total == 0 {
-			return taskDisplay{State: "waiting"}
-		}
-		switch {
-		case total > 0 && counts.cooldown == total:
-			return taskDisplay{State: "cooldown"}
-		case total > 0 && counts.disabled == total:
-			return taskDisplay{State: "disabled"}
-		case total > 0 && counts.cooldown+counts.disabled+counts.skipped == total:
-			return taskDisplay{State: "skipped"}
-		default:
-			return taskDisplay{State: "done"}
-		}
-	}
-	plannedAt := earliestPendingPlannedAt(step, plan)
-	inWindow := plannedAt > 0 && now.Unix() >= plannedAt
+	counts := classifyStepAccounts(step, plan, now)
 	state := "waiting"
-	if inWindow || counts.done+counts.cooldown+counts.disabled+counts.skipped > 0 {
+	switch {
+	case counts.total == 0:
+		if !counts.inWindow {
+			state = "dormant"
+		}
+	case counts.running > 0:
+		state = "running"
+	case counts.cooldown == counts.total:
+		state = "cooldown"
+	case counts.disabled == counts.total:
+		state = "disabled"
+	case counts.skipped == counts.total:
+		state = "skipped"
+	case counts.failed > 0:
+		state = "error"
+	case counts.done+counts.cooldown+counts.disabled+counts.skipped == counts.total:
+		state = "done"
+	case counts.pendingRun > 0:
 		state = "pending_run"
+	case counts.waiting > 0:
+		state = "waiting"
+	default:
+		state = "dormant"
 	}
-	return taskDisplay{State: state, PlannedAt: plannedAt, Pending: counts.pending, InWindow: inWindow}
+	return taskDisplay{State: state, PlannedAt: counts.plannedAt, Pending: counts.pending, InWindow: counts.inWindow}
 }
 
-func earliestPendingPlannedAt(step maintenance.Step, plan *scheduler.DailyPlan) int64 {
+// earliestPendingPlannedAt returns the earliest plan time among accounts that
+// are not terminal for this step. It is used only for accounts not yet present
+// in the maintenance snapshot, never as a shortcut to call the whole row
+// "pending_run".
+func earliestPendingPlannedAt(step maintenance.Step, plan *scheduler.DailyPlan, now time.Time) int64 {
 	if plan == nil {
 		return 0
 	}
 	stepName := maintenance.CanonicalStep(step.Name)
-	uids := map[string]bool{}
+	terminal := make(map[string]bool, len(step.Accounts)+len(step.PreAccounts))
 	for _, acct := range step.Accounts {
-		uids[acct.UID] = true
+		if strings.TrimSpace(acct.UID) != "" && accountTerminalForStep(stepName, acct, now) {
+			terminal[acct.UID] = true
+		}
 	}
-	if len(uids) == 0 {
-		for _, acct := range step.PreAccounts {
-			uids[acct.UID] = true
+	for _, acct := range step.PreAccounts {
+		if strings.TrimSpace(acct.UID) != "" && accountTerminalForStep(stepName, acct, now) {
+			terminal[acct.UID] = true
 		}
 	}
 	var earliest int64
 	for uid, day := range plan.Accounts {
-		if day == nil {
-			continue
-		}
-		if len(uids) > 0 && !uids[uid] {
+		if day == nil || terminal[uid] {
 			continue
 		}
 		slot, ok := day.Slots[stepName]
-		if !ok || slot.Executed || slot.PlannedAt <= 0 {
+		if !ok || slot.PlannedAt <= 0 {
 			continue
 		}
-		if earliest == 0 || slot.PlannedAt < earliest {
-			earliest = slot.PlannedAt
+		at := slot.PlannedAt
+		if stepName == "travel" && slot.SecondAt > 0 && slot.Executed {
+			at = slot.SecondAt
+		}
+		if earliest == 0 || at < earliest {
+			earliest = at
 		}
 	}
 	return earliest

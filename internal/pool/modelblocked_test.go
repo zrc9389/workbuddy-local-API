@@ -16,8 +16,8 @@ import (
 // 且带出账号数、最早解封时间与上游原因。
 func TestModelBlockedAllAccountsCooled(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	base := time.Now()
 	// 两个号对同一模型都有冷却，解封时间不同 → 应取最早的。
 	p.mu.Lock()
@@ -49,8 +49,8 @@ func TestModelBlockedAllAccountsCooled(t *testing.T) {
 // ——否则会把「在途占满/积分保底」导致的选号失败误报成模型问题。
 func TestModelBlockedOneAccountStillServes(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.mu.Lock()
 	p.byUID["u1"].modelCooldowns = map[string]modelCooldown{
 		"glm-5.3": {Until: time.Now().Add(time.Hour), Reason: "11102 ..."},
@@ -73,8 +73,8 @@ func TestModelBlockedOneAccountStillServes(t *testing.T) {
 // 既不构成"还能服务"的证明，也不该被算进被挡账号数。
 func TestModelBlockedDisabledDoesNotCount(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.mu.Lock()
 	p.byUID["u1"].modelCooldowns = map[string]modelCooldown{
 		"glm-5.3": {Until: time.Now().Add(time.Hour), Reason: "11102 ..."},
@@ -95,7 +95,7 @@ func TestModelBlockedDisabledDoesNotCount(t *testing.T) {
 // ——口径必须与选号的 modelCooled 一致，否则会把"其实能调"的模型报成不可用。
 func TestModelBlockedAuditOnlyNotBlocking(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.mu.Lock()
 	p.byUID["u1"].modelCooldowns = map[string]modelCooldown{
 		"glm-5.3": {Until: time.Now().Add(time.Hour), Reason: "audit", AuditOnly: true},
@@ -110,7 +110,7 @@ func TestModelBlockedAuditOnlyNotBlocking(t *testing.T) {
 // TestModelBlockedExpiredNotBlocking 已过期的冷却不算阻塞。
 func TestModelBlockedExpiredNotBlocking(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.mu.Lock()
 	p.byUID["u1"].modelCooldowns = map[string]modelCooldown{
 		"glm-5.3": {Until: time.Now().Add(-time.Minute), Reason: "11102 ..."},
@@ -131,7 +131,7 @@ func TestModelBlockedEmptyInputs(t *testing.T) {
 		t.Fatalf("空池不应判定为模型阻塞：%+v", st)
 	}
 	// 空模型名
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	if st := p.ModelBlocked(""); st.Blocked {
 		t.Fatalf("空模型名不应判定为模型阻塞：%+v", st)
 	}
@@ -141,7 +141,7 @@ func TestModelBlockedEmptyInputs(t *testing.T) {
 // BlockModelClear 清除后应恢复——覆盖真实的写入/清除通道，而不是只手搓 map。
 func TestModelBlockedThenClear(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 
 	p.BlockModelBackoff("u1", "glm-5.3", "11102 model [glm-5.3] service info not found")
 	st := p.ModelBlocked("glm-5.3")
@@ -163,8 +163,8 @@ func TestModelBlockedThenClear(t *testing.T) {
 // 否则一个暂停的健康号会掩盖「其余号全被模型级冷却挡住」）。
 func TestModelBlockedPausedDoesNotMaskBlock(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	p.Add(&auth.Auth{UID: "u2"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
 	p.mu.Lock()
 	p.byUID["u1"].modelCooldowns = map[string]modelCooldown{
 		"glm-5.3": {Until: time.Now().Add(time.Hour), Reason: "11102 ..."},
@@ -198,7 +198,7 @@ func TestModelBlockTTLShortEnoughToSelfHeal(t *testing.T) {
 	}
 
 	poolInst := New("")
-	poolInst.Add(&auth.Auth{UID: "u1"})
+	poolInst.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	expectedTTLs := []time.Duration{
 		2 * time.Minute,
 		4 * time.Minute,
@@ -234,7 +234,7 @@ func TestModelBlockTTLShortEnoughToSelfHeal(t *testing.T) {
 //   - 已有未过期冷却时不得缩短或延长既有截止。
 func TestCooldownModelBusy(t *testing.T) {
 	poolInst := New("")
-	poolInst.Add(&auth.Auth{UID: "u1"})
+	poolInst.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 
 	// 防御边界：空参数与未知账号安全忽略。
 	poolInst.CooldownModelBusy("", "glm-5.3", "14003 busy")
@@ -308,7 +308,7 @@ func TestCooldownModelBusy(t *testing.T) {
 // 且不影响 6004 与 14003 等独立模型冷却。
 func TestBlockModelClearClears11158(t *testing.T) {
 	poolInst := New("")
-	poolInst.Add(&auth.Auth{UID: "u1"})
+	poolInst.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 
 	poolInst.BlockModelBackoff("u1", "claude-opus-4-6", "11158 model not allowed")
 	poolInst.BlockModelBackoff("u1", "glm-5.3", "11102 model not found")
@@ -341,9 +341,9 @@ func TestBlockModelClearClears11158(t *testing.T) {
 // TestModelBlockedReasons 验证 ModelBlocked 汇总所有冷却账号的非空 Reason 并忽略空字符串。
 func TestModelBlockedReasons(t *testing.T) {
 	poolInst := New("")
-	poolInst.Add(&auth.Auth{UID: "u1"})
-	poolInst.Add(&auth.Auth{UID: "u2"})
-	poolInst.Add(&auth.Auth{UID: "u3"})
+	poolInst.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
+	poolInst.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
+	poolInst.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u3"})
 
 	expiry := time.Now().Add(2 * time.Minute)
 	poolInst.mu.Lock()
@@ -368,7 +368,7 @@ func TestModelBlockedReasons(t *testing.T) {
 	}
 
 	// 若存在仍可服务账号，Reasons 应随 Blocked=false 返回 nil。
-	poolInst.Add(&auth.Auth{UID: "u4"})
+	poolInst.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u4"})
 	st = poolInst.ModelBlocked("glm-5.3")
 	if st.Blocked || len(st.Reasons) != 0 {
 		t.Fatalf("存在健康账号时不应阻塞且 Reasons 应为空，got=%+v", st)

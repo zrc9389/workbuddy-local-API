@@ -17,8 +17,8 @@ func TestScheduledGrowthUsesSingleAccountActionAndNeverCallsPoolHook(t *testing.
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at"})
-	p.Add(&auth.Auth{UID: "u2", AccessToken: "at"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", AccessToken: "at"})
 	s := New(Config{Pool: p, Cooldown: cd})
 	s.nowFn = func() time.Time { return now }
 	st, _ := p.Status("u1")
@@ -51,7 +51,7 @@ func TestScheduledGrowthEmptyOutcomeRecordsCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "at"})
 	s := New(Config{Pool: p, Cooldown: cd})
 	s.nowFn = func() time.Time { return now }
 	st, _ := p.Status("u1")

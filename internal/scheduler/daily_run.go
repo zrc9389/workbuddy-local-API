@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
-	"net/http"
 	"strings"
 	"time"
 
@@ -139,9 +137,8 @@ func dailyPlanRepeatBackoff(repeatCount int) time.Duration {
 
 func (s *Scheduler) ensureDailyPlan(now time.Time) (*DailyPlan, bool, error) {
 	active := s.activePlanUIDs()
-	cooldowns := s.importCooldownFloors()
 	s.coordinatorSnapshot().Prune(active)
-	plan, changed, rolledOver, err := s.dailyPlan.ensurePlan(now, active, cooldowns)
+	plan, changed, rolledOver, err := s.dailyPlan.ensurePlan(now, active)
 	if err != nil || plan == nil || !rolledOver {
 		if err == nil && plan != nil {
 			if n, quarantineErr := s.dailyPlan.QuarantineMalformedSlots(); quarantineErr != nil {
@@ -182,30 +179,13 @@ func (s *Scheduler) activePlanUIDs() []string {
 		if st.UID == "" || st.DeletionPending {
 			continue
 		}
-		// 导入冷却期间仍要立即抽签（order_id + 每日槽位），仅禁止执行上游动作。
-		if !st.ImportCooldown && (st.Blocked || (st.Disabled && !st.ManualDisabled)) {
+		// 未绑定节点也先生成每日槽位；绑定成功后只重排当天剩余窗口内的步骤。
+		if st.Blocked || (st.Disabled && !st.ManualDisabled) {
 			continue
 		}
 		uids = append(uids, st.UID)
 	}
 	return maintenance.ShuffleStrings(uids)
-}
-
-func (s *Scheduler) importCooldownFloors() map[string]time.Time {
-	if s == nil || s.cfg.Pool == nil {
-		return nil
-	}
-	out := map[string]time.Time{}
-	for _, st := range s.cfg.Pool.List() {
-		if st.UID == "" || !st.ImportCooldown || st.ImportCooldownUntil.IsZero() {
-			continue
-		}
-		out[st.UID] = st.ImportCooldownUntil
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 func (s *Scheduler) dailyRolloverCallback() func(string, string, int) {
@@ -394,10 +374,6 @@ func (s *Scheduler) executePlanEvent(ctx context.Context, event planEvent) {
 		s.consumePlanSlot(event)
 		return
 	}
-	if st.ImportCooldown {
-		s.deferPlanEventPastImportCooldown(event, st.ImportCooldownUntil)
-		return
-	}
 	kind, known := kindForStep(event.step)
 	if !known {
 		s.consumePlanSlot(event)
@@ -420,6 +396,11 @@ func (s *Scheduler) executePlanEvent(ctx context.Context, event planEvent) {
 		if ctx.Err() == nil {
 			s.consumePlanSlot(event)
 		}
+	}
+	if st.ImportCooldown {
+		rt.recordSkip(st, maintenance.SkipReasonNodeUnbound, maintenance.SkipMessageNodeUnbound, time.Time{})
+		finishSlot()
+		return
 	}
 	if rt.checkSkip(st, a) || rt.checkBlocked(st) {
 		if event.step == "token" && a != nil {
@@ -511,7 +492,8 @@ func (s *Scheduler) executePlanEvent(ctx context.Context, event planEvent) {
 		return
 	}
 	if latest.ImportCooldown {
-		s.deferPlanEventPastImportCooldown(event, latest.ImportCooldownUntil)
+		rt.recordSkip(st, maintenance.SkipReasonNodeUnbound, maintenance.SkipMessageNodeUnbound, time.Time{})
+		finishSlot()
 		return
 	}
 	if latest.ManualDisabled {
@@ -659,9 +641,7 @@ func (s *Scheduler) runScheduledAccount(ctx context.Context, rt *roundTracker, e
 
 func (s *Scheduler) scheduledCheckin(ctx context.Context, rt *roundTracker, st pool.Status, a *auth.Auth) {
 	_ = ctx
-	expiringSoon := s.ExpiringSoonWindow()
 	s.notifyTokenExpiring(st, s.now())
-	creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 	var checkinErr error
 	if !a.IsEnterprise() {
 		if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
@@ -674,19 +654,14 @@ func (s *Scheduler) scheduledCheckin(ctx context.Context, rt *roundTracker, st p
 			s.cfg.Pool.NoteCheckinDone(st.UID)
 		}
 	}
-	remain, total, expiring, earliestAt, earliestRemaining, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
-	if err != nil {
-		rt.recordFailure(st, err)
-		return
-	}
-	s.cfg.Pool.ReenableIfCredits(st.UID, remain, total)
-	s.cfg.Pool.SetCreditsDetailed(st.UID, remain, total, expiring, earliestAt, earliestRemaining)
 	if checkinErr != nil {
 		rt.recordFailure(st, checkinErr)
 		return
 	}
-	delta := maintenance.CreditsDeltaForStep("checkin", creditsBefore, maintenance.AccountCredits(s.cfg.Pool, st.UID), 0, "")
-	rt.recordSuccessCredits(st, "签到与余额已更新", true, delta)
+	if !a.IsEnterprise() {
+		s.ScheduleAccountRefreshAfterTask(st.UID)
+	}
+	rt.recordSuccess(st, "签到成功", true)
 }
 
 func (s *Scheduler) scheduledActivity(ctx context.Context, rt *roundTracker, st pool.Status, a *auth.Auth) {
@@ -704,12 +679,19 @@ func (s *Scheduler) scheduledActivity(ctx context.Context, rt *roundTracker, st 
 }
 
 func (s *Scheduler) scheduledTravel(ctx context.Context, rt *roundTracker, event planEvent, st pool.Status, a *auth.Auth, slot TaskSlotPlan) {
-	creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 	result, err := s.travelOneResult(ctx, a)
-	creditsAfter := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 	if err != nil {
 		rt.recordFailure(st, err)
 		return
+	}
+	if result.State == "done" && result.Outcome == maintenance.OutcomeDeparted && result.TravelSecondAt.IsZero() {
+		if arriveAt := s.travelArriveAt(a); !arriveAt.IsZero() {
+			result.ArriveAt = arriveAt
+			result.TravelSecondAt = maintenance.TravelSecondAt(arriveAt, s.now())
+			if !strings.Contains(result.Message, "预计") {
+				result.Message += fmt.Sprintf("，预计 %s 回来领奖", result.TravelSecondAt.In(cstZone).Format("15:04"))
+			}
+		}
 	}
 	switch result.State {
 	case "skipped":
@@ -724,11 +706,15 @@ func (s *Scheduler) scheduledTravel(ctx context.Context, rt *roundTracker, event
 	case "failed":
 		rt.recordFailure(st, fmt.Errorf("%s", result.Message))
 	default:
-		rt.recordSuccessCreditsOutcome(st, result.Message, true,
-			maintenance.CreditsDeltaForStep("travel", creditsBefore, creditsAfter, 0, result.Message), result.Outcome)
-		if !event.second {
+		if result.RefreshAfterSuccess {
+			s.ScheduleAccountRefreshAfterTask(st.UID)
+		}
+		rt.recordTravelResult(st, result)
+		if !event.second && result.Outcome == maintenance.OutcomeDeparted {
 			if s.planUIDAlive(st.UID) {
-				if !result.ArriveAt.IsZero() {
+				if !result.TravelSecondAt.IsZero() {
+					s.scheduleTravelSecondAt(st.UID, result.TravelSecondAt)
+				} else if !result.ArriveAt.IsZero() {
 					s.ScheduleTravelSecond(st.UID, result.ArriveAt)
 				} else {
 					s.scheduleTravelSecond(st.UID, a, slot, result)
@@ -788,7 +774,6 @@ func (s *Scheduler) scheduledKeepalive(ctx context.Context, rt *roundTracker, st
 
 func (s *Scheduler) scheduledBlackcat(ctx context.Context, rt *roundTracker, st pool.Status, a *auth.Auth) {
 	_ = ctx
-	creditsBefore := maintenance.AccountCredits(s.cfg.Pool, st.UID)
 	need, err := s.cfg.Upstream.BlackcatNeed(a)
 	if err != nil {
 		rt.recordFailure(st, err)
@@ -803,9 +788,8 @@ func (s *Scheduler) scheduledBlackcat(ctx context.Context, rt *roundTracker, st 
 		rt.recordFailure(st, err)
 		return
 	}
-	s.refreshSingleAccountCredits(a)
-	rt.recordSuccessCredits(st, fmt.Sprintf("完成 %d 次夜间对话", ok), true,
-		maintenance.PositiveCreditsDelta(creditsBefore, maintenance.AccountCredits(s.cfg.Pool, st.UID)))
+	s.ScheduleAccountRefreshAfterTask(st.UID)
+	rt.recordSuccess(st, fmt.Sprintf("完成 %d 次夜间对话", ok), true)
 }
 
 func (s *Scheduler) scheduledGrowth(ctx context.Context, rt *roundTracker, st pool.Status) {
@@ -931,7 +915,7 @@ func (s *Scheduler) lookupPlanEventSlot(event planEvent) TaskSlotPlan {
 		}
 		return TaskSlotPlan{}
 	}
-	if _, _, err := s.dailyPlan.EnsurePlan(s.now(), s.activePlanUIDs(), s.importCooldownFloors()); err != nil {
+	if _, _, err := s.dailyPlan.EnsurePlan(s.now(), s.activePlanUIDs()); err != nil {
 		return TaskSlotPlan{}
 	}
 	planDate, _ := s.dailyPlan.PlanIdentity()
@@ -976,29 +960,6 @@ func (s *Scheduler) consumePlanSlot(event planEvent) {
 			}
 		}
 	})
-}
-
-func (s *Scheduler) deferPlanEventPastImportCooldown(event planEvent, until time.Time) {
-	now := s.now()
-	next := until.Add(30 * time.Second)
-	floor := now.Add(30 * time.Second)
-	if next.Before(floor) {
-		next = floor
-	}
-	if err := s.updatePlanEventSlot(event, func(slot *TaskSlotPlan) {
-		switch {
-		case event.retry:
-			slot.RetryAt = next.Unix()
-		case event.second:
-			slot.SecondAt = next.Unix()
-		default:
-			slot.PlannedAt = next.Unix()
-		}
-	}); err != nil {
-		log.Printf("scheduler: defer import-cooldown slot uid=%s step=%s: %v", event.uid, event.step, err)
-		return
-	}
-	log.Printf("scheduler: import cooldown defer uid=%s step=%s until=%s", event.uid, event.step, until.In(beijingLocation).Format("15:04:05"))
 }
 
 func (s *Scheduler) markRetryDone(event planEvent) {
@@ -1191,20 +1152,13 @@ func isRecoverableAutoRetryError(err error) bool {
 	if upstream.IsAuthFailure(err) || upstream.IsConfirmedSessionDead(err) {
 		return false
 	}
-	var ue *upstream.Error
-	if errors.As(err, &ue) {
-		if ue.Kind == upstream.ErrSessionDead || ue.Status == http.StatusUnauthorized {
-			return false
-		}
-		if ue.Kind == upstream.ErrServer || ue.Status >= 500 {
-			return true
-		}
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
+	switch maintenance.FailureKindForError(err) {
+	case maintenance.FailureKindNodeTimeout, maintenance.FailureKindUpstreamError:
 		return true
+	case maintenance.FailureKindBanned, maintenance.FailureKindIsolated:
+		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
@@ -1213,8 +1167,8 @@ func isRecoverableAutoRetryError(err error) bool {
 	}
 	for _, marker := range []string{
 		"eof", "tls:", "tls handshake", "connection reset", "connection refused", "broken pipe",
-		"proxyconnect", "proxy connect", "no such host", "network is unreachable", "i/o timeout",
-		"server closed idle connection", "http2: server sent goaway", "http 5", "status 5", "timeout",
+		"no such host", "network is unreachable", "server closed idle connection",
+		"http2: server sent goaway",
 	} {
 		if strings.Contains(msg, marker) {
 			return true
@@ -1222,7 +1176,6 @@ func isRecoverableAutoRetryError(err error) bool {
 	}
 	return false
 }
-
 func (s *Scheduler) coordinatorSnapshot() *maintenance.AccountTaskCoordinator {
 	s.schedMu.Lock()
 	c := s.coordinator

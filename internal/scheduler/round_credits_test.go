@@ -23,7 +23,7 @@ func TestRoundTrackerSkipCarriesNextAvailable(t *testing.T) {
 	}
 	cooldown.RecordOutputConfirmed("checkin", "u1", "签到成功", now)
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "One"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "One"})
 	var summaries []maintenance.RoundSummary
 	s := New(Config{
 		Pool:     p,
@@ -49,7 +49,7 @@ func TestRoundTrackerSkipCarriesNextAvailable(t *testing.T) {
 	}
 }
 
-func TestSchedulerRoundSummaryCarriesPerAccountCreditsDelta(t *testing.T) {
+func TestSchedulerRoundSummaryDoesNotFabricateCreditsDelta(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
@@ -63,7 +63,7 @@ func TestSchedulerRoundSummaryCarriesPerAccountCreditsDelta(t *testing.T) {
 	defer srv.Close()
 
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u-credit", Nickname: "Credit", AccessToken: "tok"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-credit", Nickname: "Credit", AccessToken: "tok"})
 	p.SetCredits("u-credit", 100, 0)
 
 	var summaries []maintenance.RoundSummary
@@ -81,7 +81,7 @@ func TestSchedulerRoundSummaryCarriesPerAccountCreditsDelta(t *testing.T) {
 		t.Fatalf("summaries=%+v", summaries)
 	}
 	ret := summaries[0].AccountReturns[0]
-	if ret.Step != "checkin" || ret.CreditsDelta != 50 {
-		t.Fatalf("return=%+v want checkin credits_delta=50", ret)
+	if ret.Step != "checkin" || ret.CreditsDelta != 0 || summaries[0].CreditsGained != 0 {
+		t.Fatalf("return=%+v summary=%+v want no immediate credits delta", ret, summaries[0])
 	}
 }

@@ -6,9 +6,11 @@
 //   - 两者皆无 → 不在 /v1/models 输出 effort 字段（omitted，不是空数组）。
 //
 // 档位值照抄参考仓库 dsh-codearts：CN/CodeBuddy 面取 src/product.ts CODEBUDDY_FALLBACK_MODELS
-// ∪ src/buddy-adapter.ts:126-137 REASONING_EFFORTS；global/WorkBuddy 面取 src/product.ts
-// WORKBUDDY_FALLBACK_MODELS。两个 realm 对同一模型给出不同档位（如 deepseek-v4.1-flash：
-// CN 三档 ['low','high','max']、global 仅 ['high']），故**按 realm 分表**，绝不混用。
+// ∪ src/buddy-adapter.ts:126-137 REASONING_EFFORTS，并按 2026-12-09 上游能力表
+// （domains.cn.models[].Efforts 非空条目）逐条对齐；global/WorkBuddy 面取
+// src/product.ts WORKBUDDY_FALLBACK_MODELS。两个 realm 对同一模型给出不同档位
+// （如 deepseek-v4.1-flash：CN 三档 ['low','high','max']、global 仅 ['high']），
+// 故**按 realm 分表**，绝不混用。
 //
 // 只列**可枚举**档位的模型；仅有固定默认档（glm-5.1/kimi-* 的 medium）同样入表，
 // 但其档位是「可枚举单档」而非「无选择器」，照抄参考仓库如实暴露。
@@ -21,24 +23,43 @@ type effortCap struct {
 }
 
 // cnEffortFallback CN / CodeBuddy 面静态兜底表。
-// 三档模型 defaultEffort 均为 high（product.ts CODEBUDDY_FALLBACK_MODELS 逐条 defaultReasoningEffort）。
+// 上游 Efforts 非空的条目已按 2026-12-09 能力表对齐（含 DefaultEffort）；
+// 仅声明单一 reasoning.effort 的模型不写入本表，由请求缓存按单档处理，
+// 避免改变 /v1/models 对外暴露的 effort 字段。上游未列出的历史条目保留。
 var cnEffortFallback = map[string]effortCap{
-	"deepseek-v4-flash":   {efforts: []string{"low", "high", "max"}},
+	"deepseek-v4-flash":   {efforts: []string{"high", "xhigh"}, defaultEffort: "high"},
 	"deepseek-v4.1-flash": {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
-	"deepseek-v4-pro":     {efforts: []string{"low", "high", "xhigh"}, defaultEffort: "high"},
-	"hy4-preview":         {efforts: []string{"high"}, defaultEffort: "high"},
-	"hy4-preview-x":       {efforts: []string{"high"}},
-	"hy3":                 {efforts: []string{"low", "high"}, defaultEffort: "high"},
-	"hy3-x":               {efforts: []string{"low", "high"}, defaultEffort: "high"},
+	"deepseek-v4-pro":     {efforts: []string{"high", "xhigh"}, defaultEffort: "high"},
+	"glm-5.4":             {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
 	"glm-5.3":             {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
 	"glm-5.3-flash":       {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
 	"glm-5.2":             {efforts: []string{"high", "xhigh"}, defaultEffort: "high"},
 	"glm-5.1":             {efforts: []string{"medium"}},
 	"glm-5v-turbo":        {efforts: []string{"medium"}},
-	"kimi-k3-1":           {efforts: []string{"medium"}},
+	"kimi-k3.1-pro":       {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
+	"kimi-k3-1":           {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
+	"kimi-k2.8-preview":   {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
 	"kimi-k2.7":           {efforts: []string{"medium"}},
 	"kimi-k2.6":           {efforts: []string{"medium"}},
+	"minimax-m4":          {efforts: []string{"low", "medium", "high", "xhigh", "max"}, defaultEffort: "high"},
+	"minimax-m3.1-flash":  {efforts: []string{"low", "medium", "high", "xhigh", "max"}, defaultEffort: "max"},
 	"minimax-m3":          {efforts: []string{"medium"}},
+	"space-bunny":         {efforts: []string{"low", "medium", "high", "xhigh", "max"}, defaultEffort: "max"},
+	"step-5":              {efforts: []string{"low", "medium", "high", "xhigh", "max"}, defaultEffort: "high"},
+	"hy4flash":            {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4flash-free":       {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4-preview":         {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4-preview-x":       {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4-preview-exp":     {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4-preview-ctrl":    {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4ctrl":             {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4std":              {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4dev1128a-exp1":    {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4dev1128b-exp3":    {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4dev1130a-exp2":    {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy4dev1130b-exp4":    {efforts: []string{"high"}, defaultEffort: "high"},
+	"hy3":                 {efforts: []string{"low", "high"}, defaultEffort: "high"},
+	"hy3-x":               {efforts: []string{"low", "high"}, defaultEffort: "high"},
 }
 
 // globalEffortFallback global / WorkBuddy 国际版面静态兜底表。

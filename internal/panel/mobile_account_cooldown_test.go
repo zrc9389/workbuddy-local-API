@@ -10,7 +10,7 @@ import (
 
 func TestMobileAccountIncludesStructuredCooldowns(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "u-cool"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-cool"})
 	now := time.Now()
 	accounts.Cooldown("u-cool", pool.CoolSoft, 20*time.Minute, "account cooldown")
 	accounts.CooldownSoftForModel("u-cool", 29*time.Minute, now.Add(29*time.Minute), "claude-sonnet-4-5", "6004")
@@ -46,7 +46,7 @@ func TestMobileAccountIncludesStructuredCooldowns(t *testing.T) {
 
 func TestMobileAccountExposesBreakerExpiry(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "u-breaker"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-breaker"})
 	for i := 0; i < 3; i++ {
 		accounts.NoteError("u-breaker")
 	}
@@ -69,7 +69,7 @@ func TestMobileAccountExposesBreakerExpiry(t *testing.T) {
 
 func TestMobileAccountPartialModelCooldownShowsCooldownWhileKeepingHealthyState(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "u-partial"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-partial"})
 	now := time.Now()
 	accounts.CooldownSoftForModel("u-partial", 15*time.Minute, now.Add(15*time.Minute), "glm-5.3", "6004")
 

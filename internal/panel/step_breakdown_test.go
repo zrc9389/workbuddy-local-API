@@ -15,7 +15,7 @@ import (
 func TestMaintenanceStatusPreRendersPausedIsolatedAndBannedAccounts(t *testing.T) {
 	accounts := pool.New("")
 	for _, uid := range []string{"healthy", "manual", "paused", "isolated", "banned"} {
-		accounts.Add(&auth.Auth{UID: uid})
+		accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid})
 	}
 	accounts.SetManualDisabled("manual", true)
 	if !accounts.Pause("paused") {
@@ -56,7 +56,7 @@ func TestMaintenanceStatusPreRendersPausedIsolatedAndBannedAccounts(t *testing.T
 
 func TestMobileAccountExposesBannedState(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "banned"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "banned"})
 	accounts.DisableBanned("banned", "account banned by upstream: account banned")
 	account, ok := New(Config{Pool: accounts}).MobileBackend().Account("banned")
 	if !ok {
@@ -69,8 +69,8 @@ func TestMobileAccountExposesBannedState(t *testing.T) {
 
 func TestPanelOverviewExposesBannedCountAndAccountState(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "healthy"})
-	accounts.Add(&auth.Auth{UID: "banned"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "healthy"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "banned"})
 	accounts.DisableBanned("banned", "account banned by upstream: account banned")
 	rec := httptest.NewRecorder()
 	New(Config{Pool: accounts}).overview(rec, httptest.NewRequest(http.MethodGet, "/panel/api/overview", nil))
@@ -101,9 +101,9 @@ func TestPanelOverviewExposesBannedCountAndAccountState(t *testing.T) {
 
 func TestMobileTasksDoesNotTurnPreExistingBanOrIsolatedFailuresIntoErrorState(t *testing.T) {
 	accounts := pool.New("")
-	accounts.Add(&auth.Auth{UID: "healthy"})
-	accounts.Add(&auth.Auth{UID: "manual"})
-	accounts.Add(&auth.Auth{UID: "banned"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "healthy"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "manual"})
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "banned"})
 	accounts.SetManualDisabled("manual", true)
 	accounts.DisableBanned("banned", "account banned by upstream: account banned")
 	svc := maintenance.New(accounts, nil)

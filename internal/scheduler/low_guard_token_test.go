@@ -13,10 +13,10 @@ import (
 
 func TestLowGuardAndForcedAccountsRunTasksWhileManualDisabledSkips(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "low", Nickname: "Low"})
-	p.Add(&auth.Auth{UID: "forced", Nickname: "Forced"})
-	p.Add(&auth.Auth{UID: "manual", Nickname: "Manual"})
-	p.Add(&auth.Auth{UID: "combo", Nickname: "Combo"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "low", Nickname: "Low"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "forced", Nickname: "Forced"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "manual", Nickname: "Manual"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "combo", Nickname: "Combo"})
 	p.SetBalanceGuard(100)
 	p.SetCredits("low", 20, 1000)
 	p.SetCredits("forced", 20, 1000)
@@ -67,7 +67,7 @@ func TestTokenSkipAndRefreshCarryReadableValidity(t *testing.T) {
 	now := time.Date(2026, 12, 1, 22, 0, 0, 0, time.FixedZone("CST", 8*3600))
 	exp := now.Add(6*24*time.Hour + 2*time.Hour).Unix()
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "Alpha", ExpiresAt: exp})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "Alpha", ExpiresAt: exp})
 	s := New(Config{Pool: p})
 	s.nowFn = func() time.Time { return now }
 
@@ -85,7 +85,7 @@ func TestTokenSkipAndRefreshCarryReadableValidity(t *testing.T) {
 		t.Fatalf("token skip message=%q", got.Message)
 	}
 
-	a := &auth.Auth{UID: "u1", ExpiresAt: now.Add(6 * 24 * time.Hour).Unix()}
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", ExpiresAt: now.Add(6 * 24 * time.Hour).Unix()}
 	if msg := tokenRefreshMessage(a, now.Add(time.Hour).Unix(), now); msg != "有效期不足 24 小时，已刷新" {
 		t.Fatalf("near-expiry refresh message=%q", msg)
 	}
@@ -103,7 +103,7 @@ func TestTokenExpiringWarnDeduplicatesPerExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", Nickname: "Alpha", ExpiresAt: exp})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "Alpha", ExpiresAt: exp})
 	calls := 0
 	s := New(Config{Pool: p, Cooldown: store, OnTokenExpiring: func(uid, name string, expiresAt int64) {
 		calls++

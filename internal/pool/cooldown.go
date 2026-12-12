@@ -18,9 +18,8 @@ func (p *Pool) SetCredits(uid string, credits, total int64) {
 	var ev *balanceGuardEvent
 	if e, ok := p.byUID[uid]; ok {
 		e.balanceKnown = true
-		e.credits = credits
+		e.recalibrateCredits(credits, time.Now())
 		e.creditsTotal = total
-		e.creditFrac = 0
 		ev = p.refreshBalanceGuardLocked(uid, e)
 		p.dirty.Store(true)
 	}
@@ -115,9 +114,8 @@ func (p *Pool) SetCreditsDetailed(uid string, credits, total, expiring int64, ea
 			earliestRemaining = 0
 		}
 		e.balanceKnown = true
-		e.credits = credits
+		e.recalibrateCredits(credits, now)
 		e.creditsTotal = total
-		e.creditFrac = 0
 		e.creditsExpiring = expiring
 		e.creditsEarliestExpiry = earliestAt
 		e.creditsEarliestRemaining = earliestRemaining

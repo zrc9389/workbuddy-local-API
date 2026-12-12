@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -365,12 +366,14 @@ func (p *Service) runQueueItems(accts []queueAccount, items []QueueItem, concurr
 					p.queueMarkAt(i, "error", err.Error())
 				} else {
 					p.queueMarkAt(i, "done", msg)
+					if !strings.HasPrefix(msg, "该账号无此任务") && !strings.HasPrefix(msg, "已完成") {
+						p.scheduleAccountRefresh(uid)
+					}
 				}
 				if !p.pauseSubCall(context.Background()) {
 					return
 				}
 			}
-			p.RefreshAccountCredits(one.a)
 		}(one)
 	}
 	wg.Wait()
@@ -436,7 +439,7 @@ func (p *Service) queueAccountUnavailable(uid string) (bool, string) {
 		return true, "账号待删除，跳过任务"
 	}
 	if st.ImportCooldown {
-		return true, "导入冷却跳过"
+		return true, maintenance.SkipMessageNodeUnbound
 	}
 	if st.Blocked || st.Disabled {
 		return true, "账号已隔离或系统禁用，跳过任务"

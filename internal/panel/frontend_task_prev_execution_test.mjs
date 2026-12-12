@@ -29,16 +29,16 @@ test('task detail always renders today above prev_execution and pinned logs lead
     paused: false,
     last_manual_run_at: '2026-12-09T09:00:00+08:00',
     steps: [
-      {name:'token', state:'no_permission', total:2, completed:1, skipped:0, failed:0,
+      {name:'token', state:'no_permission', display_state:'no_permission', total:2, completed:1, skipped:0, failed:0,
         isolated_accounts:1, pool_total:2,
         accounts:[{uid:'tok-today', state:'done', message:'今日自动刷新'}],
         pre_accounts:[{uid:'tok-iso', state:'failed', failure_kind:'isolated', message:'12153 session dead'}],
         prev_execution:{state:'done', finished_at:'2026-12-08T09:00:00+08:00', duration_ms:1200, completed:1, skipped:0, failed:0, expired:0, total:1, credits_gained:0,
           accounts:[{uid:'tok-prev', state:'done', message:'上次手动刷新'}]}},
-      {name:'checkin', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-      {name:'activity', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-      {name:'travel', state:'pending', total:0, completed:0, skipped:0, failed:0, accounts:[]},
-      {name:'blackcat', state:'dormant', total:0, completed:0, skipped:0, failed:0, accounts:[],
+      {name:'checkin', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+      {name:'activity', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+      {name:'travel', state:'pending', display_state:'waiting', total:0, completed:0, skipped:0, failed:0, accounts:[]},
+      {name:'blackcat', state:'dormant', display_state:'dormant', total:0, completed:0, skipped:0, failed:0, accounts:[],
         prev_execution:{state:'done', finished_at:'2026-12-08T23:10:00+08:00', duration_ms:3000, completed:1, skipped:0, failed:0, expired:0, total:1, credits_gained:6,
           accounts:[{uid:'night-prev', state:'done', message:'昨夜完成 3 次对话'}]}}
     ]

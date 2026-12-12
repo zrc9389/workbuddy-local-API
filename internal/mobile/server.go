@@ -847,7 +847,7 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	action := strings.TrimSpace(r.PathValue("action"))
-	if action != "rebind" && action != "disable" && action != "enable" && action != "force-enable" {
+	if action != "rebind" && action != "disable" && action != "enable" && action != "force-enable" && action != "refresh" {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "unknown account action"})
 		return
 	}

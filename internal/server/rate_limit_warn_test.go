@@ -11,7 +11,7 @@ import (
 
 func TestOnRateLimitedFiresOnlyOnFirstCoolingEntry(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1"})
+	p.AddBound(&auth.Auth{UID: "u1"})
 	var calls int
 	var until time.Time
 	h := NewHandler(Config{

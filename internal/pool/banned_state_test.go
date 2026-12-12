@@ -11,7 +11,7 @@ func TestDisableBannedExposesDistinctBannedStateAndPersists(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	p := New(path)
 	defer p.Close()
-	p.Add(&auth.Auth{UID: "u1", Nickname: "Banned User"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", Nickname: "Banned User"})
 	p.DisableBanned("u1", "account banned by upstream: account banned")
 
 	st, ok := p.Status("u1")
@@ -36,10 +36,10 @@ func TestDisableBannedExposesDistinctBannedStateAndPersists(t *testing.T) {
 
 func TestBannedClearsOnTokenUpdateAndRevive(t *testing.T) {
 	p := New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "old"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "old"})
 	p.DisableBanned("u1", "account banned by upstream: frozen")
 
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "new"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "new"})
 	st, _ := p.Status("u1")
 	if st.Banned || st.State == "BANNED" {
 		t.Fatalf("token update did not clear banned: %+v", st)
@@ -56,7 +56,7 @@ func TestBannedClearsOnTokenUpdateAndRevive(t *testing.T) {
 func TestSyncToDirPreservesBannedUntilCredentialChanges(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	p := New(path)
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "old"})
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "old"})
 	p.DisableBanned("u1", "account banned by upstream: banned")
 	p.SyncToDir([]*auth.Auth{{UID: "u1", AccessToken: "old"}})
 	st, _ := p.Status("u1")
