@@ -40,6 +40,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +54,8 @@ import com.workbuddy.control.model.PreviewFixtures
 import com.workbuddy.control.model.LowGuardState
 import com.workbuddy.control.model.ModelCooldownItem
 import com.workbuddy.control.model.PaletteFamily
+import com.workbuddy.control.model.balanceText
+import com.workbuddy.control.model.creditsText
 import com.workbuddy.control.model.isAccessLocked
 import com.workbuddy.control.model.isAccountNonRunnable
 import com.workbuddy.control.model.ProxyNode
@@ -60,7 +64,6 @@ import com.workbuddy.control.ui.components.BackHeader
 import com.workbuddy.control.ui.components.LabelValueRow
 import com.workbuddy.control.ui.components.SoftCard
 import com.workbuddy.control.ui.components.StatusPill
-import com.workbuddy.control.ui.components.formatCredits
 import com.workbuddy.control.ui.components.latencyColor
 import com.workbuddy.control.ui.components.statusColor
 import com.workbuddy.control.ui.theme.LocalWorkBuddyColors
@@ -115,34 +118,75 @@ fun AccountsScreen(
 private fun AccountsSummary(accounts: List<AccountSummary>) {
     val ext = LocalWorkBuddyColors.current
     val available = accounts.count { it.isAvailableInPool() }
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 3.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                "账号池",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-            )
-            Text(
-                "${accounts.size} 个",
-                style = MaterialTheme.typography.labelMedium.tabularNums(),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            ) {
+                Text(
+                    "账号池",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                Text(
+                    "${accounts.size} 个",
+                    style = MaterialTheme.typography.labelMedium.tabularNums(),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+            StatusPill(
+                text = "$available 可用",
+                color = ext.statusOk,
+                containerColor = ext.statusOkContainer,
             )
         }
-        StatusPill(
-            text = "$available 可用",
-            color = ext.statusOk,
-            containerColor = ext.statusOkContainer,
-        )
+        AccountStatusLegend()
+    }
+}
+
+@Composable
+private fun AccountStatusLegend() {
+    val ext = LocalWorkBuddyColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        AccountStatus.values().toList().chunked(5).forEach { row ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                row.forEach { status ->
+                    val color = statusColor(status, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("Accounts.StatusLegend.${status.name}")
+                            .semantics { contentDescription = "状态 ${status.label}" },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(Modifier.size(5.dp).clip(CircleShape).background(color))
+                        Text(
+                            status.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                repeat(5 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
     }
 }
 
@@ -157,7 +201,14 @@ private fun AccountListCard(account: AccountSummary, onClick: () -> Unit) {
         brush = Brush.linearGradient(listOf(ext.cardBg, ext.usageGradEnd)),
     ) {
         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-            Box(Modifier.width(4.dp).fillMaxHeight().background(color))
+            Box(
+                Modifier
+                    .width(4.dp)
+                    .fillMaxHeight()
+                    .background(color)
+                    .testTag("Accounts.Accent.${account.uid}")
+                    .semantics { contentDescription = "状态 ${account.status.label}" },
+            )
             Row(
                 Modifier
                     .weight(1f)
@@ -177,7 +228,7 @@ private fun AccountListCard(account: AccountSummary, onClick: () -> Unit) {
                     )
                 }
                 Text(
-                    account.balance,
+                    account.balanceText(),
                     style = MaterialTheme.typography.titleMedium.tabularNums(),
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -221,6 +272,8 @@ fun AccountDetailScreen(
     onCycleLowGuard: (LowGuardState) -> Unit,
     onRebind: (ProxyNode?) -> Unit,
     modifier: Modifier = Modifier,
+    onRefreshAccount: () -> Unit = {},
+    refreshingAccount: Boolean = false,
     nowEpochMs: Long = System.currentTimeMillis(),
     liveTick: Boolean = false,
 ) {
@@ -244,7 +297,7 @@ fun AccountDetailScreen(
     val isImportCooldown = summary.status == AccountStatus.IMPORT_COOLDOWN
     val cooldownStatus = when {
         summary.status.isAccessLocked -> "不参与调度"
-        isImportCooldown -> "导入冷却中"
+        isImportCooldown -> "未绑定节点"
         hasModelCooldowns -> "${detail.modelCooldownItems.size} 个模型冷却"
         hasFullAccountCooldown -> "全账号限流冷却"
         detail.cooldownLabel.isNotBlank() && detail.cooldownLabel != "—" -> detail.cooldownLabel
@@ -276,7 +329,7 @@ fun AccountDetailScreen(
                                 modifier = Modifier.weight(1f).padding(end = 8.dp),
                             )
                             Text(
-                                formatCredits(summary.credits),
+                                summary.creditsText(),
                                 style = MaterialTheme.typography.headlineSmall.tabularNums(),
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
@@ -288,7 +341,7 @@ fun AccountDetailScreen(
                                 maxLines = 1,
                             )
                         }
-                        LabelValueRow("余额", summary.balance)
+                        LabelValueRow("余额", summary.balanceText())
                         LabelValueRow("有效期", summary.expiryLabel)
                     }
                 }
@@ -314,6 +367,8 @@ fun AccountDetailScreen(
                     summary = summary,
                     boundNode = detail.boundNode,
                     onRebindClick = { showNodeSheet = true },
+                    onRefreshAccount = onRefreshAccount,
+                    refreshing = refreshingAccount,
                     onSelectState = { target ->
                         when (target) {
                             LowGuardState.MANUAL_DISABLED -> onCycleLowGuard(LowGuardState.MANUAL_DISABLED)
@@ -496,6 +551,8 @@ private fun AccountActionCard(
     boundNode: String,
     onRebindClick: () -> Unit,
     onSelectState: (LowGuardState) -> Unit,
+    onRefreshAccount: () -> Unit,
+    refreshing: Boolean,
 ) {
     val ext = LocalWorkBuddyColors.current
     val isLocked = summary.status.isAccessLocked
@@ -603,6 +660,15 @@ private fun AccountActionCard(
                     modifier = Modifier.weight(1f).testTag("Account.Action.ForceEnable"),
                 )
             }
+            AccountControlButton(
+                text = if (refreshing) "刷新中…" else "刷新当前账号",
+                selected = false,
+                enabled = !refreshing,
+                selectedBg = MaterialTheme.colorScheme.primaryContainer,
+                selectedFg = MaterialTheme.colorScheme.onPrimaryContainer,
+                onClick = onRefreshAccount,
+                modifier = Modifier.fillMaxWidth().testTag("Account.Action.Refresh"),
+            )
         }
     }
 }

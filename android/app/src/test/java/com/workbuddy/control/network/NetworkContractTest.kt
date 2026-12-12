@@ -88,16 +88,16 @@ class NetworkContractTest {
     fun writeOperationsStayOnTheRealV2Surface() {
         assertEquals(5, WorkBuddyApiClient.WRITE_OPERATIONS.size)
         assertEquals(
-            listOf("refresh", "tasks/run", "tasks/pause", "accounts/{uid}/rebind", "proxies/test"),
+            listOf("tasks/run", "tasks/pause", "accounts/{uid}/rebind", "accounts/{uid}/refresh", "proxies/test"),
             WorkBuddyApiClient.WRITE_OPERATIONS.map { it.substringAfter("/api/v2/") },
         )
         assertEquals(
             listOf(
-                "refresh",
                 "tasks/run",
                 "tasks/pause",
                 "proxies/test",
                 "accounts/{uid}/rebind",
+                "accounts/{uid}/refresh",
                 "accounts/{uid}/disable",
                 "accounts/{uid}/enable",
                 "accounts/{uid}/force-enable",
@@ -444,7 +444,7 @@ class NetworkContractTest {
     }
 
     @Test
-    fun importCooldownSseClearsWhenGraceWindowEnds() {
+    fun importCooldownSsePersistsUntilBooleanClearsAndIgnoresDeadline() {
         var state = DashboardState(
             accounts = listOf(
                 AccountSummary(
@@ -466,7 +466,6 @@ class NetworkContractTest {
             ),
         )
         assertEquals(AccountStatus.IMPORT_COOLDOWN, state.accounts.single().status)
-        assertEquals(1_765_000_090_000L, state.accounts.single().importCooldownUntilMs)
 
         state = RealtimeReducer.apply(
             state,
@@ -477,8 +476,17 @@ class NetworkContractTest {
             ),
         )
         assertEquals(AccountStatus.HEALTHY, state.accounts.single().status)
-        assertEquals(0L, state.accounts.single().importCooldownUntilMs)
         assertEquals(true, state.accounts.single().enabled)
+
+        state = RealtimeReducer.apply(
+            state,
+            SseEvent(
+                id = "802b",
+                type = "account",
+                data = """{"uid":"a-import","import_cooldown_until":1765000090}""",
+            ),
+        )
+        assertEquals(AccountStatus.HEALTHY, state.accounts.single().status)
 
         state = RealtimeReducer.apply(
             state,

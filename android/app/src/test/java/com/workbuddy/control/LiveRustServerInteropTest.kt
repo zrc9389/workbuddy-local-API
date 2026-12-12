@@ -357,7 +357,7 @@ class LiveRustServerInteropTest {
         val conflict = api.disableAccount(account.uid, afterForce.getLong("revision") + 1000)
         assertTrue(conflict.revisionConflict)
         assertEquals(409, conflict.statusCode)
-        assertTrue(api.refreshAll().ok)
+        assertTrue(api.fetchDashboard().accounts.isNotEmpty())
         val tokenMaintenance = executeText(
             pinnedClient,
             "$mobileUrl/api/v2/tasks/run",

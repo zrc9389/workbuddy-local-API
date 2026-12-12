@@ -347,6 +347,7 @@ fun operationStateTone(state: String): StatusTone = when (state.trim().lowercase
     "warn", "warning", "low_quota", "low", "cooling", "cooldown", "conflict" -> StatusTone.AMBER
     "skipped", "disabled_skipped", "skipped_disabled" -> StatusTone.AMBER
     "error", "failed", "fail", "fault", "blocked", "disabled", "expired", "locked", "banned", "封号" -> StatusTone.RED
+    "dormant", "sleep", "waiting", "pending", "pending_run", "no_permission" -> StatusTone.GRAY
     else -> StatusTone.GRAY
 }
 
@@ -367,6 +368,9 @@ fun operationStateLabel(state: String): String = when (state.trim().lowercase())
     "conflict" -> "冲突"
     "disabled" -> "已停用"
     "expired" -> "超时"
+    "dormant", "sleep" -> "休眠"
+    "pending_run" -> "待完成"
+    "no_permission" -> "无权限"
     "idle" -> "空闲"
     else -> state.ifBlank { "待执行" }
 }

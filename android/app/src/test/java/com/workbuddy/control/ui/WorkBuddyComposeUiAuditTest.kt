@@ -103,6 +103,7 @@ import com.workbuddy.control.ui.screens.stepProgressSegments
 import com.workbuddy.control.ui.screens.stepStatusLabel
 import com.workbuddy.control.ui.screens.stepStatusColor
 import com.workbuddy.control.ui.screens.summarizeSkipDescription
+import com.workbuddy.control.ui.screens.taskAccountBadgeLabel
 import com.workbuddy.control.ui.screens.taskAccountDetail
 import com.workbuddy.control.ui.screens.withTokenValidity
 import com.workbuddy.control.ui.theme.WorkBuddyTheme
@@ -285,6 +286,12 @@ class WorkBuddyComposeUiAuditTest {
     private fun assertTaggedText(tag: String, text: String) {
         composeRule.onNodeWithTag(tag, useUnmergedTree = true).assert(hasAnyDescendant(hasText(text)))
     }
+
+    private fun contentDescriptionOf(tag: String): String = composeRule
+        .onNodeWithTag(tag, useUnmergedTree = true)
+        .fetchSemanticsNode()
+        .config[SemanticsProperties.ContentDescription]
+        .joinToString("")
 
     private fun textOf(tag: String): String = composeRule
         .onNodeWithTag(tag, useUnmergedTree = true)
@@ -503,7 +510,7 @@ class WorkBuddyComposeUiAuditTest {
     }
 
     @Test
-    fun accountsListShowsAliasBalanceAndStatusPillOnlyForNonNormalStates() {
+    fun accountsListShowsAliasBalanceAndStatusLegendWithoutPills() {
         val accounts = listOf(
             AccountSummary("healthy", "正常账号", AccountStatus.HEALTHY, "2,000 积分", "剩余 20 天", LowGuardState.LOW_GUARD, 2_000, "JP-TYO-00"),
             AccountSummary("partial", "局部限流账号", AccountStatus.HEALTHY, "1,800 积分", "剩余 18 天", LowGuardState.LOW_GUARD, 1_800, "JP-TYO-05", hasModelCooldown = true),
@@ -519,25 +526,25 @@ class WorkBuddyComposeUiAuditTest {
         accounts.forEach { account ->
             composeRule.onNodeWithText(account.alias).assertExists()
             composeRule.onNodeWithText(account.balance).assertExists()
+            composeRule.onNodeWithTag("Accounts.Accent.${account.uid}", useUnmergedTree = true).assertExists()
         }
-        listOf("低额", "限流冷却", "过期", "冲突").forEach { label ->
-            assertTrue(
-                "missing status pill: $label",
-                composeRule.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty(),
-            )
+        assertEquals("状态 低额", contentDescriptionOf("Accounts.Accent.low"))
+        assertEquals("状态 限流冷却", contentDescriptionOf("Accounts.Accent.cool"))
+        assertEquals("状态 过期", contentDescriptionOf("Accounts.Accent.expired"))
+        assertEquals("状态 冲突", contentDescriptionOf("Accounts.Accent.conflict"))
+        listOf("healthy", "partial", "low", "cool", "expired", "conflict").forEach { uid ->
+            composeRule.onAllNodesWithTag("Accounts.Status.$uid", useUnmergedTree = true).assertCountEquals(0)
+        }
+        AccountStatus.values().forEach { status ->
+            composeRule.onNodeWithTag("Accounts.StatusLegend.${status.name}", useUnmergedTree = true).assertExists()
         }
         listOf("低积分", "冷却中", "已过期").forEach { label ->
             composeRule.onAllNodesWithText(label).assertCountEquals(0)
         }
-        composeRule.onAllNodesWithTag("Accounts.Status.healthy", useUnmergedTree = true).assertCountEquals(0)
-        composeRule.onAllNodesWithTag("Accounts.Status.partial", useUnmergedTree = true).assertCountEquals(0)
-        listOf("low", "cool", "expired", "conflict").forEach { uid ->
-            composeRule.onNodeWithTag("Accounts.Status.$uid", useUnmergedTree = true).assertExists()
-        }
     }
 
     @Test
-    fun importedAccountShowsCooldownPillWithoutRateLimitWording() {
+    fun importedAccountShowsCooldownViaAccentBarWithoutPill() {
         val imported = AccountSummary(
             uid = "import",
             alias = "新导入账号",
@@ -546,7 +553,6 @@ class WorkBuddyComposeUiAuditTest {
             expiryLabel = "—",
             lowGuard = LowGuardState.LOW_GUARD,
             enabled = false,
-            importCooldownUntilMs = 1_765_000_090_000L,
         )
         render {
             AccountsScreen(accounts = listOf(imported), onOpenAccount = {})
@@ -559,10 +565,10 @@ class WorkBuddyComposeUiAuditTest {
                 accountDisplayColor(account, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle),
             )
         }
-        composeRule.onNodeWithTag("Accounts.Status.import", useUnmergedTree = true).assertExists()
-        composeRule.onNodeWithText("冷却").assertExists()
+        assertEquals("状态 冷却", contentDescriptionOf("Accounts.Accent.import"))
+        composeRule.onAllNodesWithTag("Accounts.Status.import", useUnmergedTree = true).assertCountEquals(0)
+        composeRule.onNodeWithTag("Accounts.StatusLegend.IMPORT_COOLDOWN", useUnmergedTree = true).assertExists()
         composeRule.onAllNodesWithText("自动停用").assertCountEquals(0)
-        composeRule.onAllNodesWithText("限流冷却").assertCountEquals(0)
     }
 
     @Test
@@ -600,10 +606,86 @@ class WorkBuddyComposeUiAuditTest {
             accountDisplayColor(summary, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle),
         )
         composeRule.onNodeWithTag("Account.StatusDetail").assertExists()
-        composeRule.onNodeWithText("导入冷却中").assertExists()
+        composeRule.onNodeWithText("未绑定节点").assertExists()
         composeRule.onAllNodesWithText("全账号限流冷却").assertCountEquals(0)
     }
 
+    @Test
+    fun estimatedAndUnknownCreditsUsePrefixAndDash() {
+        val accounts = listOf(
+            AccountSummary(
+                uid = "estimated",
+                alias = "估算账号",
+                status = AccountStatus.HEALTHY,
+                balance = "1,234 积分",
+                expiryLabel = "—",
+                lowGuard = LowGuardState.LOW_GUARD,
+                credits = 1_234,
+                creditsKnown = true,
+                creditsEstimated = true,
+            ),
+            AccountSummary(
+                uid = "unknown",
+                alias = "未知账号",
+                status = AccountStatus.HEALTHY,
+                balance = "0 积分",
+                expiryLabel = "—",
+                lowGuard = LowGuardState.LOW_GUARD,
+                credits = 0,
+                creditsKnown = false,
+            ),
+        )
+        render { AccountsScreen(accounts = accounts, onOpenAccount = {}) }
+
+        composeRule.onNodeWithText("≈1,234 积分").assertExists()
+        assertTrue(composeRule.onAllNodesWithText("—").fetchSemanticsNodes().isNotEmpty())
+        composeRule.onAllNodesWithText("0 积分").assertCountEquals(0)
+    }
+
+    @Test
+    fun nodeTimeoutFailureKindDrivesBadgeAndZeroCreditsShowCalibration() {
+        assertEquals(
+            "节点超时",
+            taskAccountBadgeLabel(
+                MaintenanceAccountResult("node", "节点账号", "failed", "account proxy connection failed", failureKind = "node_timeout"),
+            ),
+        )
+        assertEquals(
+            "上游异常",
+            taskAccountBadgeLabel(
+                MaintenanceAccountResult("up", "上游账号", "failed", "upstream unavailable", failureKind = "upstream_error"),
+            ),
+        )
+        assertEquals(
+            "触发限流",
+            taskAccountBadgeLabel(
+                MaintenanceAccountResult("rate", "限流账号", "failed", "429 too many requests", failureKind = "rate_limited"),
+            ),
+        )
+        assertEquals(
+            "收益待校准",
+            taskAccountBadgeLabel(MaintenanceAccountResult("done", "完成账号", "done", "签到成功")),
+        )
+        assertEquals(
+            "+24",
+            taskAccountBadgeLabel(MaintenanceAccountResult("done-credit", "完成账号", "done", "签到成功", creditsDelta = 24)),
+        )
+    }
+
+    @Test
+    fun dormantStepUsesSleepLabelAndWeakColor() {
+        val step = MaintenanceStep(
+            code = "04",
+            title = "猫猫旅行状态",
+            state = MaintenanceState.DORMANT,
+            progress = 0f,
+            detail = "",
+            accounts = listOf(MaintenanceAccountResult("a", "A", "waiting")),
+            totalCount = 1,
+        )
+        assertEquals("休眠", stepStatusLabel(step, false))
+        assertEquals("休眠", stepDetailStatusLabel(step))
+    }
     @Test
     fun accountsScreenHidesDeletedAndDeletionPendingAccounts() {
         val accounts = listOf(
@@ -984,7 +1066,7 @@ class WorkBuddyComposeUiAuditTest {
             composeRule.onNodeWithTag("StepDetail.Account.$uid").assertExists()
         }
         composeRule.onNodeWithText("+42").assertExists()
-        composeRule.onNodeWithText("—").assertExists()
+        assertTrue(composeRule.onAllNodesWithText("收益待校准").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeRule.onAllNodesWithText("停用跳过").fetchSemanticsNodes().isNotEmpty())
         composeRule.onAllNodesWithText("报错").assertCountEquals(3)
         composeRule.onNodeWithText("节点超时").assertExists()
@@ -1667,11 +1749,10 @@ class WorkBuddyComposeUiAuditTest {
             accounts = listOf(
                 MaintenanceAccountResult(
                     "import",
-                    "导入账号",
+                    "未绑定节点账号",
                     "skipped",
-                    "导入后等待冷却",
-                    skipReason = "import_cooldown",
-                    disabledSkipped = true,
+                    "未绑定节点",
+                    skipReason = "node_unbound",
                 ),
                 MaintenanceAccountResult("cooling", "轮次冷却账号", "skipped", "本轮已执行，等待冷却", skipReason = "cooldown"),
                 MaintenanceAccountResult(
@@ -1686,8 +1767,8 @@ class WorkBuddyComposeUiAuditTest {
         )
         render { StepDetailScreen(step = step, onBack = {}) }
 
-        assertEquals("冷却跳过", textOf("StepDetail.Account.import.Badge"))
-        assertEquals("导入冷却跳过", textOf("StepDetail.Account.import.Detail"))
+        assertEquals("冷却", textOf("StepDetail.Account.import.Badge"))
+        assertEquals("未绑定节点", textOf("StepDetail.Account.import.Detail"))
         assertEquals("跳过", textOf("StepDetail.Account.cooling.Badge"))
         assertEquals("停用跳过", textOf("StepDetail.Account.disabled.Badge"))
     }
@@ -1762,14 +1843,14 @@ class WorkBuddyComposeUiAuditTest {
     }
 
     @Test
-    fun zeroCreditStepUsesNoDashPlaceholder() {
+    fun zeroCreditStepShowsCalibrationCopyInsteadOfPlusZero() {
         render {
             StepDetailScreen(step = PreviewFixtures.tasks.steps.first { it.credits == 0 }, onBack = {})
         }
         composeRule.onAllNodesWithTag("StepDetail.StatCard").assertCountEquals(3)
         composeRule.onNodeWithTag("StepDetail.Today.Empty").assertExists()
         composeRule.onAllNodesWithText("+0").assertCountEquals(0)
-        composeRule.onNodeWithText("0").assertExists()
+        assertTrue(composeRule.onAllNodesWithText("收益待校准").fetchSemanticsNodes().isNotEmpty())
     }
 
     @Test
@@ -2089,7 +2170,7 @@ class WorkBuddyComposeUiAuditTest {
         }
 
         assertEquals("报错", textOf("Task.Step.05.Status"))
-        assertEquals("待完成", textOf("Task.Step.06.Status"))
+        assertEquals("待执行", textOf("Task.Step.06.Status"))
         composeRule.onNodeWithTag("Task.Step.05.Seg.Disabled", useUnmergedTree = true).assertExists()
         composeRule.onNodeWithTag("Task.Step.05.Seg.Error", useUnmergedTree = true).assertExists()
         composeRule.onNodeWithTag("Task.Step.05.Seg.Remaining", useUnmergedTree = true).assertExists()

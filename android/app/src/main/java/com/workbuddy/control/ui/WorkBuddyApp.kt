@@ -75,6 +75,8 @@ import com.workbuddy.control.data.WorkBuddyRepository
 import com.workbuddy.control.model.AccountDetail
 import com.workbuddy.control.model.AccountSummary
 import com.workbuddy.control.model.BalancePart
+import com.workbuddy.control.model.balanceText
+import com.workbuddy.control.model.creditsText
 import com.workbuddy.control.model.LogDetail
 import com.workbuddy.control.model.LogSummary
 import com.workbuddy.control.model.MainTab
@@ -187,11 +189,9 @@ fun WorkBuddyApp(
                             scope.launch {
                                 refreshRotation.animateTo(refreshRotation.value + 360f, tween(760, easing = FastOutSlowInEasing))
                             }
+                            repository.refresh(scope, announceLocalSync = true)
                             if (state.paired) {
-                                repository.refreshAll(scope)
                                 repository.ensureSseBound(lifecycleOwner)
-                            } else {
-                                repository.refresh(scope)
                             }
                         },
                         onSettings = { detailStack.pushDetail(DetailRoute.Settings) },
@@ -583,6 +583,7 @@ private fun DetailHost(
             val uid = route.uid
             var remote by remember(route, state.paired) { mutableStateOf<AccountDetail?>(null) }
             var loading by remember(route, state.paired) { mutableStateOf(state.paired) }
+            var refreshing by remember(route) { mutableStateOf(false) }
             var nowEpochMs by remember(route) { mutableLongStateOf(System.currentTimeMillis()) }
             LaunchedEffect(route, state.paired) {
                 if (!state.paired) return@LaunchedEffect
@@ -605,6 +606,20 @@ private fun DetailHost(
                     onBack = onBack,
                     onCycleLowGuard = { target -> repository.setAccountLowGuard(scope, uid, target) },
                     onRebind = { node -> repository.rebind(scope, uid, node) },
+                    onRefreshAccount = {
+                        if (!refreshing) {
+                            scope.launch {
+                                refreshing = true
+                                val refreshed = repository.refreshAccount(uid)
+                                if (refreshed) {
+                                    remote = runCatching { repository.loadAccountDetail(uid) }.getOrNull() ?: remote
+                                    nowEpochMs = System.currentTimeMillis()
+                                }
+                                refreshing = false
+                            }
+                        }
+                    },
+                    refreshingAccount = refreshing,
                     nowEpochMs = nowEpochMs,
                     liveTick = true,
                 )
@@ -668,8 +683,8 @@ private fun liveAccountDetail(
     return AccountDetail(
         summary = summary,
         balanceParts = listOf(
-            BalancePart("可用积分", summary.credits.toString(), 0f),
-            BalancePart("账户余额", summary.balance, 0f),
+            BalancePart("可用积分", summary.creditsText(), 0f),
+            BalancePart("账户余额", summary.balanceText(), 0f),
         ),
         modelCooldowns = listOf(
             if (loading) "正在读取服务端模型冷却…" else "服务端未返回模型冷却信息",

@@ -11,11 +11,13 @@ import com.workbuddy.control.model.LogDetail
 import com.workbuddy.control.model.LogLevel
 import com.workbuddy.control.model.LogSummary
 import com.workbuddy.control.model.LowGuardState
+import com.workbuddy.control.model.formatAccountCredits
 import com.workbuddy.control.model.MaintenanceState
 import com.workbuddy.control.model.pruneNonRunnableAccountsAndTasks
 import com.workbuddy.control.model.ProxyNode
 import com.workbuddy.control.model.ServerEndpoint
 import com.workbuddy.control.model.TasksSnapshot
+import com.workbuddy.control.network.AccountRefreshOutcome
 import com.workbuddy.control.network.ApiWriteResult
 import com.workbuddy.control.network.RealtimeReducer
 import com.workbuddy.control.network.ServerConfig
@@ -28,6 +30,7 @@ import com.workbuddy.control.network.parseProxyNodes
 import com.workbuddy.control.network.parseTasksPayload
 import com.workbuddy.control.network.parseUsagePayload
 import com.workbuddy.control.network.taskStepKey
+import com.workbuddy.control.network.toAccountRefreshOutcome
 import com.workbuddy.control.network.medianPositiveLatency
 import com.workbuddy.control.security.KeystoreTokenStore
 import com.workbuddy.control.security.PairingAttemptGuard
@@ -103,11 +106,11 @@ class WorkBuddyRepository(
         httpClient = httpClient,
     )
 
-    fun refresh(scope: CoroutineScope) {
+    fun refresh(scope: CoroutineScope, announceLocalSync: Boolean = false) {
         scope.launch {
             _state.update { it.copy(loading = true, lastError = null) }
             if (demoActive) {
-                demoRefresh()
+                demoRefresh(announceLocalSync)
                 return@launch
             }
             if (!isPaired) {
@@ -121,7 +124,14 @@ class WorkBuddyRepository(
             }
             runCatching { api.fetchDashboard() }
                 .onSuccess { live ->
-                    applyLiveDashboard(live)
+                    applyLiveDashboard(
+                        live = live,
+                        notice = if (announceLocalSync) {
+                            "已同步本地数据 · ${live.accounts.size} 个账号"
+                        } else {
+                            null
+                        },
+                    )
                 }
                 .onFailure { error ->
                     if (error.isAuthRevocation()) {
@@ -269,46 +279,6 @@ class WorkBuddyRepository(
         )
     }
 
-    fun refreshAll(scope: CoroutineScope) {
-        scope.launch {
-            if (demoActive) {
-                demoRefreshAll()
-                return@launch
-            }
-            if (!isPaired) {
-                _state.update {
-                    it.copy(loading = false, notice = "未连接 VPS，请先完成 6 位码配对")
-                }
-                return@launch
-            }
-            _state.update { it.copy(loading = true, lastError = null) }
-            val result = api.refreshAll()
-            if (result.isRefreshInFlight()) {
-                _state.update {
-                    it.copy(
-                        loading = false,
-                        lastError = null,
-                        notice = "刷新进行中，请稍候",
-                    )
-                }
-                return@launch
-            }
-            if (!applyWriteResult(result)) {
-                _state.update { it.copy(loading = false) }
-                return@launch
-            }
-            runCatching { api.fetchDashboard() }
-                .onSuccess { live ->
-                    applyLiveDashboard(
-                        live = live,
-                        notice = "VPS 全局刷新完成 · 已同步 ${live.accounts.size} 个账号",
-                    )
-                }
-                .onFailure { error ->
-                    _state.update { it.copy(loading = false, lastError = error.message ?: "刷新后同步失败") }
-                }
-        }
-    }
 
     fun runTasks(scope: CoroutineScope) {
         scope.launch {
@@ -541,6 +511,83 @@ class WorkBuddyRepository(
         }
     }
 
+    suspend fun refreshAccount(uid: String): Boolean {
+        if (!isPaired) {
+            _state.update { it.copy(notice = "请先配对连接 VPS") }
+            return false
+        }
+        if (demoActive) {
+            val current = _state.value.accounts.firstOrNull { it.uid == uid } ?: return false
+            val credits = current.credits + 37
+            _state.update { state ->
+                state.copy(
+                    accounts = state.accounts.map { account ->
+                        if (account.uid != uid) account else account.copy(
+                            credits = credits,
+                            balance = "${formatAccountCredits(credits, known = true, estimated = false)} 积分",
+                            creditsKnown = true,
+                            creditsEstimated = false,
+                            creditsUpdatedAt = System.currentTimeMillis() / 1000L,
+                        )
+                    },
+                    lastError = null,
+                    notice = "余额已刷新：${formatAccountCredits(credits, known = true, estimated = false)} · 离线演示",
+                )
+            }
+            return true
+        }
+        val result = api.refreshAccount(uid)
+        if (result.authRevoked) {
+            enterPairingState("设备授权已吊销，请重新配对")
+            return false
+        }
+        val outcome = result.toAccountRefreshOutcome()
+        when (outcome) {
+            is AccountRefreshOutcome.Refreshed -> {
+                val updatedAt = System.currentTimeMillis() / 1000L
+                _state.update { state ->
+                    state.copy(
+                        accounts = state.accounts.map { account ->
+                            if (account.uid != uid) account else account.copy(
+                                credits = outcome.credits,
+                                balance = "${formatAccountCredits(outcome.credits, known = true, estimated = false)} 积分",
+                                creditsKnown = true,
+                                creditsEstimated = false,
+                                creditsUpdatedAt = updatedAt,
+                            )
+                        },
+                        lastError = null,
+                        notice = "余额已刷新：${formatAccountCredits(outcome.credits, known = true, estimated = false)}",
+                    )
+                }
+                runCatching { api.fetchAccount(uid) }.onSuccess { payload ->
+                    val raw = payload.optJSONObject("account") ?: payload
+                    val fresh = parseAccount(raw)
+                    _state.update { state ->
+                        state.copy(
+                            accounts = if (state.accounts.any { it.uid == uid }) {
+                                state.accounts.map { account -> if (account.uid == uid) fresh else account }
+                            } else {
+                                state.accounts + fresh
+                            },
+                        )
+                    }
+                }
+                return true
+            }
+
+            is AccountRefreshOutcome.Skipped -> {
+                _state.update { it.copy(lastError = null, notice = outcome.reason) }
+                return false
+            }
+
+            is AccountRefreshOutcome.Failed -> {
+                _state.update { it.copy(lastError = outcome.message) }
+                return false
+            }
+        }
+    }
+
     suspend fun loadAccountDetail(uid: String): AccountDetail? {
         if (!isPaired) return null
         if (demoActive) return DemoFixtures.accountDetail(uid)
@@ -641,7 +688,7 @@ class WorkBuddyRepository(
         return (base + sample).takeLast(16)
     }
 
-    private fun demoRefresh() {
+    private fun demoRefresh(announceLocalSync: Boolean = false) {
         val now = System.currentTimeMillis()
         val cpuSample = 7.6f + ((now / 1_000L) % 9L).toFloat() / 10f
         val txSample = 760_000L + now % 90_000L
@@ -660,27 +707,15 @@ class WorkBuddyRepository(
                 cpuHistory = mergeHistory(emptyList(), current.cpuHistory, cpuSample),
                 txHistory = mergeHistory(emptyList(), current.txHistory, txSample),
                 rxHistory = mergeHistory(emptyList(), current.rxHistory, current.serverSnapshot.rxBytesPerSecond),
-                notice = "离线数据已刷新 · 本机假数据",
+                notice = if (announceLocalSync) {
+                    "已同步本地数据 · ${current.accounts.size} 个账号 · 离线演示"
+                } else {
+                    "离线数据已刷新 · 本机假数据"
+                },
             )
         }
     }
 
-    private fun demoRefreshAll() {
-        demoProbeRound += 1
-        val delta = if (demoProbeRound % 2 == 1) -4 else 6
-        _state.update { current ->
-            val nodes = current.nodes.mapIndexed { index, node ->
-                node.copy(latencyMs = (node.latencyMs + delta + index % 3).coerceIn(18, 240))
-            }
-            current.copy(
-                loading = false,
-                lastError = null,
-                nodes = nodes,
-                medianLatencyMs = medianPositiveLatency(nodes.map { it.latencyMs }),
-                notice = "VPS 全局刷新完成 · 已同步 ${current.accounts.size} 个账号 · 离线演示",
-            )
-        }
-    }
 
     private fun startDemoStepRun(scope: CoroutineScope, stepKey: String) {
         demoRunJob?.cancel()
@@ -835,17 +870,6 @@ class WorkBuddyRepository(
     private suspend fun performWrite(call: suspend () -> ApiWriteResult): Boolean =
         applyWriteResult(call())
 
-    private fun ApiWriteResult.isRefreshInFlight(): Boolean {
-        if (statusCode == 429) return true
-        val payloadText = listOf("code", "error", "message")
-            .mapNotNull { key -> payload?.optString(key)?.takeIf { it.isNotBlank() } }
-            .joinToString(" ")
-        val text = "$message $payloadText".lowercase()
-        return text.contains("refresh_in_flight") ||
-            text.contains("refresh in flight") ||
-            text.contains("刷新进行中") ||
-            text.contains("刷新中")
-    }
 
     private suspend fun applyWriteResult(result: ApiWriteResult): Boolean {
         return when {

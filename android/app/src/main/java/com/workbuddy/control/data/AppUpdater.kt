@@ -597,10 +597,10 @@ class AppUpdater(
             getInstalledPackageInfo(context.packageManager, context.packageName)
                 ?.versionName
                 .orEmpty()
-                .ifBlank { "3.2.0" }
+                .ifBlank { "3.2.1" }
 
         private fun resolveCurrentVersionCode(context: Context): Long {
-            val info = getInstalledPackageInfo(context.packageManager, context.packageName) ?: return 4L
+            val info = getInstalledPackageInfo(context.packageManager, context.packageName) ?: return 6L
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 info.longVersionCode
             } else {

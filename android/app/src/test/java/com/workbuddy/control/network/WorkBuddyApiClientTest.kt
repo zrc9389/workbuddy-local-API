@@ -1,6 +1,7 @@
 package com.workbuddy.control.network
 
 import androidx.compose.ui.graphics.Color
+import com.workbuddy.control.BuildConfig
 import com.workbuddy.control.model.AccountStatus
 import com.workbuddy.control.model.MaintenanceState
 import com.workbuddy.control.model.StatusTone
@@ -66,7 +67,7 @@ class WorkBuddyApiClientTest {
     }
 
     @Test
-    fun importCooldownParsesBooleanStateAndDeadline() {
+    fun importCooldownIsPersistentBooleanAndIgnoresLegacyDeadline() {
         val fromBoolean = parseAccount(
             JSONObject(
                 """{"uid":"a-import","alias":"新导入","status":"healthy","credits":10,"import_cooldown":true,"import_cooldown_until":1765000000}""",
@@ -75,7 +76,6 @@ class WorkBuddyApiClientTest {
         assertEquals(AccountStatus.IMPORT_COOLDOWN, fromBoolean.status)
         assertEquals("冷却", fromBoolean.status.label)
         assertEquals(StatusTone.GRAY, fromBoolean.status.tone)
-        assertEquals(1_765_000_000_000L, fromBoolean.importCooldownUntilMs)
         assertFalse(fromBoolean.status.isAccessLocked)
         assertFalse(fromBoolean.isAvailable)
 
@@ -90,17 +90,15 @@ class WorkBuddyApiClientTest {
         assertEquals(AccountStatus.IMPORT_COOLDOWN, fromStatus.status)
 
         val futureDeadlineSec = System.currentTimeMillis() / 1000L + 90L
-        val fromDeadline = parseAccount(
+        val staleDeadlineOnly = parseAccount(
             JSONObject("""{"uid":"a-deadline","status":"healthy","credits":10,"import_cooldown_until":$futureDeadlineSec}"""),
         )
-        assertEquals(AccountStatus.IMPORT_COOLDOWN, fromDeadline.status)
-        assertEquals(futureDeadlineSec * 1000L, fromDeadline.importCooldownUntilMs)
+        assertEquals(AccountStatus.HEALTHY, staleDeadlineOnly.status)
 
         val cleared = parseAccount(
             JSONObject("""{"uid":"a-clear","status":"healthy","credits":10,"import_cooldown":false,"import_cooldown_until":1765000000}"""),
         )
         assertEquals(AccountStatus.HEALTHY, cleared.status)
-        assertEquals(0L, cleared.importCooldownUntilMs)
     }
 
     @Test
@@ -548,5 +546,24 @@ class WorkBuddyApiClientTest {
         assertEquals(1, fallback.pausedAccountsCount)
         assertEquals(1, fallback.isolatedAccountsCount)
         assertEquals(1, fallback.bannedAccountsCount)
+    }
+
+    @Test
+    fun buildVersionIs321WithVersionCode6() {
+        assertEquals("3.2.1", BuildConfig.VERSION_NAME)
+        assertEquals(6, BuildConfig.VERSION_CODE)
+    }
+
+    @Test
+    fun dormantDisplayStateMapsToSleepLabel() {
+        val tasks = parseTasksPayload(
+            JSONObject(
+                """{"steps":[{"code":"04","name":"travel","display_state":"dormant","state":"waiting","total":0,"accounts":[]}]}""",
+            ),
+            emptyTasks,
+        )
+        val step = tasks.steps.single()
+        assertEquals(MaintenanceState.DORMANT, step.state)
+        assertEquals("休眠", stepStatusLabel(step, false))
     }
 }

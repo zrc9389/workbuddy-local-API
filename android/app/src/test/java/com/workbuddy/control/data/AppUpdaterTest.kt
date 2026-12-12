@@ -276,6 +276,73 @@ class AppUpdaterTest {
         }
     }
 
+    @Test
+    fun sameVersionReleaseWithApkDoesNotPromptAgain() = withServer { baseUrl ->
+        TestHttpServer { request ->
+            when (request.path) {
+                "/releases/latest" -> TestHttpReply(
+                    200,
+                    """
+                    {
+                      "tag_name": "v3.2.1",
+                      "html_url": "https://github.com/zrc9389/workbuddy-local-API/releases/tag/v3.2.1",
+                      "body": "同版本发布",
+                      "assets": [{
+                        "name": "workbuddy-v4-3.2.1.apk",
+                        "browser_download_url": "$baseUrl/workbuddy-v4-3.2.1.apk",
+                        "size": 12345
+                      }]
+                    }
+                    """.trimIndent(),
+                )
+                else -> TestHttpReply(404, "{}")
+            }
+        }.use { server ->
+            val exact = AppUpdater(
+                context = RuntimeEnvironment.getApplication(),
+                currentVersion = "3.2.1",
+                latestReleaseApiUrl = "${server.baseUrl}/releases/latest",
+                updatesDir = File(RuntimeEnvironment.getApplication().cacheDir, "updater-same-${System.nanoTime()}"),
+                currentVersionCode = 6L,
+            )
+            assertEquals(AppUpdateState.UpToDate, runBlocking { exact.checkForUpdate() })
+        }
+    }
+
+    @Test
+    fun newerPatchReleaseIsDetectedFrom321CurrentVersion() = withServer { baseUrl ->
+        TestHttpServer { request ->
+            when (request.path) {
+                "/releases/latest" -> TestHttpReply(
+                    200,
+                    """
+                    {
+                      "tag_name": "v3.2.2",
+                      "html_url": "https://github.com/zrc9389/workbuddy-local-API/releases/tag/v3.2.2",
+                      "body": "补丁版本",
+                      "assets": [{
+                        "name": "workbuddy-v4-3.2.2.apk",
+                        "browser_download_url": "$baseUrl/workbuddy-v4-3.2.2.apk",
+                        "size": 23456
+                      }]
+                    }
+                    """.trimIndent(),
+                )
+                else -> TestHttpReply(404, "{}")
+            }
+        }.use { server ->
+            val exact = AppUpdater(
+                context = RuntimeEnvironment.getApplication(),
+                currentVersion = "3.2.1",
+                latestReleaseApiUrl = "${server.baseUrl}/releases/latest",
+                updatesDir = File(RuntimeEnvironment.getApplication().cacheDir, "updater-newer-${System.nanoTime()}"),
+                currentVersionCode = 6L,
+            )
+            val state = runBlocking { exact.checkForUpdate() }
+            assertTrue(state is AppUpdateState.UpdateAvailable)
+            assertEquals("v3.2.2", (state as AppUpdateState.UpdateAvailable).version)
+        }
+    }
     private fun updater(
         baseUrl: String,
         updatesDir: File = File(

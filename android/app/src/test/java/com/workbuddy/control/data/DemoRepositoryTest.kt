@@ -62,9 +62,9 @@ class DemoRepositoryTest {
         assertTrue(refreshed.paired)
         assertTrue(refreshed.accounts.isNotEmpty())
 
-        repository.refreshAll(this)
+        repository.refresh(this, announceLocalSync = true)
         val refreshedAll = withTimeout(5_000L) {
-            repository.state.first { it.notice?.contains("VPS 全局刷新完成") == true }
+            repository.state.first { it.notice?.contains("已同步本地数据") == true }
         }
         assertEquals(initial.accounts.size, refreshedAll.accounts.size)
         assertTrue(refreshedAll.notice.orEmpty().contains("离线演示"))

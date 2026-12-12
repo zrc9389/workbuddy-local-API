@@ -96,7 +96,7 @@ class ApiResilienceTest {
     fun forbiddenManualTokenOperationIsRejectedWithoutTokenRoute() = withServer({ _ ->
         TestHttpReply(403, """{"error":"token operation is server-only"}""")
     }) { baseUrl ->
-        val result = runBlocking { client(baseUrl, InMemoryTokenStore("device-token")).refreshAll() }
+        val result = runBlocking { client(baseUrl, InMemoryTokenStore("device-token")).runTasks() }
 
         assertTrue(result.forbidden)
         assertTrue(result.message.contains("server-only"))
@@ -119,6 +119,36 @@ class ApiResilienceTest {
         assertTrue(result.message.contains("超时"))
     }
 
+    @Test
+    fun singleAccountRefreshUsesAccountRouteAndClassifiesThreeOutcomes() {
+        val requests = mutableListOf<com.workbuddy.control.TestHttpRequest>()
+        var replyIndex = 0
+        withServer({ incoming ->
+            requests += incoming
+            val reply = when (replyIndex++) {
+                0 -> TestHttpReply(200, """{"ok":true,"credits":321,"credits_total":1000}""")
+                1 -> TestHttpReply(200, """{"ok":true,"skipped":true,"skip_reason":"node_unbound"}""")
+                else -> TestHttpReply(502, """{"ok":false,"error":"upstream unavailable"}""")
+            }
+            reply
+        }) { baseUrl ->
+            val client = client(baseUrl, InMemoryTokenStore("device-token"))
+            val refreshed = runBlocking { client.refreshAccount("uid-refresh").toAccountRefreshOutcome() }
+            val skipped = runBlocking { client.refreshAccount("uid-refresh").toAccountRefreshOutcome() }
+            val failed = runBlocking { client.refreshAccount("uid-refresh").toAccountRefreshOutcome() }
+
+            assertTrue(refreshed is AccountRefreshOutcome.Refreshed)
+            assertEquals(321, (refreshed as AccountRefreshOutcome.Refreshed).credits)
+            assertEquals(AccountRefreshOutcome.Skipped("未绑定节点"), skipped)
+            assertEquals(AccountRefreshOutcome.Failed("upstream unavailable"), failed)
+        }
+        assertEquals(3, requests.size)
+        requests.forEach { request ->
+            assertEquals("POST", request.method)
+            assertEquals("/api/v2/accounts/uid-refresh/refresh", request.path)
+            assertEquals("{}", request.body)
+        }
+    }
     @Test
     fun accountDisableSendsOptimisticRevisionAndClassifiesConflict() {
         var request: com.workbuddy.control.TestHttpRequest? = null

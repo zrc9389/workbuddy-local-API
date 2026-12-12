@@ -6,6 +6,7 @@ import com.workbuddy.control.model.AccountSummary
 import com.workbuddy.control.model.AccountDetail
 import com.workbuddy.control.model.BalancePart
 import com.workbuddy.control.model.DashboardState
+import com.workbuddy.control.model.formatAccountCredits
 import com.workbuddy.control.model.DeviceInfo
 import com.workbuddy.control.model.LogDetail
 import com.workbuddy.control.model.LogAccountReturn
@@ -80,6 +81,36 @@ data class ApiWriteResult(
     val payload: JSONObject? = null,
 )
 
+sealed interface AccountRefreshOutcome {
+    data class Refreshed(val credits: Int) : AccountRefreshOutcome
+    data class Skipped(val reason: String) : AccountRefreshOutcome
+    data class Failed(val message: String) : AccountRefreshOutcome
+}
+
+internal fun accountRefreshSkipReasonLabel(raw: String): String = when (raw.trim().lowercase()) {
+    "node_unbound" -> "未绑定节点"
+    "manual_disabled" -> "账号已停用"
+    "disabled" -> "账号已停用"
+    "" -> "已跳过刷新"
+    else -> raw.trim()
+}
+
+internal fun ApiWriteResult.toAccountRefreshOutcome(): AccountRefreshOutcome {
+    val body = payload
+    if (!ok) return AccountRefreshOutcome.Failed(message.ifBlank { "刷新失败" })
+    if (body?.optBoolean("skipped", false) == true) {
+        return AccountRefreshOutcome.Skipped(
+            accountRefreshSkipReasonLabel(body.optNullableString("skip_reason").orEmpty()),
+        )
+    }
+    if (body?.has("ok") == true && !body.optBoolean("ok", false)) {
+        return AccountRefreshOutcome.Failed(
+            body.optNullableString("error")?.takeIf { it.isNotBlank() } ?: message.ifBlank { "刷新失败" },
+        )
+    }
+    return AccountRefreshOutcome.Refreshed(body?.optInt("credits", 0) ?: 0)
+}
+
 data class NodeLatencySample(
     val nodeId: String,
     val latencyMs: Int,
@@ -93,7 +124,7 @@ class ApiHttpException(
 
 /**
  * Complete v2 API surface. The five write operations are:
- * refresh, tasks/run, tasks/pause, accounts/{uid}/rebind and proxies/test.
+ * tasks/run, tasks/pause, accounts/{uid}/rebind, accounts/{uid}/refresh and proxies/test.
  */
 class WorkBuddyApiClient(
     private val config: ServerConfig,
@@ -227,7 +258,8 @@ class WorkBuddyApiClient(
 
     suspend fun fetchDevices(): JSONObject = withContext(Dispatchers.IO) { getJson("/api/v2/devices") }
 
-    suspend fun refreshAll(): ApiWriteResult = postForResult("/api/v2/refresh", "{}")
+    suspend fun refreshAccount(uid: String): ApiWriteResult =
+        postForResult("/api/v2/accounts/$uid/refresh", "{}")
 
     suspend fun revokeDevice(id: String): ApiWriteResult = deleteForResult("/api/v2/devices/$id")
 
@@ -397,19 +429,19 @@ class WorkBuddyApiClient(
 
     companion object {
         val WRITE_OPERATIONS = listOf(
-            "POST /api/v2/refresh",
             "POST /api/v2/tasks/run",
             "POST /api/v2/tasks/pause",
             "POST /api/v2/accounts/{uid}/rebind",
+            "POST /api/v2/accounts/{uid}/refresh",
             "POST /api/v2/proxies/test",
         )
 
         val ALLOWED_WRITE_ENDPOINTS = listOf(
-            "POST /api/v2/refresh",
             "POST /api/v2/tasks/run",
             "POST /api/v2/tasks/pause",
             "POST /api/v2/proxies/test",
             "POST /api/v2/accounts/{uid}/rebind",
+            "POST /api/v2/accounts/{uid}/refresh",
             "POST /api/v2/accounts/{uid}/disable",
             "POST /api/v2/accounts/{uid}/enable",
             "POST /api/v2/accounts/{uid}/force-enable",
@@ -525,6 +557,16 @@ fun parseDashboard(
 fun parseAccountDetail(summary: AccountSummary, payload: JSONObject): AccountDetail {
     val account = payload.optJSONObject("account") ?: payload
     val credits = account.optInt("credits", summary.credits)
+    val creditsKnown = if (account.has("credits_known")) {
+        account.optBoolean("credits_known", summary.creditsKnown)
+    } else {
+        summary.creditsKnown
+    }
+    val creditsEstimated = if (account.has("credits_estimated")) {
+        account.optBoolean("credits_estimated", summary.creditsEstimated)
+    } else {
+        summary.creditsEstimated
+    }
     val balance = account.normalizedBalance(credits, summary.balance)
     val capacity = account.optInt("credits_total", credits).coerceAtLeast(1)
     val cooldownItems = account.toCooldownItems()
@@ -571,14 +613,25 @@ fun parseAccountDetail(summary: AccountSummary, payload: JSONObject): AccountDet
             revision = account.optLong("revision", summary.revision),
             creditsExpiring = account.optInt("credits_expiring", summary.creditsExpiring),
             hasModelCooldown = hasModelCooldown,
-            importCooldownUntilMs = if (account.has("import_cooldown_until")) {
-                account.importCooldownUntilMs()
+            creditsKnown = creditsKnown,
+            creditsEstimated = creditsEstimated,
+            creditsUpdatedAt = if (account.has("credits_updated_at")) {
+                account.optLong("credits_updated_at", summary.creditsUpdatedAt)
             } else {
-                summary.importCooldownUntilMs
+                summary.creditsUpdatedAt
+            },
+            creditsDeviation = if (account.has("credits_deviation")) {
+                account.optInt("credits_deviation", summary.creditsDeviation)
+            } else {
+                summary.creditsDeviation
             },
         ),
         balanceParts = listOf(
-            BalancePart("可用积分", credits.toString(), (credits.toFloat() / capacity).coerceIn(0f, 1f)),
+            BalancePart(
+                "可用积分",
+                formatAccountCredits(credits, creditsKnown, creditsEstimated),
+                (credits.toFloat() / capacity).coerceIn(0f, 1f),
+            ),
         ),
         modelCooldowns = cooldownSummaries,
         boundNode = boundNode,
@@ -1014,12 +1067,11 @@ private fun JSONObject.toAccount(): AccountSummary {
     val lowGuard = lowGuardOf(optNullableString("low_guard") ?: "", forceEnabled, manualDisabled || disabled || paused)
     val balanceBlocked = optBoolean("balance_blocked", false)
     val credits = optInt("credits", 0)
+    val creditsKnown = if (has("credits_known")) optBoolean("credits_known", true) else true
+    val creditsEstimated = if (has("credits_estimated")) optBoolean("credits_estimated", false) else false
+    val creditsUpdatedAt = optLong("credits_updated_at", 0L)
+    val creditsDeviation = optInt("credits_deviation", 0)
     val enabled = optBoolean("enabled", !manualDisabled && !disabled && !paused)
-    val importCooldownUntil = if (has("import_cooldown") && !optBoolean("import_cooldown", false)) {
-        0L
-    } else {
-        importCooldownUntilMs()
-    }
     val hasModelCooldown = resolvePartialModelCooldown(
         baseStatus = baseStatus,
         enabled = enabled,
@@ -1044,7 +1096,10 @@ private fun JSONObject.toAccount(): AccountSummary {
         balanceBlocked = balanceBlocked,
         creditsExpiring = optInt("credits_expiring", 0),
         hasModelCooldown = hasModelCooldown,
-        importCooldownUntilMs = importCooldownUntil,
+        creditsKnown = creditsKnown,
+        creditsEstimated = creditsEstimated,
+        creditsUpdatedAt = creditsUpdatedAt,
+        creditsDeviation = creditsDeviation,
         deletionPending = deletionPending,
         deleted = deleted,
     )
@@ -1086,21 +1141,8 @@ private fun statusOf(raw: String): AccountStatus = when (raw.lowercase()) {
     else -> AccountStatus.HEALTHY
 }
 
-private fun JSONObject.importCooldownUntilMs(): Long {
-    val raw = opt("import_cooldown_until")
-    return when (raw) {
-        is Number -> normalizeEpochMillis(raw.toLong())
-        is String -> parseEpochMillis(raw)
-        else -> 0L
-    }
-}
-
-private fun JSONObject.importCooldownActive(nowMs: Long = System.currentTimeMillis()): Boolean {
-    if (has("import_cooldown") && !isNull("import_cooldown")) {
-        return optBoolean("import_cooldown", false)
-    }
-    return importCooldownUntilMs() > nowMs
-}
+private fun JSONObject.importCooldownActive(): Boolean =
+    has("import_cooldown") && !isNull("import_cooldown") && optBoolean("import_cooldown", false)
 
 private fun JSONObject.resolvedAccountStatus(): AccountStatus {
     val raw = optNullableString("status") ?: optNullableString("state") ?: ""
@@ -2057,6 +2099,22 @@ private inline fun <T> JSONArray.mapObjects(transform: (JSONObject) -> T): List<
  */
 private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
     val nextCredits = if (json.has("credits")) json.optInt("credits", credits) else credits
+    val nextCreditsKnown = if (json.has("credits_known")) json.optBoolean("credits_known", creditsKnown) else creditsKnown
+    val nextCreditsEstimated = if (json.has("credits_estimated")) {
+        json.optBoolean("credits_estimated", creditsEstimated)
+    } else {
+        creditsEstimated
+    }
+    val nextCreditsUpdatedAt = if (json.has("credits_updated_at")) {
+        json.optLong("credits_updated_at", creditsUpdatedAt)
+    } else {
+        creditsUpdatedAt
+    }
+    val nextCreditsDeviation = if (json.has("credits_deviation")) {
+        json.optInt("credits_deviation", creditsDeviation)
+    } else {
+        creditsDeviation
+    }
     val rawState = json.optNullableString("status") ?: json.optNullableString("state") ?: ""
     val nextDeleted = if (json.has("deleted")) {
         json.optBoolean("deleted", false)
@@ -2090,13 +2148,7 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
     val rawStateLower = rawState.trim().lowercase()
     val nextImportCooling = when {
         json.has("import_cooldown") -> json.optBoolean("import_cooldown", false)
-        json.has("import_cooldown_until") -> json.importCooldownUntilMs() > System.currentTimeMillis()
         else -> status == AccountStatus.IMPORT_COOLDOWN && stateStatus == null
-    }
-    val nextImportCooldownUntil = when {
-        json.has("import_cooldown") && !json.optBoolean("import_cooldown", false) -> 0L
-        json.has("import_cooldown_until") -> json.importCooldownUntilMs()
-        else -> importCooldownUntilMs
     }
     val nextStatus = when {
         json.optBoolean("banned", false) || stateStatus == AccountStatus.BANNED -> AccountStatus.BANNED
@@ -2119,7 +2171,7 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
             AccountStatus.DISABLED
         nextImportCooling || stateStatus == AccountStatus.IMPORT_COOLDOWN -> AccountStatus.IMPORT_COOLDOWN
         stateStatus != null -> stateStatus
-        json.has("import_cooldown") || json.has("import_cooldown_until") ->
+        json.has("import_cooldown") ->
             if (status == AccountStatus.IMPORT_COOLDOWN) AccountStatus.HEALTHY else status
         else -> status
     }
@@ -2173,7 +2225,10 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
         balanceBlocked = if (json.has("balance_blocked")) json.optBoolean("balance_blocked", balanceBlocked) else balanceBlocked,
         creditsExpiring = if (json.has("credits_expiring")) json.optInt("credits_expiring", creditsExpiring) else creditsExpiring,
         hasModelCooldown = nextHasModelCooldown,
-        importCooldownUntilMs = nextImportCooldownUntil,
+        creditsKnown = nextCreditsKnown,
+        creditsEstimated = nextCreditsEstimated,
+        creditsUpdatedAt = nextCreditsUpdatedAt,
+        creditsDeviation = nextCreditsDeviation,
         deletionPending = nextDeletionPending,
         deleted = nextDeleted,
     )

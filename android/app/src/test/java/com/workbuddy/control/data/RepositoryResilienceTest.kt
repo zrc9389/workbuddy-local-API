@@ -48,24 +48,72 @@ class RepositoryResilienceTest {
     }
 
     @Test
-    fun refreshInFlightReturnsFriendlyNoticeWithoutErrorSpam() = withServer({ request ->
-        if (request.method == "POST" && request.path == "/api/v2/refresh") {
-            TestHttpReply(429, """{"error":"refresh_in_flight"}""")
-        } else {
+    fun topRefreshOnlyReadsLocalDashboardAndAnnouncesSyncedAccounts() {
+        val requests = CopyOnWriteArrayList<TestHttpRequest>()
+        withServer({ request ->
+            requests += request
             TestHttpReply(200, "{}")
-        }
-    }) { baseUrl ->
-        val repository = repository(baseUrl, InMemoryTokenStore("active-token"))
-        runBlocking {
-            repository.refreshAll(this)
-            val state = withTimeout(5_000) {
-                repository.state.first { it.notice?.contains("刷新进行中") == true }
+        }) { baseUrl ->
+            val repository = repository(baseUrl, InMemoryTokenStore("active-token"))
+            runBlocking {
+                repository.refresh(this, announceLocalSync = true)
+                val state = withTimeout(5_000) {
+                    repository.state.first { it.notice?.startsWith("已同步本地数据") == true }
+                }
+                assertEquals("已同步本地数据 · 0 个账号", state.notice)
+                assertNull(state.lastError)
+                assertFalse(state.loading)
             }
-            assertNull(state.lastError)
-            assertFalse(state.loading)
+            assertTrue(requests.isNotEmpty())
+            assertTrue(requests.none { it.method == "POST" })
+            assertTrue(requests.any { it.path == "/api/v2/overview" })
         }
     }
 
+    @Test
+    fun singleAccountRefreshReportsSuccessSkipAndFailure() {
+        var refreshCount = 0
+        withServer({ request ->
+            when {
+                request.path == "/api/v2/accounts/acc-refresh/refresh" -> {
+                    refreshCount += 1
+                    when (refreshCount) {
+                        1 -> TestHttpReply(200, """{"ok":true,"credits":321,"credits_total":1000}""")
+                        2 -> TestHttpReply(200, """{"ok":true,"skipped":true,"skip_reason":"node_unbound"}""")
+                        else -> TestHttpReply(502, """{"ok":false,"error":"upstream unavailable"}""")
+                    }
+                }
+                request.path == "/api/v2/accounts/acc-refresh" ->
+                    TestHttpReply(
+                        200,
+                        """{"account":{"uid":"acc-refresh","alias":"刷新账号","status":"healthy","credits":321,"credits_known":true,"credits_estimated":false}}""",
+                    )
+                else -> TestHttpReply(200, "{}")
+            }
+        }) { baseUrl ->
+            val repository = repository(baseUrl, InMemoryTokenStore("active-token"))
+            runBlocking {
+                assertTrue(repository.refreshAccount("acc-refresh"))
+                val success = withTimeout(5_000) {
+                    repository.state.first { it.notice?.startsWith("余额已刷新：") == true }
+                }
+                assertEquals("余额已刷新：321", success.notice)
+                assertEquals(321, success.accounts.single { it.uid == "acc-refresh" }.credits)
+
+                assertFalse(repository.refreshAccount("acc-refresh"))
+                val skipped = withTimeout(5_000) {
+                    repository.state.first { it.notice == "未绑定节点" }
+                }
+                assertNull(skipped.lastError)
+
+                assertFalse(repository.refreshAccount("acc-refresh"))
+                val failed = withTimeout(5_000) {
+                    repository.state.first { it.lastError == "upstream unavailable" }
+                }
+                assertEquals("upstream unavailable", failed.lastError)
+            }
+        }
+    }
     @Test
     fun unauthorizedResponseClearsTokenAndReturnsToPairingState() = withServer({
         TestHttpReply(401, """{"error":"device_revoked"}""")
@@ -204,7 +252,6 @@ class RepositoryResilienceTest {
             }
             runBlocking {
                 repository.refresh(this)
-                repository.refreshAll(this)
                 repository.loadUsage(this, "24H")
                 assertNull(repository.bindSse(unusedOwner))
                 delay(250L)

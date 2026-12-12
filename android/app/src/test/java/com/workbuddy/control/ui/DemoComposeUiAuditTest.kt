@@ -76,6 +76,12 @@ class DemoComposeUiAuditTest {
         composeRule.onNodeWithTag(tag, useUnmergedTree = true).assert(hasAnyDescendant(hasText(text)))
     }
 
+    private fun contentDescriptionOf(tag: String): String = composeRule
+        .onNodeWithTag(tag, useUnmergedTree = true)
+        .fetchSemanticsNode()
+        .config[SemanticsProperties.ContentDescription]
+        .joinToString("")
+
     private fun assertPreviousSubgroupHeadingsHidden() {
         listOf("失败账号及原因", "已完成账号明细", "跳过账号明细", "执行中账号", "等待账号").forEach { heading ->
             composeRule.onAllNodesWithText(heading).assertCountEquals(0)
@@ -416,7 +422,7 @@ class DemoComposeUiAuditTest {
     }
 
     @Test
-    fun demoAccountListExposesReadableStatusPills() {
+    fun demoAccountListUsesAccentBarsAndStatusLegendWithoutPills() {
         render {
             AccountsScreen(
                 accounts = DemoFixtures.initialDashboard().accounts,
@@ -424,9 +430,15 @@ class DemoComposeUiAuditTest {
             )
         }
 
-        assertTaggedText("Accounts.Status.wb-demo-sigma", "封号")
-        assertTaggedText("Accounts.Status.wb-demo-eta", "令牌隔离")
-        assertTaggedText("Accounts.Status.wb-demo-omega", "已暂停")
+        assertEquals("状态 封号", contentDescriptionOf("Accounts.Accent.wb-demo-sigma"))
+        assertEquals("状态 令牌隔离", contentDescriptionOf("Accounts.Accent.wb-demo-eta"))
+        assertEquals("状态 已暂停", contentDescriptionOf("Accounts.Accent.wb-demo-omega"))
+        listOf("wb-demo-sigma", "wb-demo-eta", "wb-demo-omega").forEach { uid ->
+            composeRule.onAllNodesWithTag("Accounts.Status.$uid", useUnmergedTree = true).assertCountEquals(0)
+        }
+        composeRule.onNodeWithTag("Accounts.StatusLegend.BANNED", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithTag("Accounts.StatusLegend.LOCKED", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithTag("Accounts.StatusLegend.PAUSED", useUnmergedTree = true).assertExists()
     }
 
     @Test

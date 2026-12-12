@@ -532,8 +532,7 @@ internal fun MaintenanceStep.hasGenuineRuntimeFailure(): Boolean {
 private fun MaintenanceStep.runnableProgressLabel(counts: StepProgressCounts): String? {
     if (counts.runnableTotal <= 0) return if (counts.preRendered > 0) "待执行" else null
     if (counts.remaining > 0) {
-        val activeProgress = counts.done + counts.activeSkip + counts.importCooldownSkip + counts.failed
-        return if (activeProgress >= 1) "待完成" else "待执行"
+        return "待执行"
     }
     return when {
         counts.failed > 0 -> null
@@ -715,7 +714,7 @@ fun StepDetailScreen(
                         modifier = Modifier.weight(1f),
                         valueTag = "StepDetail.Progress",
                     )
-                    StatCard("获得积分", if (step.credits > 0) "+${step.credits}" else "0", Modifier.weight(1f), creditsColor)
+                    StatCard("获得积分", if (step.credits > 0) "+${step.credits}" else "收益待校准", Modifier.weight(1f), creditsColor)
                     StatCard("状态", stepDetailStatusLabel(step), Modifier.weight(1f), statusColor)
                 }
                 if (stepRowMetrics(step) != null) {
@@ -902,7 +901,7 @@ private fun buildPreviousSummary(
     val counts = "成 $completed / 跳 $skipped / 败 $failed" +
         if (expired > 0) "（含超时 $expired）" else ""
     val duration = if (durationMs > 0L) " · 耗时 ${formatTaskDuration(durationMs)}" else ""
-    val gained = if (credits > 0) " · +$credits 积分" else ""
+    val gained = if (credits > 0) " · +$credits 积分" else " · 收益待校准"
     return counts + duration + gained
 }
 
@@ -940,19 +939,7 @@ private fun StepAccountCard(
         skipped -> if (disabledSkip || importCooldown) ext.statusIdle else ext.statusWarn
         else -> ext.statusIdle
     }
-    val badgeText = when {
-        expired -> "超时"
-        banned -> "封号"
-        isolated -> "令牌隔离"
-        failed -> "报错"
-        done -> if (account.creditsDelta > 0) "+${account.creditsDelta}" else "—"
-        skipped -> when {
-            importCooldown -> "冷却跳过"
-            disabledSkip -> "停用跳过"
-            else -> "跳过"
-        }
-        else -> operationStateLabel(account.state)
-    }
+    val badgeText = taskAccountBadgeLabel(account)
     val badgeColor = when {
         expired -> ext.statusError
         banned || isolated -> ext.statusError
@@ -1029,6 +1016,30 @@ private val taskWhitespace = Regex("\\s+")
 private val taskClockFormat = DateTimeFormatter.ofPattern("HH:mm")
 private val taskDateTimeFormat = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
+internal fun taskAccountBadgeLabel(account: MaintenanceAccountResult): String {
+    val failureKind = account.failureKind.trim().lowercase()
+    return when {
+        account.isExpiredTaskAccount() -> "超时"
+        account.isBannedTaskAccount() -> "封号"
+        account.isIsolatedTaskAccount() -> "令牌隔离"
+        failureKind == "node_timeout" -> "节点超时"
+        failureKind == "upstream_error" -> "上游异常"
+        failureKind == "rate_limited" -> "触发限流"
+        account.isFailedTaskAccount() -> "报错"
+        account.isDoneTaskAccount() -> if (account.creditsDelta > 0) {
+            "+${account.creditsDelta}"
+        } else {
+            "收益待校准"
+        }
+        account.isSkippedTaskAccount() -> when {
+            account.isImportCooldownTaskAccount() -> "冷却"
+            account.isDisabledSkipTaskAccount() -> "停用跳过"
+            else -> "跳过"
+        }
+        else -> operationStateLabel(account.state)
+    }
+}
+
 internal fun MaintenanceAccountResult.isDoneTaskAccount(): Boolean =
     state.trim().lowercase() in taskDoneStates
 
@@ -1083,9 +1094,11 @@ internal fun MaintenanceAccountResult.isDisabledSkipTaskAccount(): Boolean =
 
 internal fun MaintenanceAccountResult.isImportCooldownTaskAccount(): Boolean =
     skipReason.trim().equals("import_cooldown", ignoreCase = true) ||
+        skipReason.trim().equals("node_unbound", ignoreCase = true) ||
         skipReason.trim().lowercase() in setOf("import_cooling", "import_cooldowning", "post_import_grace") ||
         state.trim().lowercase() in setOf("import_cooldown", "import_cooling", "post_import_grace") ||
-        message.contains("导入冷却")
+        message.contains("导入冷却") ||
+        message.contains("未绑定节点")
 
 internal fun MaintenanceAccountResult.isActiveSkipTaskAccount(): Boolean =
     isSkippedTaskAccount() && !isDisabledSkipTaskAccount() && !isImportCooldownTaskAccount()
@@ -1104,7 +1117,8 @@ internal fun compactTaskDescription(message: String): String {
         lower == "already_executed" -> "当前无待办成长任务（今日已全部领奖或暂未解锁）"
         lower == "account_not_found" -> "账号不存在，跳过"
         lower == "token_failed" -> "令牌失效需重登"
-        lower == "import_cooldown" || lower == "import_cooling" || lower == "post_import_grace" -> "导入冷却跳过"
+        lower == "import_cooldown" || lower == "import_cooling" ||
+            lower == "post_import_grace" || lower == "node_unbound" -> "未绑定节点"
         lower == "disabled" -> "停用跳过"
         lower == "cooldown" -> "本轮已执行，等待冷却"
         containsAny(
@@ -1195,7 +1209,7 @@ internal fun summarizeSkipDescription(
     account: MaintenanceAccountResult,
     nowEpochMs: Long = System.currentTimeMillis(),
 ): String {
-    if (account.isImportCooldownTaskAccount()) return "导入冷却跳过"
+    if (account.isImportCooldownTaskAccount()) return "未绑定节点"
     if (account.isDisabledSkipTaskAccount()) return "停用跳过"
     val skipReason = account.skipReason.trim()
     val reasonSource = if (isKnownTaskSkipReasonCode(skipReason) && account.message.isNotBlank()) {

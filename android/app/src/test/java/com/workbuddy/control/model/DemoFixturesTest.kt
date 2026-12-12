@@ -313,7 +313,7 @@ class DemoFixturesTest {
     }
 
     @Test
-    fun waitingLabelsDistinguishNotStartedFromPartiallyCompleted() {
+    fun waitingLabelsStayPendingUntilBackendMarksPendingRun() {
         val waiting = MaintenanceStep(
             code = "05",
             title = "成长任务",
@@ -324,7 +324,7 @@ class DemoFixturesTest {
         )
 
         assertEquals("待执行", stepStatusLabel(waiting, paused = false))
-        assertEquals("待完成", stepStatusLabel(waiting.copy(completedCount = 1), paused = false))
+        assertEquals("待执行", stepStatusLabel(waiting.copy(completedCount = 1), paused = false))
         assertEquals("完成", stepStatusLabel(waiting.copy(completedCount = 3), paused = false))
         assertEquals(
             "跳过",
@@ -359,7 +359,7 @@ class DemoFixturesTest {
         )
         assertEquals("报错", stepStatusLabel(recordedPausedAndBanned, paused = false))
         assertEquals(
-            "待完成",
+            "待执行",
             stepStatusLabel(
                 waiting.copy(state = MaintenanceState.WAITING, skippedCount = 1, totalCount = 4),
                 paused = false,

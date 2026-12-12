@@ -41,7 +41,7 @@ cd android
 APK 内置更新检查读取本仓库 GitHub Releases：
 
 - 接口：`https://api.github.com/repos/zrc9389/workbuddy-local-API/releases?per_page=20`
-- 版本以 Release tag 为准（如 `v3.2.0`），并要求存在 `.apk` 资产（名称不含 `debug` / `unsigned`）。
+- 版本以 Release tag 为准（如 `v3.2.1`），并要求存在 `.apk` 资产（名称不含 `debug` / `unsigned`）。
 - 发布步骤见 `RELEASE.md`。
 
 ## 安全说明

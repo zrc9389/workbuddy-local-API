@@ -1,5 +1,7 @@
 package com.workbuddy.control.model
 
+import java.util.Locale
+
 enum class PaletteFamily(val label: String) {
     AURORA_CYAN("极光青"),
     COBALT_BLUE("钴蓝"),
@@ -71,7 +73,10 @@ data class AccountSummary(
     val balanceBlocked: Boolean = false,
     val creditsExpiring: Int = 0,
     val hasModelCooldown: Boolean = false,
-    val importCooldownUntilMs: Long = 0L,
+    val creditsKnown: Boolean = true,
+    val creditsEstimated: Boolean = false,
+    val creditsUpdatedAt: Long = 0L,
+    val creditsDeviation: Int = 0,
     val deletionPending: Boolean = false,
     val deleted: Boolean = false,
     val boundNodeMissing: Boolean = false,
@@ -79,6 +84,20 @@ data class AccountSummary(
 )
 
 fun AccountSummary.isAccountNonRunnable(): Boolean = deletionPending || deleted
+
+fun formatAccountCredits(credits: Int, known: Boolean, estimated: Boolean): String {
+    if (!known) return "—"
+    val amount = String.format(Locale.US, "%,d", credits)
+    return if (estimated) "≈$amount" else amount
+}
+
+fun AccountSummary.creditsText(): String =
+    formatAccountCredits(credits, creditsKnown, creditsEstimated)
+
+fun AccountSummary.balanceText(): String {
+    val text = creditsText()
+    return if (text == "—") text else "$text 积分"
+}
 
 val AccountSummary.isAvailable: Boolean
     get() = !isAccountNonRunnable() &&
