@@ -14,14 +14,14 @@ import (
 	"path/filepath"
 )
 
-func TestGlobalRefreshReportsUsageSaveFailure(t *testing.T) {
+func TestSyncLocalPanelDataReportsUsageSaveFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.json")
 	if err := os.WriteFile(path, []byte("{invalid"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	p := New(Config{Usage: usage.New(path)})
 	w := httptest.NewRecorder()
-	p.globalRefresh(w, httptest.NewRequest("POST", "/", nil))
+	p.syncLocalPanelData(w, httptest.NewRequest("POST", "/", nil))
 	var body struct {
 		Components map[string]struct {
 			OK bool `json:"ok"`
@@ -38,7 +38,7 @@ func TestGlobalRefreshReportsUsageSaveFailure(t *testing.T) {
 	}
 }
 
-func TestGlobalRefreshNeverQueriesUpstream(t *testing.T) {
+func TestSyncLocalPanelDataNeverQueriesUpstream(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -53,9 +53,9 @@ func TestGlobalRefreshNeverQueriesUpstream(t *testing.T) {
 	panel := New(Config{Pool: p})
 
 	rec := httptest.NewRecorder()
-	panel.globalRefresh(rec, httptest.NewRequest(http.MethodPost, "/panel/api/refresh", nil))
+	panel.syncLocalPanelData(rec, httptest.NewRequest(http.MethodPost, "/panel/api/refresh", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("partial refresh status=%d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("partial local sync status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var body map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {

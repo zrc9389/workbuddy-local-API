@@ -27,8 +27,7 @@ func TestStatusPrimaryStatusPrecedenceAndModelIsolation(t *testing.T) {
 		{name: "low_quota", st: Status{BalanceBlocked: true}, want: "low_quota"},
 		{name: "whole_account_cooling", st: Status{Cooling: true, BalanceBlocked: true}, want: "cooldown"},
 		{name: "import_cooldown", st: Status{ImportCooldown: true, Cooling: true}, want: "import_cooldown"},
-		{name: "paused", st: Status{Paused: true, ImportCooldown: true}, want: "paused"},
-		{name: "manual_disabled", st: Status{ManualDisabled: true, Paused: true}, want: "disabled"},
+		{name: "manual_disabled", st: Status{ManualDisabled: true, ImportCooldown: true}, want: "disabled"},
 		{name: "deletion_pending", st: Status{DeletionPending: true, ManualDisabled: true}, want: "locked"},
 		{name: "blocked", st: Status{Blocked: true, Disabled: true}, want: "locked"},
 		{name: "banned_highest", st: Status{Banned: true, Blocked: true}, want: "banned"},
@@ -45,9 +44,8 @@ func TestStatusPrimaryStatusPrecedenceAndModelIsolation(t *testing.T) {
 func TestPoolStatusPopulatesCanonicalStatus(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-healthy", AccessToken: "tok1"})
-	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-disabled-paused", AccessToken: "tok2"})
-	p.Pause("u-disabled-paused")
-	p.Disable("u-disabled-paused", "manual")
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-disabled", AccessToken: "tok2"})
+	p.Disable("u-disabled", "manual")
 	p.CooldownSoftForModel("u-healthy", 10*time.Minute, time.Now().Add(10*time.Minute), "glm-5", "429")
 
 	stHealthy, ok := p.Status("u-healthy")
@@ -60,14 +58,14 @@ func TestPoolStatusPopulatesCanonicalStatus(t *testing.T) {
 	if len(stHealthy.RateLimitedModels) != 1 {
 		t.Fatalf("u-healthy RateLimitedModels=%d want 1", len(stHealthy.RateLimitedModels))
 	}
-	stDisPaused, ok := p.Status("u-disabled-paused")
+	stDisabled, ok := p.Status("u-disabled")
 	if !ok {
-		t.Fatal("u-disabled-paused missing from pool")
+		t.Fatal("u-disabled missing from pool")
 	}
-	if stDisPaused.State != "DISABLED" {
-		t.Fatalf("u-disabled-paused State=%q want DISABLED (disabled > paused)", stDisPaused.State)
+	if stDisabled.State != "DISABLED" {
+		t.Fatalf("u-disabled State=%q want DISABLED", stDisabled.State)
 	}
-	if stDisPaused.CanonicalStatus != "disabled" {
-		t.Fatalf("u-disabled-paused CanonicalStatus=%q want disabled (disabled > paused)", stDisPaused.CanonicalStatus)
+	if stDisabled.CanonicalStatus != "disabled" {
+		t.Fatalf("u-disabled CanonicalStatus=%q want disabled", stDisabled.CanonicalStatus)
 	}
 }

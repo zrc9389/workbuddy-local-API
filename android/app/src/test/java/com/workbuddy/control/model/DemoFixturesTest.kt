@@ -2,8 +2,12 @@ package com.workbuddy.control.model
 
 import androidx.compose.ui.graphics.Color
 import com.workbuddy.control.ui.screens.displayFailedCount
+import com.workbuddy.control.ui.screens.isSkippedTaskAccount
 import com.workbuddy.control.ui.screens.stepProgressSegments
 import com.workbuddy.control.ui.screens.stepStatusLabel
+import com.workbuddy.control.ui.screens.summarizeSkipDescription
+import com.workbuddy.control.ui.screens.taskAccountBadgeLabel
+import com.workbuddy.control.ui.screens.taskAccountDetail
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -11,6 +15,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DemoFixturesTest {
+    @Test
+    fun notDueSkipReasonMapsToSkippedWithoutCooldown() {
+        val account = MaintenanceAccountResult(
+            uid = "not-due",
+            name = "令牌充足账号",
+            state = "skipped",
+            message = "",
+            skipReason = "not_due",
+        )
+        assertTrue(account.isSkippedTaskAccount())
+        assertEquals("跳过", taskAccountBadgeLabel(account))
+        assertEquals("跳过", summarizeSkipDescription(account))
+        assertEquals("跳过", taskAccountDetail(account, "02"))
+        assertFalse(taskAccountBadgeLabel(account).contains("冷却"))
+        assertFalse(taskAccountDetail(account, "02").contains("冷却"))
+
+        assertTrue(account.copy(state = "waiting").isSkippedTaskAccount())
+    }
+
     @Test
     fun dashboardIsPairedOfflineAndCarriesAllSixMaintenanceSteps() {
         val dashboard = DemoFixtures.initialDashboard()
@@ -279,7 +302,7 @@ class DemoFixturesTest {
     }
 
     @Test
-    fun preRenderedPausedIsolatedAndBannedAccountsFillSegmentsBeforeExecution() {
+    fun preRenderedDisabledIsolatedAndBannedAccountsFillSegmentsBeforeExecution() {
         val idle = Color(0xFF94A3B8)
         val error = Color(0xFFEF4444)
         val step = MaintenanceStep(
@@ -288,7 +311,7 @@ class DemoFixturesTest {
             state = MaintenanceState.WAITING,
             progress = 0f,
             detail = "等待执行",
-            pausedAccountsCount = 1,
+            disabledSkippedCount = 1,
             isolatedAccountsCount = 1,
             bannedAccountsCount = 1,
             totalCount = 6,
@@ -341,7 +364,7 @@ class DemoFixturesTest {
                 paused = false,
             ),
         )
-        val recordedPausedAndBanned = MaintenanceStep(
+        val recordedDisabledAndBanned = MaintenanceStep(
             code = "02",
             title = "每日定时签到",
             state = MaintenanceState.WAITING,
@@ -349,7 +372,6 @@ class DemoFixturesTest {
             detail = "",
             skippedCount = 1,
             disabledSkippedCount = 1,
-            pausedAccountsCount = 1,
             failedCount = 1,
             totalCount = 3,
             accounts = listOf(
@@ -357,7 +379,7 @@ class DemoFixturesTest {
                 MaintenanceAccountResult("banned", "Banned", "failed", "account banned by upstream", failureKind = "banned"),
             ),
         )
-        assertEquals("报错", stepStatusLabel(recordedPausedAndBanned, paused = false))
+        assertEquals("报错", stepStatusLabel(recordedDisabledAndBanned, paused = false))
         assertEquals(
             "待执行",
             stepStatusLabel(
@@ -365,7 +387,7 @@ class DemoFixturesTest {
                 paused = false,
             ),
         )
-        val segments = stepProgressSegments(recordedPausedAndBanned, Color.Green, Color.Yellow, Color.Gray, Color.Red)
+        val segments = stepProgressSegments(recordedDisabledAndBanned, Color.Green, Color.Yellow, Color.Gray, Color.Red)
         assertEquals(listOf("Seg.Disabled", "Seg.Error", "Seg.Remaining"), segments.map { it.tag })
         assertEquals(1f, segments[0].weight, 0.001f)
         assertEquals(1f, segments[1].weight, 0.001f)

@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -448,11 +449,6 @@ func FallbackNickname(uid string) string {
 	return "User-" + trimmedUID
 }
 
-// NormalizeNickname 在传入昵称为空或“未命名用户”等占位词时回退为 "User-<uid前8字符>"。
-func NormalizeNickname(uid, nickname string) string {
-	return NormalizeNicknameWithToken(uid, "", nickname)
-}
-
 // NormalizeNicknameWithToken 在昵称为空、占位词或历史 User-<uid8> 回退值时，
 // 优先从 accessToken JWT 声明提取脱敏手机号后再回退为 User-<uid8>。
 func NormalizeNicknameWithToken(uid, accessToken, nickname string) string {
@@ -543,12 +539,6 @@ func extractJWTIdentity(accessToken string) (jwtPhone string, jwtOther []string)
 	return jwtPhone, jwtOther
 }
 
-// resolveNickname resolves the display nickname from account/top-level identity fields
-// in strict priority order, falling back to "User-<uid[:8]>" when all are empty or placeholders.
-func resolveNickname(uid string, account, top nicknameFields) string {
-	return resolveNicknameWithToken(uid, "", account, top)
-}
-
 func resolveNicknameWithToken(uid, accessToken string, account, top nicknameFields) string {
 	for _, c := range []string{account.Nickname, top.Nickname} {
 		if !isPlaceholderOrFallback(uid, c) {
@@ -578,7 +568,7 @@ func resolveNicknameWithToken(uid, accessToken string, account, top nicknameFiel
 	return FallbackNickname(uid)
 }
 
-// SaveAtomic 以嵌套形原子写回 FilePath（tmp + rename），保持嵌套形（插件可读）格式。
+// SaveAtomic 以嵌套形原子写回 FilePath（tmp + fsync + rename），保持嵌套形（插件可读）格式。
 // 全程持 a.mu：防止与 RefreshToken 修改 token 字段并发，杜绝写回半更新。
 // 防御：accessToken 为空时拒绝写回，避免误用空凭证覆盖有效文件。
 func (a *Auth) SaveAtomic() error {
@@ -612,11 +602,10 @@ func (a *Auth) saveAtomicLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := a.FilePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	if err := writeAuthFileAtomic(a.FilePath, raw); err != nil {
 		// Docker bind-mount 权限问题的典型现场：容器内 app 用户（uid 10001）
 		// 对宿主机挂载目录无写权限。给出可操作指引而不是裸 syscall 错误。
-		msg := fmt.Sprintf("写入 %s 失败: %v", tmp, err)
+		msg := fmt.Sprintf("写入 %s 失败: %v", a.FilePath, err)
 		if errors.Is(err, fs.ErrPermission) {
 			msg += "\n（Docker 部署：容器内用户对宿主机挂载目录无写权限。解法任选：" +
 				"1) 以本机 uid 运行容器：PUID=$(id -u) PGID=$(id -g) docker compose up -d；" +
@@ -625,10 +614,90 @@ func (a *Auth) saveAtomicLocked() error {
 		}
 		return errors.New(msg)
 	}
-	return os.Rename(tmp, a.FilePath)
+	return nil
 }
 
-// LoadDir 扫描并解析 dir 下 workbuddy*.json；解析失败的文件静默跳过（启动日志由调用方统计）。
+const authBackupSuffix = ".bak"
+
+// writeAuthFileAtomic 写入临时文件并 fsync，保留上一份可解析主文件为 .bak，
+// 再用 rename 原子替换主文件并 fsync 目录。任何失败都不会破坏当前主文件。
+func writeAuthFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := writeFileSync(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := backupCompleteAuthFile(path); err != nil {
+		// 副本失败（磁盘满/权限抖动等）不能阻断主文件更新，否则新令牌只剩内存。
+		log.Printf("WARN: auth backup %s failed: %v; continuing with main write", path+authBackupSuffix, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncAuthDir(filepath.Dir(path))
+}
+
+func writeFileSync(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// backupCompleteAuthFile 只备份可解析的主文件，避免损坏内容覆盖更早的有效副本。
+func backupCompleteAuthFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if _, err := Parse(raw); err != nil {
+		return nil
+	}
+	backup := path + authBackupSuffix
+	tmp := backup + ".tmp"
+	if err := writeFileSync(tmp, raw, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, backup); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func syncAuthDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// LoadDir 扫描并解析 dir 下 workbuddy*.json；主文件解析失败时尝试同目录 .bak 副本恢复，
+// 不得静默跳过导致账号从账号池消失。
 // 顺带做 realm 标识存量迁移：对空 realm 的 auth 自动 backfill（原始 domain 推断）并 SaveAtomic
 // 落盘，一次性把旧文件补上 realm 键。单个文件写失败不阻断启动（log WARN 继续），
 // 避免历史 auth 目录个别文件不可写时整个服务起不来。
@@ -644,11 +713,27 @@ func LoadDir(dir string) ([]*Auth, error) {
 	for _, f := range files {
 		raw, err := os.ReadFile(f)
 		if err != nil {
+			log.Printf("WARN: auth read %s failed: %v; skipped", f, err)
 			continue
 		}
 		a, err := Parse(raw)
 		if err != nil {
-			continue
+			backup := f + authBackupSuffix
+			backupRaw, backupErr := os.ReadFile(backup)
+			if backupErr != nil {
+				log.Printf("WARN: auth parse %s failed: %v; backup unavailable: %v; skipped", f, err, backupErr)
+				continue
+			}
+			recovered, backupParseErr := Parse(backupRaw)
+			if backupParseErr != nil {
+				log.Printf("WARN: auth parse %s failed: %v; backup %s also invalid: %v; skipped", f, err, backup, backupParseErr)
+				continue
+			}
+			log.Printf("WARN: auth %s corrupt (%v); recovered from %s", f, err, backup)
+			if writeErr := writeAuthFileAtomic(f, backupRaw); writeErr != nil {
+				log.Printf("WARN: auth restore %s failed: %v (loaded from backup in memory)", f, writeErr)
+			}
+			a = recovered
 		}
 		a.FilePath = f
 		if prev, ok := seenUID[a.UID]; ok {

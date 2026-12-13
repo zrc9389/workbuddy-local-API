@@ -997,10 +997,6 @@ func (s *Service) applyExternalStepLocked(sum RoundSummary) {
 	s.recordStepCompletionLocked(stepName, st, now)
 }
 
-func preserveDoneAccountResult(prev AccountResult, ar AccountReturnSummary) bool {
-	return preserveDoneResult(prev, ar.State, ar.Expired, ar.StartedAt, ar.UpdatedAt)
-}
-
 func isUnclaimedTravelDispatch(stepName string, prev AccountResult, nextState string) bool {
 	return CanonicalStep(stepName) == "travel" && prev.State == "done" && !prev.TravelClaimed && nextState == "waiting"
 }

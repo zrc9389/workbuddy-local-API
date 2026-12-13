@@ -23,7 +23,7 @@ const (
 	KindTaskRound       = "task_round"       // B2: 账号维护任务单轮汇总/中断报错
 	KindSystemUpdate    = "system_update"    // B3: 系统更新检查/升级重启
 	KindAccountImport   = "account_import"   // B4: 账号导入 / OAuth 登录
-	KindAccountState    = "account_state"    // 账号状态变更（401自动隔离/人工启停/复活/暂停/删除）
+	KindAccountState    = "account_state"    // 账号状态变更（401自动隔离/人工启停/复活/删除）
 	KindEgressRefresh   = "egress_refresh"   // B5: 节点与订阅刷新
 	KindEgressBinding   = "egress_binding"   // 账号节点绑定/解绑
 	KindScheduleSkipped = "schedule_skipped" // 排程停用导致原定时点未执行

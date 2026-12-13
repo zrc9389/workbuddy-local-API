@@ -351,17 +351,6 @@ func anthropicMessageToOpenAIWithError(m anthropicMsg) ([]map[string]any, error)
 	return out, nil
 }
 
-// anthropicMessageToOpenAI keeps the historical helper signature for internal
-// callers that only need a best-effort conversion. Request handling uses the
-// error-aware variant so unsupported blocks are rejected explicitly.
-func anthropicMessageToOpenAI(m anthropicMsg) []map[string]any {
-	out, err := anthropicMessageToOpenAIWithError(m)
-	if err != nil {
-		return []map[string]any{{"role": m.Role, "content": ""}}
-	}
-	return out
-}
-
 // claudeMessages serves POST /v1/messages (Anthropic Claude API protocol)
 func (h *Handler) claudeMessages(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -1185,6 +1174,16 @@ func writeAnthropicSpoolParams(bw *bufio.Writer, ra io.ReaderAt, byKey map[strin
 			return err
 		}
 		trimmed := bytes.TrimSpace(raw)
+		// 与小请求口径一致：布尔 thinking 不是合法对象，false 视为关闭意图，
+		// true 视为未设置（省略）。
+		if bytes.Equal(trimmed, []byte("true")) || bytes.EqualFold(trimmed, []byte(`"true"`)) ||
+			bytes.Equal(trimmed, []byte("null")) {
+			return nil
+		}
+		if bytes.Equal(trimmed, []byte("false")) || bytes.EqualFold(trimmed, []byte(`"false"`)) {
+			_, err := bw.WriteString(`,"thinking":{"type":"disabled"}`)
+			return err
+		}
 		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			if trimmed[0] != '{' {
 				return anthropicBadRequest("thinking must be an object")

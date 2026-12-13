@@ -202,14 +202,8 @@ func classifyStepAccounts(step maintenance.Step, plan *scheduler.DailyPlan, now 
 // resolveTaskDisplay 计算 step 的展示终态与排程上下文。
 func resolveTaskDisplay(step maintenance.Step, plan *scheduler.DailyPlan, now time.Time) taskDisplay {
 	switch step.State {
-	case "paused", "dormant", "cancelled":
+	case "paused", "dormant", "cancelled", "no_permission":
 		return taskDisplay{State: step.State}
-	case "no_permission":
-		// An empty token row has no permission; a token row with account results
-		// must still be judged by account order (waiting/pending_run/done).
-		if maintenance.CanonicalStep(step.Name) != "token" || (len(step.Accounts) == 0 && len(step.PreAccounts) == 0 && step.Total == 0) {
-			return taskDisplay{State: step.State}
-		}
 	case "running":
 		return taskDisplay{State: "running"}
 	}

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
@@ -50,20 +51,39 @@ func NextHarnessStep(key string) (step int, previousMessageID, messageID string)
 }
 
 func (t *harnessStepTrackerState) sweepLocked(now time.Time) {
+	ttlSweep := now.Sub(t.lastSweep) >= time.Minute
+	trimOnCapacity := len(t.entries) >= harnessStepMaxEntries
+	if !ttlSweep && !trimOnCapacity {
+		return
+	}
+	type oldestEntry struct {
+		key string
+		at  time.Time
+	}
+	entries := make([]oldestEntry, 0, len(t.entries))
 	for k, st := range t.entries {
-		if now.Sub(st.at) > harnessStepTTL {
+		if ttlSweep && now.Sub(st.at) > harnessStepTTL {
 			delete(t.entries, k)
+			continue
 		}
+		entries = append(entries, oldestEntry{key: k, at: st.at})
 	}
 	if len(t.entries) >= harnessStepMaxEntries {
-		oldestKey, oldestAt := "", time.Time{}
-		for k, st := range t.entries {
-			if oldestKey == "" || st.at.Before(oldestAt) {
-				oldestKey, oldestAt = k, st.at
-			}
+		target := harnessStepMaxEntries * 3 / 4
+		excess := len(t.entries) - target
+		if excess > len(entries) {
+			excess = len(entries)
 		}
-		if oldestKey != "" {
-			delete(t.entries, oldestKey)
+		if excess > 0 {
+			sort.Slice(entries, func(i, j int) bool {
+				if entries[i].at.Equal(entries[j].at) {
+					return entries[i].key < entries[j].key
+				}
+				return entries[i].at.Before(entries[j].at)
+			})
+			for i := 0; i < excess; i++ {
+				delete(t.entries, entries[i].key)
+			}
 		}
 	}
 	t.lastSweep = now

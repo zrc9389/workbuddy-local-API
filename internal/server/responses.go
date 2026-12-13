@@ -2475,34 +2475,6 @@ func (p *RequestPayload) HasConversationID() bool {
 	return false
 }
 
-// IsUnmodifiedStream 快速检查大请求前缀是否具备原生合规流式特征（包含 stream:true 与 stream_options 且不含 max_completion_tokens），
-// 支持超大请求免整包内存读回而直接流式转发。
-func (p *RequestPayload) IsUnmodifiedStream() bool {
-	if p == nil {
-		return false
-	}
-	prefix := p.Peek(64 * 1024)
-	if len(prefix) == 0 {
-		return false
-	}
-	// 检查是否包含 stream:true
-	hasStreamTrue := bytes.Contains(prefix, []byte(`"stream":true`)) ||
-		bytes.Contains(prefix, []byte(`"stream": true`))
-	if !hasStreamTrue {
-		return false
-	}
-	// 检查是否包含 stream_options
-	hasStreamOptions := bytes.Contains(prefix, []byte(`"stream_options"`))
-	if !hasStreamOptions {
-		return false
-	}
-	// 不能包含需翻译的 max_completion_tokens
-	if bytes.Contains(prefix, []byte(`"max_completion_tokens"`)) {
-		return false
-	}
-	return true
-}
-
 // joinHistory concatenates two JSON arrays without materializing their elements.
 func joinHistory(dst io.Writer, first, second io.ReadSeeker) error {
 	copyArray := func(r io.ReadSeeker, prefixComma bool) (bool, error) {

@@ -15,7 +15,7 @@ func creditClose(got, want float64) bool {
 	return math.Abs(got-want) < 1e-9
 }
 
-func TestCreditEstimateFloorCalibrationAndStatusFields(t *testing.T) {
+func TestCreditEstimateThresholdBoundaryAndStatusFields(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetCredits("u1", 100, 1000)
@@ -25,26 +25,23 @@ func TestCreditEstimateFloorCalibrationAndStatusFields(t *testing.T) {
 		t.Fatalf("initial status=%+v ok=%v", st, ok)
 	}
 
-	p.RecordCreditSpend("u1", 0.4, true, 100)
+	// 校准 100 → 阈值 20。19.5 (<20) 仍隐藏“约等于”，但余额继续按整数估算递减。
+	p.RecordCreditSpend("u1", 19.5, true, 1000)
 	st, _ = p.Status("u1")
-	if st.Credits != 99 || !st.CreditsEstimated {
-		t.Fatalf("first spend status=%+v, want floor 99 and estimated", st)
+	if st.Credits != 80 || st.CreditsEstimated {
+		t.Fatalf("below threshold status=%+v, want floor 80 and exact display", st)
 	}
-	p.RecordCreditSpend("u1", 0.4, true, 100)
+	// 恰好达到阈值 20 → 进入估算展示。
+	p.RecordCreditSpend("u1", 0.5, true, 1000)
 	st, _ = p.Status("u1")
-	if st.Credits != 99 {
-		t.Fatalf("0.8 spent must still floor to 99, got %d", st.Credits)
-	}
-	p.RecordCreditSpend("u1", 0.4, true, 100)
-	st, _ = p.Status("u1")
-	if st.Credits != 98 {
-		t.Fatalf("1.2 spent must floor to 98, got %d", st.Credits)
+	if st.Credits != 80 || !st.CreditsEstimated {
+		t.Fatalf("threshold boundary status=%+v, want floor 80 and estimated", st)
 	}
 
 	p.SetCreditsDetailed("u1", 80, 1000, 0, time.Time{}, 0)
 	st, _ = p.Status("u1")
-	if st.Credits != 80 || st.CreditsEstimated || !creditClose(st.CreditsDeviation, -18.8) {
-		t.Fatalf("calibrated status=%+v, want credits=80 deviation=-18.8 estimated=false", st)
+	if st.Credits != 80 || st.CreditsEstimated || !creditClose(st.CreditsDeviation, 0) {
+		t.Fatalf("calibrated status=%+v, want credits=80 deviation=0 estimated=false", st)
 	}
 	p.mu.RLock()
 	e := p.byUID["u1"]
@@ -54,9 +51,9 @@ func TestCreditEstimateFloorCalibrationAndStatusFields(t *testing.T) {
 		t.Fatalf("calibration fields calibrated=%d spent=%f", calibrated, spent)
 	}
 
-	p.RecordCreditSpend("u1", 0.3, true, 10)
+	p.RecordCreditSpend("u1", 16, true, 10)
 	st, _ = p.Status("u1")
-	if st.Credits != 79 || !st.CreditsEstimated {
+	if st.Credits != 64 || !st.CreditsEstimated {
 		t.Fatalf("post-calibration spend status=%+v", st)
 	}
 
@@ -75,11 +72,67 @@ func TestCreditEstimateFloorCalibrationAndStatusFields(t *testing.T) {
 	}
 }
 
+func TestCreditEstimateThresholdSmallBalanceAndZeroCalibration(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "small"})
+	p.SetCredits("small", 10, 20)
+	p.mu.RLock()
+	threshold := p.byUID["small"].creditEstimateThreshold()
+	p.mu.RUnlock()
+	if !creditClose(threshold, 2) {
+		t.Fatalf("small balance threshold=%f want 2 (20%%)", threshold)
+	}
+	p.RecordCreditSpend("small", 1.5, true, 10)
+	if st, _ := p.Status("small"); st.CreditsEstimated {
+		t.Fatalf("1.5/2 spend must stay exact: %+v", st)
+	}
+	p.RecordCreditSpend("small", 0.5, true, 10)
+	if st, _ := p.Status("small"); !st.CreditsEstimated {
+		t.Fatalf("2/2 spend must become estimated: %+v", st)
+	}
+
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "zero"})
+	p.SetCredits("zero", 0, 0)
+	p.mu.RLock()
+	threshold = p.byUID["zero"].creditEstimateThreshold()
+	p.mu.RUnlock()
+	if threshold != 0 {
+		t.Fatalf("zero calibrated threshold=%f want 0", threshold)
+	}
+	p.RecordCreditSpend("zero", 0.1, true, 10)
+	if st, _ := p.Status("zero"); !st.CreditsEstimated {
+		t.Fatalf("zero-calibrated positive spend must be estimated: %+v", st)
+	}
+}
+
+func TestCreditEstimateThresholdCapsAtFourHundred(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "big"})
+	p.SetCredits("big", 5000, 5000)
+	p.mu.RLock()
+	threshold := p.byUID["big"].creditEstimateThreshold()
+	p.mu.RUnlock()
+	if !creditClose(threshold, 400) {
+		t.Fatalf("large balance threshold=%f want cap 400", threshold)
+	}
+	p.RecordCreditSpend("big", 399.5, true, 1000)
+	if st, _ := p.Status("big"); st.CreditsEstimated {
+		t.Fatalf("399.5/400 spend must stay exact: %+v", st)
+	}
+	p.RecordCreditSpend("big", 0.5, true, 1000)
+	if st, _ := p.Status("big"); !st.CreditsEstimated {
+		t.Fatalf("400/400 spend must become estimated: %+v", st)
+	}
+}
+
 func TestCreditCalibrationThroughRefreshKeepsDeviation(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetCredits("u1", 100, 1000)
 	p.RecordCreditSpend("u1", 20, true, 1000)
+	if st, _ := p.Status("u1"); !st.CreditsEstimated {
+		t.Fatalf("pre-refresh spend must be estimated: %+v", st)
+	}
 
 	p.ReenableIfCredits("u1", 70, 1000)
 	p.SetCreditsDetailed("u1", 70, 1000, 0, time.Time{}, 0)
@@ -121,6 +174,9 @@ func TestCreditSpendFallbackRateAndUnpriced(t *testing.T) {
 	st, _ := p.Status("u1")
 	if st.Credits != 99 {
 		t.Fatalf("fallback estimate status=%+v, want floor 99", st)
+	}
+	if st.CreditsEstimated {
+		t.Fatalf("0.04 spend is below the 99-credit threshold and must stay exact: %+v", st)
 	}
 	p.mu.RLock()
 	e := p.byUID["u1"]
@@ -174,7 +230,7 @@ func TestCreditEstimatePersistsAcrossReload(t *testing.T) {
 	p := New(path)
 	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.SetCredits("u1", 100, 1000)
-	p.RecordCreditSpend("u1", 3.25, true, 1000)
+	p.RecordCreditSpend("u1", 25.25, true, 1000)
 	p.Flush()
 	p.Close()
 
@@ -182,21 +238,21 @@ func TestCreditEstimatePersistsAcrossReload(t *testing.T) {
 	defer q.Close()
 	q.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	st, _ := q.Status("u1")
-	if !st.CreditsKnown || !st.CreditsEstimated || st.Credits != 96 || st.CreditsUpdatedAt == 0 {
+	if !st.CreditsKnown || !st.CreditsEstimated || st.Credits != 74 || st.CreditsUpdatedAt == 0 {
 		t.Fatalf("reloaded status=%+v", st)
 	}
 	q.mu.RLock()
 	e := q.byUID["u1"]
 	calibrated, spent, pricedTokens, pricedCredits := e.creditsCalibrated, e.creditsSpent, e.pricedTokens, e.pricedCredits
 	q.mu.RUnlock()
-	if calibrated != 100 || !creditClose(spent, 3.25) || pricedTokens != 1000 || !creditClose(pricedCredits, 3.25) {
+	if calibrated != 100 || !creditClose(spent, 25.25) || pricedTokens != 1000 || !creditClose(pricedCredits, 25.25) {
 		t.Fatalf("reloaded fields calibrated=%d spent=%f pricedTokens=%d pricedCredits=%f",
 			calibrated, spent, pricedTokens, pricedCredits)
 	}
 
 	q.RecordCreditSpend("u1", 0, false, 1000)
-	if st, _ := q.Status("u1"); st.Credits != 93 {
-		t.Fatalf("fallback rate after reload status=%+v, want floor 93", st)
+	if st, _ := q.Status("u1"); st.Credits != 49 {
+		t.Fatalf("fallback rate after reload status=%+v, want floor 49", st)
 	}
 }
 

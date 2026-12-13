@@ -584,13 +584,7 @@ func TestOpsLogAccountStateAndSingleTasks(t *testing.T) {
 		return rec
 	}
 
-	// 1. Account state changes: pause -> resume -> disable -> revive + auto-disable
-	if rec := callPOST("/panel/api/accounts/uid-state-1/pause", `{}`); rec.Code != 200 {
-		t.Fatalf("pause code=%d", rec.Code)
-	}
-	if rec := callPOST("/panel/api/accounts/uid-state-1/resume", `{}`); rec.Code != 200 {
-		t.Fatalf("resume code=%d", rec.Code)
-	}
+	// 1. Account state changes: disable -> revive + auto-disable
 	if rec := callPOST("/panel/api/accounts/uid-state-1/toggle_disabled", `{"disabled":true}`); rec.Code != 200 {
 		t.Fatalf("toggle disabled code=%d", rec.Code)
 	}
@@ -611,13 +605,10 @@ func TestOpsLogAccountStateAndSingleTasks(t *testing.T) {
 	}
 
 	all := ops.Read(50, "")
-	var hasPause, hasAutoIso, hasCheckinOK, hasBalanceErr bool
+	var hasAutoIso, hasCheckinOK, hasBalanceErr bool
 	for _, ev := range all {
 		switch ev.Kind {
 		case opslog.KindAccountState:
-			if strings.Contains(ev.Summary, "暂停选号: StateUser") && ev.Status == opslog.StatusOK {
-				hasPause = true
-			}
 			if strings.Contains(ev.Summary, "账号自动隔离停用: StateUser") && ev.Status == opslog.StatusError && len(ev.FailedAccounts) == 1 && ev.FailedAccounts[0].Reason == "12153 session dead" {
 				hasAutoIso = true
 			}
@@ -630,8 +621,8 @@ func TestOpsLogAccountStateAndSingleTasks(t *testing.T) {
 			}
 		}
 	}
-	if !hasPause || !hasAutoIso || !hasCheckinOK || !hasBalanceErr {
-		t.Fatalf("missing expected opslog events: pause=%v autoIso=%v checkinOK=%v balanceErr=%v; events=%+v", hasPause, hasAutoIso, hasCheckinOK, hasBalanceErr, all)
+	if !hasAutoIso || !hasCheckinOK || !hasBalanceErr {
+		t.Fatalf("missing expected opslog events: autoIso=%v checkinOK=%v balanceErr=%v; events=%+v", hasAutoIso, hasCheckinOK, hasBalanceErr, all)
 	}
 }
 

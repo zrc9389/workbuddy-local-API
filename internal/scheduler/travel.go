@@ -62,7 +62,7 @@ func travelDay(t time.Time) string {
 }
 
 // RunTravelNow 立即对池内所有可用账号执行一趟旅行巡检。
-// 停用、隔离及暂停选号的账号均参与；旅行不发模型对话；
+// 停用、隔离账号均参与；旅行不发模型对话；
 // 401/查询失败只跳过该账号本轮（不强刷 token，交 22:00 keepalive）；
 // 账号间限速 travelAccountDelay。
 func (s *Scheduler) RunTravelNow() {
@@ -125,7 +125,11 @@ func (s *Scheduler) runTravel(ctx context.Context, auto bool) {
 			rt.recordFailure(st, fmt.Errorf("%s", result.Message))
 		default:
 			if result.RefreshAfterSuccess {
-				s.ScheduleAccountRefreshAfterTask(st.UID)
+				if result.RefreshTracksClaim() {
+					s.ScheduleTaskRefreshAfterSuccess("travel", st.UID)
+				} else {
+					s.ScheduleAccountRefreshAfterTask(st.UID)
+				}
 			}
 			if !result.TravelClaimed && result.Outcome == maintenance.OutcomeDeparted && s.hasDailyPlan() {
 				if arriveAt := s.travelArriveAt(a); !arriveAt.IsZero() {
@@ -364,6 +368,7 @@ func (s *Scheduler) adoptTriedToday(uid string) bool {
 // markAdoptTried 记录该账号当日已尝试领养且未过门槛。
 func (s *Scheduler) markAdoptTried(uid string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.adoptTried[uid] = travelDay(time.Now())
+	s.mu.Unlock()
+	s.markStateDirty()
 }

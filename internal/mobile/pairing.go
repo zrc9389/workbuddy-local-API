@@ -1,7 +1,6 @@
 package mobile
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -349,8 +348,6 @@ func pairingErrorResponse(err *PairingError) map[string]any {
 	}
 	return out
 }
-
-var errPairingClosed = errors.New("pairing window is closed")
 
 func (p *PairingPolicy) String() string {
 	code, expires, ok := p.ActiveCode()

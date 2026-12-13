@@ -479,8 +479,9 @@ func (g *EgressGuard) observeExitIP(uid, proxyKey, exitIP string) {
 }
 
 // egressKeyFor 计算账号的出口并发门禁键：
-// 优先级：已探测缓存 exit_ip（ExitIPResolver） > 账号 ProxyURL > Client.DefaultProxy()。
-// 均为空时返回 ""（单测直连本地场景不施加跨号互斥；公网无代理已由 failClosedDirectTransport 阻断）。
+// 优先级：已探测缓存 exit_ip（ExitIPResolver） > 账号 ProxyURL。
+// ProxyURL 为空时绝不回退系统默认出口；已探测 exit_ip 缓存只用于并发门禁，
+// 不参与路由，公网无代理仍由 failClosedDirectTransport 阻断。
 func (c *Client) egressKeyFor(a *auth.Auth) string {
 	if c == nil {
 		return ""
@@ -488,9 +489,6 @@ func (c *Client) egressKeyFor(a *auth.Auth) string {
 	raw := ""
 	if a != nil {
 		raw = strings.TrimSpace(a.ProxyURLValue())
-	}
-	if raw == "" {
-		raw = strings.TrimSpace(c.DefaultProxy())
 	}
 	proxyKey := normalizeProxyKey(raw)
 	if c.ExitIPResolver != nil && a != nil {

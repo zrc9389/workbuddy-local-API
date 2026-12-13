@@ -12,15 +12,13 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 )
 
-func TestMaintenanceStatusPreRendersPausedIsolatedAndBannedAccounts(t *testing.T) {
+func TestMaintenanceStatusPreRendersManualDisabledIsolatedAndBannedAccounts(t *testing.T) {
 	accounts := pool.New("")
-	for _, uid := range []string{"healthy", "manual", "paused", "isolated", "banned"} {
+	for _, uid := range []string{"healthy", "manual1", "manual2", "isolated", "banned"} {
 		accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid})
 	}
-	accounts.SetManualDisabled("manual", true)
-	if !accounts.Pause("paused") {
-		t.Fatal("pause fixture failed")
-	}
+	accounts.SetManualDisabled("manual1", true)
+	accounts.SetManualDisabled("manual2", true)
 	accounts.Disable("isolated", "UNAUTHORIZED: token expired")
 	accounts.DisableBanned("banned", "account banned by upstream: account banned")
 	svc := maintenance.New(accounts, nil)
@@ -28,8 +26,8 @@ func TestMaintenanceStatusPreRendersPausedIsolatedAndBannedAccounts(t *testing.T
 
 	body := maintenanceStatusJSON(t, New(Config{Pool: accounts, Maintenance: svc}))
 	step := panelProgressStep(t, body, "checkin")
-	if step["paused_accounts"] != float64(2) {
-		t.Fatalf("paused_accounts=%v want 2: %+v", step["paused_accounts"], step)
+	if _, exists := step["paused_accounts"]; exists {
+		t.Fatalf("paused_accounts must be removed: %+v", step)
 	}
 	if step["isolated_accounts"] != float64(1) {
 		t.Fatalf("isolated_accounts=%v want 1: %+v", step["isolated_accounts"], step)
@@ -46,7 +44,7 @@ func TestMaintenanceStatusPreRendersPausedIsolatedAndBannedAccounts(t *testing.T
 		if row["title"] != "每日定时签到" {
 			continue
 		}
-		if row["paused_accounts"] != 2 || row["isolated_accounts"] != 1 || row["banned_accounts"] != 1 || row["pool_total"] != 5 {
+		if _, exists := row["paused_accounts"]; exists || row["isolated_accounts"] != 1 || row["banned_accounts"] != 1 || row["pool_total"] != 5 {
 			t.Fatalf("mobile breakdown=%+v", row)
 		}
 		return

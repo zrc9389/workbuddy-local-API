@@ -14,7 +14,7 @@
 // 多请求同时 miss 同一模型只写一次）；文件损坏/不可写均静默降级（种子表→1M）。
 //
 // 状态归属：包级 catalogState 单例（与 modelsDev fetcher 同模式，进程一份）。
-// 测试用 resetModelCatalog / loadModelCatalogAt 隔离。
+// 测试用 resetModelCatalog 隔离。
 package upstream
 
 import (
@@ -209,24 +209,6 @@ func resetModelCatalog() {
 	c.entries = nil
 	c.path = ""
 	c.loaded = false
-}
-
-// loadModelCatalogAt 测试接线：指向指定路径后立即触发一次加载（同步，可断言文件
-// 解析行为）。生产路径用 SetModelCatalogPath（惰性首次 get 触发加载）。
-func loadModelCatalogAt(path string) {
-	SetModelCatalogPath(path)
-	catalogState.mu.Lock()
-	defer catalogState.mu.Unlock()
-	catalogState.initLocked()
-}
-
-// ResetLookupChainForTest 跨包测试钩子：清空 model.json 缓存与 models.dev fetcher
-// 的全部包级单例状态（含在途拉取冷却——防 server 包测试末尾的异步 goroutine 打
-// 真网、防跨测试缓存污染）。仅测试引用（upstream 包内用 resetModelsDev /
-// resetModelCatalog 等价内联）。
-func ResetLookupChainForTest() {
-	resetModelCatalog()
-	resetModelsDev()
 }
 
 // ---- 四级查找链（对 handler 暴露的入口，签名与 32a3c13 三级版兼容）----

@@ -39,25 +39,6 @@ func (g *Guard) SetMinFreeBytes(b uint64) {
 	g.minFreeBytes.Store(b)
 }
 
-// MinFreeBytes 返回当前保底阈值
-func (g *Guard) MinFreeBytes() uint64 {
-	if g == nil {
-		return 0
-	}
-	return g.minFreeBytes.Load()
-}
-
-// SetDir 设置检测目录
-func (g *Guard) SetDir(dir string) {
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.dir = dir
-	g.lastCheck.Store(0)
-}
-
 // SetGetFreeForTesting 仅用于测试注入自定义空间查询函数
 func (g *Guard) SetGetFreeForTesting(fn func(string) (uint64, error)) {
 	if g == nil {

@@ -113,7 +113,7 @@ class NetworkContractTest {
             """{"server_name":"东京 · 主节点","host":"45.135.***.53:9443","version":"v4.2","connected":true,"credits_total":48620,"credits_expiring":500,"available_accounts":2,"today_credits":1280,"last_run":"09:04 CST","requests_24h":18642,"errors_24h":37,"avg_latency_ms":61,"fast_nodes":34,"slow_nodes":6,"timeout_nodes":2,"server":{"ram_mb":321.5,"cpu_pct":7.2,"rx_bytes_per_second":2860000,"tx_bytes_per_second":740000,"active_connections":42,"uptime_sec":213480}}"""
         )
         val accounts = JSONObject(
-            """{"accounts":[{"uid":"a-force","alias":"强行账号","status":"HEALTHY","credits":640,"credits_expiring":120,"balance":"640","low_guard":"force_enabled","force_enabled":true,"enabled":true,"bound_node":"JP-TYO-07","conflict_proxy":null,"revision":7},{"uid":"a-manual","alias":"停用账号","status":"PAUSED","credits":12,"balance":"¥ 12.34","low_guard":"manual_disabled","manual_disabled":true,"paused":true,"enabled":false},{"uid":"a-low","alias":"低额账号","status":"COOLING","credits":90,"balance":"90 积分","low_guard":"low_guard","enabled":true,"balance_blocked":true},{"uid":"a-normal","alias":"正常账号","status":"HEALTHY","credits":9,"low_guard":"normal","enabled":true},{"uid":"a-lb","alias":"低额余额账号","status":"LOW_BALANCE","credits":0,"balance":"0 积分","low_guard":"low_guard","enabled":false}]}"""
+            """{"accounts":[{"uid":"a-force","alias":"强行账号","status":"HEALTHY","credits":640,"credits_expiring":120,"balance":"640","low_guard":"force_enabled","force_enabled":true,"enabled":true,"bound_node":"JP-TYO-07","revision":7},{"uid":"a-manual","alias":"停用账号","status":"PAUSED","credits":12,"balance":"¥ 12.34","low_guard":"manual_disabled","manual_disabled":true,"paused":true,"enabled":false},{"uid":"a-low","alias":"低额账号","status":"COOLING","credits":90,"balance":"90 积分","low_guard":"low_guard","enabled":true,"balance_blocked":true},{"uid":"a-normal","alias":"正常账号","status":"HEALTHY","credits":9,"low_guard":"normal","enabled":true},{"uid":"a-lb","alias":"低额余额账号","status":"LOW_BALANCE","credits":0,"balance":"0 积分","low_guard":"low_guard","enabled":false}]}"""
         )
         val tasks = JSONObject(
             """{"running":true,"last_run":"09:04 CST","next_run":"22:00 CST","steps":[{"code":"01","title":"续期","state":"disabled","progress":1.0,"locked":true}]}"""
@@ -125,9 +125,9 @@ class NetworkContractTest {
         val logs = JSONObject(
             """{"logs":[{"id":"log-1","timestamp":"23:51:08","source":"request","level":"warn","summary":"429","account_hint":"强行账号"}]}"""
         )
-        val packages = JSONObject()
-            .put("packages", JSONArray())
-            .put("accounts", JSONArray().put(JSONObject().put("uid", "a-force").put("remain", 5).put("size", 10)))
+        val packages = JSONObject(
+            """{"packages":[],"accounts":[{"uid":"a-force","remain":4200,"size":10000,"packages":[{"name":"首登赠送","remain":3000,"size":5000},{"name":"活动奖励","remain":1200,"size":2000}]}]}""",
+        )
 
         val state = parseDashboard(overview, accounts, tasks, usage, usage, proxies, logs, packages)
 
@@ -152,6 +152,13 @@ class NetworkContractTest {
         assertEquals(LowGuardState.FORCE_ENABLED, forceAccount.lowGuard)
         assertEquals(120, forceAccount.creditsExpiring)
         assertTrue(forceAccount.isAvailable)
+        assertEquals(listOf("首登赠送", "活动奖励"), forceAccount.creditPackages.map { it.label })
+        assertEquals(listOf("3000 / 5000 积分", "1200 / 2000 积分"), forceAccount.creditPackages.map { it.amount })
+        assertEquals(listOf(0.6f, 0.6f), forceAccount.creditPackages.map { it.progress })
+        assertEquals(
+            forceAccount.creditPackages,
+            parseAccountDetail(forceAccount, JSONObject("""{"account":{"uid":"a-force"}}""")).creditPackages,
+        )
 
         val manualAccount = state.accounts.first { it.uid == "a-manual" }
         assertEquals("12 积分", manualAccount.balance)
@@ -161,7 +168,7 @@ class NetworkContractTest {
 
         assertEquals(LowGuardState.LOW_GUARD, state.accounts.first { it.uid == "a-low" }.lowGuard)
         assertEquals(LowGuardState.LOW_GUARD, state.accounts.first { it.uid == "a-normal" }.lowGuard)
-        assertEquals(AccountStatus.PAUSED, manualAccount.status)
+        assertEquals(AccountStatus.DISABLED, manualAccount.status)
         assertEquals(AccountStatus.COOLDOWN, state.accounts.first { it.uid == "a-low" }.status)
         val lowBalance = state.accounts.first { it.uid == "a-lb" }
         assertEquals(AccountStatus.LOW_QUOTA, lowBalance.status)
@@ -555,7 +562,7 @@ class NetworkContractTest {
     fun nullableServerFieldsDoNotBecomeLiteralNull() {
         val state = parseDashboard(
             overview = JSONObject("""{"last_run":null,"server_name":null,"host":null,"version":null}"""),
-            accounts = JSONObject("""{"accounts":[{"uid":"a","status":"HEALTHY","credits":5,"conflict_proxy":null,"bound_node":"JP-1"}]}"""),
+            accounts = JSONObject("""{"accounts":[{"uid":"a","status":"HEALTHY","credits":5,"bound_node":"JP-1"}]}"""),
             tasks = JSONObject("""{"steps":[],"last_run":null,"next_run":null}"""),
             usage24 = JSONObject(),
             usage6 = JSONObject(),
@@ -568,7 +575,6 @@ class NetworkContractTest {
         assertEquals("—", state.tasks.nextRun)
         assertEquals("VPS", state.server.displayName)
         assertEquals("—", state.server.hostLabel)
-        assertNull(state.accounts.single().conflictProxy)
         assertEquals("JP-1", state.accounts.single().boundNode)
     }
 
@@ -577,7 +583,7 @@ class NetworkContractTest {
         val before = DashboardState(
             paired = true,
             accounts = listOf(
-                AccountSummary("u1", "Alpha", AccountStatus.HEALTHY, "123 积分", "剩余 9 天", LowGuardState.LOW_GUARD, 123, "JP-1", null, true, revision = 4),
+                AccountSummary("u1", "Alpha", AccountStatus.HEALTHY, "123 积分", "剩余 9 天", LowGuardState.LOW_GUARD, 123, "JP-1", true, revision = 4),
             ),
         )
         val after = RealtimeReducer.apply(before, SseEvent("1", "account", """{"uid":"u1","login":true}"""))
@@ -593,7 +599,7 @@ class NetworkContractTest {
     fun explicitLoginEventReusesAccountMergePath() {
         val before = DashboardState(
             accounts = listOf(
-                AccountSummary("u1", "Alpha", AccountStatus.HEALTHY, "123 积分", "剩余 9 天", LowGuardState.LOW_GUARD, 123, "JP-1", null, true, revision = 4),
+                AccountSummary("u1", "Alpha", AccountStatus.HEALTHY, "123 积分", "剩余 9 天", LowGuardState.LOW_GUARD, 123, "JP-1", true, revision = 4),
             ),
         )
         val after = RealtimeReducer.apply(
@@ -832,6 +838,29 @@ class NetworkContractTest {
         assertTrue(detail.rawEnglishError.contains("HTTP 状态：503"))
         assertTrue(detail.rawEnglishError.contains("耗时：42 ms"))
         assertTrue(detail.rawEnglishError.contains("原始记录"))
+    }
+
+    @Test
+    fun manualRefreshLogDetailShowsCreditEstimateAndFetchedOnlyWhenPresent() {
+        val fallback = LogSummary("refresh-1", "09:30:00", "manual", LogLevel.OK, "单账号刷新", "Alpha")
+        val detail = parseLogDetail(
+            "refresh-1",
+            JSONObject(
+                """{"log":{"id":"refresh-1","timestamp":"2026-12-12T09:30:00+08:00","source":"manual","level":"ok","summary":"单账号刷新","credits_estimated_before":12800,"credits_fetched":13120}}""",
+            ),
+            fallback,
+        )
+        assertTrue(detail.fields.any { it.first == "刷新前估算" && it.second == "12800" })
+        assertTrue(detail.fields.any { it.first == "拉取结果" && it.second == "13120" })
+
+        val other = parseLogDetail(
+            "refresh-2",
+            JSONObject(
+                """{"log":{"id":"refresh-2","timestamp":"2026-12-12T09:31:00+08:00","source":"manual","level":"ok","summary":"其他运维日志"}}""",
+            ),
+            fallback.copy(id = "refresh-2"),
+        )
+        assertFalse(other.fields.any { it.first == "刷新前估算" || it.first == "拉取结果" })
     }
 
     @Test

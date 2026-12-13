@@ -113,13 +113,6 @@ var taskSubCallPause = func(ctx context.Context) bool {
 	}
 }
 
-// SetTaskSubCallPauseForTesting keeps behavioral tests fast.
-func SetTaskSubCallPauseForTesting(fn func(context.Context) bool) {
-	if fn != nil {
-		taskSubCallPause = fn
-	}
-}
-
 func (p *Service) pauseSubCall(ctx context.Context) bool {
 	if taskSubCallPause == nil {
 		return ctx == nil || ctx.Err() == nil

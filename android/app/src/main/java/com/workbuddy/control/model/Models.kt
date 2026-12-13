@@ -32,9 +32,7 @@ enum class AccountStatus(val label: String, val tone: StatusTone) {
     EXPIRED("过期", StatusTone.RED),
     LOCKED("令牌隔离", StatusTone.RED),
     BANNED("封号", StatusTone.RED),
-    CONFLICT("冲突", StatusTone.AMBER),
-    PAUSED("已暂停", StatusTone.GRAY),
-    DISABLED("已停用", StatusTone.RED),
+    DISABLED("已停用", StatusTone.GRAY),
 }
 
 val AccountStatus.isAccessLocked: Boolean
@@ -67,7 +65,6 @@ data class AccountSummary(
     val lowGuard: LowGuardState,
     val credits: Int = 0,
     val boundNode: String = "未绑定",
-    val conflictProxy: String? = null,
     val enabled: Boolean = true,
     val revision: Long = 0,
     val balanceBlocked: Boolean = false,
@@ -81,6 +78,7 @@ data class AccountSummary(
     val deleted: Boolean = false,
     val boundNodeMissing: Boolean = false,
     val boundNodeOffline: Boolean = false,
+    val creditPackages: List<BalancePart> = emptyList(),
 )
 
 fun AccountSummary.isAccountNonRunnable(): Boolean = deletionPending || deleted
@@ -129,6 +127,7 @@ data class AccountDetail(
     val lastChecked: String,
     val cooldownLabel: String = "—",
     val modelCooldownItems: List<ModelCooldownItem> = emptyList(),
+    val creditPackages: List<BalancePart> = emptyList(),
 )
 
 data class ProxyProvider(
@@ -668,7 +667,7 @@ object PreviewFixtures {
         AccountSummary("wb-c031", "备份账号 · Zeta", AccountStatus.LOW_QUOTA, "640 积分", "剩余 2 天", LowGuardState.FORCE_ENABLED, 640, "US-LAX-05 · WireGuard", balanceBlocked = true),
         AccountSummary("wb-552d", "只读账号 · Eta", AccountStatus.LOCKED, "2,100 积分", "凭据异常", LowGuardState.MANUAL_DISABLED, 2_100, "—", enabled = false),
         AccountSummary("wb-ba77", "封禁账号 · Sigma", AccountStatus.BANNED, "3,200 积分", "账号封禁", LowGuardState.MANUAL_DISABLED, 3_200, "—", creditsExpiring = 300),
-        AccountSummary("wb-9e77", "共享账号 · Theta", AccountStatus.CONFLICT, "5,430 积分", "绑定冲突", LowGuardState.LOW_GUARD, 5_430, "JP-TYO-07 · Hysteria2", "HK-VPS-01 · SS 2022"),
+        AccountSummary("wb-9e77", "停用账号 · Theta", AccountStatus.DISABLED, "5,430 积分", "已停用", LowGuardState.MANUAL_DISABLED, 5_430, "JP-TYO-07 · Hysteria2", enabled = false),
         AccountSummary("wb-ae19", "夜间账号 · Iota", AccountStatus.HEALTHY, "6,280 积分", "剩余 15 天", LowGuardState.LOW_GUARD, 6_280, "NL-AMS-04 · Hysteria2"),
         AccountSummary("wb-d402", "实验账号 · Kappa", AccountStatus.HEALTHY, "5,570 积分", "剩余 21 天", LowGuardState.LOW_GUARD, 5_570, "DE-FRA-02 · VLESS"),
     )
@@ -686,6 +685,14 @@ object PreviewFixtures {
             boundNode = account.boundNode,
             lastChecked = "3 秒前",
             cooldownLabel = "可立即使用",
+            creditPackages = if (account.uid == "wb-7f21") {
+                listOf(
+                    BalancePart("首登赠送", "8,000 / 10,000 积分", 0.8f),
+                    BalancePart("活动奖励", "1,200 / 2,000 积分", 0.6f),
+                )
+            } else {
+                emptyList()
+            },
         )
     }
 

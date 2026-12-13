@@ -86,16 +86,14 @@ class DemoRepositoryTest {
         assertTrue(afterLatency.any { (id, latency) -> beforeLatency[id] != latency })
         assertTrue(probed.notice.orEmpty().contains("离线演示"))
 
-        val conflict = initial.accounts.first { it.status == AccountStatus.CONFLICT }
+        val reboundSource = initial.accounts.first { it.uid == "wb-demo-alpha" }
         val targetNode = initial.nodes.first { it.occupancy == com.workbuddy.control.model.NodeOccupancy.FREE }
-        repository.rebind(this, conflict.uid, targetNode)
+        repository.rebind(this, reboundSource.uid, targetNode)
         val rebound = withTimeout(5_000L) {
             repository.state.first { it.notice?.contains(targetNode.name) == true }
         }
-        val reboundAccount = rebound.accounts.first { it.uid == conflict.uid }
-        assertEquals(AccountStatus.HEALTHY, reboundAccount.status)
+        val reboundAccount = rebound.accounts.first { it.uid == reboundSource.uid }
         assertEquals(targetNode.name, reboundAccount.boundNode)
-        assertNull(reboundAccount.conflictProxy)
 
         repository.runTasks(this)
         val running = withTimeout(5_000L) {

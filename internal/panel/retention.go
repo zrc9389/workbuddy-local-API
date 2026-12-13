@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 )
@@ -141,35 +140,4 @@ func recordTimestamp(record map[string]any) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
-}
-
-// PruneDirectory removes stale regular files under dir. Symlinks and nested
-// directories are skipped to avoid deleting data outside the configured root.
-func (m *RetentionManager) PruneDirectory(dir string, now time.Time) (int, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	removed := 0
-	cutoff := now.Add(-m.Window())
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return removed, err
-		}
-		if info.Mode()&os.ModeSymlink != 0 || info.ModTime().After(cutoff) {
-			continue
-		}
-		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
-			return removed, err
-		}
-		removed++
-	}
-	return removed, nil
 }

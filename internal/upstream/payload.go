@@ -92,8 +92,9 @@ func prepareBodyOpt(src []byte, sanitize bool, efforts map[string][]string, defa
 		obj["messages"] = msgs
 	}
 	modelName, _ := obj["model"].(string)
+	thinkingOff := normalizeThinkingControlForms(obj)
 	sanitizeReasoningEffort(obj)
-	injectThinking(obj, lookupDefaultEffort(defaultEfforts, modelName))
+	injectThinking(obj, lookupDefaultEffort(defaultEfforts, modelName), thinkingOff, efforts)
 	effort := normalizeReasoningEffort(obj, efforts)
 	if maxOut != nil {
 		ensureMinOutputBudget(obj, effort, maxOut)
@@ -188,6 +189,9 @@ var effortAliases = map[string]string{
 	"xhigh":      "xhigh",
 	"light":      "low",
 	"off":        "none",
+	"disabled":   "none",
+	"disable":    "none",
+	"false":      "none",
 }
 
 // safeEfforts 无远端与静态能力数据时，新模型统一收敛到的安全三档。
@@ -215,6 +219,8 @@ func reasoningEffortKey(obj map[string]any) string {
 
 // sanitizeReasoningEffort 在缺省补档前清洗客户端显式档位。非法值（空串、数字、
 // 乱写字符串、非 string）删除双字段，等价于客户端未传，后续照常走模型缺省流程。
+// 关闭意图与非字符串特殊写法必须先由 normalizeThinkingControlForms 读取并归一，
+// 否则这里的删除会丢失客户端的关闭信号。
 func sanitizeReasoningEffort(obj map[string]any) (string, bool) {
 	key := reasoningEffortKey(obj)
 	if key == "" {
@@ -259,7 +265,8 @@ func canonicalEfforts(raw []string) []string {
 }
 
 // chooseReasoningEffort 按模型支持集合取档：精确命中保持；否则向上取最近支持档；
-// 高于最高档封顶，低于最低档取最低档。none 不向上抬成开启档。
+// 高于最高档封顶，低于最低档取最低档。none 的“不支持即删除”语义由调用方先行处理，
+// 不会在这里被向上抬成开启档。
 func chooseReasoningEffort(requested string, supported []string) string {
 	requestedRank, ok := effortRank[requested]
 	if !ok {
@@ -269,9 +276,6 @@ func chooseReasoningEffort(requested string, supported []string) string {
 		if candidate == requested {
 			return requested
 		}
-	}
-	if requestedRank == effortRank["none"] {
-		return requested
 	}
 	up, upRank := "", 1<<30
 	highest, highestRank := "", -1
@@ -310,6 +314,11 @@ func normalizeReasoningEffort(obj map[string]any, efforts map[string][]string) s
 	supported := canonicalEfforts(efforts[model])
 	if len(supported) == 0 {
 		supported = safeEfforts
+	}
+	if requested == "none" && !containsEffort(supported, "none") {
+		delete(obj, "reasoning_effort")
+		delete(obj, "reasoningEffort")
+		return ""
 	}
 	effective := chooseReasoningEffort(requested, supported)
 	if effective != requested {
@@ -543,6 +552,15 @@ func IsPayloadUnmodified(src []byte) bool {
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return false
 	}
+	var controls map[string]any
+	if err := json.Unmarshal(src, &controls); err != nil {
+		return false
+	}
+	// 关闭意图必须进入完整改写管线：none/布尔 false/数字 0/"0"、thinking:false、
+	// enable_thinking:false 等写法不得因 reasoning_summary 已存在而原样零拷贝发出。
+	if thinkingDisabled(controls) {
+		return false
+	}
 	var stream bool
 	if raw, ok := obj["stream"]; !ok || json.Unmarshal(raw, &stream) != nil || !stream {
 		return false
@@ -556,10 +574,17 @@ func IsPayloadUnmodified(src []byte) bool {
 	if _, ok := obj["cache_retention"]; !ok {
 		return false
 	}
+	// thinking 开关必须经过统一关闭意图管线；不能被大包零拷贝快路径绕过。
+	if _, ok := obj["thinking"]; ok {
+		return false
+	}
+	if _, ok := obj["enable_thinking"]; ok {
+		return false
+	}
+	// 带档位字段的请求一律走完整改写管线：别名、非法取值、非字符串值与按模型
+	// 取档都必须归一后才能出站，不能原样零拷贝。
 	if hasReasoningEffortRaw(obj) {
-		if _, ok := obj["reasoning_summary"]; !ok {
-			return false
-		}
+		return false
 	}
 	rawMsgs, hasMsgs := obj["messages"]
 	if !hasMsgs || len(rawMsgs) == 0 || rawMsgs[0] != '[' {

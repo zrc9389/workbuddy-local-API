@@ -6,9 +6,9 @@ import vm from 'node:vm';
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 const geometric = readFileSync(new URL('./assets/geometric.js', import.meta.url), 'utf8');
 
-test('frontend built-in version fallback is 3.2.0', () => {
-  assert.match(geometric, /coreVersion:\s*'3\.2\.0'/);
-  assert.match(geometric, /WBState\.coreVersion\s*\|\|\s*'3\.2\.0'/);
+test('frontend built-in version fallback is 3.2.1', () => {
+  assert.match(geometric, /coreVersion:\s*'3\.2\.1'/);
+  assert.match(geometric, /WBState\.coreVersion\s*\|\|\s*'3\.2\.1'/);
 });
 
 test('current geometry frontend exposes only the local session API families', () => {
@@ -31,7 +31,7 @@ test('current geometry frontend exposes only the local session API families', ()
 });
 
 test('refresh and deletion use the backend response contract', () => {
-  const refreshStart = geometric.indexOf('async function triggerGlobalDataRefresh() {');
+  const refreshStart = geometric.indexOf('async function syncLocalPanelData() {');
   const refreshEnd = geometric.indexOf("document.getElementById('btn-refresh-all')", refreshStart);
   assert.ok(refreshStart >= 0 && refreshEnd > refreshStart, 'missing refresh handler');
   const refresh = geometric.slice(refreshStart, refreshEnd);

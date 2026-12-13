@@ -88,6 +88,8 @@ func TestClassify(t *testing.T) {
 		{400, `{"code":11101,"msg":"Unmarshal chat params failed with error: unexpected EOF"}`, ErrBadParams},
 		{400, `Unmarshal chat params failed`, ErrBadParams},
 		{400, `{"code":11101,"msg":"x"}`, ErrBadParams},
+		{400, `{"code": 11101, "msg":"x"}`, ErrBadParams},
+		{400, `{"error":{"code": "11101", "message":"x"}}`, ErrBadParams},
 		// 图片格式/数据错误是确定性请求错误，分类后不轮转、不罚号。
 		{400, `{"code":11101,"msg":"Parse message failed: invalid image_url content at index 2: json: cannot unmarshal string into Go value of type v2.ImageContent"}`, ErrImageInvalid},
 		{400, `{"code":11135,"msg":"invalid_image_data"}`, ErrImageInvalid},
@@ -97,6 +99,23 @@ func TestClassify(t *testing.T) {
 		{400, `{"error":{"code": "11135", "message":"image invalid"}}`, ErrImageInvalid},
 		// 防过宽：11133（模型不支持图片）不进 image_invalid。
 		{400, `{"code": 11133, "msg":"model does not support image"}`, ErrModelParamInvalid},
+		// 思考档位不被模型支持：11150 与文案形态都必须是请求级错误，
+		// 不罚号、不换号；普通 400 仍保持 ErrClient。
+		{400, `{"code":11150,"msg":"reasoning effort is not supported by this model"}`, ErrModelParamInvalid},
+		{400, `{"code": 11150, "msg":"model parameter rejected"}`, ErrModelParamInvalid},
+		{400, `{"code":1,"msg":"Reasoning Effort is not supported"}`, ErrModelParamInvalid},
+		{400, `Model rejected: REASONING EFFORT unsupported`, ErrModelParamInvalid},
+		{400, `{"code":11150,"msg":"rejected"}`, ErrModelParamInvalid},
+		// thinking 参数被上游拒绝：HTTP 400 + thinking + 拒绝词 → 请求级错误，
+		// 不换号、不累加连败；普通 400 仍保持 ErrClient。
+		{400, `{"code":1,"msg":"thinking.type is invalid"}`, ErrModelParamInvalid},
+		{400, `enable_thinking is not supported`, ErrModelParamInvalid},
+		{400, `unsupported thinking configuration`, ErrModelParamInvalid},
+		{400, `thinking is not allowed for this model`, ErrModelParamInvalid},
+		{400, `thinking.type must be enabled or disabled`, ErrModelParamInvalid},
+		// 内容策略判定保持在前，不能因为正文同时出现 thinking 被误归参数错误。
+		{400, `{"msg":"blocked by security policy","detail":"thinking invalid"}`, ErrContentBlocked},
+		{400, `plain bad request`, ErrClient},
 		{200, `quota exceeded`, ErrHardCredit},
 		// session 死亡优先于限流文案（401+12153 需人工重登，短冷却无意义）。
 		{401, `{"code":12153,"msg":"Offline user session not found, rate limit"}`, ErrSessionDead},

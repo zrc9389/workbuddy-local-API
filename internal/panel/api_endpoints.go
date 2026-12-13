@@ -292,48 +292,6 @@ func (p *Panel) tasksSchedule(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// poolRefresh 账号池状态刷新接口 (/panel/api/pool/refresh)
-// 只返回本地账号池快照，不请求上游余额。
-func (p *Panel) poolRefresh(w http.ResponseWriter, r *http.Request) {
-	var req map[string]any
-	if err := decodeJSONBodyStrict(w, r, 4096, &req, true); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	if p.cfg.Pool == nil {
-		writeErr(w, http.StatusServiceUnavailable, "pool not available")
-		return
-	}
-
-	total, healthy, cooling, disabled, paused, inFlightFull := p.cfg.Pool.CountsDetailedWithPaused()
-	data := map[string]any{
-		"total":          total,
-		"healthy":        healthy,
-		"cooling":        cooling,
-		"disabled":       disabled,
-		"paused":         paused,
-		"in_flight_full": inFlightFull,
-		"refreshed_at":   time.Now().Unix(),
-		"local_only":     true,
-		"result": map[string]any{
-			"ok": true, "local_only": true, "upstream_refresh": "disabled",
-			"total": total, "completed": 0, "failed": 0, "isolated": 0, "failed_accounts": []any{},
-		},
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"data":           data,
-		"total":          total,
-		"healthy":        healthy,
-		"cooling":        cooling,
-		"disabled":       disabled,
-		"paused":         paused,
-		"in_flight_full": inFlightFull,
-	})
-}
-
 // egressSpeedtest 出口测速综合端点 (/panel/api/egress/test 和 /panel/api/egress/speedtest)
 // 支持指定 {"uid": "..."} 进行单号出口测试，或空体执行全局矩阵测速
 func (p *Panel) egressSpeedtest(w http.ResponseWriter, r *http.Request) {

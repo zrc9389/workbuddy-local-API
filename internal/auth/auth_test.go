@@ -540,3 +540,109 @@ func TestDeletedAccountRefusesPersistenceAndReplacement(t *testing.T) {
 		t.Fatal("deleted account replacement rewrote credential file")
 	}
 }
+
+func TestSaveAtomicKeepsPreviousCompleteCopy(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "workbuddy-u1.json")
+	a := &Auth{AccessToken: "at-1", RefreshToken: "rt-1", ExpiresAt: 1753600000, UID: "u1", FilePath: fp}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	a.AccessToken = "at-2"
+	a.RefreshToken = "rt-2"
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+
+	backupRaw, err := os.ReadFile(fp + authBackupSuffix)
+	if err != nil {
+		t.Fatalf("read backup: %v", err)
+	}
+	backup, err := Parse(backupRaw)
+	if err != nil {
+		t.Fatalf("parse backup: %v", err)
+	}
+	if backup.AccessToken != "at-1" || backup.RefreshToken != "rt-1" {
+		t.Fatalf("backup tokens=%q/%q, want previous at-1/rt-1", backup.AccessToken, backup.RefreshToken)
+	}
+
+	mainRaw, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatalf("read main: %v", err)
+	}
+	main, err := Parse(mainRaw)
+	if err != nil {
+		t.Fatalf("parse main: %v", err)
+	}
+	if main.AccessToken != "at-2" || main.RefreshToken != "rt-2" {
+		t.Fatalf("main tokens=%q/%q, want at-2/rt-2", main.AccessToken, main.RefreshToken)
+	}
+}
+
+func TestLoadDirRecoversCorruptMainFromBackup(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "workbuddy-u1.json")
+	a := &Auth{AccessToken: "at-1", RefreshToken: "rt-1", ExpiresAt: 1753600000, UID: "u1", FilePath: fp}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	a.AccessToken = "at-2"
+	a.RefreshToken = "rt-2"
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+	if err := os.WriteFile(fp, []byte(`{"auth":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	accounts, err := LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if len(accounts) != 1 {
+		t.Fatalf("recovered accounts=%d, want 1", len(accounts))
+	}
+	if accounts[0].AccessToken != "at-1" || accounts[0].RefreshToken != "rt-1" {
+		t.Fatalf("recovered tokens=%q/%q, want backup at-1/rt-1", accounts[0].AccessToken, accounts[0].RefreshToken)
+	}
+	restoredRaw, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatalf("read restored main: %v", err)
+	}
+	restored, err := Parse(restoredRaw)
+	if err != nil || restored.AccessToken != "at-1" {
+		t.Fatalf("restored main parse=%+v err=%v", restored, err)
+	}
+}
+
+func TestSaveAtomicSucceedsWhenBackupWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "workbuddy-u1.json")
+	a := &Auth{AccessToken: "at-1", RefreshToken: "rt-1", ExpiresAt: 1753600000, UID: "u1", FilePath: fp}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	// 让 .bak 成为同名目录，副本 rename 必然失败；主文件保存必须继续成功。
+	if err := os.Mkdir(fp+authBackupSuffix, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a.AccessToken = "at-2"
+	a.RefreshToken = "rt-2"
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("save must succeed when backup write fails: %v", err)
+	}
+	raw, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatalf("read main: %v", err)
+	}
+	main, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("parse main: %v", err)
+	}
+	if main.AccessToken != "at-2" || main.RefreshToken != "rt-2" {
+		t.Fatalf("main tokens=%q/%q, want at-2/rt-2", main.AccessToken, main.RefreshToken)
+	}
+	if info, err := os.Stat(fp + authBackupSuffix); err != nil || !info.IsDir() {
+		t.Fatalf("backup path changed unexpectedly: info=%v err=%v", info, err)
+	}
+}

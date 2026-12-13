@@ -326,7 +326,7 @@ private fun MainTopBar(
             onClick = onRefresh,
             modifier = Modifier
                 .testTag("TopBar.Refresh")
-                .semantics { contentDescription = "刷新数据" },
+                .semantics { contentDescription = "刷新，仅拉取本地数据" },
         ) {
             Box(Modifier.graphicsLayer { rotationZ = rotation }) {
                 BuddyIcon(BuddyIconKind.REFRESH, MaterialTheme.colorScheme.onSecondaryContainer, Modifier.size(18.dp))

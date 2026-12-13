@@ -53,22 +53,6 @@ func TestPickSpacedSlotAndFreeMinuteUseSeconds(t *testing.T) {
 	}
 }
 
-func TestPickResumeMinuteUsesSecondsAndHonorsBounds(t *testing.T) {
-	start := time.Date(2026, 12, 12, 15, 0, 30, 0, cstZone)
-	end := time.Date(2026, 12, 12, 15, 10, 0, 0, cstZone)
-	var times []time.Time
-	for i := 0; i < 80; i++ {
-		at := pickResumeMinute(start, end, nil)
-		if at.Before(start) || at.After(end) {
-			t.Fatalf("resume at %s outside [%s,%s]", at, start, end)
-		}
-		times = append(times, at)
-	}
-	if distinctSeconds(times) < 2 {
-		t.Fatal("resume seconds are constant")
-	}
-}
-
 func TestOneDayScheduleUsesSecondsAndKeepsOrder(t *testing.T) {
 	day := time.Date(2026, 12, 12, 0, 0, 0, 0, cstZone)
 	order := DayTaskOrder(0)

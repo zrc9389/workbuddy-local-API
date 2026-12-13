@@ -85,7 +85,7 @@ func (b *panelMobileBackend) Overview() map[string]any {
 		}
 		creditsTotal += st.Credits
 		creditsExpiring += st.CreditsExpiring
-		if !st.Disabled && !st.ManualDisabled && !st.Paused && !st.Cooling && !st.ImportCooldown && !st.BalanceBlocked && !st.SystemBlocked {
+		if !st.Disabled && !st.ManualDisabled && !st.Cooling && !st.ImportCooldown && !st.BalanceBlocked && !st.SystemBlocked {
 			available++
 		}
 	}
@@ -495,7 +495,7 @@ func mobileAccount(st pool.Status, revision int64, boundNode string, binding ...
 	lowGuard := "low_guard"
 	if st.ForceEnabled {
 		lowGuard = "force_enabled"
-	} else if st.ManualDisabled || st.Disabled || st.Paused {
+	} else if st.ManualDisabled || st.Disabled {
 		lowGuard = "manual_disabled"
 	}
 	alias := strings.TrimSpace(st.Nickname)
@@ -585,8 +585,7 @@ func mobileAccount(st pool.Status, revision int64, boundNode string, binding ...
 		"force_enabled":          st.ForceEnabled,
 		"manual_disabled":        st.ManualDisabled,
 		"disabled":               st.Disabled,
-		"paused":                 st.Paused,
-		"enabled":                !(st.Disabled || st.ManualDisabled || st.Paused || st.Blocked || st.DeletionPending || st.ImportCooldown),
+		"enabled":                !(st.Disabled || st.ManualDisabled || st.Blocked || st.DeletionPending || st.ImportCooldown),
 		"blocked":                st.Blocked,
 		"banned":                 st.Banned,
 		"cooling":                st.Cooling,
@@ -689,9 +688,9 @@ func (b *panelMobileBackend) Tasks() map[string]any {
 				total = finished
 			}
 		}
-		tokenHasActivity := name == "token" && (finished > 0 || len(step.Accounts) > 0 || bd.total > 0 || bd.isolated+bd.banned+bd.paused+bd.cooldown > 0)
+		tokenHasActivity := name == "token" && (finished > 0 || len(step.Accounts) > 0 || bd.total > 0 || bd.isolated+bd.banned+bd.disabled+bd.cooldown > 0)
 		if name == "token" && tokenHasActivity {
-			preRendered := bd.isolated + bd.banned + bd.paused + bd.cooldown
+			preRendered := bd.isolated + bd.banned + bd.disabled + bd.cooldown
 			if bd.total > total {
 				total = bd.total
 			}
@@ -755,7 +754,7 @@ func (b *panelMobileBackend) Tasks() map[string]any {
 		if activeSkipped < 0 {
 			activeSkipped = 0
 		}
-		runnableTotal := bd.total - bd.paused - bd.cooldown - bd.isolated - bd.banned
+		runnableTotal := bd.total - bd.disabled - bd.cooldown - bd.isolated - bd.banned
 		if runnableTotal < 0 {
 			runnableTotal = 0
 		}
@@ -786,7 +785,6 @@ func (b *panelMobileBackend) Tasks() map[string]any {
 			"total":              total,
 			"eligible_total":     eligibleTotal,
 			"pool_total":         bd.total,
-			"paused_accounts":    bd.paused,
 			"cooldown_accounts":  bd.cooldown,
 			"isolated_accounts":  bd.isolated,
 			"banned_accounts":    bd.banned,
@@ -850,7 +848,7 @@ func (b *panelMobileBackend) isAccountNonRunnable(account maintenance.AccountRes
 	}
 	if b != nil && b.p != nil && b.p.cfg.Pool != nil && strings.TrimSpace(account.UID) != "" {
 		if st, ok := b.p.cfg.Pool.Status(account.UID); ok {
-			if st.Banned || st.State == "BANNED" || st.Blocked || st.State == "BLOCKED" || st.ManualDisabled || st.Paused {
+			if st.Banned || st.State == "BANNED" || st.Blocked || st.State == "BLOCKED" || st.ManualDisabled {
 				return true
 			}
 		}
@@ -1093,28 +1091,7 @@ func zeroFilledUsagePoints(series []usage.Point, hours int, now time.Time) []map
 }
 
 func (b *panelMobileBackend) Packages() map[string]any {
-	p := b.p
-	total, expiring := int64(0), int64(0)
-	if p.cfg.Pool != nil {
-		for _, st := range p.cfg.Pool.List() {
-			if st.Blocked || st.State == "BLOCKED" {
-				continue
-			}
-			total += st.Credits
-			expiring += st.CreditsExpiring
-		}
-	}
-	progress := 0.0
-	if total > 0 {
-		progress = float64(expiring) / float64(total)
-	}
-	return map[string]any{
-		"ok": true,
-		"packages": []map[string]any{
-			{"label": "即将到期", "amount": fmt.Sprintf("%d", expiring), "progress": progress},
-			{"label": "账户总额", "amount": fmt.Sprintf("%d", total), "progress": 1.0},
-		},
-	}
+	return b.p.packagesResponse(time.Now())
 }
 
 func (b *panelMobileBackend) Logs(limit int) map[string]any {
@@ -1683,7 +1660,7 @@ func (b *panelMobileBackend) Rebind(uid string, body json.RawMessage) (int, map[
 }
 
 func (b *panelMobileBackend) Refresh() (int, map[string]any) {
-	return invokePanelHandler(b.p.globalRefresh, http.MethodPost, "/panel/api/refresh", nil, []byte(`{}`))
+	return invokePanelHandler(b.p.syncLocalPanelData, http.MethodPost, "/panel/api/refresh", nil, []byte(`{}`))
 }
 
 func (b *panelMobileBackend) TasksRun(body json.RawMessage) (int, map[string]any) {

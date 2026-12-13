@@ -76,6 +76,13 @@ type StepResult struct {
 	RefreshAfterSuccess bool      `json:"-"`
 }
 
+// RefreshTracksClaim 报告成功结果是否应记入“任务后刷新按天去重”。只有纯出发不记
+// （保持“出发一次、领奖一次”）；领奖、当日次数用完、领奖后继续派出都算领奖，记入后
+// 系统再命中“今日已完成”跳过时不会多刷。
+func (r StepResult) RefreshTracksClaim() bool {
+	return r.Outcome != OutcomeDeparted || r.TravelClaimed
+}
+
 type ResultAction func(context.Context, string, string) (StepResult, error)
 
 func UpstreamAction(p *pool.Pool, up *upstream.Client) Action {
@@ -320,9 +327,6 @@ func upstreamActionAt(p *pool.Pool, up *upstream.Client, now func() time.Time) A
 			return "", fmt.Errorf("account not found")
 		}
 		proxyURL := strings.TrimSpace(a.ProxyURLValue())
-		if proxyURL == "" && up != nil {
-			proxyURL = up.DefaultProxy()
-		}
 		if proxyURL == "" {
 			log.Printf("WARN: [maintenance] account=%s step=%s egress unbound / fail-closed", logfmt.UID8(uid), kind)
 		} else {

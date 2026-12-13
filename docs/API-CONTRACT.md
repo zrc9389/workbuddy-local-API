@@ -4,13 +4,12 @@
 
 | 方法 | 路径/查询 | 请求字段 | 前端读取的响应字段 |
 |---|---|---|---|
-| GET | overview | 无 | accounts, total, healthy, cooling, disabled, paused, in_flight, demo |
+| GET | overview | 无 | accounts, total, healthy, cooling, disabled, in_flight, demo |
 | GET | capabilities | 无 | 能力开关 |
 | GET | packages | 无 | accounts[]: uid, nickname, realm, remain, size, packages[], error |
 | GET | usage?hours=0 | hours=0 | totals, series[], by_account[], by_model[], by_realm[], credit_by_account[], credit_by_model[] |
 | GET | maintenance/status | 无 | running, steps[], last_run_at, last_result |
 | POST | maintenance/run | 空 JSON {} | 同维护状态快照；冲突可为 HTTP 409 |
-| GET/POST | session/bootstrap[ /status] | POST 空 JSON {} | 启动状态字段 |
 | GET | meta/status | 无 | available, running, error |
 | GET | meta/stats | 无 | 流量、速率、连接数、sampled_at, estimated |
 | GET | meta/nodes[?subscription_id=ID] | 可选查询 subscription_id | nodes[], bindings[] |

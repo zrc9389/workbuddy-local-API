@@ -9,7 +9,6 @@ import (
 
 var (
 	errQueueTimeout = errors.New("queue deadline exceeded")
-	errQueueBusy    = errors.New("request capacity reached")
 )
 
 type fifoWaiter struct {
@@ -44,16 +43,6 @@ func (q *StreamQueue) SetCapacity(c int) {
 	defer q.mu.Unlock()
 	q.capacity = c
 	q.drainWaitersLocked()
-}
-
-// Capacity 返回当前配置容量
-func (q *StreamQueue) Capacity() int {
-	if q == nil {
-		return -1
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.capacity
 }
 
 // TryAcquire 尝试非阻塞获取并发通道槽位（若存在前序排队者则拒绝插队）
@@ -164,20 +153,4 @@ func (q *StreamQueue) InFlight() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.active
-}
-
-// QueueLength 返回当前正在 FIFO 排队等待的请求数
-func (q *StreamQueue) QueueLength() int {
-	if q == nil {
-		return 0
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	count := 0
-	for _, w := range q.waiters {
-		if !w.cancelled {
-			count++
-		}
-	}
-	return count
 }

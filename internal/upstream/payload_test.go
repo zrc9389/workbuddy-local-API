@@ -172,8 +172,8 @@ func TestReasoningEffortAliasesInvalidDefaultsAndRealmCatalog(t *testing.T) {
 		{name: "cn invalid empty defaults on deepseek", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":""}`, wantKey: "reasoning_effort", wantVal: "high"},
 		{name: "cn invalid number removed without default", realm: "cn", body: `{"model":"glm-5.3","reasoning_effort":42}`, wantFieldGone: true},
 		{name: "cn invalid camelCase number removed", realm: "cn", body: `{"model":"glm-5.3","reasoningEffort":42}`, wantFieldGone: true},
-		{name: "cn none stays disabled", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"none"}`, wantKey: "reasoning_effort", wantVal: "none"},
-		{name: "cn off normalizes to none", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"off"}`, wantKey: "reasoning_effort", wantVal: "none"},
+		{name: "cn none closes deepseek thinking", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"none"}`, wantFieldGone: true},
+		{name: "cn off closes deepseek thinking", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"off"}`, wantFieldGone: true},
 		{name: "cn light alias", realm: "cn", body: `{"model":"hy3","reasoning_effort":"light"}`, wantKey: "reasoning_effort", wantVal: "low"},
 		{name: "cn x-high alias exact", realm: "cn", body: `{"model":"deepseek-v4-pro","reasoning_effort":"x-high"}`, wantKey: "reasoning_effort", wantVal: "xhigh"},
 		{name: "global static upward", realm: "global", body: `{"model":"deepseek-v4.1-flash","reasoning_effort":"low"}`, wantKey: "reasoning_effort", wantVal: "high"},
@@ -238,6 +238,59 @@ func TestPrepareBodyStreamOptions(t *testing.T) {
 	}
 	if so2["include_usage"] != false {
 		t.Errorf("stream_options.include_usage = %v want false (not overwritten)", so2["include_usage"])
+	}
+}
+
+func TestIsPayloadUnmodifiedRejectsThinkingSwitches(t *testing.T) {
+	build := func(extra map[string]any) []byte {
+		body := map[string]any{
+			"model":           "deepseek-v4.1-flash",
+			"stream":          true,
+			"stream_options":  map[string]any{"include_usage": true},
+			"cache_retention": "long",
+			"extra_vars": map[string]any{
+				"harnessMetadata": "{}",
+				"initiator":       "user",
+			},
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		}
+		for k, v := range extra {
+			body[k] = v
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return raw
+	}
+	if !IsPayloadUnmodified(build(nil)) {
+		t.Fatal("base fixture must be unmodified")
+	}
+	for name, extra := range map[string]map[string]any{
+		"thinking object":  {"thinking": map[string]any{"type": "disabled"}},
+		"enable_thinking":  {"enable_thinking": false},
+		"reasoning_effort": {"reasoning_effort": "none"},
+		"reasoningEffort":  {"reasoningEffort": "off"},
+	} {
+		if IsPayloadUnmodified(build(extra)) {
+			t.Fatalf("%s must enter the rewrite pipeline", name)
+		}
+	}
+	// reasoning_summary 已存在时曾可绕过关闭管线：只要命中关闭意图就必须拒绝零拷贝。
+	for name, extra := range map[string]map[string]any{
+		"reasoning_summary + none":           {"reasoning_summary": "auto", "reasoning_effort": "none"},
+		"reasoning_summary + bool false":     {"reasoning_summary": "auto", "reasoning_effort": false},
+		"reasoning_summary + number 0":       {"reasoning_summary": "auto", "reasoning_effort": float64(0)},
+		"reasoning_summary + string 0":       {"reasoning_summary": "auto", "reasoning_effort": "0"},
+		"reasoning_summary + thinking false": {"reasoning_summary": "auto", "thinking": false},
+		"reasoning_summary + enable false":   {"reasoning_summary": "auto", "enable_thinking": false},
+	} {
+		if IsPayloadUnmodified(build(extra)) {
+			t.Fatalf("%s must not bypass the close-intent pipeline", name)
+		}
+	}
+	if !IsPayloadUnmodified(build(map[string]any{"reasoning_summary": "auto"})) {
+		t.Fatal("reasoning_summary alone must stay on the zero-copy fast path")
 	}
 }
 
@@ -762,6 +815,50 @@ func TestOutputBudgetAndThinkingSwitch(t *testing.T) {
 		}
 	}
 
+	t.Run("thinkingDisabled recognizes every close form", func(t *testing.T) {
+		cases := []map[string]any{
+			{"thinking": map[string]any{"type": " DISABLED "}},
+			{"thinking": false},
+			{"thinking": map[string]any{"type": "enabled", "budget_tokens": float64(0)}},
+			{"thinking": map[string]any{"type": "enabled", "budget_tokens": "0"}},
+			{"reasoning_effort": " none "},
+			{"reasoning_effort": "off"},
+			{"reasoning_effort": "disabled"},
+			{"reasoning_effort": "disable"},
+			{"reasoningEffort": "FALSE"},
+			{"reasoning_effort": false},
+			{"reasoningEffort": false},
+			{"reasoning_effort": float64(0)},
+			{"reasoning_effort": "0"},
+			{"enable_thinking": false},
+			{"enable_thinking": " False "},
+		}
+		for _, obj := range cases {
+			if !thinkingDisabled(obj) {
+				t.Fatalf("thinkingDisabled(%v) = false, want true", obj)
+			}
+		}
+		for _, obj := range []map[string]any{
+			{"reasoning_effort": "high"},
+			{"reasoning_effort": true},
+			{"reasoning_effort": float64(1)},
+			{"reasoning_effort": nil},
+			{"thinking": true},
+			{"thinking": map[string]any{"type": "enabled"}},
+			{"thinking": map[string]any{"type": "enabled", "budget_tokens": float64(2048)}},
+			{"enable_thinking": true},
+			{"enable_thinking": "true"},
+			{"reasoning_effort": "none", "enable_thinking": true},
+			{"reasoning_effort": "off", "enable_thinking": "true"},
+			{"thinking": map[string]any{"type": "disabled"}, "enable_thinking": true},
+			{"thinking": map[string]any{"type": "adaptive"}},
+		} {
+			if thinkingDisabled(obj) {
+				t.Fatalf("thinkingDisabled(%v) = true, want false", obj)
+			}
+		}
+	})
+
 	t.Run("EnsureMinBudget", func(t *testing.T) {
 		obj := map[string]any{"model": "m", "max_tokens": float64(1024)}
 		if !EnsureMinBudget(obj, 8192) || obj["max_tokens"] != int64(8192) {
@@ -945,4 +1042,13 @@ func TestSplitRealmPrefixAndModelNormalization(t *testing.T) {
 			t.Errorf("large enum inferred type = %#v, want string", enumType)
 		}
 	})
+}
+func TestIsPayloadUnmodifiedRejectsAnyReasoningEffort(t *testing.T) {
+	for _, effort := range []string{`"xhigh"`, `"auto"`, `"ultra"`, `null`, `true`, `1`, `false`, `0`} {
+		body := `{"model":"deepseek-v4.1-flash","stream":true,"stream_options":{"include_usage":true},` +
+			`"cache_retention":"long","reasoning_summary":"auto","reasoning_effort":` + effort + `,"messages":[]}`
+		if IsPayloadUnmodified([]byte(body)) {
+			t.Fatalf("reasoning_effort=%s must go through the rewrite pipeline", effort)
+		}
+	}
 }

@@ -52,7 +52,7 @@ func TestRunDailyPlanExecutesSingleAccountSlotAndLogsNonce(t *testing.T) {
 	now := time.Now()
 	path := newPlanFile(t, today, "0123456789abcdef0123456789abcdef", map[string]*AccountDayPlan{
 		"u1": {OrderID: 0, Slots: map[string]TaskSlotPlan{
-			"checkin": {PlannedAt: now.Add(-time.Second).Unix(), DeadlineAt: midnight},
+			"checkin": {PlannedAt: now.Add(time.Second).Unix(), DeadlineAt: midnight},
 		}},
 		"u2": {OrderID: 1, Slots: map[string]TaskSlotPlan{
 			"checkin": {PlannedAt: now.Add(-time.Hour).Unix(), DeadlineAt: midnight, Executed: true},
@@ -85,6 +85,7 @@ func TestRunDailyPlanExecutesSingleAccountSlotAndLogsNonce(t *testing.T) {
 	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2", AccessToken: "tok2"})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	runDone := make(chan struct{})
 	var roundCh = make(chan maintenance.RoundSummary, 4)
 	var rolloverCalls int32
 	s := New(Config{
@@ -103,8 +104,11 @@ func TestRunDailyPlanExecutesSingleAccountSlotAndLogsNonce(t *testing.T) {
 		OnRoundComplete:     func(sum maintenance.RoundSummary) { roundCh <- sum },
 		OnDailyPlanRollover: func(date, nonce string, accounts int) { atomic.AddInt32(&rolloverCalls, 1) },
 	})
-	go s.Run(ctx)
-	waitUntil(t, 3*time.Second, func() bool {
+	go func() {
+		s.Run(ctx)
+		close(runDone)
+	}()
+	waitUntil(t, 5*time.Second, func() bool {
 		plan, err := loadDailyPlanFile(path)
 		return atomic.LoadInt32(&checkinCalls) == 1 && err == nil && plan != nil && plan.Accounts["u1"].Slots["checkin"].Executed
 	})
@@ -120,6 +124,12 @@ func TestRunDailyPlanExecutesSingleAccountSlotAndLogsNonce(t *testing.T) {
 		t.Fatal("round summary not emitted")
 	}
 	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not stop after cancel")
+	}
+	s.waitStateFlusher(2 * time.Second)
 	if got := atomic.LoadInt32(&rolloverCalls); got != 0 {
 		t.Fatalf("same-day reload re-emitted rollover callback %d times", got)
 	}
@@ -191,7 +201,7 @@ func TestRunDailyPlanSchedulesTravelSecondAtFromArriveAt(t *testing.T) {
 	arriveAt := now.Add(time.Hour).Unix()
 	path := newPlanFile(t, today, "aaaabbbbccccddddeeeeffff00001111", map[string]*AccountDayPlan{
 		"u1": {OrderID: 0, Slots: map[string]TaskSlotPlan{
-			"travel":  {PlannedAt: now.Add(-time.Second).Unix(), DeadlineAt: midnight},
+			"travel":  {PlannedAt: now.Add(time.Second).Unix(), DeadlineAt: midnight},
 			"checkin": {PlannedAt: now.Add(-time.Hour).Unix(), DeadlineAt: midnight, Executed: true},
 		}},
 	})
@@ -233,7 +243,7 @@ func TestRunDailyPlanSchedulesTravelSecondAtFromArriveAt(t *testing.T) {
 		AccountStaggerMax: -1,
 	})
 	go s.Run(ctx)
-	waitUntil(t, 3*time.Second, func() bool {
+	waitUntil(t, 5*time.Second, func() bool {
 		plan, err := loadDailyPlanFile(path)
 		if err != nil || plan == nil || plan.Accounts["u1"] == nil {
 			return false

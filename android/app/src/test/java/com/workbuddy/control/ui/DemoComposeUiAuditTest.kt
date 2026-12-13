@@ -334,7 +334,7 @@ class DemoComposeUiAuditTest {
             failedCount = 1,
             totalCount = 4,
             accounts = listOf(
-                MaintenanceAccountResult("demo-previous-paused", "暂停账号", "disabled_skipped", "账号已暂停", skipReason = "disabled", disabledSkipped = true),
+                MaintenanceAccountResult("demo-previous-disabled", "停用账号", "disabled_skipped", "账号已停用", skipReason = "disabled", disabledSkipped = true),
                 MaintenanceAccountResult("demo-previous-skipped", "跳过账号", "skipped", "策略跳过"),
                 MaintenanceAccountResult("demo-previous-running", "运行账号", "running", "正在执行"),
                 MaintenanceAccountResult("demo-previous-failed", "失败账号", "failed", "节点超时"),
@@ -364,7 +364,7 @@ class DemoComposeUiAuditTest {
             "demo-previous-done",
             "demo-previous-skipped",
             "demo-previous-running",
-            "demo-previous-paused",
+            "demo-previous-disabled",
             "demo-previous-banned",
             "demo-previous-isolated",
             "demo-previous-expired",
@@ -384,14 +384,14 @@ class DemoComposeUiAuditTest {
         val doneTop = top("demo-previous-done")
         val skippedTop = top("demo-previous-skipped")
         val runningTop = top("demo-previous-running")
-        val pausedTop = top("demo-previous-paused")
+        val disabledTop = top("demo-previous-disabled")
         assertTrue(expiredTop < bannedTop)
         assertTrue(bannedTop < isolatedTop)
         assertTrue(isolatedTop < failedTop)
         assertTrue(failedTop < doneTop)
         assertTrue(doneTop < skippedTop)
         assertTrue(skippedTop < runningTop)
-        assertTrue(runningTop < pausedTop)
+        assertTrue(runningTop < disabledTop)
     }
 
     @Test
@@ -422,7 +422,7 @@ class DemoComposeUiAuditTest {
     }
 
     @Test
-    fun demoAccountListUsesAccentBarsAndStatusLegendWithoutPills() {
+    fun demoAccountListKeepsAccentBarsWithoutStatusLegend() {
         render {
             AccountsScreen(
                 accounts = DemoFixtures.initialDashboard().accounts,
@@ -432,13 +432,13 @@ class DemoComposeUiAuditTest {
 
         assertEquals("状态 封号", contentDescriptionOf("Accounts.Accent.wb-demo-sigma"))
         assertEquals("状态 令牌隔离", contentDescriptionOf("Accounts.Accent.wb-demo-eta"))
-        assertEquals("状态 已暂停", contentDescriptionOf("Accounts.Accent.wb-demo-omega"))
+        assertEquals("状态 已停用", contentDescriptionOf("Accounts.Accent.wb-demo-omega"))
         listOf("wb-demo-sigma", "wb-demo-eta", "wb-demo-omega").forEach { uid ->
             composeRule.onAllNodesWithTag("Accounts.Status.$uid", useUnmergedTree = true).assertCountEquals(0)
         }
-        composeRule.onNodeWithTag("Accounts.StatusLegend.BANNED", useUnmergedTree = true).assertExists()
-        composeRule.onNodeWithTag("Accounts.StatusLegend.LOCKED", useUnmergedTree = true).assertExists()
-        composeRule.onNodeWithTag("Accounts.StatusLegend.PAUSED", useUnmergedTree = true).assertExists()
+        listOf("HEALTHY", "IMPORT_COOLDOWN", "LOW_QUOTA", "COOLDOWN", "EXPIRED", "LOCKED", "BANNED", "DISABLED").forEach { status ->
+            composeRule.onAllNodesWithTag("Accounts.StatusLegend.$status", useUnmergedTree = true).assertCountEquals(0)
+        }
     }
 
     @Test

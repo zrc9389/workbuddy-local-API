@@ -205,12 +205,14 @@ test('07 packages ACCOUNT view removes placeholder cards and drops polyline smoo
     assert.equal((cardSection.match(/data-hover-model="AccountModel"/g) || []).length, 2);
     assert.ok(!cardSection.includes('>--<'), 'ACCOUNT footer must not render "--" placeholder cards');
 
-    // Empty snapshot: only the local-snapshot explanation remains.
+    // Empty snapshot keeps the restored account view and shows an explicit empty row.
     globalThis.WBState.accounts = [];
+    globalThis.WBState.packageView = 'ACCOUNTS';
     window.renderEditorialStage(false);
     const emptyHtml = stageEl.innerHTML;
-    assert.match(emptyHtml, /积分构成已停止向上游拉取，仅显示最近一次快照/);
+    assert.doesNotMatch(emptyHtml, /积分构成已停止向上游拉取|仅显示最近一次快照/);
+    assert.match(emptyHtml, /按账号查看/);
+    assert.match(emptyHtml, /暂无可展示账号/);
     assert.doesNotMatch(emptyHtml, /data-pkg-chart/);
     assert.doesNotMatch(emptyHtml, /data-hover-model="AccountModel"/);
-    assert.doesNotMatch(emptyHtml, /EXPIRY MODEL|SORT: USAGE/);
 });

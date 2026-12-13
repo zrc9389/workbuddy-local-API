@@ -13,8 +13,14 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 )
 
+// nodeTimeoutTestNow 取今天 CST 的指定时刻：任务状态按自然日归档，写死日期会在跨天后被判定为昨日。
+func nodeTimeoutTestNow(hour, minute int) time.Time {
+	base := time.Now().In(maintenance.CSTZone)
+	return time.Date(base.Year(), base.Month(), base.Day(), hour, minute, 0, 0, maintenance.CSTZone)
+}
+
 func TestMaintenanceStatusProxyFailureAfterRetry(t *testing.T) {
-	now := time.Date(2026, 12, 12, 10, 30, 0, 0, maintenance.CSTZone)
+	now := nodeTimeoutTestNow(10, 30)
 	accounts := pool.New("")
 	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-node", Nickname: "NodeUser"})
 	svc := maintenance.New(accounts, nil)
@@ -134,7 +140,7 @@ func boolField(row map[string]any, key string) bool {
 }
 
 func TestMobileTasksBackfillsLegacyNodeTimeoutKind(t *testing.T) {
-	now := time.Date(2026, 12, 12, 11, 0, 0, 0, maintenance.CSTZone)
+	now := nodeTimeoutTestNow(11, 0)
 	accounts := pool.New("")
 	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-legacy", Nickname: "LegacyNode"})
 	svc := maintenance.New(accounts, nil)

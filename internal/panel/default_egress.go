@@ -37,15 +37,6 @@ func (p *Panel) loginTLSProfile() string {
 	return ""
 }
 
-// DefaultEgressInfo 状态载荷
-type DefaultEgressInfo struct {
-	OK       bool   `json:"ok"`
-	NodeID   string `json:"node_id"`
-	NodeName string `json:"node_name"`
-	ProxyURL string `json:"proxy_url,omitempty"`
-	Revision int64  `json:"revision"`
-}
-
 func (p *Panel) GetDefaultEgress(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	defaultEgressMu.RLock()

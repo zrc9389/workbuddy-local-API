@@ -2,18 +2,15 @@
 package pool
 
 import (
+	"encoding/json"
 	"math"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
-
-// degradeReason 连败降权写 reason 的固定文案：与冷却域的
-// reason（"429 rate limit" / "waf 403 block" / "余额不足"）共用一个字段，
-// 运维在 /status 一处即可看到「为什么被降权/冷却」，不新增台账字段。
-const degradeReason = "consecutive failures"
 
 type CoolKind int
 
@@ -65,9 +62,9 @@ type TokenUsageDelta struct {
 
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
-	// State 账号当前业务状态：HEALTHY / COOLING / BLOCKED / BANNED / PAUSED / DISABLED
+	// State 账号当前业务状态：HEALTHY / COOLING / BLOCKED / BANNED / DISABLED
 	State string `json:"state"`
-	// CanonicalStatus 账号池单一事实来源主状态键（banned/locked/disabled/paused/import_cooldown/cooldown/low_quota/healthy）。
+	// CanonicalStatus 账号池单一事实来源主状态键（banned/locked/disabled/import_cooldown/cooldown/low_quota/healthy）。
 	CanonicalStatus string `json:"primary_status,omitempty"`
 	// Blocked 是否属于隔离待授权（令牌失效 UNAUTHORIZED / TOKEN_EXPIRED）
 	Blocked bool `json:"blocked,omitempty"`
@@ -114,14 +111,9 @@ type Status struct {
 	// Enterprise 企业版账号（auth.EnterpriseID 非空，计算值不落盘）。
 	// 企业版无个人成长体系（签到/成长任务/连登/旅行/夜猫子 上游均拒），
 	// 面板据此隐藏对应按钮；选号、保活、额度展示不受影响。
-	Enterprise     bool   `json:"enterprise,omitempty"`
-	Disabled       bool   `json:"disabled"`
-	DisabledReason string `json:"disabled_reason,omitempty"` // 仅 disabled 账号：禁用原因（运维可见）
-	// Paused 暂停选号：退出选号候选（与 disabled 一样不参与选号），但**照常参与**
-	// 签到 / 活跃上报 / 保活 / 余额刷新四类保号任务。与 disabled 正交——disabled 是
-	// 「授权/session 终态，需人工 revive」，paused 是「运维临时让位」（多号轮换场景），
-	// 账号本身健康，只是暂不接流量。
-	Paused          bool      `json:"paused,omitempty"`
+	Enterprise      bool      `json:"enterprise,omitempty"`
+	Disabled        bool      `json:"disabled"`
+	DisabledReason  string    `json:"disabled_reason,omitempty"` // 仅 disabled 账号：禁用原因（运维可见）
 	SuccessCount    int64     `json:"success_count,omitempty"`
 	ErrTotal        int64     `json:"err_total,omitempty"`
 	LastSuccessTime time.Time `json:"last_success,omitempty"`
@@ -157,8 +149,6 @@ func (s Status) PrimaryStatus() string {
 		return "locked"
 	case s.Disabled || s.ManualDisabled:
 		return "disabled"
-	case s.Paused:
-		return "paused"
 	case s.ImportCooldown:
 		return "import_cooldown"
 	case s.Cooling:
@@ -260,11 +250,15 @@ type entry struct {
 	creditsExpiring          int64
 	creditsEarliestExpiry    time.Time
 	creditsEarliestRemaining int64
-	successCount             int64      // 累计成功
-	errTotal                 int64      // 累计错误（供成功率权重 successRate = successCount/(successCount+errTotal)，不清零）
-	lastErr                  time.Time  // 最近一次错误时间
-	lastSuccess              time.Time  // 最近一次成功时间
-	tokenUsage               TokenUsage // 聊天请求 token 用量摘要（持久化）
+	// creditsPackages 最近一次余额刷新取回的逐包明细；creditsExpiringUntil 是
+	// 当时“快过期窗口”的绝对截止，用于后续逐请求扣减时重算 creditsExpiring。
+	creditsPackages      []upstream.CreditPackage
+	creditsExpiringUntil time.Time
+	successCount         int64      // 累计成功
+	errTotal             int64      // 累计错误（供成功率权重 successRate = successCount/(successCount+errTotal)，不清零）
+	lastErr              time.Time  // 最近一次错误时间
+	lastSuccess          time.Time  // 最近一次成功时间
+	tokenUsage           TokenUsage // 聊天请求 token 用量摘要（持久化）
 	// lastCheckinDay 最近一次签到成功的本地日期（"2006-01-02"）。签到成功与上游
 	// 幂等拒绝（"今天已签到"）都算；statusOf 据此输出 CheckinDone 供面板按钮显示
 	// 签到/已签。持久化：跨重启不丢当日状态。
@@ -274,11 +268,7 @@ type entry struct {
 	disabled       bool
 	// banned 上游明确封号/永久停用。与 disabled 同属不可用终态，但面板展示为
 	// 「封号」而不是「令牌隔离」；仅在 token 更新/重新授权/人工解冻时清除。
-	banned bool
-	// paused 暂停选号：与 disabled 正交。置位后退出选号候选（healthy 判否），
-	// 但保号任务遍历只按 Disabled 过滤，故 paused 号天然继续参与签到 / 活跃上报 /
-	// 保活 / 余额刷新。持久化（state.json），跨重启不丢。
-	paused   bool
+	banned   bool
 	reason   string
 	lastUsed time.Time // 最近被选中时刻（防并发撞号）
 	// egressBound 账号级出口绑定标记：绑定/解绑回调显式同步。
@@ -366,7 +356,7 @@ func (e *entry) nodeUnbound() bool {
 // 连败降权与冷却/熔断同入本判定（取更长者不叠加：三个截止是并列的或门，
 // 只要任一未到期即不可选，天然「并存取更远者」——不需要显式比较长短）。
 func (e *entry) healthy(now time.Time) bool {
-	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused {
+	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled {
 		return false
 	}
 	if e.nodeUnbound() {
@@ -393,7 +383,7 @@ func (e *entry) modelExempt() bool {
 	if e.nodeUnbound() {
 		return false
 	}
-	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
+	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
 		return false
 	}
 	for _, mc := range e.modelCooldowns {
@@ -427,7 +417,7 @@ func (e *entry) modelCooled(now time.Time, reqModel string) bool {
 // 任意多个模型同时限流：被 B 限流的账号对 A 请求仍可选（A 不在 modelCooldowns 拦截
 // 且账号级 healthy 成立）。空 reqModel / 未记录模型 → 等价 healthy。
 func (e *entry) healthyForModel(now time.Time, reqModel string) bool {
-	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused {
+	if e.deleting || e.manualDisabled || e.balanceBlocked() || e.disabled {
 		return false
 	}
 	if e.nodeUnbound() {
@@ -532,7 +522,6 @@ type stateAccount struct {
 	CreditsUnpriced   int64     `json:"credits_unpriced,omitempty"`
 	Disabled          bool      `json:"disabled"`
 	Banned            bool      `json:"banned,omitempty"`
-	Paused            bool      `json:"paused,omitempty"`
 	Reason            string    `json:"reason,omitempty"`
 	Until             time.Time `json:"until,omitempty"`
 	CoolKind          CoolKind  `json:"cool_kind"`
@@ -574,6 +563,10 @@ type stateAccount struct {
 	// 与 CreditsExpiring 一并持久化，重启后首次请求仍可沿用最近一次余额快照。
 	CreditsEarliestExpiry    time.Time `json:"credits_earliest_expiry,omitempty"`
 	CreditsEarliestRemaining int64     `json:"credits_earliest_remaining,omitempty"`
+	// CreditPackages 最近一次单账号刷新取回的逐包明细；旧 state.json 没有该字段
+	// 时为零值，加载后仍按旧口径工作。CreditsExpiringUntil 是快过期窗口截止。
+	CreditPackages       []upstream.CreditPackage `json:"credit_packages,omitempty"`
+	CreditsExpiringUntil time.Time                `json:"credits_expiring_until,omitempty"`
 	// ModelCooldowns 模型级独立冷却表（model → 冷却记录：6004 重置墙钟 / 11102
 	// 负缓存退避）。持久化：6004 对齐上游重置墙钟后单模型冷却可长达数小时，
 	// 跨重启是常态；不持久化会导致 healthyForModel 重启失忆、重新踩雷区。
@@ -584,6 +577,32 @@ type stateAccount struct {
 	// 重新付学费探测。落盘/恢复均按 modelCostTTL 惰性过滤（6h 外不写不恢复——
 	// 陈旧价格不复活）；恢复侧剔除非法值（负 per1k/零 LastSeen 的结构破损条目）。
 	ModelCosts map[string]stateModelCost `json:"model_costs,omitempty"`
+
+	// legacyPaused 仅标记本次反序列化是否命中了已删除的账号级 paused 字段。
+	// 不参与序列化；applyAccountsLocked 据此把迁移结果尽快落盘。
+	legacyPaused bool
+}
+
+// UnmarshalJSON 兼容旧 state.json：账号级 paused 已于 3.2.1 并入手动停用。
+// 新结构不再声明 paused 字段，因此在这里读取一次旧值并转为 manual_disabled。
+func (s *stateAccount) UnmarshalJSON(data []byte) error {
+	type stateAccountAlias stateAccount
+	var decoded stateAccountAlias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var legacy struct {
+		Paused bool `json:"paused"`
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	*s = stateAccount(decoded)
+	if legacy.Paused {
+		s.ManualDisabled = true
+		s.legacyPaused = true
+	}
+	return nil
 }
 
 // stateModelCooldown 单个 (账号, 模型) 的模型级独立冷却持久化记录，与运行态
@@ -681,6 +700,11 @@ func (e *entry) recalibrateCredits(remain int64, now time.Time) {
 	e.credits = remain
 	e.creditsKnown = true
 	e.creditsUpdatedAt = now
+	if e.credits <= 0 {
+		e.creditsExpiring = 0
+		e.creditsEarliestExpiry = time.Time{}
+		e.creditsEarliestRemaining = 0
+	}
 }
 
 func (e *entry) recomputeCreditEstimate() {
@@ -692,6 +716,25 @@ func (e *entry) recomputeCreditEstimate() {
 		estimate = 0
 	}
 	e.credits = int64(estimate)
+}
+
+// creditEstimateThreshold 返回“约等于”展示阈值：min(400, 上次校准值×20%)。
+// 校准值非正时阈值为 0，任何正消耗都进入估算展示。
+func (e *entry) creditEstimateThreshold() float64 {
+	if e.creditsCalibrated <= 0 {
+		return 0
+	}
+	threshold := float64(e.creditsCalibrated) * 0.2
+	if threshold > 400 {
+		return 400
+	}
+	return threshold
+}
+
+// creditsEstimated 报告当前余额是否应以“约等于”展示。刷新后 creditsSpent
+// 归零，因此恢复精确；只有正消耗且达到阈值才进入估算展示。
+func (e *entry) creditsEstimated() bool {
+	return e.creditsKnown && e.creditsSpent > 0 && e.creditsSpent >= e.creditEstimateThreshold()
 }
 
 // isBlocked 判断该账号是否处于隔离待授权集合 (令牌失效、UNAUTHORIZED、TOKEN_EXPIRED 等)

@@ -25,6 +25,13 @@ type snapshot struct {
 	SavedAt time.Time `json:"saved_at"`
 }
 
+// persistSnapshot 是持 p.mu 取出的不可变落盘快照。序号用于跨 goroutine
+// 排序，避免解锁后旧快照晚到并覆盖新状态。
+type persistSnapshot struct {
+	seq   uint64
+	state stateFile
+}
+
 // Pool 账号池。
 type StoreSnapshotter interface {
 	SaveState(data []byte)
@@ -96,9 +103,7 @@ func (p *Pool) startFlusher() {
 			select {
 			case <-t.C:
 				p.mu.Lock()
-				if p.dirty.Swap(false) {
-					p.saveLocked()
-				}
+				p.saveDirtyLocked()
 				p.mu.Unlock()
 			case <-stopCh:
 				return
@@ -110,9 +115,7 @@ func (p *Pool) startFlusher() {
 // Flush 同步把内存状态落盘（幂等：无变更不写盘）。供进程退出前调用。
 func (p *Pool) Flush() {
 	p.mu.Lock()
-	if p.dirty.Swap(false) {
-		p.saveLocked()
-	}
+	p.saveDirtyLocked()
 	p.mu.Unlock()
 }
 
@@ -174,6 +177,9 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			s.Disabled = false
 			s.ManualDisabled = true
 		}
+		if s.legacyPaused {
+			p.dirty.Store(true)
+		}
 		creditsKnown := s.CreditsKnown != nil && *s.CreditsKnown
 		creditsCalibrated := s.CreditsCalibrated
 		if s.CreditsKnown == nil && (s.Credits > 0 || s.CreditsTotal > 0) {
@@ -214,11 +220,12 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			creditsExpiring:          s.CreditsExpiring,
 			creditsEarliestExpiry:    s.CreditsEarliestExpiry,
 			creditsEarliestRemaining: s.CreditsEarliestRemaining,
+			creditsPackages:          cloneCreditPackages(s.CreditPackages),
+			creditsExpiringUntil:     s.CreditsExpiringUntil,
 			disabled:                 s.Disabled,
 			banned:                   s.Banned,
 			manualDisabled:           s.ManualDisabled, forceEnabled: s.ForceEnabled,
 			balanceKnown: s.BalanceKnown || s.Credits > 0 || creditsKnown, guardLow: p.balanceGuardLow,
-			paused:           s.Paused,
 			reason:           s.Reason,
 			until:            s.Until,
 			coolKind:         s.CoolKind,
@@ -314,15 +321,53 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.applyAccountsLocked(s.Accounts)
 	p.applyModelLatenciesLocked(s.ModelLatencies)
 }
-func (p *Pool) saveLocked() {
+
+// saveLocked 在持 p.mu 时取当前快照并同步落盘，返回是否成功。磁盘 I/O 仍
+// 与原实现一样阻塞 p.mu；需要先解锁的调用方使用 persistSnapshotLocked +
+// writePersistSnapshot。
+func (p *Pool) saveLocked() bool {
 	if p.stateFp == "" {
-		return
+		return true
 	}
-	sf := p.stateOverviewLocked()
+	return p.writePersistSnapshot(p.persistSnapshotLocked())
+}
+
+// persistSnapshotLocked 取带序号的落盘快照。调用方必须持有 p.mu。
+func (p *Pool) persistSnapshotLocked() persistSnapshot {
+	p.persistSeq++
+	return persistSnapshot{seq: p.persistSeq, state: p.stateOverviewLocked()}
+}
+
+// saveDirtyLocked 在持有 p.mu 时保存当前脏状态。只有落盘成功才清除 dirty；
+// 失败时保持 dirty，供后台 flusher 在下一轮继续重试。
+func (p *Pool) saveDirtyLocked() bool {
+	if !p.dirty.Load() {
+		return true
+	}
+	if !p.saveLocked() {
+		return false
+	}
+	p.dirty.Store(false)
+	return true
+}
+
+// writePersistSnapshot 串行写出快照。只有临时文件成功 rename 后才推进
+// persistPersisted，确保同一文件上后到的旧序号不会覆盖已成功写入的新序号；
+// 失败时不推进并返回 false，供 RemoveChecked 等调用方回滚内存状态。
+func (p *Pool) writePersistSnapshot(snap persistSnapshot) bool {
+	if p.stateFp == "" {
+		return true
+	}
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+	if snap.seq <= p.persistPersisted {
+		return true
+	}
+	sf := snap.state
 	raw, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
 		p.notePersistFail(err)
-		return
+		return false
 	}
 	if dir := filepath.Dir(p.stateFp); dir != "" {
 		_ = os.MkdirAll(dir, 0o755)
@@ -330,16 +375,16 @@ func (p *Pool) saveLocked() {
 	tmp := p.stateFp + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		p.notePersistFail(err)
-		return
+		return false
 	}
 	if err := os.Rename(tmp, p.stateFp); err != nil {
 		p.notePersistFail(err)
-		return
+		return false
 	}
-	if p.persistFails > 0 {
+	p.persistPersisted = snap.seq
+	if p.persistFails.Load() > 0 {
 		// 从连续失败中恢复：打一条恢复日志，避免"错误打完却无人知道已恢复"。
-		log.Printf("pool: state.json 落盘恢复（此前连续失败 %d 次）", p.persistFails)
-		p.persistFails = 0
+		log.Printf("pool: state.json 落盘恢复（此前连续失败 %d 次）", p.persistFails.Swap(0))
 	}
 	// 同步镜像一份快照到 Redis（fire-and-forget），与本地 state.json 并存作恢复备份。
 	if p.store != nil {
@@ -348,6 +393,7 @@ func (p *Pool) saveLocked() {
 			p.store.SaveState(snapRaw)
 		}
 	}
+	return true
 }
 
 // notePersistFail 记录一次本地 state.json 落盘失败，并按节流规则决定是否打日志：
@@ -356,12 +402,12 @@ func (p *Pool) saveLocked() {
 // 恢复成功的日志由 saveLocked 在成功路径统一打。与 redisstore 三处异步写的
 // "失败仅打日志、不向上抛"范式对齐，但落盘失败对运维是盲区，故多一层节流（notification）。
 func (p *Pool) notePersistFail(err error) {
-	if p.persistFails == 0 {
+	fails := p.persistFails.Add(1)
+	if fails == 1 {
 		log.Printf("pool: state.json 落盘失败: %v", err)
-	} else if p.persistFails%persistLogEvery == 0 {
-		log.Printf("pool: state.json 连续落盘失败 %d 次: %v", p.persistFails, err)
+	} else if fails%persistLogEvery == 0 {
+		log.Printf("pool: state.json 连续落盘失败 %d 次: %v", fails, err)
 	}
-	p.persistFails++
 }
 
 // stateOverviewLocked 收集当前内存状态为 stateFile（供落盘 + 快照镜像复用）。调用方必须已持 p.mu。
@@ -403,7 +449,6 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			Banned:            e.banned,
 			ManualDisabled:    e.manualDisabled, ForceEnabled: e.forceEnabled,
 			BalanceKnown:             e.balanceKnown,
-			Paused:                   e.paused,
 			Reason:                   e.reason,
 			Until:                    e.until,
 			CoolKind:                 e.coolKind,
@@ -419,6 +464,8 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			CreditsExpiring:          e.creditsExpiring,
 			CreditsEarliestExpiry:    e.creditsEarliestExpiry,
 			CreditsEarliestRemaining: e.creditsEarliestRemaining,
+			CreditPackages:           cloneCreditPackages(e.creditsPackages),
+			CreditsExpiringUntil:     e.creditsExpiringUntil,
 		}
 		// 熔断截止：仅未过期才落盘（指针 nil 才能被 omitempty 真省略）。
 		if !e.breakerUntil.IsZero() && now.Before(e.breakerUntil) {

@@ -20,6 +20,11 @@ type Pool struct {
 	modelLatencies  map[string][]int64
 	stateFp         string
 	dirty           atomic.Bool // 内存有变更待落盘
+	// persistMu 串行化本地 state.json 写入；persistPersisted 是已成功落盘的
+	// 最高快照序号，防止后到的旧快照覆盖已写入的新状态。
+	persistMu        sync.Mutex
+	persistSeq       uint64 // 快照序号，由 p.mu 保护
+	persistPersisted uint64 // 已成功落盘的最高序号，由 persistMu 保护
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
 	// SaveState/LoadState 经它接线，与本地 state.json 并存作启动恢复备份。
 	store StoreSnapshotter
@@ -69,9 +74,10 @@ type Pool struct {
 	// randInt64N 仅供测试注入确定性随机源；nil 时用 math/rand/v2 全局源。
 	// 生产代码不应设置此字段。
 	randInt64N func(n int64) int64
-	// persistFails 本地 state.json 连续落盘失败计数（仅 saveLocked 在持锁下读写，无需 atomic）。
+	// persistFails 本地 state.json 连续落盘失败计数（落盘写入可在 p.mu 外执行，
+	// 因此用 atomic；日志节流口径不变）。
 	// 用于落盘失败的日志节流：首败/每 N 次提醒/恢复各打一条，避免磁盘满时刷屏。
-	persistFails int
+	persistFails atomic.Int64
 	// pickSeq 单调递增的选号序号：每次 pick 选中账号时自增并记到 entry.usedSeq，
 	// 为 LRU 兜底/防惊群提供与 time.Now() 精度无关的严格全序（Windows ~0.5ms 精度下
 	// lastUsed 墙钟会全等）。仅 pick 写锁路径读写，无需 atomic。
@@ -494,7 +500,10 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) []string {
 		}
 	}
 	if changed {
-		p.saveLocked()
+		// 删除账号也必须保留脏标记：写盘失败时由后台 flusher 重试，否则已删账号
+		// 会在下次启动时被 load() 复活。
+		p.dirty.Store(true)
+		p.saveDirtyLocked()
 	}
 	sort.Strings(removed)
 	return removed
@@ -527,9 +536,8 @@ func (p *Pool) RemoveChecked(uid string) (*auth.Auth, error) {
 	}
 	delete(p.byUID, uid)
 	p.dirty.Store(true)
-	failures := p.persistFails
-	p.saveLocked()
-	if p.stateFp != "" && p.persistFails > failures {
+	saved := p.saveLocked()
+	if p.stateFp != "" && !saved {
 		p.byUID[uid] = e
 		p.dirty.Store(true)
 		return nil, errors.New("pool state persistence failed")

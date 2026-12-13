@@ -60,6 +60,17 @@ func TestResolveTaskDisplayUniformReasons(t *testing.T) {
 	}
 }
 
+func TestAccountSkipKindNotDueIsSkippedAndCooldownStaysCooldown(t *testing.T) {
+	cooldown, disabled, skipped := accountSkipKind(skippedAccount("u1", maintenance.SkipReasonNotDue))
+	if cooldown || disabled || !skipped {
+		t.Fatalf("not_due classified as cooldown=%v disabled=%v skipped=%v", cooldown, disabled, skipped)
+	}
+	cooldown, disabled, skipped = accountSkipKind(skippedAccount("u2", "cooldown"))
+	if !cooldown || disabled || skipped {
+		t.Fatalf("cooldown classified as cooldown=%v disabled=%v skipped=%v", cooldown, disabled, skipped)
+	}
+}
+
 func TestResolveTaskDisplayMixedTerminalIsDone(t *testing.T) {
 	step := maintenance.Step{Name: "activity", State: "done", Total: 3, Accounts: []maintenance.AccountResult{
 		doneAccount("u1"), skippedAccount("u2", "cooldown"), skippedAccount("u3", "disabled"),
@@ -172,12 +183,36 @@ func TestResolveTaskDisplayWindowBoundaries(t *testing.T) {
 	}
 	tokenNoPermission := token
 	tokenNoPermission.State = "no_permission"
-	if got := resolveTaskDisplay(tokenNoPermission, nil, cstAt(3, 0, 0)); got.State != "waiting" || !got.InWindow {
-		t.Fatalf("token with account activity must be classified by account order: %+v", got)
+	if got := resolveTaskDisplay(tokenNoPermission, nil, cstAt(3, 0, 0)); got.State != "no_permission" || got.Pending != 0 || got.PlannedAt != 0 || got.InWindow {
+		t.Fatalf("token no_permission must stay fixed with no pending account: %+v", got)
 	}
 	emptyToken := maintenance.Step{Name: "token", State: "no_permission"}
 	if got := resolveTaskDisplay(emptyToken, nil, cstAt(3, 0, 0)); got.State != "no_permission" {
 		t.Fatalf("empty token must stay no_permission: %+v", got)
+	}
+}
+
+func TestApplyTaskDisplayTokenNoPermissionKeepsAccountRows(t *testing.T) {
+	now := cstAt(10, 0, 0)
+	step := maintenance.Step{
+		Name: "token", State: "no_permission", Total: 3,
+		Accounts: []maintenance.AccountResult{
+			skippedAccount("u1", maintenance.SkipReasonNotDue),
+			doneAccount("u2"),
+			{UID: "u3", State: "failed", Message: "refresh token is invalid"},
+		},
+	}
+	plan := planForStep("token", map[string]scheduler.TaskSlotPlan{
+		"u1": {PlannedAt: now.Add(time.Hour).Unix()},
+		"u2": {PlannedAt: now.Add(2 * time.Hour).Unix()},
+		"u3": {PlannedAt: now.Add(3 * time.Hour).Unix()},
+	})
+	applyTaskDisplay(&step, plan, now)
+	if step.DisplayState != "no_permission" || step.PendingAccounts != 0 || step.PlannedAt != 0 || step.InWindow {
+		t.Fatalf("token display=%+v", step)
+	}
+	if len(step.Accounts) != 3 || step.Accounts[0].SkipReason != maintenance.SkipReasonNotDue || step.Accounts[1].State != "done" || step.Accounts[2].State != "failed" {
+		t.Fatalf("token account details changed: %+v", step.Accounts)
 	}
 }
 

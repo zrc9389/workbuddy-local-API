@@ -109,6 +109,33 @@ func nextAvailableText(now, next time.Time) string {
 	return text + " 可用"
 }
 
+// donePeriodReason 当天（或当夜）已经执行过、系统再次排到时的跳过说明。
+// 这类跳过的原因是“今天做过了”，不是账号冷却，说明文字必须如实表达。
+func donePeriodReason(scope string, now, next time.Time) string {
+	reason := scope + "已完成"
+	if text := nextAvailableText(now, next); text != "" {
+		reason += "，" + text
+	}
+	return reason
+}
+
+// donePeriodPrefixes “当天（夜）已执行”类跳过说明的前缀，与 donePeriodReason 的取值一一对应。
+var donePeriodPrefixes = []string{"今日已完成", "今夜已完成"}
+
+// IsDonePeriodSkip 报告一次跳过是否仅仅因为当天（夜）已经执行过，而不是账号真的处于冷却。
+// 调用方据此决定是否照常排任务后的额度刷新。
+func IsDonePeriodSkip(tag, reason string) bool {
+	if tag != "cooldown" {
+		return false
+	}
+	for _, prefix := range donePeriodPrefixes {
+		if strings.HasPrefix(reason, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // InNightWindowCST 判定是否处于夜猫子窗口（北京时间 23:00–08:00）。
 func InNightWindowCST(t time.Time) bool {
 	h := t.In(CSTZone).Hour()
@@ -466,11 +493,11 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 				if text := nextAvailableText(now, next); text != "" {
 					reason += "，" + text
 				}
-				return skipDecision{Skip: true, Reason: reason, Tag: "cooldown", NextAt: next}
+				return skipDecision{Skip: true, Reason: reason, Tag: SkipReasonNotDue, NextAt: next}
 			}
 			if needsRefresh && exp > 0 {
 				if ok && entry.ForcedSucceededExp == exp {
-					return skipDecision{Skip: true, Reason: "Token 本周期已刷新成功（到期前不重复）", Tag: "cooldown"}
+					return skipDecision{Skip: true, Reason: "Token 本周期已刷新成功（到期前不重复）", Tag: SkipReasonNotDue}
 				}
 				count := 0
 				if ok && entry.ForcedAttemptExp == exp {
@@ -481,7 +508,7 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 					}
 				}
 				if count >= 2 {
-					return skipDecision{Skip: true, Reason: "Token 临期强刷及重试已耗尽（到期前不重复）", Tag: "cooldown"}
+					return skipDecision{Skip: true, Reason: "Token 临期强刷及重试已耗尽（到期前不重复）", Tag: SkipReasonNotDue}
 				}
 				if !recordForced {
 					if count == 0 {
@@ -503,7 +530,7 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 			}
 		}
 		if a.ExpiresAtValue() <= 0 {
-			return skipDecision{Skip: true, Reason: "Token 到期时间未知，等待 401 被动刷新", Tag: "cooldown"}
+			return skipDecision{Skip: true, Reason: "Token 到期时间未知，等待 401 被动刷新", Tag: SkipReasonNotDue}
 		}
 	}
 	if !ok || entry.LastOutputAt.IsZero() {
@@ -524,22 +551,20 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 	case "checkin", "activity", "growth":
 		if CSTDate(entry.LastOutputAt) == CSTDate(now) {
 			next := nextCSTDayStart(now)
-			return skipDecision{Skip: true, Reason: nextAvailableText(now, next), Tag: "cooldown", NextAt: next}
+			return skipDecision{Skip: true, Reason: donePeriodReason("今日", now, next), Tag: "cooldown", NextAt: next}
 		}
 		return skipDecision{}
 
 	case "travel":
-		msg := strings.TrimSpace(entry.LastMessage)
-		outcome := strings.TrimSpace(entry.LastOutcome)
-		dailyExhausted := outcome == OutcomeDailyExhausted ||
-			(outcome == "" && (strings.Contains(msg, "今日旅行次数已用完") || strings.Contains(msg, "今日已用完")))
-		if dailyExhausted {
+		if travelEntryDailyExhausted(entry) {
 			if CSTDate(entry.LastOutputAt) != CSTDate(now) {
 				return skipDecision{}
 			}
 			next := nextCSTDayStart(now)
-			return skipDecision{Skip: true, Reason: nextAvailableText(now, next), Tag: "cooldown", NextAt: next}
+			return skipDecision{Skip: true, Reason: donePeriodReason("今日", now, next), Tag: "cooldown", NextAt: next}
 		}
+		msg := strings.TrimSpace(entry.LastMessage)
+		outcome := strings.TrimSpace(entry.LastOutcome)
 		departedOrTraveling := outcome == OutcomeDeparted || outcome == OutcomeTraveling ||
 			(outcome == "" && (strings.Contains(msg, "已派出旅行") || strings.Contains(msg, "旅行中")))
 		if departedOrTraveling && now.Sub(entry.LastOutputAt) < 45*time.Minute {
@@ -552,7 +577,7 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 		curNight := CSTNightSessionKey(now)
 		if curNight != "" && CSTNightSessionKey(entry.LastOutputAt) == curNight {
 			next := nextBlackcatWindowStartCST(now)
-			return skipDecision{Skip: true, Reason: nextAvailableText(now, next), Tag: "cooldown", NextAt: next}
+			return skipDecision{Skip: true, Reason: donePeriodReason("今夜", now, next), Tag: "cooldown", NextAt: next}
 		}
 		return skipDecision{}
 
@@ -564,6 +589,58 @@ func (s *CooldownStore) shouldSkip(step, uid string, a *auth.Auth, disabled bool
 		}
 		return skipDecision{}
 	}
+}
+
+// travelEntryDailyExhausted 判断旅行冷却记录是否为「当天旅行次数已用完」的终态。
+func travelEntryDailyExhausted(entry CooldownEntry) bool {
+	msg := strings.TrimSpace(entry.LastMessage)
+	outcome := strings.TrimSpace(entry.LastOutcome)
+	return outcome == OutcomeDailyExhausted ||
+		(outcome == "" && (strings.Contains(msg, "今日旅行次数已用完") || strings.Contains(msg, "今日已用完")))
+}
+
+// DayDone reports whether step already reached a terminal success for uid on the
+// CST day of now (blackcat: on the night session of slotAt). It backs the plan
+// generation fallback so a rebuilt or re-added day plan marks such slots
+// executed instead of drawing them again. Travel counts only when the daily
+// trip quota is exhausted: an in-flight trip is left to the runtime
+// "traveling / claim" logic and never dispatches an extra trip. Token renewal
+// counts only when a forced refresh succeeded today and the token is still
+// outside the forced-refresh lead; a token that is due again stays pending.
+func (s *CooldownStore) DayDone(step, uid string, a *auth.Auth, slotAt, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	cStep := CanonicalStep(step)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.nowFn()
+	}
+	entry, ok := s.entries[entryKey(cStep, strings.TrimSpace(uid))]
+	if !ok {
+		return false
+	}
+	switch cStep {
+	case "checkin", "activity", "growth":
+		return CSTDate(entry.LastOutputAt) == CSTDate(now)
+	case "travel":
+		return travelEntryDailyExhausted(entry) && CSTDate(entry.LastOutputAt) == CSTDate(now)
+	case "blackcat":
+		session := CSTNightSessionKey(slotAt)
+		return session != "" && CSTNightSessionKey(entry.LastOutputAt) == session
+	case "token":
+		if entry.ForcedAttemptExp <= 0 || entry.ForcedSucceededExp != entry.ForcedAttemptExp ||
+			CSTDate(entry.LastOutputAt) != CSTDate(now) {
+			return false
+		}
+		if a == nil {
+			return true
+		}
+		needsRefresh, _ := a.NeedsRefreshWithinAt(now, TokenForcedRefreshLead)
+		return !needsRefresh
+	}
+	return false
 }
 
 // RecordOutputConfirmed 在确认该账号该步骤产生真实有效结果后开启或刷新冷却窗口。

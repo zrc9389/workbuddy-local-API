@@ -41,14 +41,14 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/token/refresh"):
 			refreshHits.Add(1)
 			if failRefresh.Load() {
-				w.WriteHeader(http.StatusInternalServerError)
-				w.Write([]byte(`{"code":500,"msg":"upstream fail"}`))
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(`{"code":429,"msg":"rate limit"}`))
 				return
 			}
 			if failOnce.Load() {
 				failOnce.Store(false)
-				w.WriteHeader(http.StatusInternalServerError)
-				w.Write([]byte(`{"code":500,"msg":"first retryable fail"}`))
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(`{"code":429,"msg":"first retryable rate limit"}`))
 				return
 			}
 			// 不返回 expiresIn：保留原 ExpiresAt，验证同到期版本的强刷成功去重。
@@ -122,8 +122,22 @@ func TestSchedulerCooldownDisabledAndRoundSummary(t *testing.T) {
 	if refreshHits.Load() != 0 {
 		t.Fatalf("keepalive at exact 24h boundary hits=%d want 0", refreshHits.Load())
 	}
+	for _, ar := range summaries[len(summaries)-1].AccountReturns {
+		if ar.UID != "u-ok" {
+			continue
+		}
+		if ar.SkipReason != maintenance.SkipReasonNotDue {
+			t.Fatalf("token no-op skip reason=%q want %q: %+v", ar.SkipReason, maintenance.SkipReasonNotDue, ar)
+		}
+		if strings.Contains(ar.Message, "冷却") || !strings.Contains(ar.Message, "有效期充足") {
+			t.Fatalf("token no-op message=%q", ar.Message)
+		}
+		if want := cur; !ar.NextAvailableAt.Equal(want) {
+			t.Fatalf("token no-op next=%v want %v", ar.NextAvailableAt, want)
+		}
+	}
 
-	// First attempt fails, one system retry fails, then the same ExpiresAt is exhausted.
+	// First attempt fails with 429, one system retry fails, then the same ExpiresAt is exhausted.
 	failRefresh.Store(true)
 	uok.ExpiresAt = cur.Add(24*time.Hour - time.Second).Unix()
 	s.RunKeepaliveNow()

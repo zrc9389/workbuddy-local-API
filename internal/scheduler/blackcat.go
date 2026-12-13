@@ -51,7 +51,7 @@ func (s *Scheduler) RunBlackcatAccount(ctx context.Context, uid string) (string,
 	if err != nil {
 		return "", err
 	}
-	s.ScheduleAccountRefreshAfterTask(uid)
+	s.ScheduleTaskRefreshAfterSuccess("blackcat", uid)
 	return fmt.Sprintf("完成 %d 次夜间对话", ok), nil
 }
 
@@ -86,9 +86,6 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 	all := s.cfg.Pool.List()
 	candidates := make([]pool.Status, 0, len(all))
 	for _, st := range all {
-		if st.Paused {
-			continue
-		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.IsGlobal() || a.IsEnterprise() {
 			continue
@@ -151,7 +148,7 @@ func (s *Scheduler) runBlackcat(ctx context.Context, auto bool) {
 			release()
 			continue
 		}
-		s.ScheduleAccountRefreshAfterTask(st.UID)
+		s.ScheduleTaskRefreshAfterSuccess("blackcat", st.UID)
 		log.Printf("blackcat %s: 完成 %d 次夜间对话", logfmt.Label(a.UID, a.NicknameValue()), ok)
 		rt.recordSuccess(st, fmt.Sprintf("完成 %d 次夜间对话", ok), true)
 		release()

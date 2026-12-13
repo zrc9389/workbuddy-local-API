@@ -233,6 +233,141 @@ func TestInjectThinkingDisabledDeletesEffort(t *testing.T) {
 	}
 }
 
+// TestThinkingDisabledIntentMatrix 覆盖 R4-2 的全部关闭意图写法、非关闭控制值
+// 以及 deepseek / glm-5.4 的最终出站差异。
+func TestThinkingDisabledIntentMatrix(t *testing.T) {
+	base := map[string][]string{
+		"deepseek-v4.1-flash": {"low", "high", "max"},
+		"glm-5.4":             {"low", "high", "max"},
+	}
+	cases := []struct {
+		name          string
+		body          string
+		efforts       map[string][]string
+		wantType      string
+		wantEffort    string
+		allowNone     bool
+		wantOtherKeys map[string]any
+	}{
+		{"deepseek none", `{"model":"deepseek-v4.1-flash","reasoning_effort":"none","messages":[]}`, base, "disabled", "", false, nil},
+		{"deepseek off", `{"model":"deepseek-v4.1-flash","reasoning_effort":"off","messages":[]}`, base, "disabled", "", false, nil},
+		{"deepseek disabled alias", `{"model":"deepseek-v4.1-flash","reasoning_effort":"disabled","messages":[]}`, base, "disabled", "", false, nil},
+		{"deepseek false alias trims case", `{"model":"deepseek-v4.1-flash","reasoning_effort":"  FALSE  ","messages":[]}`, base, "disabled", "", false, nil},
+		{"glm none", `{"model":"glm-5.4","reasoning_effort":"none","messages":[]}`, base, "", "", false, nil},
+		{"glm off", `{"model":"glm-5.4","reasoning_effort":"off","messages":[]}`, base, "", "", false, nil},
+		{"glm disabled alias", `{"model":"glm-5.4","reasoning_effort":"disabled","messages":[]}`, base, "", "", false, nil},
+		{"glm false alias", `{"model":"glm-5.4","reasoning_effort":"false","messages":[]}`, base, "", "", false, nil},
+		{"deepseek enable_thinking bool false", `{"model":"deepseek-v4.1-flash","enable_thinking":false,"messages":[]}`, base, "disabled", "", false, nil},
+		{"deepseek enable_thinking string false", `{"model":"deepseek-v4.1-flash","enable_thinking":" FALSE ","messages":[]}`, base, "disabled", "", false, nil},
+		{"deepseek adaptive keeps type without default", `{"model":"deepseek-v4.1-flash","thinking":{"type":"adaptive"},"messages":[]}`, base, "adaptive", "", false, nil},
+		{"deepseek type disabled deletes effort", `{"model":"deepseek-v4.1-flash","thinking":{"type":"disabled"},"reasoning_effort":"high","messages":[]}`, base, "disabled", "", false, nil},
+		{"deepseek no fields keeps enabled default", `{"model":"deepseek-v4.1-flash","messages":[]}`, base, "enabled", "high", false, nil},
+		{"deepseek explicit high preserved", `{"model":"deepseek-v4.1-flash","reasoning_effort":"high","messages":[]}`, base, "enabled", "high", false, nil},
+		{"deepseek explicit max preserved", `{"model":"deepseek-v4.1-flash","reasoning_effort":"max","messages":[]}`, base, "enabled", "max", false, nil},
+		{"glm explicit high preserved", `{"model":"glm-5.4","reasoning_effort":"high","messages":[]}`, base, "", "high", false, nil},
+		{"glm explicit max preserved", `{"model":"glm-5.4","reasoning_effort":"max","messages":[]}`, base, "", "max", false, nil},
+		{"glm capability none preserves none", `{"model":"glm-5.4","reasoning_effort":"none","messages":[]}`, map[string][]string{"glm-5.4": {"none", "low", "high"}}, "", "none", true, nil},
+		{"deepseek capability none still never emits none", `{"model":"deepseek-v4.1-flash","reasoning_effort":"none","messages":[]}`, map[string][]string{"deepseek-v4.1-flash": {"none", "low", "high"}}, "disabled", "", false, nil},
+		{"deepseek disabled preserves other thinking keys", `{"model":"deepseek-v4.1-flash","thinking":{"type":"enabled","budget_tokens":123},"reasoning_effort":"off","messages":[]}`, base, "disabled", "", false, map[string]any{"budget_tokens": float64(123)}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out := PrepareBodyOptWithEfforts([]byte(c.body), false, c.efforts)
+			var got map[string]any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("unmarshal: %v (out=%s)", err, out)
+			}
+			th, hasThinking := got["thinking"].(map[string]any)
+			if c.wantType == "" {
+				if hasThinking {
+					t.Fatalf("thinking should be absent, got %v (out=%s)", got["thinking"], out)
+				}
+			} else if !hasThinking || th["type"] != c.wantType {
+				t.Fatalf("thinking.type=%v want %q (out=%s)", th["type"], c.wantType, out)
+			}
+			for key, want := range c.wantOtherKeys {
+				if th == nil || th[key] != want {
+					t.Fatalf("thinking.%s=%v want %v (out=%s)", key, th[key], want, out)
+				}
+			}
+			if _, camel := got["reasoningEffort"]; camel {
+				t.Fatalf("reasoningEffort must normalize to snake_case (out=%s)", out)
+			}
+			value, exists := got["reasoning_effort"]
+			if c.wantEffort == "" {
+				if exists {
+					t.Fatalf("reasoning_effort should be absent, got %v (out=%s)", value, out)
+				}
+			} else if !exists || value != c.wantEffort {
+				t.Fatalf("reasoning_effort=%v want %q (out=%s)", value, c.wantEffort, out)
+			}
+			if !c.allowNone && strings.Contains(string(out), `"none"`) {
+				t.Fatalf("outbound body must not contain none (out=%s)", out)
+			}
+		})
+	}
+}
+
+// TestThinkingDisabledNonDeepSeekPreservesClientSwitches 非 deepseek 关闭时只裁剪档位，
+// 客户端 thinking/enable_thinking 原样透传。
+func TestThinkingDisabledNonDeepSeekPreservesClientSwitches(t *testing.T) {
+	out := PrepareBodyOptWithEfforts([]byte(`{"model":"glm-5.4","thinking":{"type":"disabled","custom":7},"enable_thinking":false,"reasoning_effort":"high","messages":[]}`), false, nil)
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("unmarshal: %v (out=%s)", err, out)
+	}
+	th, ok := got["thinking"].(map[string]any)
+	if !ok || th["type"] != "disabled" || th["custom"] != float64(7) {
+		t.Fatalf("thinking not preserved: %v (out=%s)", got["thinking"], out)
+	}
+	if got["enable_thinking"] != false {
+		t.Fatalf("enable_thinking=%v want false (out=%s)", got["enable_thinking"], out)
+	}
+	for _, key := range []string{"reasoning_effort", "reasoningEffort"} {
+		if _, exists := got[key]; exists {
+			t.Fatalf("%s should be removed for unsupported none (out=%s)", key, out)
+		}
+	}
+}
+
+// TestThinkingDisabledNonDeepSeekDropsInvalidThinkingShapes 非 deepseek 关闭时，布尔
+// thinking 与零预算对象不得带着非法形态出站。
+func TestThinkingDisabledNonDeepSeekDropsInvalidThinkingShapes(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		wantAbsent bool
+	}{
+		{"布尔 thinking false", `{"model":"glm-5.4","thinking":false,"messages":[]}`, true},
+		{"零预算对象", `{"model":"glm-5.4","thinking":{"type":"enabled","budget_tokens":0},"messages":[]}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := PrepareBodyOptWithEfforts([]byte(tc.body), false, nil)
+			var got map[string]any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("unmarshal: %v (out=%s)", err, out)
+			}
+			if tc.wantAbsent {
+				if _, exists := got["thinking"]; exists {
+					t.Fatalf("boolean thinking should be removed (out=%s)", out)
+				}
+				return
+			}
+			th, isObject := got["thinking"].(map[string]any)
+			if !isObject {
+				t.Fatalf("thinking should be an object or absent, got %v (out=%s)", got["thinking"], out)
+			}
+			if th["type"] != "disabled" {
+				t.Fatalf("thinking.type=%v want disabled (out=%s)", th["type"], out)
+			}
+			if _, exists := th["budget_tokens"]; exists {
+				t.Fatalf("zero budget_tokens should be removed (out=%s)", out)
+			}
+		})
+	}
+}
+
 // TestInjectThinkingSkipNonDeepSeek 非 deepseek 模型零改动：无 thinking 不得凭空添加，
 // 已有 thinking 原样保留。
 func TestInjectThinkingSkipNonDeepSeek(t *testing.T) {

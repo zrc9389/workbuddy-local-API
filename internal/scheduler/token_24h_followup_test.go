@@ -43,12 +43,14 @@ func TestTokenCarryFollowupExecutesInside24hWindowAcrossMidnight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var summaries []maintenance.RoundSummary
 	s := New(Config{
 		Pool:             p,
 		Upstream:         &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL},
 		Cooldown:         cd,
 		DailyPlanPath:    planPath,
 		BlackcatDisabled: true,
+		OnRoundComplete:  func(rs maintenance.RoundSummary) { summaries = append(summaries, rs) },
 	})
 	s.nowFn = func() time.Time { return cur }
 
@@ -69,6 +71,16 @@ func TestTokenCarryFollowupExecutesInside24hWindowAcrossMidnight(t *testing.T) {
 	})
 	if refreshHits.Load() != 0 {
 		t.Fatalf("expected >=24h skip at 10:00, got refreshHits=%d", refreshHits.Load())
+	}
+	if len(summaries) != 1 || len(summaries[0].AccountReturns) != 1 {
+		t.Fatalf("token no-op summaries=%+v", summaries)
+	}
+	noop := summaries[0].AccountReturns[0]
+	if noop.SkipReason != maintenance.SkipReasonNotDue || strings.Contains(noop.Message, "冷却") {
+		t.Fatalf("token no-op result=%+v", noop)
+	}
+	if want := exp.Add(-maintenance.TokenForcedRefreshLead); !noop.NextAvailableAt.Equal(want) {
+		t.Fatalf("token no-op next=%v want %v", noop.NextAvailableAt, want)
 	}
 
 	slot, ok := s.dailyPlan.CarryTokenSlot("u-carry")
@@ -106,7 +118,7 @@ func TestTokenCarryFollowupExecutesInside24hWindowAcrossMidnight(t *testing.T) {
 	}
 }
 
-func TestTokenDailySlotSchedulesRecoverableRetryDespiteZeroDeadline(t *testing.T) {
+func TestTokenDailySlotSchedulesRateLimitRetryDespiteZeroDeadline(t *testing.T) {
 	planPath := filepath.Join(t.TempDir(), "daily-plan.json")
 	cooldownPath := filepath.Join(t.TempDir(), "cooldown.json")
 	cur := time.Date(2026, 12, 9, 10, 0, 0, 0, cstZone)
@@ -119,8 +131,8 @@ func TestTokenDailySlotSchedulesRecoverableRetryDespiteZeroDeadline(t *testing.T
 		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
 			hit := refreshHits.Add(1)
 			if hit == 1 {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = w.Write([]byte(`{"code":502,"msg":"upstream gateway timeout"}`))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"code":429,"msg":"rate limit"}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"tok-ok","refreshToken":"rt-ok","expiresIn":2419200}}`))
@@ -156,7 +168,7 @@ func TestTokenDailySlotSchedulesRecoverableRetryDespiteZeroDeadline(t *testing.T
 		t.Fatal(err)
 	}
 
-	// 1st attempt fails with 502 (recoverable) -> must schedule RetryAt even though DeadlineAt==0.
+	// 1st attempt fails with 429 (safe to retry) -> must schedule RetryAt even though DeadlineAt==0.
 	s.executePlanEvent(context.Background(), planEvent{
 		uid: "u-ret", step: "token", at: cur, planDate: plan.PlanDate,
 	})
@@ -181,5 +193,62 @@ func TestTokenDailySlotSchedulesRecoverableRetryDespiteZeroDeadline(t *testing.T
 	}
 	if summaries[len(summaries)-1].Succeeded != 1 {
 		t.Fatalf("retry summary=%+v want Succeeded=1", summaries[len(summaries)-1])
+	}
+}
+
+func TestTokenDailySlotDoesNotRetryNonRateLimitDespiteZeroDeadline(t *testing.T) {
+	planPath := filepath.Join(t.TempDir(), "daily-plan.json")
+	cooldownPath := filepath.Join(t.TempDir(), "cooldown.json")
+	cur := time.Date(2026, 12, 9, 10, 0, 0, 0, cstZone)
+
+	p := pool.New("")
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-no-retry", AccessToken: "tok-0", RefreshToken: "rt-0", ExpiresAt: cur.Add(18 * time.Hour).Unix()})
+
+	var refreshHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
+			refreshHits.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"code":502,"msg":"upstream gateway timeout"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+	}))
+	defer srv.Close()
+
+	cd, err := maintenance.NewCooldownStoreWithNow(cooldownPath, func() time.Time { return cur })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{
+		Pool:          p,
+		Upstream:      &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL},
+		Cooldown:      cd,
+		DailyPlanPath: planPath,
+	})
+	s.nowFn = func() time.Time { return cur }
+
+	plan, _, err := s.ensureDailyPlan(cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.dailyPlan.UpdateSlot("u-no-retry", "token", func(slot *TaskSlotPlan) {
+		slot.PlannedAt = cur.Unix()
+		slot.DeadlineAt = 0
+		slot.Executed = false
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 502/超时类失败无法证明旧 refresh token 未被上游消费，禁止自动重发。
+	s.executePlanEvent(context.Background(), planEvent{
+		uid: "u-no-retry", step: "token", at: cur, planDate: plan.PlanDate,
+	})
+	if refreshHits.Load() != 1 {
+		t.Fatalf("first attempt hits=%d want 1", refreshHits.Load())
+	}
+	slot, ok := s.dailyPlan.Slot("u-no-retry", "token")
+	if !ok || !slot.Executed || slot.RetryAt != 0 || slot.RetryDone {
+		t.Fatalf("non-rate-limit token failure must not arm RetryAt, got %+v", slot)
 	}
 }

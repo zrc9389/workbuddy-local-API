@@ -444,6 +444,31 @@ func TestApplyErrorPolicyNotFoundUsesFixedBase(t *testing.T) {
 	}
 }
 
+func TestApplyErrorPolicyModelParamInvalidDoesNotPenalize(t *testing.T) {
+	p := pool.New("")
+	p.AddBound(&auth.Auth{UID: "u-effort"})
+	h := NewHandler(Config{Pool: p, SoftCooldown: time.Minute})
+
+	uerr := &upstream.Error{
+		Kind:   upstream.ErrModelParamInvalid,
+		Status: 400,
+		Msg:    `{"code":11150,"msg":"reasoning effort is not supported"}`,
+	}
+	if restricted := h.applyErrorPolicy("u-effort", uerr.Kind, uerr.Msg, "deepseek-v4.1-flash", uerr); restricted {
+		t.Fatal("request-level reasoning-effort error must not restrict the pool")
+	}
+	st, ok := p.Status("u-effort")
+	if !ok {
+		t.Fatal("account disappeared")
+	}
+	if st.Cooling || st.CoolKind != "" || st.Disabled || st.Blocked || st.Banned {
+		t.Fatalf("request-level error changed account state: %+v", st)
+	}
+	if st.ConsecutiveFails != 0 || st.ErrTotal != 0 || st.BreakerFails != 0 {
+		t.Fatalf("request-level error fed pool penalties: %+v", st)
+	}
+}
+
 // TestNewHandlerSoftCooldownDefault 端到端：未注入 SoftCooldown 时基数回落到 600s（原为 60s）。
 func TestNewHandlerSoftCooldownDefault(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {

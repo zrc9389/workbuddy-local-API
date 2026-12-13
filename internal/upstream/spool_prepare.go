@@ -296,8 +296,9 @@ func PrepareSpoolFile(ra io.ReaderAt, size int64, opts SpoolPrepareOptions) (io.
 	}
 
 	modelName, _ := ctrl["model"].(string)
+	thinkingOff := normalizeThinkingControlForms(ctrl)
 	sanitizeReasoningEffort(ctrl)
-	injectThinking(ctrl, lookupDefaultEffort(opts.DefaultEfforts, modelName))
+	injectThinking(ctrl, lookupDefaultEffort(opts.DefaultEfforts, modelName), thinkingOff, opts.Efforts)
 	effort := normalizeReasoningEffort(ctrl, opts.Efforts)
 	if opts.MaxOut != nil {
 		ensureMinOutputBudget(ctrl, effort, opts.MaxOut)

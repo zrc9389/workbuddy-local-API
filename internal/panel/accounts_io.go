@@ -252,6 +252,9 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 				active = a
 				p.cfg.Pool.Add(a)
 				p.notifyPoolMembershipChanged("")
+				if restoreDeleted {
+					p.clearDeletionTombstone(a.UID)
+				}
 				p.cfg.Pool.ReviveDisabled(a.UID)
 				if p.cfg.Upstream != nil {
 					p.cfg.Upstream.ForgetTransport(a.UID)
@@ -336,6 +339,9 @@ func (p *Panel) AccountsImport(w http.ResponseWriter, r *http.Request) {
 			p.cfg.Pool.Add(a)
 		}
 		p.notifyPoolMembershipChanged("")
+		if restoreDeleted {
+			p.clearDeletionTombstone(a.UID)
+		}
 		if p.cfg.Upstream != nil {
 			p.cfg.Upstream.ForgetTransport(a.UID)
 		}

@@ -73,8 +73,6 @@ type chatStat struct {
 	logged bool
 }
 
-// newChatStat 以请求进入 handler 的时刻为起点构造统计对象；toks 默认 -1（usage 缺失）。
-
 // newChatStatWithModel 直接使用已知 model 与 stream 构建统计对象，大请求零字节扫描开销
 func newChatStatWithModel(now time.Time, model string, stream bool) *chatStat {
 	mode := "sync"
@@ -85,13 +83,6 @@ func newChatStatWithModel(now time.Time, model string, stream bool) *chatStat {
 		model = "-"
 	}
 	return &chatStat{start: now, model: model, mode: mode, toks: -1}
-}
-func newChatStat(now time.Time, body []byte, stream bool) *chatStat {
-	mode := "sync"
-	if stream {
-		mode = "stream"
-	}
-	return &chatStat{start: now, model: parseModelFromBody(body), mode: mode, toks: -1}
 }
 
 // done 幂等落一行表格日志。
@@ -243,9 +234,6 @@ func (s *chatStatsReader) CacheTokens() (hit, miss int64, ok bool) {
 	}
 	return hit, miss, true
 }
-
-// SawErrorFrame 报告流中是否透传过 SSE error 帧。
-func (s *chatStatsReader) SawErrorFrame() bool { return s.errorFrame }
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {

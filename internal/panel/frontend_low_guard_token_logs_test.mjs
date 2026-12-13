@@ -309,3 +309,22 @@ test('new WARN and OK events filter across all four tabs and render complete det
   assert.match(html, /系统异常详情/);
   assert.match(html, /upstream timeout: dial tcp 10\.0\.0\.1:443/);
 });
+
+test('token not_due skip renders as 跳过 instead of 冷却', async () => {
+  const dom = installRuntime();
+  globalThis.fetch = async () => ({status: 200, ok: true, json: async () => ({})});
+  const {bootGeometricRuntime} = await import('./assets/geometric.js');
+  bootGeometricRuntime();
+  globalThis.WBState.currentChapter = 'logs';
+  globalThis.WBState.logView = 'LIST';
+  globalThis.syncLogsData({entries: [{
+    id: 'ops-token-not-due', time: '2026-12-01T14:00:00+08:00', kind: 'task_round', kind_label: '任务执行',
+    log_status: 'ok', status: 200, source: 'auto', summary: '任务执行 · 跳 1',
+    account_returns: [{name: 'Token-01', step: 'token', status: 'skipped', skip_reason: 'not_due', message: '有效期充足，剩余 6 天'}]
+  }]});
+  globalThis.WBState.selectedLogId = 'ops-token-not-due';
+  globalThis.renderEditorialStage(false);
+  const html = dom.$('editorial-stage-body').innerHTML;
+  assert.match(html, />跳过<\/span>/);
+  assert.doesNotMatch(html, /冷却跳过/);
+});

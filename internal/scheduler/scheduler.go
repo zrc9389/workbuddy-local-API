@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -120,6 +121,16 @@ type Scheduler struct {
 	refreshStartOnce sync.Once
 	refreshQueueDone chan struct{}
 
+	// refreshSuccessMu 保护各账号最近一次成功余额刷新的时刻。只在进程内保存，
+	// 重启清零；手动、任务后与绑定节点后的刷新共用同一窗口。
+	refreshSuccessMu sync.Mutex
+	refreshSuccessAt map[string]time.Time
+
+	// taskRefreshMu 保护 taskRefreshDay：记录 (步骤, 账号) 当天是否已排过任务后的额度刷新。
+	// 成功执行与“当日已执行”跳过共用，保证同一步骤同一天不会因此多刷。进程内保存，重启清零。
+	taskRefreshMu  sync.Mutex
+	taskRefreshDay map[string]string
+
 	// 测试注入钩子（nil 时走生产默认 sleepCtx / rand.Int63n / time.Now）。
 	sleepFn       func(ctx context.Context, d time.Duration) bool
 	randInt63n    func(n int64) int64
@@ -129,6 +140,21 @@ type Scheduler struct {
 	// scheduleSkipLogged 进程内兜底去重（未配置 CooldownStore 时仍生效）。
 	skipMu             sync.Mutex
 	scheduleSkipLogged map[string]struct{}
+
+	// 易失运行态落盘：refreshTickets / taskRefreshDay / adoptTried / refreshSuccessAt。
+	// stateGen 是变更代号，后台 flusher 只写已观察到的代号，避免并发变更被旧快照覆盖。
+	statePath      string
+	stateGen       atomic.Uint64
+	stateFlushed   atomic.Uint64
+	stateWriteMu   sync.Mutex
+	stateFlushOnce sync.Once
+	stateFlushDone chan struct{}
+
+	// 系统自动路径的跨账号全局间隔：记录上一次真正发上游请求的账号与起始时刻。
+	// 同一账号仍走 coordinator 的 15~30 秒闸；手动入口不经过该闸。
+	autoGapMu      sync.Mutex
+	autoGapLastUID string
+	autoGapLastAt  time.Time
 
 	coordinator *maintenance.AccountTaskCoordinator
 	dailyPlan   *DailyPlanManager
@@ -162,9 +188,13 @@ func New(cfg Config) *Scheduler {
 		rearmSchedule:      make(chan struct{}, 1),
 		refreshTickets:     make(map[string]time.Time),
 		refreshWake:        make(chan struct{}, 1),
+		refreshSuccessAt:   make(map[string]time.Time),
+		taskRefreshDay:     make(map[string]string),
 		scheduleSkipLogged: make(map[string]struct{}),
 	}
-	s.dailyPlan = NewDailyPlanManager(cfg.DailyPlanPath)
+	s.dailyPlan = s.newDailyPlanManager(cfg.DailyPlanPath)
+	s.statePath = schedulerStatePath(cfg.DailyPlanPath)
+	s.loadSchedulerState(s.now())
 	if cfg.Coordinator != nil {
 		s.coordinator = cfg.Coordinator
 	} else {
@@ -174,6 +204,41 @@ func New(cfg Config) *Scheduler {
 	s.syncCooldownCountsLocked()
 	s.schedMu.Unlock()
 	return s
+}
+
+// newDailyPlanManager 建计划管理器并挂上只读钩子：生成兜底与恢复抽签排除。
+func (s *Scheduler) newDailyPlanManager(path string) *DailyPlanManager {
+	dp := NewDailyPlanManager(path)
+	dp.SetHooks(DailyPlanHooks{DayDone: s.daySlotAlreadyDone, LocalSkip: s.resumeLocalSkip})
+	return dp
+}
+
+// daySlotAlreadyDone 供计划生成兜底：冷却库里该步骤当天已成功的，槽位直接标为已执行，
+// 不抽签、不发请求（补登 / 删除后同日重登 / 计划文件损坏重建都会走到这里）。
+func (s *Scheduler) daySlotAlreadyDone(step, uid string, slotAt, now time.Time) bool {
+	s.schedMu.Lock()
+	cd := s.cfg.Cooldown
+	s.schedMu.Unlock()
+	if cd == nil || s.cfg.Pool == nil {
+		return false
+	}
+	return cd.DayDone(step, uid, s.cfg.Pool.AuthByUID(uid), slotAt, now)
+}
+
+// resumeLocalSkip 供恢复抽签排除：该槽位现在就会被本地跳过，且到 latest 之前不会解除。
+func (s *Scheduler) resumeLocalSkip(step, uid string, now, latest time.Time) bool {
+	s.schedMu.Lock()
+	cd := s.cfg.Cooldown
+	s.schedMu.Unlock()
+	if cd == nil || s.cfg.Pool == nil {
+		return false
+	}
+	a := s.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		return false
+	}
+	skip, _, _, nextAt := cd.ShouldSkipWithNextPreview(step, uid, a, false, now)
+	return skip && (nextAt.IsZero() || nextAt.After(latest))
 }
 
 // SetCoordinator injects the shared per-UID coordinator.
@@ -192,15 +257,6 @@ func (s *Scheduler) SetOnDailyPlanRollover(fn func(planDate, planNonce string, a
 	s.schedMu.Lock()
 	s.cfg.OnDailyPlanRollover = fn
 	s.schedMu.Unlock()
-}
-
-// SetDailyPlanPath enables the daily plan driver, mainly for wiring/tests.
-func (s *Scheduler) SetDailyPlanPath(path string) {
-	s.schedMu.Lock()
-	s.cfg.DailyPlanPath = path
-	s.dailyPlan = NewDailyPlanManager(path)
-	s.schedMu.Unlock()
-	poke(s.rearmSchedule)
 }
 
 func (s *Scheduler) hasDailyPlan() bool {
@@ -244,9 +300,9 @@ func (s *Scheduler) scheduleTravelSecondAt(uid string, second time.Time) {
 	poke(s.rearmSchedule)
 }
 
-// ReenableManualPaused repairs today's slots skipped only by manual pause. The
+// ReenableManualDisabled repairs today's slots skipped only by manual disable. The
 // step list comes from maintenance after it clears the stale disabled-skip rows.
-func (s *Scheduler) ReenableManualPaused(uid string, steps []string) (int, error) {
+func (s *Scheduler) ReenableManualDisabled(uid string, steps []string) (int, error) {
 	return s.rescheduleSkippedSteps(uid, steps)
 }
 
@@ -281,7 +337,7 @@ func (s *Scheduler) rescheduleSkippedSteps(uid string, steps []string) (int, err
 	if len(filtered) == 0 {
 		return 0, nil
 	}
-	n, err := dp.RescheduleManualPaused(now, uid, filtered)
+	n, err := dp.RescheduleManualDisabled(now, uid, filtered)
 	if n > 0 {
 		poke(s.rearmSchedule)
 	}
@@ -337,6 +393,16 @@ func (s *Scheduler) now() time.Time {
 		return s.nowFn()
 	}
 	return time.Now()
+}
+
+// SetNowFunc 注入调度器时钟，nil 恢复 time.Now。生产不调用，仅供确定性测试。
+func (s *Scheduler) SetNowFunc(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	s.schedMu.Lock()
+	s.nowFn = fn
+	s.schedMu.Unlock()
 }
 
 // FourTasksEnabled reports the four core daily account maintenance schedules together
@@ -418,29 +484,11 @@ func (s *Scheduler) SetOnAutoTaskExecuted(fn func(kind string, at time.Time)) {
 	s.schedMu.Unlock()
 }
 
-// SetOnScheduleSkipped 挂载/替换排程停用跳过告警回调。
-func (s *Scheduler) SetOnScheduleSkipped(fn func(kind string, slot time.Time, pending int)) {
-	s.schedMu.Lock()
-	s.cfg.OnScheduleSkipped = fn
-	s.schedMu.Unlock()
-}
-
 // SetOnRoundComplete 挂载/替换单轮维护/自动任务执行汇总回调（B2 审计日志）。
 func (s *Scheduler) SetOnRoundComplete(fn func(maintenance.RoundSummary)) {
 	s.schedMu.Lock()
 	s.cfg.OnRoundComplete = fn
 	s.schedMu.Unlock()
-}
-
-// SetCooldown 热配置 11h/23h 冷却存储、手动停用跳过策略及整点双向偏移上限。
-func (s *Scheduler) SetCooldown(cd *maintenance.CooldownStore, skipDisabled bool, signedOffsetMax time.Duration) {
-	s.schedMu.Lock()
-	s.cfg.Cooldown = cd
-	s.cfg.SkipDisabledInTasks = skipDisabled
-	s.cfg.SignedWakeupOffsetMax = signedOffsetMax
-	s.syncCooldownCountsLocked()
-	s.schedMu.Unlock()
-	poke(s.rearmSchedule)
 }
 
 func (s *Scheduler) Reconfigure(checkinHours, travelHours, activityHours, keepaliveHours, blackcatHours, growthHours []int,
@@ -611,7 +659,8 @@ func (s *Scheduler) nextWake(now time.Time) (time.Time, []taskKind) {
 	return earliest, kinds
 }
 
-// keepaliveRetryDelay 系统保活失败后的唯一一次自动重试退避；测试可置 0。
+// keepaliveRetryDelay 强制续期遇到明确限流后唯一一次自动重试的退避；测试可置 0。
+// 超时、连接失败、5xx 与会话失效不重试，避免重放已轮换的 refresh token。
 var keepaliveRetryDelay = 15 * time.Second
 
 // wallclockCheckStep 墙钟校验段长：等待槽位时单次 timer 的最大时长，每段醒来用
@@ -973,7 +1022,7 @@ func (s *Scheduler) runCheckin(ctx context.Context, auto bool) {
 			continue
 		}
 		if !a.IsEnterprise() {
-			s.ScheduleAccountRefreshAfterTask(st.UID)
+			s.ScheduleTaskRefreshAfterSuccess("checkin", st.UID)
 		}
 		rt.recordSuccess(st, "签到成功", true)
 		release()
@@ -1146,7 +1195,7 @@ func (s *Scheduler) runKeepalive(ctx context.Context, auto bool) {
 				nextAt = time.Unix(exp, 0).Add(-maintenance.TokenForcedRefreshLead)
 				reason = "Token 有效期充足（剩余 >= 24 小时，无需刷新）"
 			}
-			rt.recordSkip(st, "cooldown", reason, nextAt)
+			rt.recordSkip(st, maintenance.SkipReasonNotDue, reason, nextAt)
 			release()
 			continue
 		}
@@ -1161,22 +1210,31 @@ func (s *Scheduler) runKeepalive(ctx context.Context, auto bool) {
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			sessionDead := upstream.IsConfirmedSessionDead(err)
-			if !sessionDead && rt.cooldown != nil && s.sleep(ctx, keepaliveRetryDelay) {
-				skip, _, tag := rt.cooldown.ShouldSkip("token", st.UID, a, false, s.now())
-				if !skip && (tag == "forced_refresh" || tag == "forced_refresh_retry") {
-					retryErr := s.cfg.Upstream.RefreshToken(a)
-					if retryErr == nil {
-						s.cfg.Pool.ClearSessionDead(st.UID)
-						if saveErr := a.SaveAtomic(); saveErr != nil {
-							log.Printf("keepalive %s retry save: %v", logfmt.Label(st.UID, st.Nickname), saveErr)
-						}
-						rt.recordSuccess(st, tokenRefreshMessage(a, oldExpiresAt, s.now()), true)
-						release()
-						continue
+			if !sessionDead && rt.cooldown != nil {
+				// 不允许重试的失败不等待退避：等完也不会重发，只会拖慢后续账号。
+				if !canRetryRefreshToken(err) || !s.sleep(ctx, keepaliveRetryDelay) {
+					skip, reason, tag := rt.cooldown.ShouldSkip("token", st.UID, a, false, s.now())
+					if !skip && !canRetryRefreshToken(err) && (tag == "forced_refresh" || tag == "forced_refresh_retry") {
+						log.Printf("keepalive %s: 不做重试以免重放刷新令牌（%s）: %v", logfmt.Label(st.UID, st.Nickname), reason, err)
 					}
-					log.Printf("keepalive %s retry: %v", logfmt.Label(st.UID, st.Nickname), retryErr)
-					err = retryErr
-					sessionDead = upstream.IsConfirmedSessionDead(err)
+				} else {
+					skip, reason, tag := rt.cooldown.ShouldSkip("token", st.UID, a, false, s.now())
+					if !skip && (tag == "forced_refresh" || tag == "forced_refresh_retry") {
+						log.Printf("keepalive %s: 限流类失败允许重试一次（%s）: %v", logfmt.Label(st.UID, st.Nickname), reason, err)
+						retryErr := s.cfg.Upstream.RefreshToken(a)
+						if retryErr == nil {
+							s.cfg.Pool.ClearSessionDead(st.UID)
+							if saveErr := a.SaveAtomic(); saveErr != nil {
+								log.Printf("keepalive %s retry save: %v", logfmt.Label(st.UID, st.Nickname), saveErr)
+							}
+							rt.recordSuccess(st, tokenRefreshMessage(a, oldExpiresAt, s.now()), true)
+							release()
+							continue
+						}
+						log.Printf("keepalive %s retry: %v", logfmt.Label(st.UID, st.Nickname), retryErr)
+						err = retryErr
+						sessionDead = upstream.IsConfirmedSessionDead(err)
+					}
 				}
 			}
 			if sessionDead {

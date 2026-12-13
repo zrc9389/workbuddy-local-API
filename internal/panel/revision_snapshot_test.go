@@ -346,9 +346,7 @@ func TestAccountMutationRevisionAndSnapshots(t *testing.T) {
 		wantRev  float64
 	}{
 		{"disable", 2, 3},
-		{"pause", 3, 4},
-		{"resume", 4, 5},
-		{"revive", 5, 6},
+		{"revive", 3, 4},
 	} {
 		rec = httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/panel/api/accounts/"+uid+"/"+tc.action, strings.NewReader(`{"expected_revision":`+strconv.Itoa(tc.expected)+`}`))
@@ -359,12 +357,6 @@ func TestAccountMutationRevisionAndSnapshots(t *testing.T) {
 		requireRevision(t, decodePanelJSON(t, rec), tc.wantRev)
 	}
 
-	rec = httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/"+uid+"/resume", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("legacy account write: %d %s", rec.Code, rec.Body.String())
-	}
-	requireRevision(t, decodePanelJSON(t, rec), 7)
 }
 
 func TestBulkOperationsReturn409WhileRunning(t *testing.T) {

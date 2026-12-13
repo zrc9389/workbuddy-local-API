@@ -223,6 +223,48 @@ func TestPrepareSpoolReasoningEffortMatchesNormalPath(t *testing.T) {
 	}
 }
 
+func TestPrepareSpoolThinkingOffMatchesNormalPath(t *testing.T) {
+	padding := strings.Repeat("D", LargePayloadThreshold+2048)
+	raw := []byte(`{"model":"cn:deepseek-v4.1-flash","reasoning_effort":"none","thinking":{"type":"enabled","budget_tokens":321},"messages":[{"role":"user","content":"` + padding + `"}]}`)
+	efforts, defaults := realmEffortMap("cn", nil, nil)
+
+	normal, normalEffort := prepareBodyOpt(raw, false, efforts, defaults, nil, OfficialChatFieldOptions{})
+	spooled, _, cleanup, err := PrepareSpoolFile(bytes.NewReader(raw), int64(len(raw)), SpoolPrepareOptions{
+		TempDir:        t.TempDir(),
+		Efforts:        efforts,
+		DefaultEfforts: defaults,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSpoolFile: %v", err)
+	}
+	defer cleanup()
+	spoolBytes, err := io.ReadAll(spooled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normalEffort != "" {
+		t.Fatalf("normal effective effort=%q want empty (thinking off)", normalEffort)
+	}
+	for name, body := range map[string][]byte{"normal": normal, "spool": spoolBytes} {
+		var obj map[string]any
+		if err := json.Unmarshal(body, &obj); err != nil {
+			t.Fatalf("%s output: %v", name, err)
+		}
+		th, ok := obj["thinking"].(map[string]any)
+		if !ok || th["type"] != "disabled" || th["budget_tokens"] != float64(321) {
+			t.Fatalf("%s thinking=%v want disabled with budget_tokens preserved", name, obj["thinking"])
+		}
+		for _, key := range []string{"reasoning_effort", "reasoningEffort"} {
+			if _, exists := obj[key]; exists {
+				t.Fatalf("%s %s should be absent (body=%s)", name, key, body)
+			}
+		}
+		if strings.Contains(string(body), `"none"`) {
+			t.Fatalf("%s outbound body must not contain none", name)
+		}
+	}
+}
+
 func TestPrepareSpoolFileGiantMessageOver2MiBStreaming(t *testing.T) {
 	chunkPad := strings.Repeat("B", 70*1024)
 	// 把指纹恰好放在分窗边缘且伴随大量普通内容

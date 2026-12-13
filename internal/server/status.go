@@ -98,5 +98,5 @@ func (h *Handler) memoryClear(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) capabilities(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"logs": h.cfg.LogsEnabled, "local_only": true, "api_key_required": false, "responses_stream": "buffered", "history": h.cfg.History.Stats()})
+	writeJSON(w, 200, map[string]any{"logs": h.cfg.LogsEnabled, "version": h.cfg.Version, "local_only": true, "api_key_required": false, "responses_stream": "buffered", "history": h.cfg.History.Stats()})
 }

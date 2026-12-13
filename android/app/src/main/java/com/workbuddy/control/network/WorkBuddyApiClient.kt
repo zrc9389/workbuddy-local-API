@@ -494,11 +494,23 @@ fun parseDashboard(
     )
 
     val accountItems = accounts.optJSONArray("accounts") ?: JSONArray()
+    val accountPackages = buildMap {
+        val packageAccounts = packages.optJSONArray("accounts") ?: JSONArray()
+        for (index in 0 until packageAccounts.length()) {
+            val item = packageAccounts.optJSONObject(index) ?: continue
+            val uid = item.optNullableString("uid") ?: item.optNullableString("id") ?: continue
+            put(uid, item.toPackageParts())
+        }
+    }
     val parsedAccounts = buildList {
         for (index in 0 until accountItems.length()) {
             accountItems.optJSONObject(index)?.let { add(it.toAccount()) }
         }
     }.filterNot { it.isAccountNonRunnable() }
+        .map { account ->
+            val packagesForAccount = accountPackages[account.uid]
+            if (packagesForAccount.isNullOrEmpty()) account else account.copy(creditPackages = packagesForAccount)
+        }
 
     val emptyUsage = UsageSnapshot(emptyList(), 0, emptyList(), emptyList())
     val packageParts = parsePackages(packages)
@@ -590,6 +602,7 @@ fun parseAccountDetail(summary: AccountSummary, payload: JSONObject): AccountDet
             )
         else -> summary.hasModelCooldown
     }
+    val packageParts = account.toPackageParts().ifEmpty { summary.creditPackages }
     val cooldownSummaries = if (cooldownItems.isNotEmpty()) {
         cooldownItems.map { item ->
             val suffix = item.reason.ifBlank {
@@ -638,6 +651,7 @@ fun parseAccountDetail(summary: AccountSummary, payload: JSONObject): AccountDet
         lastChecked = "服务端实时快照",
         cooldownLabel = if (cooling) primaryReason.ifBlank { "冷却中" } else "可立即使用",
         modelCooldownItems = cooldownItems,
+        creditPackages = packageParts,
     )
 }
 
@@ -715,6 +729,8 @@ fun parseLogDetail(id: String, payload: JSONObject, fallback: LogSummary): LogDe
         if (durationMs > 0) add("耗时" to "$durationMs ms")
         path.takeIf { it.isNotBlank() }?.let { add("路径" to it) }
         outcome.takeIf { it.isNotBlank() }?.let { add("结果" to it) }
+        log.optNullableString("credits_estimated_before")?.let { add("刷新前估算" to it) }
+        log.optNullableString("credits_fetched")?.let { add("拉取结果" to it) }
     }
     val rawDetail = stripScheduleChangeNoise(summary.kind, log.optNullableString("detail").orEmpty())
     val raw = stripScheduleChangeNoise(summary.kind, log.optNullableString("raw").orEmpty())
@@ -1005,16 +1021,25 @@ fun parseUsagePayload(payload: JSONObject, fallback: UsageSnapshot): UsageSnapsh
 fun parsePackages(payload: JSONObject): List<BalancePart> = payload.toPackageParts()
 
 private fun JSONObject.toPackageParts(): List<BalancePart> {
-    val direct = optJSONArray("packages")
-    if (direct != null && direct.length() > 0) {
-        return direct.mapObjects { item ->
-            val label = item.optString("label", item.optString("name", "积分包"))
-            val amount = item.optString("amount", item.optString("remain", "0"))
-            val progress = item.optDouble("progress", 0.0).toFloat()
-            BalancePart(label, amount, progress.coerceIn(0f, 1f))
+    val direct = optJSONArray("packages") ?: return emptyList()
+    return direct.mapObjects { item ->
+        val label = item.optString("label", item.optString("name", "积分包"))
+        val remain = item.optLong("remain", 0L)
+        val size = item.optLong("size", 0L)
+        val amount = item.optNullableString("amount") ?: when {
+            !item.has("remain") -> "0 积分"
+            size > 0L -> "$remain / $size 积分"
+            else -> "$remain 积分"
         }
+        val progress = if (item.has("progress")) {
+            item.optDouble("progress", 0.0).toFloat()
+        } else if (size > 0L) {
+            remain.toFloat() / size.toFloat()
+        } else {
+            0f
+        }
+        BalancePart(label, amount, progress.coerceIn(0f, 1f))
     }
-    return emptyList()
 }
 
 private data class BoundNodeState(
@@ -1062,20 +1087,19 @@ private fun JSONObject.toAccount(): AccountSummary {
     val baseStatus = resolvedAccountStatus()
     val forceEnabled = optBoolean("force_enabled", false)
     val manualDisabled = optBoolean("manual_disabled", false)
-    val disabled = optBoolean("disabled", false)
-    val paused = optBoolean("paused", false)
-    val lowGuard = lowGuardOf(optNullableString("low_guard") ?: "", forceEnabled, manualDisabled || disabled || paused)
+    val disabled = optBoolean("disabled", false) || optBoolean("paused", false)
+    val lowGuard = lowGuardOf(optNullableString("low_guard") ?: "", forceEnabled, manualDisabled || disabled)
     val balanceBlocked = optBoolean("balance_blocked", false)
     val credits = optInt("credits", 0)
     val creditsKnown = if (has("credits_known")) optBoolean("credits_known", true) else true
     val creditsEstimated = if (has("credits_estimated")) optBoolean("credits_estimated", false) else false
     val creditsUpdatedAt = optLong("credits_updated_at", 0L)
     val creditsDeviation = optInt("credits_deviation", 0)
-    val enabled = optBoolean("enabled", !manualDisabled && !disabled && !paused)
+    val enabled = optBoolean("enabled", !manualDisabled && !disabled)
     val hasModelCooldown = resolvePartialModelCooldown(
         baseStatus = baseStatus,
         enabled = enabled,
-        blocked = manualDisabled || disabled || paused,
+        blocked = manualDisabled || disabled,
     )
     val status = baseStatus
     val boundNodeState = boundNodeState()
@@ -1090,7 +1114,6 @@ private fun JSONObject.toAccount(): AccountSummary {
         boundNode = boundNodeState.name ?: "未绑定",
         boundNodeMissing = boundNodeState.missing,
         boundNodeOffline = boundNodeState.offline,
-        conflictProxy = optNullableString("conflict_proxy"),
         enabled = enabled,
         revision = optLong("revision", 0),
         balanceBlocked = balanceBlocked,
@@ -1102,6 +1125,7 @@ private fun JSONObject.toAccount(): AccountSummary {
         creditsDeviation = creditsDeviation,
         deletionPending = deletionPending,
         deleted = deleted,
+        creditPackages = toPackageParts(),
     )
 }
 
@@ -1135,9 +1159,7 @@ private fun statusOf(raw: String): AccountStatus = when (raw.lowercase()) {
     "expired" -> AccountStatus.EXPIRED
     "banned", "account_banned", "banned_account", "封号" -> AccountStatus.BANNED
     "locked", "blocked", "deleting", "deletion_pending", "deleted", "relogin", "re_login", "isolated", "token_isolated" -> AccountStatus.LOCKED
-    "conflict" -> AccountStatus.CONFLICT
-    "paused", "suspend", "suspended" -> AccountStatus.PAUSED
-    "disabled", "manual_disabled", "stopped" -> AccountStatus.DISABLED
+    "disabled", "manual_disabled", "stopped", "paused", "suspend", "suspended" -> AccountStatus.DISABLED
     else -> AccountStatus.HEALTHY
 }
 
@@ -1162,15 +1184,14 @@ private fun JSONObject.resolvedAccountStatus(): AccountStatus {
             "isolated",
             "token_isolated",
         )
-    val paused = optBoolean("paused", false) || parsed == AccountStatus.PAUSED
     val disabled = optBoolean("manual_disabled", false) ||
         optBoolean("disabled", false) ||
+        optBoolean("paused", false) ||
         parsed == AccountStatus.DISABLED
     val importCooling = importCooldownActive() || parsed == AccountStatus.IMPORT_COOLDOWN
     return when {
         optBoolean("banned", false) || parsed == AccountStatus.BANNED -> AccountStatus.BANNED
         blocked -> AccountStatus.LOCKED
-        paused -> AccountStatus.PAUSED
         disabled -> AccountStatus.DISABLED
         importCooling -> AccountStatus.IMPORT_COOLDOWN
         else -> parsed
@@ -1276,7 +1297,7 @@ private fun JSONObject.toMaintenanceStep(
     val failedCount = (optInt("failed", 0) - removed.failed).coerceAtLeast(0)
     val pausedAccountsCount = when {
         has("paused_accounts") -> (optInt("paused_accounts", 0) - removed.paused).coerceAtLeast(0)
-        else -> overviewAccounts.count { it.status == AccountStatus.PAUSED }
+        else -> 0
     }.coerceAtLeast(0)
     val isolatedAccountsCount = when {
         has("isolated_accounts") -> (optInt("isolated_accounts", 0) - removed.isolated).coerceAtLeast(0)
@@ -1705,7 +1726,7 @@ private fun mergeSingleTaskItem(
     )
     val pausedAccountsCount = when {
         item.has("paused_accounts") -> (item.optInt("paused_accounts", 0) - removed.paused).coerceAtLeast(0)
-        else -> overviewAccounts.count { it.status == AccountStatus.PAUSED }
+        else -> 0
     }.coerceAtLeast(0)
     val isolatedAccountsCount = when {
         item.has("isolated_accounts") -> (item.optInt("isolated_accounts", 0) - removed.isolated).coerceAtLeast(0)
@@ -2138,8 +2159,7 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
     } else {
         lowGuard == LowGuardState.MANUAL_DISABLED
     }
-    val disabled = json.optBoolean("disabled", false)
-    val paused = json.optBoolean("paused", false)
+    val disabled = json.optBoolean("disabled", false) || json.optBoolean("paused", false)
     val stateStatus = if (json.has("status") || json.has("state")) {
         statusOf(json.optNullableString("status") ?: json.optNullableString("state") ?: "")
     } else {
@@ -2166,7 +2186,6 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
                 "isolated",
                 "token_isolated",
             ) -> AccountStatus.LOCKED
-        paused || stateStatus == AccountStatus.PAUSED -> AccountStatus.PAUSED
         json.optBoolean("manual_disabled", false) || disabled || stateStatus == AccountStatus.DISABLED ->
             AccountStatus.DISABLED
         nextImportCooling || stateStatus == AccountStatus.IMPORT_COOLDOWN -> AccountStatus.IMPORT_COOLDOWN
@@ -2179,7 +2198,7 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
         json.has("low_guard") || json.has("force_enabled") || json.has("manual_disabled") ||
         json.has("disabled") || json.has("paused")
     ) {
-        lowGuardOf(json.optNullableString("low_guard") ?: "", forceEnabled, manualDisabled || disabled || paused)
+        lowGuardOf(json.optNullableString("low_guard") ?: "", forceEnabled, manualDisabled || disabled)
     } else {
         lowGuard
     }
@@ -2187,7 +2206,6 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
         json.has("enabled") -> json.optBoolean("enabled", enabled)
         status == AccountStatus.IMPORT_COOLDOWN && !nextImportCooling ->
             nextStatus != AccountStatus.DISABLED &&
-                nextStatus != AccountStatus.PAUSED &&
                 nextStatus != AccountStatus.BANNED &&
                 nextStatus != AccountStatus.LOCKED
         else -> enabled
@@ -2199,7 +2217,7 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
             json.resolvePartialModelCooldown(
                 baseStatus = nextStatus,
                 enabled = nextEnabled,
-                blocked = nextLowGuard == LowGuardState.MANUAL_DISABLED || disabled || paused,
+                blocked = nextLowGuard == LowGuardState.MANUAL_DISABLED || disabled,
             )
         else -> hasModelCooldown
     }
@@ -2219,7 +2237,6 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
         boundNode = if (json.has("bound_node")) boundNodeState.name ?: "未绑定" else boundNode,
         boundNodeMissing = if (hasBoundNodeMetadata) boundNodeState.missing else boundNodeMissing,
         boundNodeOffline = if (hasBoundNodeMetadata) boundNodeState.offline else boundNodeOffline,
-        conflictProxy = if (json.has("conflict_proxy")) json.optNullableString("conflict_proxy") else conflictProxy,
         enabled = nextEnabled,
         revision = if (json.has("revision")) json.optLong("revision", revision) else revision,
         balanceBlocked = if (json.has("balance_blocked")) json.optBoolean("balance_blocked", balanceBlocked) else balanceBlocked,
@@ -2231,6 +2248,7 @@ private fun AccountSummary.mergeAccount(json: JSONObject): AccountSummary {
         creditsDeviation = nextCreditsDeviation,
         deletionPending = nextDeletionPending,
         deleted = nextDeleted,
+        creditPackages = if (json.optJSONArray("packages") != null) json.toPackageParts() else creditPackages,
     )
 }
 private const val MAX_LOG_ENTRIES = 100

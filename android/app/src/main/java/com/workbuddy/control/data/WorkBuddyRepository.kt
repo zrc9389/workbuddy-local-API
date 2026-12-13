@@ -434,8 +434,6 @@ class WorkBuddyRepository(
                 current.copy(
                     accounts = current.accounts.map { account ->
                         if (account.uid != uid) account else account.copy(
-                            status = if (account.status == AccountStatus.CONFLICT) AccountStatus.HEALTHY else account.status,
-                            conflictProxy = null,
                             boundNode = node?.name ?: "未绑定",
                             boundNodeMissing = false,
                             boundNodeOffline = false,

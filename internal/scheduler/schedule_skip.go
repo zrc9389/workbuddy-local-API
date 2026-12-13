@@ -99,7 +99,7 @@ func scheduleSkipCandidate(kind taskKind, st pool.Status, a *auth.Auth, _ bool) 
 	case taskKeepalive:
 		return true
 	case taskBlackcat:
-		return !st.Paused && !a.IsGlobal() && !a.IsEnterprise() && a.AccessTokenValue() != ""
+		return !a.IsGlobal() && !a.IsEnterprise() && a.AccessTokenValue() != ""
 	case taskGrowth:
 		return !a.IsGlobal() && !a.IsEnterprise()
 	default:

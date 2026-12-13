@@ -9,6 +9,8 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +60,8 @@ type ResumeExpiry struct {
 	Step       string
 	PlannedAt  int64
 	DeadlineAt int64
+	// DowntimeMissed 表示恢复容量抽签未选中，展示为超时类跳过而非失败。
+	DowntimeMissed bool
 }
 
 type AccountPrevRecord struct {
@@ -114,10 +118,29 @@ type DailyPlanManager struct {
 	mu     sync.Mutex
 	plan   *DailyPlan
 	loaded bool
+	hooks  DailyPlanHooks
+}
+
+// DailyPlanHooks 由调度器注入账号池与冷却库的只读判断；计划管理器自身不接触账号池。
+type DailyPlanHooks struct {
+	// DayDone 报告某步骤在 slotAt 所在的 CST 日（夜间对话按所在夜次）是否已取得终态成功。
+	DayDone func(step, uid string, slotAt, now time.Time) bool
+	// LocalSkip 报告某错过槽位现在就会被本地跳过，且在 latest 之前不会解除。
+	LocalSkip func(step, uid string, now, latest time.Time) bool
 }
 
 func NewDailyPlanManager(path string) *DailyPlanManager {
 	return &DailyPlanManager{path: path}
+}
+
+// SetHooks 挂载只读钩子；未挂载时所有判断都视为「未完成 / 不跳过」。
+func (m *DailyPlanManager) SetHooks(hooks DailyPlanHooks) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.hooks = hooks
+	m.mu.Unlock()
 }
 
 // EnsurePlan 确保 plan_date == now 所在 CST 自然日，并返回计划与是否发生变更。
@@ -163,6 +186,7 @@ func (m *DailyPlanManager) ensurePlan(now time.Time, activeUIDs []string) (*Dail
 		}
 		floor := cstNow.Add(30 * time.Second)
 		clampNewPlan(floor, next)
+		m.markDayDone(next, cstNow)
 		m.plan = next
 		changed = true
 		rolledOver = true
@@ -227,6 +251,7 @@ func (m *DailyPlanManager) ensurePlan(now time.Time, activeUIDs []string) (*Dail
 				return nil, false, false, err
 			}
 			clampNewAccount(day, cstNow.Add(30*time.Second), acc)
+			m.markDayDoneForAccount(uid, acc, cstNow)
 			additions[uid] = acc
 		}
 		if len(additions) > 0 {
@@ -310,11 +335,11 @@ func backfillMissingDaySlots(plan *DailyPlan, now time.Time) bool {
 	return changed
 }
 
-// RescheduleManualPaused repairs today's slots that were consumed only because
-// the account was manually paused. The caller supplies the steps whose manual
+// RescheduleManualDisabled repairs today's slots that were consumed only because
+// the account was manually disabled. The caller supplies the steps whose manual
 // disabled-skip rows were cleared by maintenance, so succeeded/expired slots
 // are outside this path by construction.
-func (m *DailyPlanManager) RescheduleManualPaused(now time.Time, uid string, steps []string) (int, error) {
+func (m *DailyPlanManager) RescheduleManualDisabled(now time.Time, uid string, steps []string) (int, error) {
 	if m == nil || strings.TrimSpace(uid) == "" || len(steps) == 0 {
 		return 0, nil
 	}
@@ -463,10 +488,37 @@ func (m *DailyPlanManager) RemoveAccount(uid string) error {
 	return writeDailyPlanAtomic(m.path, m.plan)
 }
 
+// resumeCandidate 是一个错过、等待重抽的槽位。
+type resumeCandidate struct {
+	uid    string
+	step   string
+	latest time.Time   // 恢复重抽的最晚时刻（已含安全余量）
+	start  time.Time   // 执行窗开始，只能顺延不能提前
+	busy   []time.Time // 该账号当天尚未执行的其它槽位（升序），摆放时避让
+}
+
 // RescheduleMissedOnResume repairs slots whose PlannedAt already elapsed while
-// the scheduler was paused or disabled. Passed official deadlines are consumed
-// as EXPIRED; remaining slots get fresh randomized, per-account-staggered times
-// inside the still-valid window so a resume never produces a simultaneous burst.
+// the scheduler was down, paused or disabled. All tasks share one serial
+// timeline, so capacity is computed against it instead of per task:
+//
+//  1. slots past their official deadline are consumed as EXPIRED;
+//  2. tasks are prioritised by their latest reschedulable time;
+//  3. a task may select min(candidates, floor((latest-now-15s)/60s) - already
+//     selected) accounts; when there are more candidates a crypto-random
+//     lottery decides who stays and the rest become "downtime missed" (a
+//     timeout-class skip, never a failure);
+//     a missed slot that would be skipped locally now and only lift after the
+//     task's latest time (e.g. already done today) never enters the lottery:
+//     it keeps its slot untouched and is skipped at runtime as before;
+//  4. selected slots are placed one by one on the timeline (first at
+//     now+15~90s, then one common spacing with ±25% jitter, never below 40s),
+//     keeping 30 minutes between the tasks of one account while that fits, and
+//     30 minutes away from the account's other still-pending slots of the day
+//     (that avoidance is dropped for the single event when it would not fit).
+//
+// A selected slot that cannot be placed before its latest time is marked
+// "downtime missed" as well; it is never forced to run late. Token renewal has
+// no window: a missed token slot is simply moved to now+15~90s.
 // enabledSteps is optional; empty means all plan steps are eligible.
 func (m *DailyPlanManager) RescheduleMissedOnResume(now time.Time, activeUIDs []string, enabledSteps ...string) (rescheduled int, expired []ResumeExpiry, err error) {
 	if m == nil {
@@ -506,6 +558,180 @@ func (m *DailyPlanManager) RescheduleMissedOnResume(now time.Time, activeUIDs []
 		expired = append(expired, ResumeExpiry{UID: uid, Step: step, PlannedAt: slot.PlannedAt, DeadlineAt: slot.DeadlineAt})
 		changed = true
 	}
+	markDowntimeMissed := func(uid, step string, slot *TaskSlotPlan) {
+		if slot == nil {
+			return
+		}
+		slot.Executed = true
+		slot.Expired = true
+		slot.RetryAt = 0
+		slot.RetryDone = true
+		expired = append(expired, ResumeExpiry{
+			UID: uid, Step: step, PlannedAt: slot.PlannedAt, DeadlineAt: slot.DeadlineAt,
+			DowntimeMissed: true,
+		})
+		changed = true
+	}
+
+	byTask := make(map[string][]*resumeCandidate)
+	latestByTask := make(map[string]time.Time)
+	tokenRepair := make(map[string]bool)
+	for uid, acc := range m.plan.Accounts {
+		if uid == "" || acc == nil || acc.Slots == nil {
+			continue
+		}
+		if len(active) > 0 {
+			if _, ok := active[uid]; !ok {
+				continue
+			}
+		}
+		var busy []time.Time
+		for step, slot := range acc.Slots {
+			if step == "token" || slot.Executed || slot.PlannedAt == 0 {
+				continue
+			}
+			if at := time.Unix(slot.PlannedAt, 0).In(cstZone); at.After(now) {
+				busy = append(busy, at)
+			}
+		}
+		sort.Slice(busy, func(i, j int) bool { return busy[i].Before(busy[j]) })
+		for step, slot := range acc.Slots {
+			if step == "token" || slot.PlannedAt == 0 {
+				continue
+			}
+			if _, known := kindForStep(step); !known {
+				continue
+			}
+			if len(enabled) > 0 && !enabled[maintenance.CanonicalStep(step)] {
+				continue
+			}
+			if slot.Executed || time.Unix(slot.PlannedAt, 0).In(cstZone).After(now) {
+				continue
+			}
+			if slot.DeadlineAt > 0 && nowUnix >= slot.DeadlineAt {
+				markExpired(uid, step, &slot)
+				acc.Slots[step] = slot
+				continue
+			}
+			start, _ := displaySlotWindow(step, day)
+			latest := resumeLatestForSlot(step, slot, day)
+			// 现在就会本地跳过、且到最晚时刻前不会解除（如今日已完成、未到期冷却）：
+			// 不占抽签名额，槽位原样不动，运行时仍按原规则本地跳过。
+			if hook := m.hooks.LocalSkip; hook != nil && hook(step, uid, now, latest) {
+				continue
+			}
+			byTask[step] = append(byTask[step], &resumeCandidate{
+				uid: uid, step: step, start: start, latest: latest, busy: busy,
+			})
+			if current, ok := latestByTask[step]; !ok || latest.Before(current) {
+				latestByTask[step] = latest
+			}
+		}
+
+		if slot, ok := acc.Slots["token"]; ok && slot.PlannedAt != 0 && (len(enabled) == 0 || enabled["token"]) {
+			planned := time.Unix(slot.PlannedAt, 0).In(cstZone)
+			// 续期槽位没有官方截止线（DeadlineAt=0），也不能被判超时，因此不参与容量抽签。
+			// 启动时只要错过（或旧版本曾误标过期）就重排到 now+15~90s。
+			if slot.Expired || (!slot.Executed && !planned.After(now)) {
+				tokenRepair[uid] = true
+			}
+		}
+	}
+
+	tasks := make([]string, 0, len(byTask))
+	for step := range byTask {
+		tasks = append(tasks, step)
+	}
+	taskPriority := map[string]int{"travel": 0, "checkin": 1, "activity": 2, "growth": 3, "blackcat": 4}
+	sort.Slice(tasks, func(i, j int) bool {
+		if !latestByTask[tasks[i]].Equal(latestByTask[tasks[j]]) {
+			return latestByTask[tasks[i]].Before(latestByTask[tasks[j]])
+		}
+		// 签到与活跃同在 22:30 关窗：按规格列举顺序，签到先占时间线。
+		if taskPriority[tasks[i]] != taskPriority[tasks[j]] {
+			return taskPriority[tasks[i]] < taskPriority[tasks[j]]
+		}
+		return tasks[i] < tasks[j]
+	})
+	// 每个账号一个通用随机名次：同账号的多个任务在时间线上被其他账号天然隔开。
+	rank := make(map[string]int64)
+	for _, candidates := range byTask {
+		for _, candidate := range candidates {
+			if _, ok := rank[candidate.uid]; !ok {
+				rank[candidate.uid] = dailyCryptoInt64n(1 << 62)
+			}
+		}
+	}
+
+	events := make([]*resumeCandidate, 0)
+	selectedTotal := 0
+	for _, step := range tasks {
+		candidates := byTask[step]
+		room := latestByTask[step].Sub(now) - resumeJitterMin
+		count := len(candidates)
+		if !(len(candidates) <= 1 && room >= 0) {
+			budget := 0
+			if room > 0 {
+				budget = int(room / time.Minute)
+			}
+			if avail := budget - selectedTotal; count > avail {
+				count = avail
+			}
+			if count < 0 {
+				count = 0
+			}
+		}
+		if count < len(candidates) {
+			uids := make([]string, 0, len(candidates))
+			for _, candidate := range candidates {
+				uids = append(uids, candidate.uid)
+			}
+			chosen := make(map[string]bool, count)
+			for _, uid := range maintenance.ShuffleStrings(uids)[:count] {
+				chosen[uid] = true
+			}
+			kept := make([]*resumeCandidate, 0, count)
+			for _, candidate := range candidates {
+				if !chosen[candidate.uid] {
+					account := m.plan.Accounts[candidate.uid]
+					slot := account.Slots[step]
+					markDowntimeMissed(candidate.uid, step, &slot)
+					account.Slots[step] = slot
+					continue
+				}
+				kept = append(kept, candidate)
+			}
+			candidates = kept
+		}
+		sort.Slice(candidates, func(i, j int) bool { return rank[candidates[i].uid] < rank[candidates[j].uid] })
+		events = append(events, candidates...)
+		selectedTotal += count
+	}
+
+	if len(events) > 0 {
+		planned := placeResumeTimeline(events, latestByTask, now)
+		for i, candidate := range events {
+			account := m.plan.Accounts[candidate.uid]
+			slot := account.Slots[candidate.step]
+			if planned[i].IsZero() {
+				markDowntimeMissed(candidate.uid, candidate.step, &slot)
+				account.Slots[candidate.step] = slot
+				continue
+			}
+			slot.PlannedAt = planned[i].Unix()
+			slot.Executed = false
+			slot.Expired = false
+			slot.RetryAt = 0
+			slot.RetryDone = false
+			if candidate.step == "travel" {
+				slot.SecondAt = 0
+				slot.SecondDone = false
+			}
+			account.Slots[candidate.step] = slot
+			rescheduled++
+			changed = true
+		}
+	}
 
 	for uid, acc := range m.plan.Accounts {
 		if uid == "" || acc == nil || acc.Slots == nil {
@@ -516,82 +742,19 @@ func (m *DailyPlanManager) RescheduleMissedOnResume(now time.Time, activeUIDs []
 				continue
 			}
 		}
-		order := append([]string(nil), DayTaskOrder(acc.OrderID)...)
-		order = append(order, "token", "blackcat")
-		occupied := make([]time.Time, 0, len(order))
-		missed := make([]string, 0, len(order))
-		for _, step := range order {
-			slot, ok := acc.Slots[step]
-			if !ok || slot.PlannedAt == 0 || slot.Executed {
-				continue
-			}
-			if len(enabled) > 0 && !enabled[maintenance.CanonicalStep(step)] {
-				continue
-			}
-			planned := time.Unix(slot.PlannedAt, 0).In(cstZone)
-			if planned.After(now) {
-				occupied = append(occupied, planned)
-				continue
-			}
-			if slot.DeadlineAt > 0 && nowUnix >= slot.DeadlineAt {
-				markExpired(uid, step, &slot)
-				acc.Slots[step] = slot
-				continue
-			}
-			missed = append(missed, step)
+		if !tokenRepair[uid] {
+			continue
 		}
-
-		// Reserve room for every later missed step before placing the current
-		// one. Without this backward bound a travel fallback at 23:59 would
-		// leave no legal slot for growth after the mandatory 30m gap.
-		latest := make(map[string]time.Time, len(missed))
-		nextLatest := time.Time{}
-		for i := len(missed) - 1; i >= 0; i-- {
-			step := missed[i]
-			own := resumeLatestForSlot(step, acc.Slots[step], day, now)
-			if !nextLatest.IsZero() {
-				bound := nextLatest.Add(-dailyPlanMinSlotGap - time.Second)
-				if own.IsZero() || bound.Before(own) {
-					own = bound
-				}
-			}
-			latest[step] = own
-			if own.After(now) {
-				nextLatest = own
-			} else {
-				// This later step is already impossible; do not let it squeeze
-				// an earlier step that can still run.
-				nextLatest = time.Time{}
-			}
-		}
-
-		floor := now
-		for _, step := range missed {
-			slot := acc.Slots[step]
-			start, _ := dailySlotWindow(step, day)
-			upper := latest[step]
-			lower := floor
-			if start.After(lower) {
-				lower = start
-			}
-			lower = lower.Add(resumeJitter(lower, upper))
-			if upper.Before(lower) || !upper.After(now) {
-				markExpired(uid, step, &slot)
-				acc.Slots[step] = slot
-				continue
-			}
-			at := pickResumeMinute(lower, upper, occupied)
-			slot.PlannedAt = at.Unix()
-			slot.Executed = false
-			slot.Expired = false
-			slot.RetryAt = 0
-			slot.RetryDone = false
-			acc.Slots[step] = slot
-			occupied = append(occupied, at)
-			floor = at.Add(dailyPlanMinSlotGap)
-			rescheduled++
-			changed = true
-		}
+		slot := acc.Slots["token"]
+		slot.PlannedAt = now.Add(resumeTokenJitter()).Unix()
+		slot.DeadlineAt = 0
+		slot.Executed = false
+		slot.Expired = false
+		slot.RetryAt = 0
+		slot.RetryDone = false
+		acc.Slots["token"] = slot
+		rescheduled++
+		changed = true
 	}
 	if !changed {
 		return rescheduled, expired, nil
@@ -602,29 +765,189 @@ func (m *DailyPlanManager) RescheduleMissedOnResume(now time.Time, activeUIDs []
 	return rescheduled, expired, nil
 }
 
-func pickResumeMinute(start, end time.Time, occupied []time.Time) time.Time {
-	if !end.After(start) {
-		return start
-	}
-	minutes := int(end.Sub(start)/time.Minute) + 1
-	candidates := make([]time.Time, 0, minutes)
-	for i := 0; i < minutes; i++ {
-		at := randomSecondWithin(start.Add(time.Duration(i)*time.Minute), end)
-		if separatedFromAll(at, occupied) {
-			candidates = append(candidates, at)
+const (
+	// resumeSpacingMax 是时间线基础间距的上限：再宽也不把恢复拖到接近截止线。
+	resumeSpacingMax = 10 * time.Minute
+)
+
+// resumeHitsBusy 报告 at 是否落在任一原有槽位的前后 30 分钟内。busy 必须升序。
+func resumeHitsBusy(at time.Time, busy []time.Time) bool {
+	for _, b := range busy {
+		if at.Before(b.Add(-dailyPlanMinSlotGap)) {
+			return false
+		}
+		if !at.After(b.Add(dailyPlanMinSlotGap)) {
+			return true
 		}
 	}
-	if len(candidates) > 0 {
-		return candidates[int(dailyCryptoInt64n(int64(len(candidates))))]
-	}
-	return start
+	return false
 }
 
-// resumeLatestForSlot returns the latest placeable time for one missed slot.
-// If its own window has already closed, the official deadline is the fallback;
-// otherwise it is capped by the deadline safety margin.
-func resumeLatestForSlot(step string, slot TaskSlotPlan, day, now time.Time) time.Time {
-	_, end := dailySlotWindow(step, day)
+// resumeAvoidBusy 把 at 顺延到与 busy 里每个槽位都相隔至少 30 分钟的位置（只往后推）。
+// 顺延后超过 limit 则返回 ok=false，由调用方对该事件放弃避让。
+func resumeAvoidBusy(at time.Time, busy []time.Time, limit time.Time) (time.Time, bool) {
+	for _, b := range busy {
+		if at.Before(b.Add(-dailyPlanMinSlotGap)) {
+			break
+		}
+		if !at.After(b.Add(dailyPlanMinSlotGap)) {
+			at = b.Add(dailyPlanMinSlotGap)
+		}
+	}
+	return at, !at.After(limit)
+}
+
+// markDayDone 在为 UID 重新生成当天计划后，把冷却库里当天已成功的步骤直接标为已执行，
+// 不抽签、不发请求。调用方必须已持 m.mu。
+func (m *DailyPlanManager) markDayDone(plan *DailyPlan, now time.Time) {
+	if plan == nil || m.hooks.DayDone == nil {
+		return
+	}
+	for uid, acc := range plan.Accounts {
+		m.markDayDoneForAccount(uid, acc, now)
+	}
+}
+
+func (m *DailyPlanManager) markDayDoneForAccount(uid string, acc *AccountDayPlan, now time.Time) {
+	if acc == nil || acc.Slots == nil || m.hooks.DayDone == nil {
+		return
+	}
+	for step, slot := range acc.Slots {
+		if slot.Executed || slot.PlannedAt == 0 {
+			continue
+		}
+		if !m.hooks.DayDone(step, uid, time.Unix(slot.PlannedAt, 0).In(cstZone), now) {
+			continue
+		}
+		slot.Executed = true
+		slot.Expired = false
+		slot.RetryAt = 0
+		slot.RetryDone = false
+		if step == "travel" {
+			slot.SecondAt = 0
+			slot.SecondDone = false
+		}
+		acc.Slots[step] = slot
+	}
+}
+
+// placeResumeTimeline lays the selected slots out on one shared timeline, in the
+// given order, and returns their planned times. A zero time means the slot
+// cannot be placed before its latest time. The layout is tried twice: first
+// keeping 30 minutes between the tasks of one account, then without that rule;
+// the attempt that drops fewer slots wins, so relaxing the 30-minute rule never
+// wastes a lottery seat. Each event also keeps 30 minutes from the account's
+// other pending slots of the day (candidate.busy); when that would push it
+// past its latest time the event falls back to its un-avoided position.
+func placeResumeTimeline(events []*resumeCandidate, latest map[string]time.Time, now time.Time) []time.Time {
+	firstTask := events[0].step
+	firstCount := 0
+	for firstCount < len(events) && events[firstCount].step == firstTask {
+		firstCount++
+	}
+	// 基础间距让全部事件铺满最早任务的剩余时间，并限制在 [40s, 10min]。
+	var spacing time.Duration
+	if room := latest[firstTask].Sub(now) - resumeJitterMin; room > 0 {
+		spacing = time.Duration(int64(room) * 4 / (5 * int64(len(events))))
+	}
+	if spacing > resumeSpacingMax {
+		spacing = resumeSpacingMax
+	}
+	if spacing < autoAccountGapMin {
+		spacing = autoAccountGapMin
+	}
+	// 最坏情况（首个事件 +90s、每个间距 +25%）也必须在该任务最晚时刻前放下，
+	// 否则把间距收紧到刚好放得下；40 秒是硬下限，不再往下压。
+	for i, candidate := range events {
+		if i+1 < len(events) && events[i+1].step == candidate.step {
+			continue
+		}
+		if i == 0 {
+			continue
+		}
+		fit := (latest[candidate.step].Sub(now) - resumeJitterMax) / (time.Duration(i) * 5 / 4)
+		if fit < autoAccountGapMin {
+			fit = autoAccountGapMin
+		}
+		if fit < spacing {
+			spacing = fit
+		}
+	}
+	// 首个事件的抖动上限同样按最坏情况收紧，保证后面的事件仍落在最晚时刻之前。
+	firstHi := resumeJitterMax
+	if limit := latest[firstTask].Sub(now) - time.Duration(firstCount-1)*spacing*5/4; limit < firstHi {
+		firstHi = limit
+	}
+	if firstHi < resumeJitterMin {
+		firstHi = resumeJitterMin
+	}
+
+	place := func(keepAccountGap bool) []time.Time {
+		ats := make([]time.Time, len(events))
+		lastByUID := make(map[string]time.Time)
+		var prev time.Time
+		for i, candidate := range events {
+			var at time.Time
+			if i == 0 {
+				at = now.Add(dailyRandDurationSeconds(resumeJitterMin, firstHi))
+				if at.After(candidate.latest) {
+					at = candidate.latest
+				}
+			} else {
+				gap := spacing + dailyRandDurationSeconds(0, spacing/2) - spacing/4
+				if gap < autoAccountGapMin {
+					gap = autoAccountGapMin
+				}
+				at = prev.Add(gap)
+				if keepAccountGap {
+					if last := lastByUID[candidate.uid]; !last.IsZero() && at.Before(last.Add(dailyPlanMinSlotGap)) {
+						at = last.Add(dailyPlanMinSlotGap)
+					}
+				}
+			}
+			// 避让该账号当天尚未执行的其它槽位（30 分钟）；避让后放不下则对这一事件放弃避让，
+			// 不因此减少可完成数量。
+			if resumeHitsBusy(at, candidate.busy) {
+				if pushed, ok := resumeAvoidBusy(at, candidate.busy, candidate.latest); ok {
+					at = pushed
+				}
+			}
+			if candidate.start.After(at) {
+				at = candidate.start
+			}
+			if at.After(candidate.latest) {
+				// 放不下：不占时间线，也不压缩后面的间隔。
+				continue
+			}
+			ats[i] = at
+			prev = at
+			lastByUID[candidate.uid] = at
+		}
+		return ats
+	}
+	dropped := func(ats []time.Time) int {
+		count := 0
+		for _, at := range ats {
+			if at.IsZero() {
+				count++
+			}
+		}
+		return count
+	}
+	withGap := place(true)
+	withoutGap := place(false)
+	if dropped(withoutGap) < dropped(withGap) {
+		return withoutGap
+	}
+	return withGap
+}
+
+// resumeLatestForSlot returns the latest placeable time for one missed slot:
+// min(display window end, official deadline - 2m). It never falls back past the
+// execution window when that window has already closed; the caller marks such a
+// slot expired instead of forcing it into a late time.
+func resumeLatestForSlot(step string, slot TaskSlotPlan, day time.Time) time.Time {
+	_, end := displaySlotWindow(step, day)
 	latest := end
 	deadline := time.Time{}
 	if slot.DeadlineAt > 0 {
@@ -633,15 +956,16 @@ func resumeLatestForSlot(step string, slot TaskSlotPlan, day, now time.Time) tim
 		deadline = time.Unix(at, 0).In(cstZone)
 	}
 	if !deadline.IsZero() {
-		if limit := deadline.Add(-2 * time.Minute); latest.IsZero() || !latest.After(now) || limit.Before(latest) {
+		if limit := deadline.Add(-2 * time.Minute); latest.IsZero() || limit.Before(latest) {
 			latest = limit
 		}
 	}
-	if latest.IsZero() || !latest.After(now) {
-		if !deadline.IsZero() {
-			latest = deadline.Add(-time.Minute)
-		} else {
-			latest = end
+	// 旅行第一趟恢复重抽最晚到 21:30；给第二趟回收留出时间。
+	// 该上界只用于恢复重抽，不影响早上 07:30~11:30 的正常抽签，也不影响 SecondAt。
+	if step == "travel" {
+		cutoff := day.Add(21*time.Hour + 30*time.Minute)
+		if latest.IsZero() || cutoff.Before(latest) {
+			latest = cutoff
 		}
 	}
 	return latest
@@ -652,25 +976,9 @@ const (
 	resumeJitterMax = 90 * time.Second
 )
 
-// resumeJitter returns a random 15..90s stagger, clamped to the room left
-// before upper so it can never make a still-placeable step expire.
-func resumeJitter(lower, upper time.Time) time.Duration {
-	room := upper.Sub(lower)
-	if room <= 0 {
-		return 0
-	}
-	maxJitter := int64(room / time.Second)
-	if maxSec := int64(resumeJitterMax / time.Second); maxJitter > maxSec {
-		maxJitter = maxSec
-	}
-	if maxJitter <= 0 {
-		return 0
-	}
-	minJitter := int64(resumeJitterMin / time.Second)
-	if maxJitter <= minJitter {
-		return time.Duration(dailyCryptoInt64n(maxJitter+1)) * time.Second
-	}
-	return time.Duration(minJitter+dailyCryptoInt64n(maxJitter-minJitter+1)) * time.Second
+// resumeTokenJitter 是续期槽位的启动重排抖动：固定 15~90 秒，不受执行窗限制。
+func resumeTokenJitter() time.Duration {
+	return dailyRandDurationSeconds(resumeJitterMin, resumeJitterMax)
 }
 
 // UpdateCarrySlot applies fn to a carried blackcat slot and persists the result.
@@ -859,6 +1167,33 @@ func (m *DailyPlanManager) AccountCount() int {
 		return 0
 	}
 	return len(m.plan.Accounts)
+}
+
+// TokenSlotSnapshot 持锁拷贝各账号的令牌槽位与“已补排续期”标记，供调度器在锁外扫描，
+// 避免与并发的槽位更新、账号增删形成并发读写。
+func (m *DailyPlanManager) TokenSlotSnapshot() (slots map[string]TaskSlotPlan, carried map[string]bool) {
+	if m == nil {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.plan == nil {
+		return nil, nil
+	}
+	slots = make(map[string]TaskSlotPlan, len(m.plan.Accounts))
+	for uid, acc := range m.plan.Accounts {
+		if uid == "" || acc == nil {
+			continue
+		}
+		if slot, ok := acc.Slots["token"]; ok {
+			slots[uid] = slot
+		}
+	}
+	carried = make(map[string]bool, len(m.plan.CarryToken))
+	for uid := range m.plan.CarryToken {
+		carried[uid] = true
+	}
+	return slots, carried
 }
 
 // Snapshot deep-clones the plan so the scheduler can scan it without racing a
@@ -1801,7 +2136,19 @@ func writeDailyPlanAtomic(path string, plan *DailyPlan) error {
 		os.Remove(tmp)
 		return err
 	}
-	return nil
+	return syncDailyPlanDir(dir)
+}
+
+func syncDailyPlanDir(dir string) error {
+	if dir == "" || runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func loadDailyPlanFile(path string) (*DailyPlan, error) {

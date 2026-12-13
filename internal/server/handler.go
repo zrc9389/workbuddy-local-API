@@ -29,6 +29,7 @@ type Config struct {
 	Spool              *spool.Store
 	Pressure           func() bool
 	LogsEnabled        bool
+	Version            string
 	NextCreditRecovery func(time.Time) time.Time
 	ModelPolicy        *modelpolicy.Store
 	History            *conversation.Store

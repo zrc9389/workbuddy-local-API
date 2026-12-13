@@ -271,8 +271,8 @@ func TestMobileLastRunUsesManualOnly(t *testing.T) {
 func TestMobileTasksRunStepsAndTokenPreRunTotals(t *testing.T) {
 	accounts := pool.New("")
 	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-ok", Nickname: "OkUser"})
-	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-paused", Nickname: "PausedUser"})
-	accounts.SetManualDisabled("u-paused", true)
+	accounts.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-disabled", Nickname: "DisabledUser"})
+	accounts.SetManualDisabled("u-disabled", true)
 	var ran []string
 	var ranMu sync.Mutex
 	svc := maintenance.New(accounts, func(_ context.Context, step, uid string) (string, error) {
@@ -295,8 +295,11 @@ func TestMobileTasksRunStepsAndTokenPreRunTotals(t *testing.T) {
 	if steps[0]["state"] != "no_permission" || steps[0]["locked"] != true {
 		t.Fatalf("01 token must stay no_permission+locked: %+v", steps[0])
 	}
-	if steps[0]["total"] != 2 || steps[0]["paused_accounts"] != 1 {
-		t.Fatalf("01 token pre-run totals=%+v want total=2 paused_accounts=1", steps[0])
+	if steps[0]["total"] != 2 {
+		t.Fatalf("01 token pre-run totals=%+v want total=2", steps[0])
+	}
+	if _, exists := steps[0]["paused_accounts"]; exists {
+		t.Fatalf("paused_accounts must be removed: %+v", steps[0])
 	}
 
 	// Token single-step manual run must be strictly 403 Forbidden.

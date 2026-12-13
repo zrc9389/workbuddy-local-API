@@ -90,14 +90,14 @@ class OverviewCardsTest {
     }
 
     @Test
-    fun preRenderedPausedIsolatedAndBannedSegmentsShowBeforeAnyExecution() {
+    fun preRenderedDisabledIsolatedAndBannedSegmentsShowBeforeAnyExecution() {
         val step = MaintenanceStep(
             code = "05",
             title = "成长任务",
             state = MaintenanceState.WAITING,
             progress = 0f,
             detail = "0/6",
-            pausedAccountsCount = 1,
+            disabledSkippedCount = 1,
             isolatedAccountsCount = 1,
             bannedAccountsCount = 1,
             totalCount = 6,

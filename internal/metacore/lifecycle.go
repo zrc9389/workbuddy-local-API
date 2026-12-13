@@ -29,27 +29,6 @@ func (m *Manager) Ensure(ctx context.Context) error {
 	return m.ensure(ctx)
 }
 
-// EnsureAccount is a no-op for accounts not bound by this manager. All account
-// HTTP operations (chat, refresh, credit, tasks) should call this same hook.
-func (m *Manager) EnsureAccount(ctx context.Context, uid string) error {
-	if m == nil {
-		return nil
-	}
-	m.mu.Lock()
-	bound := false
-	for _, b := range m.state.Bindings {
-		if b.UID == uid {
-			bound = true
-			break
-		}
-	}
-	m.mu.Unlock()
-	if !bound {
-		return nil
-	}
-	return m.Ensure(ctx)
-}
-
 // AcquireAccount is the demand-lifecycle contract. The caller MUST hold release
 // until response Body.Close (or RoundTrip error), not merely until headers arrive.
 // Operation serialization makes idle-stop and configuration changes atomic with

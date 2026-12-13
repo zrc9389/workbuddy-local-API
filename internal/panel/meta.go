@@ -115,7 +115,7 @@ func (p *Panel) populateNodeBindingStats(result *metacore.NodesResponse) {
 			return true
 		}
 		st, ok := p.cfg.Pool.Status(uid)
-		return ok && !st.Disabled && !st.ManualDisabled && !st.Paused && !st.DeletionPending
+		return ok && !st.Disabled && !st.ManualDisabled && !st.DeletionPending
 	})
 }
 
@@ -236,30 +236,6 @@ func (p *Panel) MetaSubscriptions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.writeMetaInventory(w, http.StatusOK, map[string]any{"ok": true, "subscription": subscription})
-		return
-	case "refresh_all":
-		subscriptions := m.Subscriptions()
-		results := make([]map[string]any, 0, len(subscriptions))
-		failed := 0
-		for _, subscription := range subscriptions {
-			item := map[string]any{"id": subscription.ID, "name": subscription.Name, "ok": true}
-			result, err := m.RefreshSubscription(ctx, subscription.ID)
-			if err != nil {
-				failed++
-				item["ok"] = false
-				item["error"] = err.Error()
-			} else {
-				item["result"] = result
-			}
-			results = append(results, item)
-		}
-		p.writeMetaInventory(w, http.StatusOK, map[string]any{
-			"ok":        failed == 0,
-			"total":     len(subscriptions),
-			"completed": len(subscriptions) - failed,
-			"failed":    failed,
-			"results":   results,
-		})
 		return
 	case "refresh":
 		if v.ID == "" {
@@ -465,6 +441,18 @@ func (p *Panel) MetaStats(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, m.Stats())
 }
+
+// accountNodeUnbound reports whether the account is still waiting for its
+// first node binding. It must be captured before MetaBind mutates the account
+// so a node switch on an already-bound account does not trigger onboarding.
+func (p *Panel) accountNodeUnbound(uid string) bool {
+	if p == nil || p.cfg.Pool == nil {
+		return false
+	}
+	st, ok := p.cfg.Pool.Status(strings.TrimSpace(uid))
+	return ok && st.ImportCooldown
+}
+
 func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 	m := p.metaManager(w)
 	if m == nil {
@@ -492,6 +480,7 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
 	ctx = metacore.WithApplyWait(ctx, 15*time.Second)
+	wasNodeUnbound := p.accountNodeUnbound(a.UID)
 	b, err := m.BindWithForce(ctx, a.UID, v.Node, v.Force, func(proxy string) error {
 		if m.Status().Demo {
 			return nil
@@ -522,7 +511,7 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	name := p.accountDisplayName(a.UID)
-	p.afterAccountBound(a.UID)
+	p.afterAccountBound(a.UID, wasNodeUnbound)
 	p.recordOps(opslog.Event{
 		Time:    time.Now(),
 		Kind:    opslog.KindEgressBinding,
@@ -544,10 +533,11 @@ func (p *Panel) MetaBind(w http.ResponseWriter, r *http.Request) {
 }
 
 // afterAccountBound must run only after the account-level proxy has been
-// persisted successfully. It repairs skip rows for today's remaining windows and
+// persisted successfully, and only when this bind ended the account's initial
+// node-unbound cooldown. It repairs skip rows for today's remaining windows and
 // starts exactly one balance refresh; refresh failure never rolls back the bind.
-func (p *Panel) afterAccountBound(uid string) {
-	if p == nil || p.cfg.Scheduler == nil {
+func (p *Panel) afterAccountBound(uid string, wasNodeUnbound bool) {
+	if p == nil || p.cfg.Scheduler == nil || !wasNodeUnbound {
 		return
 	}
 	uid = strings.TrimSpace(uid)

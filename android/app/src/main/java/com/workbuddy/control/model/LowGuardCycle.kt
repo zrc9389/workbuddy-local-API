@@ -2,7 +2,7 @@ package com.workbuddy.control.model
 
 enum class LowGuardState(val label: String) {
     LOW_GUARD("低额保护"),
-    FORCE_ENABLED("强制启用"),
+    FORCE_ENABLED("强行启用"),
     MANUAL_DISABLED("手动停用"),
     ;
 

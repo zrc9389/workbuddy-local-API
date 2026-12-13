@@ -344,7 +344,7 @@ fun maintenanceColor(state: MaintenanceState, ok: Color, warning: Color, error: 
 
 fun operationStateTone(state: String): StatusTone = when (state.trim().lowercase()) {
     "done", "ok", "success", "succeeded", "running", "healthy", "normal", "completed" -> StatusTone.GREEN
-    "warn", "warning", "low_quota", "low", "cooling", "cooldown", "conflict" -> StatusTone.AMBER
+    "warn", "warning", "low_quota", "low", "cooling", "cooldown" -> StatusTone.AMBER
     "skipped", "disabled_skipped", "skipped_disabled" -> StatusTone.AMBER
     "error", "failed", "fail", "fault", "blocked", "disabled", "expired", "locked", "banned", "封号" -> StatusTone.RED
     "dormant", "sleep", "waiting", "pending", "pending_run", "no_permission" -> StatusTone.GRAY
@@ -359,13 +359,12 @@ fun operationStateLabel(state: String): String = when (state.trim().lowercase())
     "skipped" -> "跳过"
     "disabled_skipped", "skipped_disabled" -> "停用跳过"
     "waiting", "pending" -> "待执行"
-    "paused", "suspend", "suspended" -> "已暂停"
+    "paused", "suspend", "suspended" -> "已停用"
     "blocked", "locked", "isolated", "token_isolated" -> "令牌隔离"
     "banned", "account_banned", "banned_account", "封号" -> "封号"
     "warning", "warn" -> "告警"
     "low_quota", "low" -> "低额"
     "cooling", "cooldown" -> "冷却"
-    "conflict" -> "冲突"
     "disabled" -> "已停用"
     "expired" -> "超时"
     "dormant", "sleep" -> "休眠"

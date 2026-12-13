@@ -1,7 +1,10 @@
 package pool
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -149,5 +152,103 @@ func TestForceEnabledSuppressesAutoLowGuardWarn(t *testing.T) {
 	p.SetCredits("u", 4, 1000)
 	if calls != 0 {
 		t.Fatalf("forced account must not emit duplicate automatic low-guard WARN, got %d", calls)
+	}
+}
+
+type blockingSnapshotStore struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingSnapshotStore) SaveState([]byte) {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+}
+
+func (s *blockingSnapshotStore) LoadState() ([]byte, bool) { return nil, false }
+
+func TestManualGuardUnlocksBeforePersistence(t *testing.T) {
+	cases := []struct {
+		name  string
+		apply func(*Pool)
+	}{
+		{name: "manual disabled", apply: func(p *Pool) { p.SetManualDisabled("u", true) }},
+		{name: "force enabled", apply: func(p *Pool) { _ = p.SetForceEnabled("u", true) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.json")
+			p := New(path)
+			defer p.Close()
+			p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u"})
+			store := &blockingSnapshotStore{entered: make(chan struct{}), release: make(chan struct{})}
+			p.SetStore(store)
+
+			done := make(chan struct{})
+			go func() {
+				tc.apply(p)
+				close(done)
+			}()
+			select {
+			case <-store.entered:
+			case <-time.After(time.Second):
+				t.Fatal("setter did not reach persistence")
+			}
+
+			statusRead := make(chan struct{})
+			go func() {
+				_, _ = p.Status("u")
+				close(statusRead)
+			}()
+			select {
+			case <-statusRead:
+			case <-time.After(300 * time.Millisecond):
+				close(store.release)
+				<-done
+				t.Fatal("p.mu remained locked while persistence was blocked")
+			}
+			close(store.release)
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("setter did not finish after persistence release")
+			}
+		})
+	}
+}
+
+func TestPersistRejectsOlderSnapshotAfterNewer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	p := New(path)
+	defer p.Close()
+	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u"})
+
+	p.mu.Lock()
+	older := p.persistSnapshotLocked()
+	p.mu.Unlock()
+
+	p.mu.Lock()
+	p.byUID["u"].forceEnabled = true
+	p.dirty.Store(true)
+	newer := p.persistSnapshotLocked()
+	p.mu.Unlock()
+
+	if !p.writePersistSnapshot(newer) {
+		t.Fatal("newer snapshot failed to persist")
+	}
+	if !p.writePersistSnapshot(older) {
+		t.Fatal("stale snapshot was treated as a persistence failure")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sf stateFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		t.Fatal(err)
+	}
+	if !sf.Accounts["u"].ForceEnabled {
+		t.Fatal("older snapshot overwrote newer on-disk state")
 	}
 }

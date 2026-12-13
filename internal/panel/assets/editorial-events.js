@@ -112,7 +112,7 @@ export function handleDataAction(el, ev) {
             if (typeof globalObj.probeAccountPickerNodes === 'function') globalObj.probeAccountPickerNodes();
             return true;
         case 'refresh-account-subs':
-            if (typeof globalObj.refreshAccountPickerSubs === 'function') globalObj.refreshAccountPickerSubs();
+            if (typeof globalObj.refreshActiveSubscription === 'function') globalObj.refreshActiveSubscription();
             return true;
         case 'toggle-account-manual':
             if (typeof globalObj.toggleAccountManual === 'function') globalObj.toggleAccountManual(el.dataset.uid, el);
@@ -218,10 +218,6 @@ export function handleDataAction(el, ev) {
             hintStageTransition(wb?.selectedPackageUid ? 'drill-out' : 'tab-swap');
             if (wb) {
                 wb.packageView = el.dataset.view;
-                if (el.dataset.expiring !== undefined) {
-                    wb.packageExpiringOnly = el.dataset.expiring === 'true';
-                    wb.packageAccountPage = 0;
-                }
             }
             if (typeof globalObj.renderEditorialStage === 'function') globalObj.renderEditorialStage(true);
             return true;

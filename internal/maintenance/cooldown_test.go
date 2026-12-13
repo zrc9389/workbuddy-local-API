@@ -86,7 +86,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 		cs.RecordOutputConfirmed("token", tc.existingUID, "历史Token记录", base.Add(-time.Hour))
 		for _, uid := range []string{tc.existingUID, tc.freshUID} {
 			aTok := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: uid, ExpiresAt: tc.expiresAt}
-			if skip, reason, tag := cs.ShouldSkip("token", uid, aTok, false, base); !skip || tag != "cooldown" || !strings.Contains(reason, "24 小时") {
+			if skip, reason, tag := cs.ShouldSkip("token", uid, aTok, false, base); !skip || tag != SkipReasonNotDue || !strings.Contains(reason, "24 小时") {
 				t.Fatalf("%s token %s should skip at >=24h, got (%v,%q,%q)", tc.name, uid, skip, reason, tag)
 			}
 		}
@@ -107,7 +107,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	if skip, _, tag := cs.ShouldSkip("token", forcedUID, aForced, false, base.Add(time.Minute)); skip || tag != "forced_refresh_retry" {
 		t.Fatalf("failed forced refresh must allow exactly one retry, got skip=%v tag=%q", skip, tag)
 	}
-	if skip, reason, tag := cs.ShouldSkip("token", forcedUID, aForced, false, base.Add(2*time.Minute)); !skip || tag != "cooldown" || !strings.Contains(reason, "耗尽") {
+	if skip, reason, tag := cs.ShouldSkip("token", forcedUID, aForced, false, base.Add(2*time.Minute)); !skip || tag != SkipReasonNotDue || !strings.Contains(reason, "耗尽") {
 		t.Fatalf("forced refresh and retry must be exhausted, got (%v,%q,%q)", skip, reason, tag)
 	}
 	now = base.Add(3 * time.Minute)
@@ -115,7 +115,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload forced CooldownStore: %v", err)
 	}
-	if skip, _, tag := reloaded.ShouldSkip("token", forcedUID, aForced, false, base.Add(3*time.Minute)); !skip || tag != "cooldown" {
+	if skip, _, tag := reloaded.ShouldSkip("token", forcedUID, aForced, false, base.Add(3*time.Minute)); !skip || tag != SkipReasonNotDue {
 		t.Fatalf("reloaded store must retain exhausted state, got skip=%v tag=%q", skip, tag)
 	}
 	now = time.Unix(forcedExp, 0).Add(time.Hour)
@@ -127,7 +127,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	if !ok || expiredEntry.ForcedAttemptExp != forcedExp || expiredEntry.ForcedAttemptCount != 2 {
 		t.Fatalf("expired forced attempt was not retained: ok=%v entry=%+v", ok, expiredEntry)
 	}
-	if skip, _, tag := expiredReload.ShouldSkip("token", forcedUID, aForced, false, now); !skip || tag != "cooldown" {
+	if skip, _, tag := expiredReload.ShouldSkip("token", forcedUID, aForced, false, now); !skip || tag != SkipReasonNotDue {
 		t.Fatalf("expired forced attempt retriggered after reload, got skip=%v tag=%q", skip, tag)
 	}
 
@@ -141,7 +141,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	if skip, _, tag := cs.ShouldSkip("token", legacyUID, aLegacy, false, base); skip || tag != "forced_refresh_retry" {
 		t.Fatalf("legacy attempt count must map to retry, got skip=%v tag=%q", skip, tag)
 	}
-	if skip, _, tag := cs.ShouldSkip("token", legacyUID, aLegacy, false, base.Add(time.Minute)); !skip || tag != "cooldown" {
+	if skip, _, tag := cs.ShouldSkip("token", legacyUID, aLegacy, false, base.Add(time.Minute)); !skip || tag != SkipReasonNotDue {
 		t.Fatalf("legacy attempt exhausted after retry, got skip=%v tag=%q", skip, tag)
 	}
 
@@ -153,7 +153,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 		t.Fatalf("expected initial <24h forced refresh, got skip=%v tag=%q", skip, tag)
 	}
 	cs.RecordOutputConfirmed("token", successUID, "刷新成功但有效期未变", base.Add(5*time.Minute))
-	if skip, reason, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base.Add(10*time.Minute)); !skip || tag != "cooldown" || !strings.Contains(reason, "已刷新成功") {
+	if skip, reason, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base.Add(10*time.Minute)); !skip || tag != SkipReasonNotDue || !strings.Contains(reason, "已刷新成功") {
 		t.Fatalf("same ExpiresAt success must stay locked, got (%v,%q,%q)", skip, reason, tag)
 	}
 	cs.mu.Lock()
@@ -167,7 +167,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload success CooldownStore: %v", err)
 	}
-	if skip, _, tag := successReload.ShouldSkip("token", successUID, aSuccess, false, now); !skip || tag != "cooldown" {
+	if skip, _, tag := successReload.ShouldSkip("token", successUID, aSuccess, false, now); !skip || tag != SkipReasonNotDue {
 		t.Fatalf("reloaded success marker must stay locked, got skip=%v tag=%q", skip, tag)
 	}
 
@@ -179,7 +179,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 	if skip, _, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base.Add(16*time.Minute)); skip || tag != "forced_refresh_retry" {
 		t.Fatalf("new ExpiresAt must allow one failed retry, got skip=%v tag=%q", skip, tag)
 	}
-	if skip, _, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base.Add(17*time.Minute)); !skip || tag != "cooldown" {
+	if skip, _, tag := cs.ShouldSkip("token", successUID, aSuccess, false, base.Add(17*time.Minute)); !skip || tag != SkipReasonNotDue {
 		t.Fatalf("new ExpiresAt attempts must exhaust after retry, got skip=%v tag=%q", skip, tag)
 	}
 
@@ -225,7 +225,7 @@ func TestCooldownWindowsAndTokenForcedRefreshOnce(t *testing.T) {
 		{uid: "u-tok-negative-exp", exp: -1},
 	} {
 		zeroAuth := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: tc.uid, ExpiresAt: tc.exp}
-		if skip, reason, tag := cs.ShouldSkip("token", tc.uid, zeroAuth, false, base); !skip || tag != "cooldown" || !strings.Contains(reason, "未知") {
+		if skip, reason, tag := cs.ShouldSkip("token", tc.uid, zeroAuth, false, base); !skip || tag != SkipReasonNotDue || !strings.Contains(reason, "未知") {
 			t.Fatalf("expected invalid ExpiresAt %d to wait for reactive 401 refresh, got (%v,%q,%q)", tc.exp, skip, reason, tag)
 		}
 		if skip, _, _ := cs.ShouldSkip("token", tc.uid, zeroAuth, false, base.Add(10*24*time.Hour)); !skip {

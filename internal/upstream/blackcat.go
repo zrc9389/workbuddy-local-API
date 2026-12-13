@@ -129,30 +129,6 @@ func (c *Client) HeatmapYesterdayMissed(a *auth.Auth) (bool, error) {
 	return false, nil
 }
 
-// HeatmapTodayScore 读取今日（北京时间 CST）热力图真实活跃分（>0 表示服务端已计分）。
-func (c *Client) HeatmapTodayScore(a *auth.Auth) (int, error) {
-	today := time.Now().In(cstZone).Format("2006-01-02")
-	data, err := c.growthJSON(a, http.MethodGet, "/activity/growth/heatmap", nil)
-	if err != nil {
-		return 0, err
-	}
-	var resp struct {
-		Cells []struct {
-			Date  string `json:"date"`
-			Score int    `json:"score"`
-		} `json:"cells"`
-	}
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return 0, err
-	}
-	for _, cell := range resp.Cells {
-		if len(cell.Date) >= 10 && cell.Date[:10] == today {
-			return cell.Score, nil
-		}
-	}
-	return 0, nil
-}
-
 // UseMakeupCard 对指定日期使用补签卡（保住连登连续天数；无卡返回业务错误）。
 func (c *Client) UseMakeupCard(a *auth.Auth, date string) error {
 	_, err := c.growthJSON(a, http.MethodPost, "/activity/growth/makeup-cards/use",

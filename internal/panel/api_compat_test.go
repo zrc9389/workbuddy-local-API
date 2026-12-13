@@ -36,16 +36,7 @@ func TestCompatRoutesAndPersonalization(t *testing.T) {
 		}
 	}
 
-	// 3. POST /panel/api/accounts/refresh
-	{
-		rec := httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/accounts/refresh", strings.NewReader(`{}`)))
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"local_only":true`) {
-			t.Fatalf("POST /panel/api/accounts/refresh must return local snapshot, returned %d: %s", rec.Code, rec.Body.String())
-		}
-	}
-
-	// 4. GET /panel/api/tasks
+	// 3. GET /panel/api/tasks
 	{
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/api/tasks", nil))
@@ -54,7 +45,7 @@ func TestCompatRoutesAndPersonalization(t *testing.T) {
 		}
 	}
 
-	// 5. POST /panel/api/tasks
+	// 4. POST /panel/api/tasks
 	{
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/tasks", strings.NewReader(`{}`)))
@@ -63,19 +54,7 @@ func TestCompatRoutesAndPersonalization(t *testing.T) {
 		}
 	}
 
-	// 6. GET /panel/api/capabilities
-	{
-		rec := httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/api/capabilities", nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET /panel/api/capabilities returned %d", rec.Code)
-		}
-		if !strings.Contains(rec.Body.String(), `"logs"`) {
-			t.Fatalf("GET /panel/api/capabilities missing logs field: %s", rec.Body.String())
-		}
-	}
-
-	// 7. GET & POST /panel/api/model_policy
+	// 6. GET & POST /panel/api/model_policy
 	{
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/api/model_policy", nil))
@@ -89,7 +68,7 @@ func TestCompatRoutesAndPersonalization(t *testing.T) {
 		}
 	}
 
-	// 8. GET & POST /panel/api/customization
+	// 7. GET & POST /panel/api/customization
 	{
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/customization", strings.NewReader(`{"slogan":"极简空间感知与硬件共鸣","theme":"dark","musicMode":"ambient"}`)))
@@ -107,7 +86,7 @@ func TestCompatRoutesAndPersonalization(t *testing.T) {
 		}
 	}
 
-	// 9. POST /panel/api/preferences 扩展存储
+	// 8. POST /panel/api/preferences 扩展存储
 	{
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/preferences", strings.NewReader(`{"theme":"dark","custom_text":"测试扩展文案"}`)))
@@ -125,7 +104,7 @@ func TestCompatRoutesAndPersonalization(t *testing.T) {
 		}
 	}
 
-	// 10. POST /panel/api/refresh & POST /panel/api/sync
+	// 9. POST /panel/api/refresh
 	{
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/refresh", strings.NewReader(`{}`)))
@@ -136,10 +115,5 @@ func TestCompatRoutesAndPersonalization(t *testing.T) {
 			t.Fatalf("POST /panel/api/refresh must report local-only refresh: %s", rec.Body.String())
 		}
 
-		rec = httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/sync", strings.NewReader(`{}`)))
-		if rec.Code != http.StatusNotImplemented {
-			t.Fatalf("POST /panel/api/sync must report unavailable sync, returned %d", rec.Code)
-		}
 	}
 }

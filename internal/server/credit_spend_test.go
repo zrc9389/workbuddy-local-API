@@ -31,7 +31,8 @@ func TestChatCreditSpendStreamOnce(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 200, sseCreditUsage, true
 	})
-	p := creditPool("u-stream", 100)
+	// 校准值 5 时估算展示阈值为 1，本请求消耗 1.2 积分，达到阈值进入估算展示。
+	p := creditPool("u-stream", 5)
 	h := NewHandler(Config{Pool: p, Upstream: up})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
@@ -40,8 +41,8 @@ func TestChatCreditSpendStreamOnce(t *testing.T) {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
 	}
 	st, _ := p.Status("u-stream")
-	if st.Credits != 98 || !st.CreditsEstimated || st.TokenUsage.RequestCount != 1 {
-		t.Fatalf("stream status=%+v, want credits=98 and exactly one attempt", st)
+	if st.Credits != 3 || !st.CreditsEstimated || st.TokenUsage.RequestCount != 1 {
+		t.Fatalf("stream status=%+v, want credits=3 and exactly one attempt", st)
 	}
 }
 
@@ -58,8 +59,9 @@ func TestChatCreditSpendNonStreamOnce(t *testing.T) {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
 	}
 	st, _ := p.Status("u-sync")
-	if st.Credits != 99 || !st.CreditsEstimated || st.TokenUsage.RequestCount != 1 {
-		t.Fatalf("sync status=%+v, want credits=99 and exactly one attempt", st)
+	// 校准值 100 时阈值为 20，消耗 1 积分未达阈值，余额仍按精确值展示。
+	if st.Credits != 99 || st.CreditsEstimated || st.TokenUsage.RequestCount != 1 {
+		t.Fatalf("sync status=%+v, want credits=99, exact balance and exactly one attempt", st)
 	}
 }
 
@@ -85,7 +87,7 @@ func TestChatCreditSpendRetryOnlyCountsUsageAttempt(t *testing.T) {
 	if bad.Credits != 2000 || bad.TokenUsage.RequestCount != 1 {
 		t.Fatalf("failed attempt must not spend credit: %+v", bad)
 	}
-	if good.Credits != 999 || !good.CreditsEstimated || good.TokenUsage.RequestCount != 1 {
+	if good.Credits != 999 || good.CreditsEstimated || good.TokenUsage.RequestCount != 1 {
 		t.Fatalf("retry attempt should spend exactly once: %+v", good)
 	}
 }

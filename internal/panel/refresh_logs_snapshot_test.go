@@ -48,7 +48,7 @@ func TestRefreshLogsSnapshotMatchesSummaryEndpointAndKeepsStableIDs(t *testing.T
 
 	p := New(Config{RequestLog: rec, OpsLog: ops})
 	refreshRec := httptest.NewRecorder()
-	p.globalRefresh(refreshRec, httptest.NewRequest(http.MethodPost, "/panel/api/refresh", strings.NewReader(`{}`)))
+	p.syncLocalPanelData(refreshRec, httptest.NewRequest(http.MethodPost, "/panel/api/refresh", strings.NewReader(`{}`)))
 
 	var refreshBody struct {
 		Snapshot struct {

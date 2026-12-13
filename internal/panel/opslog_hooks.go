@@ -607,7 +607,7 @@ func (p *Panel) accountDisplayName(uid string) string {
 	return logfmt.UID8(uid)
 }
 
-// RecordAccountStateOps 记录账号状态变更事件（401自动隔离停用 / 人工启停 / 复活 / 暂停 / 删除）。
+// RecordAccountStateOps 记录账号状态变更事件（401自动隔离停用 / 人工启停 / 复活 / 删除）。
 func RecordAccountStateOps(store *opslog.Store, status, source, summary, detail, uid, name, reason string) {
 	if store == nil {
 		return
@@ -652,6 +652,10 @@ func (p *Panel) recordAccountState(status, source, summary, detail, uid, name, r
 }
 
 func (p *Panel) recordSingleTaskOps(step, uid, name, status, summary, errReason string, creditsGained, durationMS int64, skipped bool, skipReason string) {
+	p.recordSingleTaskOpsDetail(step, uid, name, status, summary, errReason, "", creditsGained, durationMS, skipped, skipReason)
+}
+
+func (p *Panel) recordSingleTaskOpsDetail(step, uid, name, status, summary, errReason, detail string, creditsGained, durationMS int64, skipped bool, skipReason string) {
 	if p == nil || p.cfg.OpsLog == nil {
 		return
 	}
@@ -665,6 +669,7 @@ func (p *Panel) recordSingleTaskOps(step, uid, name, status, summary, errReason 
 		Status:        status,
 		Source:        "manual",
 		Summary:       summary,
+		Detail:        strings.TrimSpace(detail),
 		DurationMS:    durationMS,
 		CreditsGained: creditsGained,
 	}

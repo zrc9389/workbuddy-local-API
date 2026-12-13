@@ -90,6 +90,7 @@ import com.workbuddy.control.ui.screens.StepDetailScreen
 import com.workbuddy.control.ui.screens.TasksDetailScreen
 import com.workbuddy.control.ui.screens.UsageDetailScreen
 import com.workbuddy.control.ui.screens.accountDisplayColor
+import com.workbuddy.control.ui.screens.accountPoolBuckets
 import com.workbuddy.control.ui.screens.formatCooldownClock
 import com.workbuddy.control.ui.screens.formatOverviewLastRun
 import com.workbuddy.control.ui.screens.formatProviderUpdatedAt
@@ -364,7 +365,7 @@ class WorkBuddyComposeUiAuditTest {
     }
 
     @Test
-    fun overviewUnpairedEmptyStateAndFivePoolBucketsStayExclusiveWithImportCooling() {
+    fun overviewUnpairedEmptyStateAndTopFourPoolBucketsUseTieOrder() {
         var state by mutableStateOf(DashboardState())
         render {
             OverviewScreen(state = state, onOpenTasks = {}, onOpenUsage = {}, onOpenAccounts = {})
@@ -388,11 +389,86 @@ class WorkBuddyComposeUiAuditTest {
         composeRule.waitForIdle()
         tap("Overview.Hero")
 
-        val counts = listOf("Normal", "Force", "Low", "Cooling", "Abnormal").map { key ->
+        val counts = listOf("Force", "Normal", "ImportCooling", "Low").map { key ->
             textOf("Overview.Pool.$key").toInt()
         }
-        assertEquals(listOf(1, 1, 1, 2, 1), counts)
-        assertEquals(accounts.size, counts.sum())
+        assertEquals(listOf(1, 1, 1, 1), counts)
+        composeRule.onAllNodesWithTag("Overview.Pool.Cooldown", useUnmergedTree = true).assertCountEquals(0)
+        composeRule.onAllNodesWithTag("Overview.Pool.Locked", useUnmergedTree = true).assertCountEquals(0)
+        composeRule.onAllNodesWithTag("Overview.Pool.Placeholder.3", useUnmergedTree = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun overviewPoolBucketsKeepTieOrderAndUseTheSameColorsForColumnsAndBar() {
+        val force = Color(0xFF0284C7)
+        val ok = Color(0xFF10B981)
+        val warn = Color(0xFFF59E0B)
+        val idle = Color(0xFF94A3B8)
+        val accounts = listOf(
+            AccountSummary("healthy-1", "H1", AccountStatus.HEALTHY, "1", "—", LowGuardState.LOW_GUARD),
+            AccountSummary("healthy-2", "H2", AccountStatus.HEALTHY, "1", "—", LowGuardState.LOW_GUARD),
+            AccountSummary("disabled-1", "D1", AccountStatus.DISABLED, "1", "—", LowGuardState.MANUAL_DISABLED, enabled = false),
+            AccountSummary("disabled-2", "D2", AccountStatus.DISABLED, "1", "—", LowGuardState.MANUAL_DISABLED, enabled = false),
+            AccountSummary("forced", "F", AccountStatus.LOW_QUOTA, "1", "—", LowGuardState.FORCE_ENABLED),
+            AccountSummary("low", "L", AccountStatus.LOW_QUOTA, "1", "—", LowGuardState.LOW_GUARD),
+        )
+        val buckets = accountPoolBuckets(accounts, force, { status ->
+            when (status) {
+                AccountStatus.HEALTHY -> ok
+                AccountStatus.LOW_QUOTA -> warn
+                else -> idle
+            }
+        }, idle)
+
+        assertEquals(listOf("Normal", "Disabled", "Force", "Low"), buckets.map { it.key })
+        assertEquals(listOf(2, 2, 1, 1), buckets.map { it.count })
+        assertEquals(listOf(ok, idle, force, warn), buckets.map { it.color })
+
+        val placeholders = accountPoolBuckets(emptyList(), force, { ok }, idle)
+        assertEquals(4, placeholders.size)
+        assertTrue(placeholders.all { it.label.isBlank() && it.count == 0 && it.color == idle })
+    }
+
+    @Test
+    fun overviewPoolUsesFourEqualColumnsAndKeepsPlaceholdersInPlace() {
+        var accounts by mutableStateOf(
+            listOf(
+                AccountSummary("a", "A", AccountStatus.HEALTHY, "1", "—", LowGuardState.LOW_GUARD),
+                AccountSummary("b", "B", AccountStatus.LOW_QUOTA, "1", "—", LowGuardState.FORCE_ENABLED),
+                AccountSummary("c", "C", AccountStatus.LOW_QUOTA, "1", "—", LowGuardState.LOW_GUARD),
+                AccountSummary("d", "D", AccountStatus.LOCKED, "1", "—", LowGuardState.LOW_GUARD, enabled = false),
+            ),
+        )
+        render {
+            OverviewScreen(
+                state = DashboardState(paired = true, accounts = accounts),
+                onOpenTasks = {},
+                onOpenUsage = {},
+                onOpenAccounts = {},
+            )
+        }
+        tap("Overview.Hero")
+        val before = (0..3).map { index ->
+            composeRule.onNodeWithTag("Overview.Pool.Column.$index", useUnmergedTree = true).getBoundsInRoot()
+        }
+        val initialWidths = before.map { widthDp(it) }
+        assertTrue(initialWidths.maxOrNull()!! - initialWidths.minOrNull()!! < 1f)
+
+        accounts = accounts.take(2)
+        composeRule.waitForIdle()
+        val after = (0..3).map { index ->
+            composeRule.onNodeWithTag("Overview.Pool.Column.$index", useUnmergedTree = true).getBoundsInRoot()
+        }
+        before.indices.forEach { index ->
+            assertEquals(before[index].left.value, after[index].left.value, 1f)
+            assertEquals(widthDp(before[index]), widthDp(after[index]), 1f)
+        }
+        composeRule.onNodeWithText("强行启用").assertExists()
+        composeRule.onNodeWithText("正常").assertExists()
+        composeRule.onNodeWithTag("Overview.Pool.Placeholder.2", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithTag("Overview.Pool.Placeholder.3", useUnmergedTree = true).assertExists()
+        composeRule.onAllNodesWithTag("Overview.Pool.Low", useUnmergedTree = true).assertCountEquals(0)
+        composeRule.onAllNodesWithTag("Overview.Pool.Locked", useUnmergedTree = true).assertCountEquals(0)
     }
 
     @Test
@@ -510,14 +586,14 @@ class WorkBuddyComposeUiAuditTest {
     }
 
     @Test
-    fun accountsListShowsAliasBalanceAndStatusLegendWithoutPills() {
+    fun accountsListShowsAliasBalanceAndAccentBarsWithoutStatusLegend() {
         val accounts = listOf(
             AccountSummary("healthy", "正常账号", AccountStatus.HEALTHY, "2,000 积分", "剩余 20 天", LowGuardState.LOW_GUARD, 2_000, "JP-TYO-00"),
             AccountSummary("partial", "局部限流账号", AccountStatus.HEALTHY, "1,800 积分", "剩余 18 天", LowGuardState.LOW_GUARD, 1_800, "JP-TYO-05", hasModelCooldown = true),
             AccountSummary("low", "低额账号", AccountStatus.LOW_QUOTA, "1,280 积分", "剩余 4 天", LowGuardState.LOW_GUARD, 1_280, "JP-TYO-01"),
             AccountSummary("cool", "冷却账号", AccountStatus.COOLDOWN, "4,620 积分", "剩余 12 天", LowGuardState.LOW_GUARD, 4_620, "JP-TYO-02"),
             AccountSummary("expired", "过期账号", AccountStatus.EXPIRED, "0 积分", "已到期", LowGuardState.LOW_GUARD, 0, "JP-TYO-03"),
-            AccountSummary("conflict", "冲突账号", AccountStatus.CONFLICT, "8,888 积分", "剩余 9 天", LowGuardState.LOW_GUARD, 8_888, "JP-TYO-04"),
+            AccountSummary("disabled", "停用账号", AccountStatus.DISABLED, "8,888 积分", "剩余 9 天", LowGuardState.MANUAL_DISABLED, 8_888, "JP-TYO-04", enabled = false),
         )
         render {
             AccountsScreen(accounts = accounts, onOpenAccount = {})
@@ -531,12 +607,15 @@ class WorkBuddyComposeUiAuditTest {
         assertEquals("状态 低额", contentDescriptionOf("Accounts.Accent.low"))
         assertEquals("状态 限流冷却", contentDescriptionOf("Accounts.Accent.cool"))
         assertEquals("状态 过期", contentDescriptionOf("Accounts.Accent.expired"))
-        assertEquals("状态 冲突", contentDescriptionOf("Accounts.Accent.conflict"))
-        listOf("healthy", "partial", "low", "cool", "expired", "conflict").forEach { uid ->
+        assertEquals("状态 已停用", contentDescriptionOf("Accounts.Accent.disabled"))
+        listOf("healthy", "partial", "low", "cool", "expired", "disabled").forEach { uid ->
             composeRule.onAllNodesWithTag("Accounts.Status.$uid", useUnmergedTree = true).assertCountEquals(0)
         }
-        AccountStatus.values().forEach { status ->
-            composeRule.onNodeWithTag("Accounts.StatusLegend.${status.name}", useUnmergedTree = true).assertExists()
+        listOf("HEALTHY", "IMPORT_COOLDOWN", "LOW_QUOTA", "COOLDOWN", "EXPIRED", "LOCKED", "BANNED", "DISABLED").forEach { status ->
+            composeRule.onAllNodesWithTag("Accounts.StatusLegend.$status", useUnmergedTree = true).assertCountEquals(0)
+        }
+        accounts.forEach { account ->
+            composeRule.onNodeWithTag("Accounts.Accent.${account.uid}", useUnmergedTree = true).assertExists()
         }
         listOf("低积分", "冷却中", "已过期").forEach { label ->
             composeRule.onAllNodesWithText(label).assertCountEquals(0)
@@ -567,7 +646,7 @@ class WorkBuddyComposeUiAuditTest {
         }
         assertEquals("状态 冷却", contentDescriptionOf("Accounts.Accent.import"))
         composeRule.onAllNodesWithTag("Accounts.Status.import", useUnmergedTree = true).assertCountEquals(0)
-        composeRule.onNodeWithTag("Accounts.StatusLegend.IMPORT_COOLDOWN", useUnmergedTree = true).assertExists()
+        composeRule.onAllNodesWithTag("Accounts.StatusLegend.IMPORT_COOLDOWN", useUnmergedTree = true).assertCountEquals(0)
         composeRule.onAllNodesWithText("自动停用").assertCountEquals(0)
     }
 
@@ -1347,6 +1426,44 @@ class WorkBuddyComposeUiAuditTest {
                     "skipped",
                     "账号待删除，跳过成长任务",
                     skipReason = "deletion_pending",
+                ),
+                now,
+            ),
+        )
+    }
+
+    @Test
+    fun skipDescriptionKeepsTodayCompletedPrefixWithoutDuplicatingAvailability() {
+        val now = 1_765_000_000_000L
+        assertEquals(
+            "今日已完成 · 次日 00:00 可用",
+            summarizeSkipDescription(
+                MaintenanceAccountResult(
+                    "today-completed",
+                    "账号",
+                    "skipped",
+                    "今日已完成，次日 00:00 可用",
+                    skipReason = "cooldown",
+                    nextAvailableText = "次日 00:00",
+                ),
+                now,
+            ),
+        )
+    }
+
+    @Test
+    fun skipDescriptionKeepsTonightCompletedPrefixWithoutDuplicatingAvailability() {
+        val now = 1_765_000_000_000L
+        assertEquals(
+            "今夜已完成 · 03:30 可用",
+            summarizeSkipDescription(
+                MaintenanceAccountResult(
+                    "tonight-completed",
+                    "账号",
+                    "skipped",
+                    "今夜已完成，03:30 可用",
+                    skipReason = "cooldown",
+                    nextAvailableText = "03:30",
                 ),
                 now,
             ),
@@ -2145,7 +2262,7 @@ class WorkBuddyComposeUiAuditTest {
             state = MaintenanceState.WAITING,
             progress = 0f,
             detail = "0 个可执行账号完成",
-            pausedAccountsCount = 1,
+            disabledSkippedCount = 1,
             isolatedAccountsCount = 1,
             bannedAccountsCount = 1,
             totalCount = 6,
@@ -2177,7 +2294,7 @@ class WorkBuddyComposeUiAuditTest {
     }
 
     @Test
-    fun accountDetailCreditsBreakdownShowsOnlyAvailableCredits() {
+    fun accountDetailCreditsBreakdownShowsAvailableAndPackageParts() {
         val base = PreviewFixtures.accountDetails.getValue("wb-7f21")
         val detailWithExtra = base.copy(
             balanceParts = listOf(
@@ -2198,8 +2315,31 @@ class WorkBuddyComposeUiAuditTest {
         }
         composeRule.onNodeWithText("积分构成").assertExists()
         composeRule.onNodeWithText("可用积分").assertExists()
+        composeRule.onNodeWithText("首登赠送").assertExists()
+        composeRule.onNodeWithText("活动奖励").assertExists()
+        composeRule.onNodeWithTag("Account.Credits.Row.0", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithTag("Account.Credits.Row.2", useUnmergedTree = true).assertExists()
         composeRule.onAllNodesWithText("总额度").assertCountEquals(0)
         composeRule.onAllNodesWithText("余额状态").assertCountEquals(0)
+    }
+
+    @Test
+    fun accountDetailCreditsBreakdownWithoutPackagesShowsOnlyAvailableCredits() {
+        val detail = PreviewFixtures.accountDetails.getValue("wb-7f21").copy(creditPackages = emptyList())
+        render {
+            AccountDetailScreen(
+                detail = detail,
+                nodes = PreviewFixtures.nodes,
+                providers = PreviewFixtures.providers,
+                onBack = {},
+                onCycleLowGuard = {},
+                onRebind = {},
+            )
+        }
+        composeRule.onNodeWithText("积分构成").assertExists()
+        composeRule.onNodeWithText("可用积分").assertExists()
+        composeRule.onNodeWithTag("Account.Credits.Row.0", useUnmergedTree = true).assertExists()
+        composeRule.onAllNodesWithTag("Account.Credits.Row.1", useUnmergedTree = true).assertCountEquals(0)
     }
 
     @Test
@@ -2502,6 +2642,7 @@ class WorkBuddyComposeUiAuditTest {
         assertEquals(40f, heightDp(refresh), 0.5f)
         assertEquals(widthDp(refresh), widthDp(settings), 0.01f)
         assertEquals(heightDp(refresh), heightDp(settings), 0.01f)
+        assertEquals("刷新，仅拉取本地数据", contentDescriptionOf("TopBar.Refresh"))
 
         composeRule.onNodeWithTag("Tab.ACCOUNTS").performClick()
         composeRule.onNodeWithTag("Accounts.Screen").assertExists()

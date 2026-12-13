@@ -760,7 +760,7 @@ test('Todo #18, B2/B5 logs & 05 disabled skip: 24H error rate, 3-state ALL/OK/WA
     const u1Idx = taskDetHtml.indexOf('u1');
     const u4Idx = taskDetHtml.indexOf('u4');
     const u2Idx = taskDetHtml.indexOf('u2');
-    assert.ok(u3Idx >= 0 && u3Idx < u1Idx && u1Idx < u4Idx && u4Idx < u2Idx, 'detail rows must be flat sorted: failure > done > active skip > paused');
+    assert.ok(u3Idx >= 0 && u3Idx < u1Idx && u1Idx < u4Idx && u4Idx < u2Idx, 'detail rows must be flat sorted: failure > done > active skip > disabled');
     assert.match(taskDetHtml, /u3[\s\S]*?触发限流[\s\S]*?tone-fault[^>]*>报错<\/span>/);
     assert.match(taskDetHtml, /u1[\s\S]*?title="已领取旅行奖励 \(\+5\)">已领奖<\/span>[\s\S]*?tone-forced[^>]*>\+5<\/span>/);
     assert.match(taskDetHtml, /u2[\s\S]*?停用跳过[\s\S]*?text-white\/45[^>]*>停用跳过<\/span>/);

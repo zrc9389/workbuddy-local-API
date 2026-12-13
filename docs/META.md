@@ -19,7 +19,7 @@ release, err := manager.AcquireAccount(req.Context(), account.UID)
 // Every account HTTP operation (chat/refresh/credit/task) needs this hook.
 ```
 
-Unmanaged UID returns no-op release; release is idempotent. Acquire starts/restores persisted listeners and independent selections before traffic, including after a core exit. `Ensure(ctx)`, `EnsureStarted(ctx)` and `EnsureAccount(ctx,uid)` are convenience warmup APIs, NOT substitutes for leases. Never clear failed account proxy to direct. Parent wires existing session/Host/Origin/CSRF guards around handlers.
+Unmanaged UID returns no-op release; release is idempotent. Acquire starts/restores persisted listeners and independent selections before traffic, including after a core exit. `Ensure(ctx)` and `EnsureStarted(ctx)` are convenience warmup APIs, NOT substitutes for leases. Never clear failed account proxy to direct. Parent wires existing session/Host/Origin/CSRF guards around handlers.
 
 Idle stop defaults2min since last lease release: requires no leases, no node test, and a freshly empty connection snapshot. Operation lock prevents new leases racing stop/reload. Existing bindings no longer prevent idle stop. Stop requests/tasks and close bodies before `Close(ctx)`; it returns ErrBusy while sockets/leases remain instead of killing them. Caller must handle/retry errors. In-process stats survive idle stop but are not a durable ledger across application restarts.
 

@@ -120,9 +120,27 @@ class WorkBuddyApiClientTest {
             parseAccount(JSONObject("""{"uid":"a","status":"healthy","import_cooldown":true,"manual_disabled":true}""")).status,
         )
         assertEquals(
-            AccountStatus.PAUSED,
+            AccountStatus.DISABLED,
             parseAccount(JSONObject("""{"uid":"a","status":"healthy","import_cooldown":true,"paused":true}""")).status,
         )
+    }
+
+    @Test
+    fun accountPauseAliasesBecomeDisabledAndRemovedConflictStateStaysNonExceptional() {
+        listOf(
+            """{"uid":"a","status":"paused"}""",
+            """{"uid":"a","status":"suspend"}""",
+            """{"uid":"a","status":"suspended"}""",
+            """{"uid":"a","status":"healthy","paused":true}""",
+        ).forEach { payload ->
+            val account = parseAccount(JSONObject(payload))
+            assertEquals(AccountStatus.DISABLED, account.status)
+            assertEquals(StatusTone.GRAY, account.status.tone)
+        }
+
+        val legacyConflict = parseAccount(JSONObject("""{"uid":"a","status":"conflict"}"""))
+        assertEquals(AccountStatus.HEALTHY, legacyConflict.status)
+        assertEquals(StatusTone.GREEN, legacyConflict.status.tone)
     }
 
     @Test
@@ -526,7 +544,7 @@ class WorkBuddyApiClientTest {
             accounts = JSONObject(
                 """
                 {"accounts":[
-                  {"uid":"a","state":"PAUSED","paused":true,"enabled":false},
+                  {"uid":"a","state":"DISABLED","enabled":false},
                   {"uid":"b","state":"BLOCKED","banned":false,"blocked":true},
                   {"uid":"c","state":"BANNED","banned":true,"blocked":true},
                   {"uid":"d","state":"HEALTHY"}
@@ -543,15 +561,15 @@ class WorkBuddyApiClientTest {
             packages = JSONObject(),
         ).tasks.steps.single()
         assertEquals("05", fallback.code)
-        assertEquals(1, fallback.pausedAccountsCount)
+        assertEquals(0, fallback.pausedAccountsCount)
         assertEquals(1, fallback.isolatedAccountsCount)
         assertEquals(1, fallback.bannedAccountsCount)
     }
 
     @Test
-    fun buildVersionIs321WithVersionCode6() {
+    fun buildVersionIs321WithVersionCode9() {
         assertEquals("3.2.1", BuildConfig.VERSION_NAME)
-        assertEquals(6, BuildConfig.VERSION_CODE)
+        assertEquals(9, BuildConfig.VERSION_CODE)
     }
 
     @Test

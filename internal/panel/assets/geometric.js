@@ -1711,7 +1711,7 @@ export function accountImportNotice(result, baseMessage) {
             if (path === '/panel/api/customization') return 'customization';
             if (path === '/panel/api/music/action' || path === '/panel/api/music/upload') return 'music';
             if (path === '/panel/api/model_policy') return 'modelPolicy';
-            if (/^\/panel\/api\/accounts\/[^/]+\/(?:toggle_disabled|disable|enable|pause|resume|revive|remove)$/.test(path)) return 'account';
+            if (/^\/panel\/api\/accounts\/[^/]+\/(?:toggle_disabled|disable|enable|revive|remove)$/.test(path)) return 'account';
             return '';
         }
 
@@ -1794,7 +1794,6 @@ export function accountImportNotice(result, baseMessage) {
                     const banned = latestAccount.banned === true || latestAccount.state === 'BANNED';
                     account.banned = banned;
                     account.blocked = Boolean(latestAccount.blocked) || banned;
-                    account.paused = latestAccount.paused === true;
                     account.deletionPending = Boolean(latestAccount.deletion_pending);
                     account.state = banned ? 'BANNED' : (latestAccount.blocked ? 'BLOCKED' : (latestAccount.cooling ? 'COOLING' : (latestAccount.state || account.state)));
                     syncAccountCooldownFields(account, latestAccount);
@@ -1855,21 +1854,6 @@ export function accountImportNotice(result, baseMessage) {
             return false;
         }
 
-        async function decryptBundleWithKey(bundle, base64Key) {
-            try {
-                if (!window.crypto || !window.crypto.subtle) return null;
-                const rawKey = Uint8Array.from(atob(base64Key), c => c.charCodeAt(0));
-                const cryptoKey = await window.crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['decrypt']);
-                const iv = Uint8Array.from(atob(bundle.iv), c => c.charCodeAt(0));
-                const cipher = Uint8Array.from(atob(bundle.ciphertext), c => c.charCodeAt(0));
-                const plainBuf = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, cryptoKey, cipher);
-                const jsonStr = new TextDecoder().decode(plainBuf);
-                return JSON.parse(jsonStr);
-            } catch (err) {
-                console.warn('[CRYPTO] Bundle decrypt failed:', err);
-                return null;
-            }
-        }
         const MAX_LOADING_WAIT_MS = 6000; // 最长等待 6 秒保底防死锁
         const BACKEND_RETRY_INITIAL_MS = 1200;
         const BACKEND_RETRY_MAX_MS = 30000;
@@ -2036,7 +2020,6 @@ export function accountImportNotice(result, baseMessage) {
                     const banned = result.account.banned === true || result.account.state === 'BANNED';
                     account.banned = banned;
                     if (typeof result.account.blocked === 'boolean') account.blocked = result.account.blocked || banned;
-                    if (typeof result.account.paused === 'boolean') account.paused = result.account.paused;
                     if (typeof result.account.deletion_pending === 'boolean') account.deletionPending = result.account.deletion_pending;
                     if (typeof result.account.cooling === 'boolean') account.state = banned ? 'BANNED' : (result.account.blocked ? 'BLOCKED' : (result.account.cooling ? 'COOLING' : (result.account.state || account.state)));
                     syncAccountCooldownFields(account, result.account);
@@ -2103,23 +2086,6 @@ export function accountImportNotice(result, baseMessage) {
 
         function activeModelCooldowns(acc) {
             return modelCooldownRows(acc);
-        }
-
-        function cooldownKindLabel(kind) {
-            const value = String(kind || '').toLowerCase();
-            if (value === 'model_unavailable' || value === 'unavailable' || value === '11102') return '模型不可用';
-            return '6004 限流';
-        }
-
-        function remainingCooldownText(expiryMs, nowMs = Date.now()) {
-            const sec = Math.max(0, Math.ceil((expiryMs - nowMs) / 1000));
-            if (sec <= 0) return '—';
-            const hours = Math.floor(sec / 3600);
-            const minutes = Math.floor((sec % 3600) / 60);
-            const seconds = sec % 60;
-            if (hours > 0) return `${hours}小时${minutes}分`;
-            if (minutes > 0) return `${minutes}分${seconds}秒`;
-            return `${seconds}秒`;
         }
 
         function formatCooldownHms(expiryMs, nowMs = Date.now()) {
@@ -2203,10 +2169,9 @@ export function accountImportNotice(result, baseMessage) {
                         cooling: isCooling,
                         importCooldown,
                         breakerAt: '—',
-                        state: isBanned ? 'BANNED' : (raw.blocked ? 'BLOCKED' : (raw.deletion_pending ? 'DELETING' : ((raw.disabled || isManualOff) ? 'DISABLED' : (raw.paused ? 'PAUSED' : (importCooldown ? 'IMPORT_COOLDOWN' : (isCooling ? 'COOLING' : 'HEALTHY')))))),
+                        state: isBanned ? 'BANNED' : (raw.blocked ? 'BLOCKED' : (raw.deletion_pending ? 'DELETING' : ((raw.disabled || isManualOff) ? 'DISABLED' : (importCooldown ? 'IMPORT_COOLDOWN' : (isCooling ? 'COOLING' : 'HEALTHY'))))),
                         blocked: Boolean(raw.blocked) || isBanned,
                         banned: isBanned,
-                        paused: raw.paused === true,
                         egress: raw.egress || previous?.egress || '—',
                         egressNodeId: raw.egress_node_id || previous?.egressNodeId || '',
                         egressMissing: typeof raw.egress_missing === 'boolean' ? raw.egress_missing : (previous?.egressMissing === true),
@@ -2351,12 +2316,13 @@ export function accountImportNotice(result, baseMessage) {
                 const account = WBState.accounts.find(item => item.uid === row.uid);
                 if (!account || account.blocked) continue;
                 if (row.error) { account.packagesError = true; continue; }
-                const hasValidRemain = typeof row.remain === 'number' && Number.isFinite(row.remain);
-                const hasValidSize = typeof row.size === 'number' && Number.isFinite(row.size);
-                if (!hasValidRemain || !hasValidSize) { account.packagesError = true; continue; }
+                const hasValidCredits = typeof row.credits === 'number' && Number.isFinite(row.credits);
+                const hasValidTotal = typeof row.credits_total === 'number' && Number.isFinite(row.credits_total);
+                if (!hasValidCredits || !hasValidTotal) { account.packagesError = true; continue; }
                 account.packagesError = false;
-                account.balance = row.remain;
-                account.quota = row.size;
+                account.balance = row.credits;
+                account.quota = row.credits_total;
+                account.creditsEstimated = row.credits_estimated === true;
                 account.packages = Array.isArray(row.packages) ? row.packages.map(item => ({
                     ...item, total: item.size, days: item.expires_at ? Math.ceil((item.expires_at - Date.now()) / 86400000) : null
                 })) : [];
@@ -3181,10 +3147,14 @@ export function accountImportNotice(result, baseMessage) {
             const reasonKey = String(item?.skipReason || item?.skip_reason || '').toLowerCase();
             const signal = reasonKey + ' ' + clean;
             let reasonLabel;
-            if (/night|非夜间窗口|待开窗/.test(signal)) {
+            if (reasonKey === 'not_due') {
+                reasonLabel = '跳过';
+            } else if (/night|非夜间窗口|待开窗/.test(signal)) {
                 reasonLabel = '夜间窗口未开';
             } else if (/quota|次数已用完|今日已用完/.test(signal)) {
                 reasonLabel = '今日已用完';
+            } else if (/今日已完成|今夜已完成/.test(signal)) {
+                reasonLabel = /今夜已完成/.test(signal) ? '今夜已完成' : '今日已完成';
             } else if (/cooldown|冷却/.test(signal)) {
                 reasonLabel = '冷却跳过';
             } else if (/daily|dedup|自然日|当日已确认|去重/.test(signal)) {
@@ -3246,7 +3216,7 @@ export function accountImportNotice(result, baseMessage) {
             return '报错';
         }
 
-        function isPausedDetailItem(item) {
+        function isDisabledDetailItem(item) {
             return Boolean(item?.disabledSkipped || item?.disabled_skipped)
                 || String(item?.skipReason || item?.skip_reason || '').toLowerCase() === 'disabled'
                 || /停用跳过|手动停用|用户手动禁用/.test(String(item?.reason || item?.message || ''));
@@ -3261,7 +3231,7 @@ export function accountImportNotice(result, baseMessage) {
                 return 13;
             }
             if (state === 'done') return 20;
-            if (state === 'skipped') return isPausedDetailItem(item) ? 40 : 30;
+            if (state === 'skipped') return isDisabledDetailItem(item) ? 40 : 30;
             return 50;
         }
 
@@ -3388,7 +3358,6 @@ export function accountImportNotice(result, baseMessage) {
             const expiredCount = Math.max(0, Number(step?.expired || 0), failures.filter(item => item.expired).length);
             const nonTokenNonDormant = step?.name !== 'token' && backendState !== 'no_permission' && backendState !== 'dormant';
             const processedCount = Math.max(0, okCount + skippedCount + failedCount);
-            const pausedAccounts = Math.max(0, Number(step?.paused_accounts || 0));
             const isolatedAccounts = Math.max(0, Number(step?.isolated_accounts || 0));
             const bannedAccounts = Math.max(0, Number(step?.banned_accounts || 0));
             const poolTotal = Math.max(0, Number(step?.pool_total || 0));
@@ -3401,7 +3370,7 @@ export function accountImportNotice(result, baseMessage) {
                 || eligibleTotal > 0
                 || accounts.length > 0
                 || rawPreAccounts.length > 0
-                || pausedAccounts > 0
+                || preDetails.disabledSkippedCount > 0
                 || isolatedAccounts > 0
                 || bannedAccounts > 0
             );
@@ -3420,7 +3389,7 @@ export function accountImportNotice(result, baseMessage) {
                     );
                 }
             } else if (tokenActive) {
-                totalCount = Math.max(totalCount, processedCount, eligibleTotal, poolTotal, pausedAccounts + isolatedAccounts + bannedAccounts);
+                totalCount = Math.max(totalCount, processedCount, eligibleTotal, poolTotal, isolatedAccounts + bannedAccounts);
             }
             const directCredits = Number(step?.credits_gained);
             const creditsGained = Number.isFinite(directCredits) && directCredits > 0 ? directCredits : 0;
@@ -3474,7 +3443,7 @@ export function accountImportNotice(result, baseMessage) {
                 totalCount,
                 eligibleTotal: Math.max(0, Number(step?.eligible_total || 0)),
                 poolTotal,
-                pausedAccounts,
+                preDisabledCount: Math.max(0, Number(preDetails.disabledSkippedCount || 0)),
                 isolatedAccounts,
                 bannedAccounts,
                 failures,
@@ -3496,7 +3465,7 @@ export function accountImportNotice(result, baseMessage) {
             // 账号池签名参与指纹：导入/增删账号后即使 maintenance 载荷未变，也必须重建任务行，
             // 否则「待执行 0/N」会停留在旧池口径（前端不及时更新）。
             const poolSignature = JSON.stringify((Array.isArray(WBState.accounts) ? WBState.accounts : [])
-                .map(account => [String(account?.uid || ''), String(account?.state || ''), account?.manualOn, account?.paused, account?.banned, account?.blocked, account?.deletionPending]));
+                .map(account => [String(account?.uid || ''), String(account?.state || ''), account?.manualOn, account?.banned, account?.blocked, account?.deletionPending]));
             const fingerprint = JSON.stringify({ ...maintenance, steps, pool: poolSignature });
             if (maintenanceFingerprint === fingerprint) return false;
             maintenanceFingerprint = fingerprint;
@@ -6838,11 +6807,6 @@ export function accountImportNotice(result, baseMessage) {
         return (new Date().getUTCHours() + 8) % 24;
     }
 
-    // 积分用量时间轴截止位：按照用户明确规范，严格锚定真实北京时间“后一位”（当前小时 + 1）作为时段结算截止点
-    function getBeijingUsageTargetHour() {
-        return (getBeijingCurrentHour() + 1) % 24;
-    }
-
         const WBState = {
             currentChapter: 'overview',
             deletedUIDs: new Set(),
@@ -6874,7 +6838,7 @@ export function accountImportNotice(result, baseMessage) {
                 return 'RESOURCE';
             })(), // 'TRAFFIC' | 'RESOURCE'
             uptimeSec: 412929,
-    coreVersion: '3.2.0',
+    coreVersion: '3.2.1',
             goroutines: 34,
             memMb: 48.2,
             cpuPct: 14.6,
@@ -6940,9 +6904,11 @@ export function accountImportNotice(result, baseMessage) {
             usageByModelByRange: { '24H': [], '6H': [] },
             usageByModel: [],
 
-            packageView: 'ACCOUNTS', // 'ACCOUNTS' | 'EXPIRY' | 'MODEL'
-            packageExpiringOnly: false,
-            packageSort: 'EXPIRY', // 'EXPIRY' | 'ACCOUNT'
+            packageView: 'ACCOUNTS', // 'ACCOUNTS' | 'MODEL'
+            packageListSort: 'NAME', // 'NAME' | 'USAGE'
+            packageModelMode: 'ACCOUNT', // 'ACCOUNT' | 'EXPIRY'
+            packageModelAccountPage: 0,
+            packageModelAccountUid: '',
             packageAccountPage: 0,
             selectedPackageUid: null,
             packageDetailPage: 0,
@@ -7297,7 +7263,7 @@ export function accountImportNotice(result, baseMessage) {
 
             logs: [
                 { id: 'INC-912', time: '20:18:04', kind: 'http_error', kindLabel: '模型调用', logStatus: 'error', source: 'api', code: 403, model: 'claude-sonnet-4-5', uid: '#a6ebea', egress: 'JP-TYO-01', summary: 'claude-sonnet-4-5', raw: '{"error":{"code":"permission_denied","message":"geographic_restriction_enforced"}}' },
-                { id: 'OPS-901', time: '20:12:00', kind: 'task_round', kindLabel: '任务执行', logStatus: 'ok', source: 'auto', code: 200, uid: '', egress: '', summary: '签到维护（自动）· 成 8 / 跳 2 / 败 0', creditsGained: 45, succeeded: 8, skipped: 2, failed: 0, accountReturns: [{name: 'Alpha-01', step: 'checkin', status: 'done', message: '余额已回读'}, {name: 'Paused-02', step: 'checkin', status: 'skipped', disabled_skipped: true, message: '停用跳过 (已停用)'}, {name: 'Cool-03', step: 'checkin', status: 'skipped', message: '冷却期跳过（23h 内已确认产出）'}] },
+                { id: 'OPS-901', time: '20:12:00', kind: 'task_round', kindLabel: '任务执行', logStatus: 'ok', source: 'auto', code: 200, uid: '', egress: '', summary: '签到维护（自动）· 成 8 / 跳 2 / 败 0', creditsGained: 45, succeeded: 8, skipped: 2, failed: 0, accountReturns: [{name: 'Alpha-01', step: 'checkin', status: 'done', message: '余额已回读'}, {name: 'Disabled-02', step: 'checkin', status: 'skipped', disabled_skipped: true, message: '停用跳过 (已停用)'}, {name: 'Cool-03', step: 'checkin', status: 'skipped', message: '冷却期跳过（23h 内已确认产出）'}] },
                 { id: 'OPS-900', time: '19:40:15', kind: 'egress_refresh', kindLabel: '订阅刷新', logStatus: 'error', source: 'auto', code: 500, uid: '', egress: '', summary: '自动刷新 · 节点 12/2 · 订阅 1/1', nodesSucceeded: 12, nodesFailed: 2, boundNodesFailed: 0, subsSucceeded: 1, subsFailed: 1, failedSubscriptions: [{name: 'Backup-Sub', url: 'https://sub.example.com/...', reason: 'dial tcp timeout'}] },
                 { id: 'OPS-900B', time: '19:31:00', kind: 'egress_refresh', kindLabel: '订阅刷新', logStatus: 'warn', source: 'manual', code: 300, uid: '', egress: '', summary: '手动刷新 · 节点 15/1 · 订阅 2/0', nodesSucceeded: 15, nodesFailed: 1, boundNodesFailed: 1, subsSucceeded: 2, subsFailed: 0, detail: '账号绑定节点超时: Alpha-01' },
                 { id: 'OPS-898', time: '19:22:08', kind: 'egress_refresh', kindLabel: '订阅刷新', logStatus: 'ok', source: 'manual', code: 200, uid: '', egress: '', summary: '导入订阅 VIP-Line · 节点 16/0 · 订阅 1/0', nodesSucceeded: 16, nodesFailed: 0, boundNodesFailed: 0, subsSucceeded: 1, subsFailed: 0 },
@@ -7407,7 +7373,6 @@ export function accountImportNotice(result, baseMessage) {
             if (acc.blocked) return 'BLOCKED';
             if (acc.deletionPending) return 'DELETING';
             if (acc.disabled || acc.manualOn === false) return 'DISABLED';
-            if (acc.paused) return 'PAUSED';
             if (acc.cooling) return 'COOLING';
             return 'HEALTHY';
         }
@@ -7478,13 +7443,6 @@ export function accountImportNotice(result, baseMessage) {
             </svg>`;
         }
 
-        function renderHairlineMeter(ratio, widthPx = 44) {
-            const pct = Math.max(5, Math.min(100, Math.round(ratio * 100)));
-            return `<span class="inline-block relative bg-white/12 align-middle shrink-0" style="width:${widthPx}px;height:1.5px;">
-                <span class="absolute left-0 top-0 bottom-0 bg-white/90" style="width:${pct}%;"></span>
-            </span>`;
-        }
-
         function overviewChartPoints(primary, secondary) {
             const values = [...primary, ...secondary].map(v => Number.isFinite(v) ? v : 0);
             const mean = values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
@@ -7525,7 +7483,7 @@ export function accountImportNotice(result, baseMessage) {
             const skipped = Math.max(0, Number(step.skippedCount || 0));
             const disabledSkipped = Math.min(skipped, Math.max(0, Number(step.disabledSkippedCount || 0)));
             const activeSkipped = Math.max(0, skipped - disabledSkipped);
-            const prePaused = Math.max(0, Number(step.pausedAccounts || 0));
+            const preDisabled = Math.max(0, Number(step.preDisabledCount || 0));
             const preIsolated = Math.max(0, Number(step.isolatedAccounts || 0));
             const preBanned = Math.max(0, Number(step.bannedAccounts || 0));
             const prog = isEmpty ? 0 : Math.max(0, Math.min(100, step.progress ?? 100));
@@ -7535,34 +7493,34 @@ export function accountImportNotice(result, baseMessage) {
                 ? Math.min(total, Math.max(0, Number(step.okCount)))
                 : Math.max(0, total - failed - skipped);
             let skipCount = Math.min(activeSkipped, Math.max(0, total - doneCount));
-            let pausedCount = Math.min(Math.max(prePaused, disabledSkipped), Math.max(0, total - doneCount - skipCount));
-            const faultCount = Math.min(failed + preIsolated + preBanned, Math.max(0, total - doneCount - skipCount - pausedCount));
+            let disabledCount = Math.min(Math.max(preDisabled, disabledSkipped), Math.max(0, total - doneCount - skipCount));
+            const faultCount = Math.min(failed + preIsolated + preBanned, Math.max(0, total - doneCount - skipCount - disabledCount));
             const skipTargetPct = skipCount > 0 ? (skipCount / total) * 100 : 0;
-            const pausedTargetPct = pausedCount > 0 ? (pausedCount / total) * 100 : 0;
+            const disabledTargetPct = disabledCount > 0 ? (disabledCount / total) * 100 : 0;
             const redTargetPct = faultCount > 0 ? (faultCount / total) * 100 : 0;
-            const doneTargetPct = Math.max(0, Math.min((doneCount / total) * 100, 100 - skipTargetPct - pausedTargetPct - redTargetPct));
-            const grayTargetPct = Math.max(0, 100 - doneTargetPct - skipTargetPct - pausedTargetPct - redTargetPct);
+            const doneTargetPct = Math.max(0, Math.min((doneCount / total) * 100, 100 - skipTargetPct - disabledTargetPct - redTargetPct));
+            const grayTargetPct = Math.max(0, 100 - doneTargetPct - skipTargetPct - disabledTargetPct - redTargetPct);
 
             const currentWhitePct = isEmpty ? 0 : Math.min(doneTargetPct, prog);
             const skipPct = (!isEmpty && skipped > 0 && prog > doneTargetPct) ? Math.min(skipTargetPct, prog - doneTargetPct) : 0;
-            const pausedStartPct = doneTargetPct + skipPct;
-            const pausedPct = isEmpty ? 0 : pausedTargetPct;
-            const redStartPct = pausedStartPct + pausedPct;
+            const disabledStartPct = doneTargetPct + skipPct;
+            const disabledPct = isEmpty ? 0 : disabledTargetPct;
+            const redStartPct = disabledStartPct + disabledPct;
             const redPct = isEmpty ? 0 : redTargetPct;
-            return { isEmpty, isPaused, doneTargetPct, skipTargetPct, pausedTargetPct, redTargetPct, grayTargetPct, currentWhitePct, skipPct, pausedStartPct, pausedPct, redStartPct, redPct };
+            return { isEmpty, isPaused, doneTargetPct, skipTargetPct, disabledTargetPct, redTargetPct, grayTargetPct, currentWhitePct, skipPct, disabledStartPct, disabledPct, redStartPct, redPct };
         }
 
         // 任务页进度条：保持三段固定子节点（ok/skip/fault）以支持原位宽过渡，避免重渲染重建 DOM 产生频闪
         function renderTaskStatusLine(step, widthPx = 108, animateBars = false) {
-            const { isEmpty, isPaused, doneTargetPct, grayTargetPct, currentWhitePct, skipPct, pausedStartPct, pausedPct, redStartPct, redPct } = computeTaskTrackMetrics(step);
+            const { isEmpty, isPaused, doneTargetPct, grayTargetPct, currentWhitePct, skipPct, disabledStartPct, disabledPct, redStartPct, redPct } = computeTaskTrackMetrics(step);
             const unifiedGray = isEmpty || isPaused;
             const initGrayWidth = (animateBars && unifiedGray) ? '0%' : (unifiedGray ? '100%' : '0%');
             const trackDuration   = animateBars ? '0.55s' : '0.45s';
             const skipOpacity = skipPct > 0 ? '1' : '0';
-            const pausedOpacity = pausedPct > 0 ? '1' : '0';
+            const disabledOpacity = disabledPct > 0 ? '1' : '0';
             const redOpacity = redPct > 0 ? '1' : '0';
             const skipShadow = skipPct > 0 ? 'box-shadow:0 0 6px rgba(240,201,135,0.52);' : 'box-shadow:none;';
-            const pausedShadow = pausedPct > 0 ? 'box-shadow:0 0 5px rgba(91,100,114,0.55);' : 'box-shadow:none;';
+            const disabledShadow = disabledPct > 0 ? 'box-shadow:0 0 5px rgba(91,100,114,0.55);' : 'box-shadow:none;';
             const redShadow = redPct > 0 ? 'box-shadow:0 0 6px rgba(255,92,116,0.65);' : 'box-shadow:none;';
             const remainingWidth = isEmpty ? 0 : grayTargetPct;
 
@@ -7571,7 +7529,7 @@ export function accountImportNotice(result, baseMessage) {
                     <span class="task-seg-remaining absolute top-0 bottom-0" style="right:0;width:${remainingWidth}%;background-color:#9ca3af;box-shadow:none;transition:width ${trackDuration} cubic-bezier(0, 0, 0.2, 1);"></span>
                     <span class="task-seg-ok absolute left-0 top-0 bottom-0 bg-white/90" style="width:${currentWhitePct}%;transition:width 0.45s cubic-bezier(0.16, 1, 0.3, 1);"></span>
                     <span class="task-seg-skip absolute top-0 bottom-0 task-skip-pop" style="left:${doneTargetPct}%;width:${skipPct}%;opacity:${skipOpacity};background-color:#f0c987;${skipShadow}transition:left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;"></span>
-                    <span class="task-seg-paused absolute top-0 bottom-0" style="left:${pausedStartPct}%;width:${pausedPct}%;opacity:${pausedOpacity};background-color:#5b6472;${pausedShadow}transition:left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;"></span>
+                    <span class="task-seg-disabled absolute top-0 bottom-0" style="left:${disabledStartPct}%;width:${disabledPct}%;opacity:${disabledOpacity};background-color:#5b6472;${disabledShadow}transition:left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;"></span>
                     <span class="task-seg-fault absolute top-0 bottom-0 bg-[#ff5c74] task-fault-pop" style="left:${redStartPct}%;width:${redPct}%;opacity:${redOpacity};${redShadow}transition:left 0.45s cubic-bezier(0.16, 1, 0.3, 1), width 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;"></span>
                 </span>
                 <span class="task-gray-track absolute top-0 bottom-0" style="background-color:#9ca3af;right:0;width:${initGrayWidth};box-shadow:${isPaused ? '-2.5px 0 0 0 #050605' : 'none'};transition:width ${trackDuration} cubic-bezier(0, 0, 0.2, 1), box-shadow 0.2s ease;"></span>
@@ -7589,7 +7547,7 @@ export function accountImportNotice(result, baseMessage) {
             const grayTrack = shell.querySelector('.task-gray-track');
             const segOk = shell.querySelector('.task-seg-ok');
             const segSkip = shell.querySelector('.task-seg-skip');
-            const segPaused = shell.querySelector('.task-seg-paused');
+            const segDisabled = shell.querySelector('.task-seg-disabled');
             const segFault = shell.querySelector('.task-seg-fault');
             const segRemaining = shell.querySelector('.task-seg-remaining');
             const segmentTransition = instant
@@ -7619,12 +7577,12 @@ export function accountImportNotice(result, baseMessage) {
                 segSkip.style.opacity = (!zeroed && metrics.skipPct > 0) ? '1' : '0';
                 segSkip.style.boxShadow = (!zeroed && metrics.skipPct > 0) ? '0 0 6px rgba(240,201,135,0.52)' : 'none';
             }
-            if (segPaused) {
-                segPaused.style.transition = (instant || staticEmptyToken) ? 'none' : segmentTransition;
-                segPaused.style.left = `${metrics.pausedStartPct}%`;
-                segPaused.style.width = zeroed ? '0%' : `${metrics.pausedPct}%`;
-                segPaused.style.opacity = (!zeroed && metrics.pausedPct > 0) ? '1' : '0';
-                segPaused.style.boxShadow = (!zeroed && metrics.pausedPct > 0) ? '0 0 5px rgba(91,100,114,0.55)' : 'none';
+            if (segDisabled) {
+                segDisabled.style.transition = (instant || staticEmptyToken) ? 'none' : segmentTransition;
+                segDisabled.style.left = `${metrics.disabledStartPct}%`;
+                segDisabled.style.width = zeroed ? '0%' : `${metrics.disabledPct}%`;
+                segDisabled.style.opacity = (!zeroed && metrics.disabledPct > 0) ? '1' : '0';
+                segDisabled.style.boxShadow = (!zeroed && metrics.disabledPct > 0) ? '0 0 5px rgba(91,100,114,0.55)' : 'none';
             }
             if (segFault) {
                 segFault.style.transition = (instant || staticEmptyToken) ? 'none' : segmentTransition;
@@ -8072,8 +8030,16 @@ export function accountImportNotice(result, baseMessage) {
                     : (WBState.usageView === 'CURVE' ? '[ MODEL RANK ]' : '[ TIME CURVE ]');
                 t2 = WBState.usageRange === '6H' ? '[ TIME: 6H ]' : '[ TIME: 24H ]';
             } else if (ch === "packages") {
-                t1 = WBState.selectedPackageUid ? "[ <- SNAPSHOT ]" : "[ LOCAL SNAPSHOT ]";
-                t2 = "[ READ ONLY ]";
+                if (WBState.selectedPackageUid) {
+                    t1 = "[ PACKAGE DETAIL ]";
+                    t2 = "[ <- ACCOUNTS ]";
+                } else if (WBState.packageView === "MODEL") {
+                    t1 = "[ <- PACKAGES ]";
+                    t2 = WBState.packageModelMode === "ACCOUNT" ? "[ SWITCH: EXPIRY ]" : "[ SWITCH: ACCOUNT ]";
+                } else {
+                    t1 = "[ EXPIRY MODEL ]";
+                    t2 = WBState.packageListSort === "USAGE" ? "[ SORT: NAME ]" : "[ SORT: USAGE ]";
+                }
             } else if (ch === 'logs') {
                 rebuildErrorModelSeries();
                 const hasSelectedLog = WBState.logView !== 'MODEL' && Boolean(
@@ -8118,6 +8084,12 @@ export function accountImportNotice(result, baseMessage) {
             return (acc.packages || []).filter(p => (p.remain !== undefined ? p.remain : ((p.total || 0) - (p.used || 0))) > 0 && (p.days === null || p.days > 0)).sort((a, b) => (a.days ?? Infinity) - (b.days ?? Infinity));
         }
 
+        function formatPackageBalance(acc, value, unlimited = false) {
+            if (unlimited) return 'UNLIMITED';
+            const text = (Number(value) || 0).toLocaleString();
+            return acc?.creditsEstimated ? '≈' + text : text;
+        }
+
         function updateEditorialKeyFigures(animateKpi = false) {
             const l1 = document.getElementById('spec-label-1'), v1 = document.getElementById('page-spec-1');
             const l2 = document.getElementById('spec-label-2'), v2 = document.getElementById('page-spec-2');
@@ -8146,8 +8118,8 @@ export function accountImportNotice(result, baseMessage) {
                 return;
             } else if (ch === 'sphere') {
                 const col2 = l2 ? (document.getElementById('kpi-col-2') || l2.parentElement) : null;
-                if (col2) col2.style.transform = 'translateX(-16px)';
-            l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.2.0'; v1.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
+                if (col2) col2.style.transform = 'translateX(-28px)';
+            l1.textContent = '核心版本'; v1.textContent = WBState.coreVersion || '3.2.1'; v1.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
                 l2.textContent = '网关端点'; v2.textContent = resolvePanelHost(); v2.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
                 l3.textContent = 'FPS'; v3.textContent = '60'; v3.className = "text-[22px] font-['Space_Grotesk'] font-medium text-white tracking-tight leading-normal tabular-nums-left whitespace-nowrap";
                 return;
@@ -9144,7 +9116,6 @@ export function accountImportNotice(result, baseMessage) {
                     // 封号优先于令牌隔离展示；封号/令牌隔离账号点「启用」只报错提示，不发请求。
                     const isBanned = acc.banned === true || acc.state === 'BANNED';
                     const isTokenBlocked = (acc.state === 'BLOCKED' || acc.state === 'TOKEN_EXPIRED' || acc.state === 'UNAUTHORIZED');
-                    const isPaused = acc.paused === true || acc.state === 'PAUSED';
                     const isSystemDisabled = acc.state === 'DISABLED' && acc.manualOn !== false;
                     if (isBanned) {
                         statusText = acc.deletionPending ? '封号·删除挂起' : '封号';
@@ -9158,10 +9129,6 @@ export function accountImportNotice(result, baseMessage) {
                         statusText = '删除挂起';
                         statusCls = 'tone-fault';
                         actionLabel = '重试';
-                    } else if (isPaused) {
-                        statusText = '暂停选号';
-                        statusCls = 'tone-paused';
-                        actionLabel = '启用';
                     } else if (isSystemDisabled) {
                         statusText = '系统停用';
                         statusCls = 'tone-paused';
@@ -9478,7 +9445,7 @@ export function accountImportNotice(result, baseMessage) {
                         const detailGrid = 'grid-template-columns: minmax(84px, 100px) 34px minmax(0, 1fr) 62px;';
                         const detailRow = (item, state, description, title) => {
                             const credits = Number(item.creditsDelta) || 0;
-                            const isDisabledSkip = state === 'skipped' && isPausedDetailItem(item);
+                            const isDisabledSkip = state === 'skipped' && isDisabledDetailItem(item);
                             const result = state === 'failed'
                                 ? {text: failureKindLabel(item), cls: 'tone-fault'}
                                 : state === 'skipped'
@@ -9783,13 +9750,6 @@ export function accountImportNotice(result, baseMessage) {
             // - 支持账号持包列表、单号生效包明细分页、以及互斥到期区间分桶 / 账号额度统计双数学模型
             // - 列表态底部右按钮支持“按账号名称排序 (NAME)”与“按积分用量最少排序 (USAGE)”切换
             if (ch === 'packages') {
-                const packageNotice = `<div class="text-[11px] text-white/45 text-left mb-2">积分构成已停止向上游拉取，仅显示最近一次快照</div>`;
-                const hasPackageSnapshot = WBState.accounts.some(acc => getAccountActivePackages(acc).length > 0);
-                if (!hasPackageSnapshot) {
-                    commitStageMarkup(container, `<div>${packageNotice}</div>`, animate);
-                    renderPagerControls(0, 1, '');
-                    return;
-                }
                 if (WBState.selectedPackageUid) {
                     const accIdx = WBState.accounts.findIndex(a => a.uid === WBState.selectedPackageUid);
                     const acc = WBState.accounts[accIdx];
@@ -9819,7 +9779,6 @@ export function accountImportNotice(result, baseMessage) {
 
                         commitStageMarkup(container, `
                             <div>
-                                ${packageNotice}
                                 <div class="flex justify-between items-center border-b border-white/10 pb-2 mb-1">
                                     <div class="flex items-center space-x-2.5 text-left">
                                         <span class="text-white text-xs font-medium">${escapeDisplayText(acc.name)}</span>
@@ -9838,13 +9797,14 @@ export function accountImportNotice(result, baseMessage) {
                 if (WBState.packageView === 'LIST' || WBState.packageView === 'ACCOUNTS') {
                     // 规定一个页面只能有 4 行
                     const pageSize = 4;
+                    const accountCandidates = WBState.accounts.slice();
                     let sortedAccounts;
                     if (WBState.packageListSort === 'USAGE') {
                         // 按积分用量最少排序 (余额升序)
-                        sortedAccounts = WBState.accounts.filter(a => !a.blocked && a.state !== 'BLOCKED').sort((a, b) => (a.balance || 0) - (b.balance || 0));
+                        sortedAccounts = accountCandidates.filter(a => !a.blocked && a.state !== 'BLOCKED').sort((a, b) => (a.balance || 0) - (b.balance || 0));
                     } else {
                         // 按账号名称排序 (1~9, 然后 A~Z)
-                        sortedAccounts = sortAccountsAlphanumeric(WBState.accounts.filter(a => !a.blocked && a.state !== 'BLOCKED'));
+                        sortedAccounts = sortAccountsAlphanumeric(accountCandidates.filter(a => !a.blocked && a.state !== 'BLOCKED'));
                     }
 
                     const totalPages = Math.max(1, Math.ceil(sortedAccounts.length / pageSize));
@@ -9867,17 +9827,25 @@ export function accountImportNotice(result, baseMessage) {
                                  >
                                 <span class="text-white font-medium font-mono text-[11.5px] truncate text-left w-[140px] shrink-0" title="${escapeDisplayText(acc.name)}">${escapeDisplayText(acc.name)}</span>
                                 <span class="text-white/52 text-[11px] tabular-nums-left">${activePacks.length} 个包</span>
-                                <span class="text-white/90 font-['Space_Grotesk'] tabular-nums-left shrink-0">${balNum.toLocaleString()}</span>
+                                <span class="text-white/90 font-['Space_Grotesk'] tabular-nums-left shrink-0">${formatPackageBalance(acc, balNum)}</span>
                                 <span class="text-[11px] ${tone} tabular-nums-left whitespace-nowrap">${minDays === null ? (acc.packagesError ? '获取失败' : activePacks.length ? '到期时间未知' : '无生效包') : minDays + ' 天到期'}</span>
                                 <button class="editorial-text-btn text-left">查看 &rarr;</button>
                             </div>
                         `;
                     }).join('');
 
+                    const sortHint = WBState.packageListSort === 'USAGE' ? '积分最少优先' : '账号名 1-9 A-Z';
                     commitStageMarkup(container, `
                         <div>
-                            ${packageNotice}
-                            <div>${accPackRows}</div>
+                            <div class="flex justify-between items-center space-x-5 mb-2.5 text-left border-b border-white/10 pb-2">
+                                <div class="flex items-center space-x-5 text-left">
+                                    <button class="editorial-tab active" data-action="set-package-view" data-view="LIST">按账号查看</button>
+                                </div>
+                                <div class="flex items-center space-x-3">
+                                    <span class="text-[10px] text-white/38 font-mono">${sortHint}</span>
+                                </div>
+                            </div>
+                            <div>${accPackRows || '<div class="py-6 text-xs text-white/35 text-left">暂无可展示账号</div>'}</div>
                         </div>
                     `, animate);
                     renderPagerControls(WBState.packageAccountPage, totalPages, 'changePackageAccountPage', true);
@@ -9910,7 +9878,7 @@ export function accountImportNotice(result, baseMessage) {
                             const p = points[idx];
                             return `${x},${p ? p.y : baselineY}`;
                         }).join(' ');
-                        const revealPackageAccountChart = shouldRevealStageChart('package-account', `${WBState.packageView}:${WBState.packageModelMode}:${WBState.packageExpiringOnly ? 'EXPIRING' : 'ALL'}`, animate);
+                        const revealPackageAccountChart = shouldRevealStageChart('package-account', `${WBState.packageView}:${WBState.packageModelMode}`, animate);
                         const clipId = 'acc-clip-' + (++WBState.chartClipSeq);
                         const clipDef = revealPackageAccountChart ? `<defs><clipPath id="${clipId}"><rect x="0" y="-6" width="540" height="84" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
                         const clipAttr = revealPackageAccountChart ? `clip-path="url(#${clipId})"` : '';
@@ -9921,16 +9889,15 @@ export function accountImportNotice(result, baseMessage) {
                                      data-hover-model="AccountModel" data-hover-idx="${idx}"
                                      >
                                     <div class="text-[9px] text-white/40 mb-0.5 truncate">${escapeDisplayText(p.acc.name)}</div>
-                                    <div class="text-white font-medium truncate">${p.bal.toLocaleString()}</div>
+                                    <div class="text-white font-medium truncate">${formatPackageBalance(p.acc, p.bal)}</div>
                                 </div>
                             `).join('');
 
                         commitStageMarkup(container, `
                             <div id="packages-chart-stage" class="flex flex-col justify-start space-y-4 pt-1">
-                                ${packageNotice}
                                 <div>
                                     <div class="flex justify-between items-center gap-3 text-[10px] tracking-[0.15em] text-white/42 mb-3">
-                                        <span id="pkg-model-readout" class="min-w-0 truncate">账号 ${escapeDisplayText(initP.acc.name)} — 积分 ${initP.bal.toLocaleString()} / 额度 ${initP.quota.toLocaleString()} / 独立包 ${initPacks.length}</span>
+                                        <span id="pkg-model-readout" class="min-w-0 truncate">账号 ${escapeDisplayText(initP.acc.name)} — 积分 ${formatPackageBalance(initP.acc, initP.bal)} / 额度 ${initP.quota.toLocaleString()} / 独立包 ${initPacks.length}</span>
                                         <span class="text-white/60 font-mono shrink-0">账号额度统计</span>
                                     </div>
                                     <svg data-pkg-chart="account" viewBox="0 0 520 86" class="w-full h-[86px] overflow-visible cursor-crosshair">
@@ -9958,7 +9925,7 @@ export function accountImportNotice(result, baseMessage) {
                     // 模型 1: 互斥到期时间区间分桶统计折线图（无换页）
                     const points = getWeibullModelPoints();
                     const curvePts = points.map(p => `${p.x},${p.y}`).join(' ');
-                    const revealPackageExpiryChart = shouldRevealStageChart('package-expiry', `${WBState.packageView}:${WBState.packageModelMode}:${WBState.packageExpiringOnly ? 'EXPIRING' : 'ALL'}`, animate);
+                    const revealPackageExpiryChart = shouldRevealStageChart('package-expiry', `${WBState.packageView}:${WBState.packageModelMode}`, animate);
                     const clipId = 'pkg-clip-' + (++WBState.chartClipSeq);
                     const clipDef = revealPackageExpiryChart ? `<defs><clipPath id="${clipId}"><rect x="0" y="-6" width="540" height="84" class="svg-clip-spread-rect" /></clipPath></defs>` : '';
                     const clipAttr = revealPackageExpiryChart ? `clip-path="url(#${clipId})"` : '';
@@ -9966,7 +9933,6 @@ export function accountImportNotice(result, baseMessage) {
 
                     commitStageMarkup(container, `
                         <div id="packages-chart-stage" class="flex flex-col justify-start space-y-4 pt-1">
-                            ${packageNotice}
                             <div>
                                 <div class="flex justify-between items-center gap-3 text-[10px] tracking-[0.15em] text-white/42 mb-3">
                                     <span id="pkg-model-readout" class="min-w-0 truncate">时段 ${initP.rangeLabel || `${initP.day}天`} — 到期 ${initP.packs ?? 0} 包 / ${initP.expAcc ?? 0} 账号</span>
@@ -10001,45 +9967,6 @@ export function accountImportNotice(result, baseMessage) {
                     return;
                 }
 
-                if (WBState.packageView === 'EXPIRY') {
-                    let urgentCnt = 0, urgentSum = 0;
-                    let monthCnt = 0, monthSum = 0;
-                    let longCnt = 0, longSum = 0;
-                    WBState.accounts.forEach(acc => {
-                        getAccountActivePackages(acc).forEach(p => {
-                            if (p.days != null && p.days <= 7) { urgentCnt++; if (!acc.unlimited) urgentSum += p.remain; }
-                            else if (p.days != null && p.days <= 30) { monthCnt++; if (!acc.unlimited) monthSum += p.remain; }
-                            else { longCnt++; if (!acc.unlimited) longSum += p.remain; }
-                        });
-                    });
-                    const buckets = [
-                        { label: '7 天内临期优先消耗', cnt: urgentCnt, sum: urgentSum, cls: 'tone-guard', ratio: 0.28 },
-                        { label: '8 - 30 天月度常规包', cnt: monthCnt, sum: monthSum, cls: 'text-white/85', ratio: 0.65 },
-                        { label: '30 天以上远期储备包', cnt: longCnt, sum: longSum, cls: 'text-white/65', ratio: 0.88 }
-                    ];
-                    const bucketRows = buckets.filter(b => b.cnt > 0).map((b, i) => `
-                        <div class="editorial-row py-3 grid items-center gap-x-4 text-xs text-left"
-                             style="grid-template-columns: 168px 80px 140px 80px;"
-                             data-hover-vertex="${i * 6 + 2}" data-hover-label='BUCKET // ${b.cnt} PACKS'>
-                            <span class="text-white font-medium">${b.label}</span>
-                            <span class="text-white/50 tabular-nums-left">${b.cnt} 个独立包</span>
-                            <div class="flex items-center space-x-3">
-                                <span class="${b.cls} font-['Space_Grotesk'] tabular-nums-left w-[76px] shrink-0">${b.sum.toLocaleString()}</span>
-                                ${renderHairlineMeter(b.ratio, 42)}
-                            </div>
-                            <button class="editorial-text-btn text-left" data-action="set-package-view" data-view="ACCOUNTS">查看账号 &rarr;</button>
-                        </div>
-                    `).join('');
-
-                    commitStageMarkup(container, `
-                        <div>
-                            ${packageNotice}
-                            <div>${bucketRows}</div>
-                        </div>
-                    `, animate);
-                    renderPagerControls(0, 1, '');
-                    return;
-                }
             }
 
             // 8. 错误记录 (logs)：
@@ -10210,9 +10137,10 @@ export function accountImportNotice(result, baseMessage) {
                             }).join('');
                             const skipList = skipItems.map(r => {
                                 const msgText = String(r.message || '');
+                                const skipKey = String(r.skip_reason || r.skipReason || '').toLowerCase();
                                 const rStatus = r.disabled_skipped
                                     ? '停用跳过'
-                                    : (msgText.includes('非夜间窗口') ? '窗口休眠' : ((msgText.includes('401') || msgText.includes('Token')) && !msgText.includes('有效期') ? '异常跳过' : '冷却跳过'));
+                                    : (skipKey === 'not_due' ? '跳过' : (msgText.includes('非夜间窗口') ? '窗口休眠' : (msgText.includes('今日已完成') ? '今日已完成' : (msgText.includes('今夜已完成') ? '今夜已完成' : ((msgText.includes('401') || msgText.includes('Token')) && !msgText.includes('有效期') ? '异常跳过' : (/cooldown|冷却/.test(skipKey + ' ' + msgText) ? '冷却跳过' : '跳过'))))));
                                 const rColor = r.disabled_skipped ? '#f0c987' : 'rgba(255,255,255,0.52)';
                                 const accent = r.disabled_skipped ? '#f0c987' : 'rgba(255,255,255,0.28)';
                                 const nextAvailable = r.disabled_skipped ? '' : formatNextAvailableCST(r);
@@ -11820,7 +11748,7 @@ export function accountImportNotice(result, baseMessage) {
         const activePacks = getAccountActivePackages(acc);
         const titleEl = document.getElementById('pkg-model-readout');
         if (titleEl) {
-            titleEl.textContent = `账号 ${acc.name} — 积分 ${(acc.balance || 0).toLocaleString()} / 额度 ${(acc.quota || 5000).toLocaleString()} / 独立包 ${activePacks.length}`;
+            titleEl.textContent = `账号 ${acc.name} — 积分 ${formatPackageBalance(acc, acc.balance || 0)} / 额度 ${(acc.quota || 5000).toLocaleString()} / 独立包 ${activePacks.length}`;
         }
         const curEl = document.getElementById('pkg-model-cursor');
         if (curEl) {
@@ -11842,18 +11770,6 @@ export function accountImportNotice(result, baseMessage) {
         soundscape.triggerTileNote(3);
         renderEditorialStage(true);
     };
-
-    function fetchUpstreamModels() {
-            WBState.modelCacheHot = true;
-            WBState.models.forEach(m => {
-                m.ttft = Math.max(92, m.ttft + Math.floor((Math.random() - 0.5) * 16));
-                m.trend.shift();
-                m.trend.push(m.ttft);
-            });
-            notifyEditorialStatus(`SYNCED ${WBState.models.length} UPSTREAM MODELS`);
-            updateEditorialKeyFigures(true);
-            renderEditorialStage(true);
-        }
 
         // 流水线执行时含报错工序推进到 1/9 处即突然冒红，绝不先走满白线到末尾
         let pipelineTimers = [];
@@ -12102,12 +12018,6 @@ export function accountImportNotice(result, baseMessage) {
                 pipelineTimers.push(tFinish);
             });
         }
-
-        // 统一任务流水线方法名别名导出
-        function runTaskPipeline() {
-            return runFourStepPipeline();
-        }
-        window.runTaskPipeline = runTaskPipeline;
 
         window.togglePauseAllTasks = togglePauseAllTasks;
         async function togglePauseAllTasks() {
@@ -12847,10 +12757,6 @@ export function accountImportNotice(result, baseMessage) {
                     </div>
                 `
             };
-        }
-
-        function cooldownInspectMarkup(acc) {
-            return cooldownInspectView(acc).html;
         }
 
         // ==================== 章节填充、柔和过渡动画与底部功能按钮联动 ====================
@@ -14544,9 +14450,8 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 renderEditorialStage(true);
             } else if (ch === 'packages') {
                 WBState.selectedPackageUid = null;
-                WBState.packageView = 'ACCOUNTS';
-                WBState.packageExpiringOnly = false;
-                notifyEditorialStatus('积分构成仅显示最近一次本地快照');
+                WBState.packageView = (WBState.packageView === 'MODEL' ? 'LIST' : 'MODEL');
+                notifyEditorialStatus(WBState.packageView === 'MODEL' ? 'VIEW -> MATHEMATICAL MODEL' : 'VIEW -> ACCOUNT PACKAGE LIST');
                 renderEditorialStage(true);
             } else if (ch === 'logs') {
                 if (WBState.logView !== 'MODEL' && WBState.selectedLogId) {
@@ -15119,10 +15024,15 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                 setUsageRange((WBState.usageRange === '6H') ? '24H' : '6H');
             } else if (ch === 'packages') {
                 WBState.selectedPackageUid = null;
-                WBState.packageView = 'ACCOUNTS';
-                WBState.packageExpiringOnly = false;
-                notifyEditorialStatus('积分构成仅显示最近一次本地快照');
-                renderEditorialStage(true);
+                if (WBState.packageView === 'MODEL') {
+                    WBState.packageModelMode = (WBState.packageModelMode === 'ACCOUNT' ? 'EXPIRY' : 'ACCOUNT');
+                    notifyEditorialStatus(WBState.packageModelMode === 'ACCOUNT' ? 'MODEL -> ACCOUNT QUOTA CURVE (1-9 TO A-Z)' : 'MODEL -> EXPIRY INTERVAL BUCKETS');
+                    renderEditorialStage(true);
+                } else {
+                    WBState.packageListSort = (WBState.packageListSort === 'USAGE' ? 'NAME' : 'USAGE');
+                    notifyEditorialStatus(WBState.packageListSort === 'USAGE' ? 'SORT -> LEAST USAGE / BALANCE' : 'SORT -> ACCOUNT NAME (1-9 TO A-Z)');
+                    renderEditorialStage(true);
+                }
             } else if (ch === 'logs') {
                 if (WBState.logView === 'MODEL') {
                     WBState.logModelMode = WBState.logModelMode === 'SEPARATE' ? 'COMBINED' : 'SEPARATE';
@@ -15413,23 +15323,23 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
         }
 
         // 顶栏本地数据同步：只读取本地快照，不请求上游余额或出口
-        async function triggerGlobalDataRefresh() {
-            if (triggerGlobalDataRefresh._inflight) return;
-            const finishFeedback = beginActionFeedback(null, null, 'global:refresh');
+        async function syncLocalPanelData() {
+            if (syncLocalPanelData._inflight) return;
+            const finishFeedback = beginActionFeedback(null, null, 'local:sync');
             if (finishFeedback.locked) return;
-            triggerGlobalDataRefresh._inflight = true;
+            syncLocalPanelData._inflight = true;
             try {
             soundscape.triggerTileNote(7);
-            if (!IS_PROD_ENV) { finishFeedback('error'); notifyEditorialStatus('REFRESH UNAVAILABLE // DEMO DATA IS READ-ONLY'); return; }
+            if (!IS_PROD_ENV) { finishFeedback('error'); notifyEditorialStatus('LOCAL SYNC UNAVAILABLE // DEMO DATA IS READ-ONLY'); return; }
             const result = await safeApiFetch('/panel/api/refresh', { method: 'POST', body: '{}' }, 30000, true);
             if (!result || typeof result !== 'object') {
                 finishFeedback('error');
-                notifyEditorialStatus('刷新失败 // 服务连接异常');
+                notifyEditorialStatus('本地数据同步失败 // 服务连接异常');
                 return;
             }
             if (result.error === 'refresh_in_flight') {
                 finishFeedback('idle');
-                notifyEditorialStatus(result.message || '全局刷新正在进行中，请稍候');
+                notifyEditorialStatus(result.message || '本地数据同步正在进行中，请稍候');
                 return;
             }
             const snapshot = result.snapshot && typeof result.snapshot === 'object' && Object.keys(result.snapshot).length > 0
@@ -15446,7 +15356,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
                         .filter(([, value]) => value?.ok !== true)
                         .map(([name]) => ({nodes:'账号池或节点', usage:'用量存储', errors:'日志记录', logs:'日志记录', packages:'积分构成'})[name] || name);
                     finishFeedback('error');
-                    notifyEditorialStatus(failedNames.length ? '刷新失败 // 请检查 ' + failedNames.join('、') : '刷新失败 // 服务连接异常');
+                    notifyEditorialStatus(failedNames.length ? '本地数据同步失败 // 请检查 ' + failedNames.join('、') : '本地数据同步失败 // 服务连接异常');
                     return;
                 }
                 [overview, egress, packages, logs, usage] = await Promise.all([
@@ -15482,10 +15392,10 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             if (typeof sampleTelemetryNow === 'function') void sampleTelemetryNow();
             finishFeedback(partial || failedNames.length || missing ? 'error' : 'success');
             } finally {
-                triggerGlobalDataRefresh._inflight = false;
+                syncLocalPanelData._inflight = false;
             }
         }
-        document.getElementById('btn-refresh-all')?.addEventListener('click', triggerGlobalDataRefresh);
+        document.getElementById('btn-refresh-all')?.addEventListener('click', syncLocalPanelData);
 
         async function refreshSingleAccount(uid, el = feedbackTarget) {
             const targetUid = String(uid || '').trim();
@@ -15679,24 +15589,25 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
             if (typeof setPreviewFrameState === 'function') setPreviewFrameState('busy', 0);
             try {
                 if (!nodeID && WBState.egressTab === 'SUBS') {
-                    const ids = WBState.subscriptions.map(item => item.id);
+                    const activeSubId = String(WBState.activeSubId || '').trim();
+                    if (!activeSubId) {
+                        notifyEditorialStatus('请选择要刷新的订阅来源');
+                        finishFeedback('error', 'error');
+                        return;
+                    }
                     const conflictEpoch = revisionConflictEpoch;
-                    const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh_all'})}, 65000, true);
+                    const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh', id: activeSubId})}, 65000, true);
                     if (conflictEpoch !== revisionConflictEpoch || !result) {
                         const conflictHandled = conflictEpoch !== revisionConflictEpoch;
                         finishFeedback(conflictHandled ? 'idle' : 'error', conflictHandled ? 'idle' : 'error');
                         return;
                     }
                     applyMetaInventory(result);
-                    const failed = Number.isFinite(result.failed) ? result.failed : 0;
-                    const parsedNodes = (Array.isArray(result.results) ? result.results : []).reduce((sum, item) => {
-                        const count = Number(item?.result?.nodes);
-                        return sum + (Number.isFinite(count) ? count : 0);
-                    }, 0);
-                    notifyEditorialStatus(failed
-                        ? `订阅校验完成：${ids.length - failed} 成功，${failed} 失败，已解析 ${parsedNodes} 个节点（未测速）`
-                        : `订阅校验成功，已解析 ${parsedNodes} 个节点（未测速）`);
-                    finishFeedback(failed ? 'warn' : 'success', failed ? 'warn' : 'success');
+                    const parsedNodes = Number(result.nodes);
+                    notifyEditorialStatus(result.ok === false
+                        ? formatEgressErrorMessage(result.error, '订阅刷新失败')
+                        : `订阅 ${activeSubId} 刷新成功，已解析 ${Number.isFinite(parsedNodes) ? parsedNodes : 0} 个节点（未测速）`);
+                    finishFeedback(result.ok === false ? 'error' : 'success', result.ok === false ? 'error' : 'success');
                 } else {
                     const job = await safeApiFetch('/panel/api/meta/tests', {method: 'POST', body: JSON.stringify(nodeID ? {node: nodeID} : {})}, 10000);
                     if (!job || !job.id) { notifyEditorialStatus('节点测速启动失败'); finishFeedback('error'); return; }
@@ -16367,7 +16278,7 @@ function bootGeometricRuntime() {
         deleteCustomMusic, selectCustomSlogan, deleteCustomSlogan, selectCustomTheme,
         handleCustomMusicFileSelected, openCustomMusicPicker, setPreviewFrameState, switchChapterInPlace, probeAllAccountEgress, triggerReturnToMatrix,
         updateResponsiveScale, updateChartHoverFromClientX, switchSystemSettingsTab, restoreMemorySettingsDefaults,
-        probeAccountPickerNodes, refreshAccountPickerSubs, handleTimedOutEgressClick, syncMaintenanceData, syncUsageData, syncOverviewData,
+        probeAccountPickerNodes, refreshActiveSubscription, handleTimedOutEgressClick, syncMaintenanceData, syncUsageData, syncOverviewData,
         syncPackagesData, formatNextAvailableCST, compactTaskDescription, mapMaintenanceAccountDetails,
         resolveTaskStatePresentation, buildTaskRowSkipFailHtml, computeTaskTrackMetrics, getTaskStepExpiredCount,
         resolveLogStatusKey, isTaskRoundExpired });
@@ -16455,26 +16366,32 @@ window.resetOAuthLoginLink = () => {
         }
         window.probeAccountPickerNodes = probeAccountPickerNodes;
 
-        async function refreshAccountPickerSubs() {
+        async function refreshActiveSubscription() {
             if (WBState._egressRefreshing) {
                 beginActionFeedback()('error');
                 notifyEditorialStatus('测速或订阅刷新进行中，请稍候');
                 return;
             }
-            const finishFeedback = beginActionFeedback(null, null, 'subscription:refresh_all');
+            const finishFeedback = beginActionFeedback(null, null, 'subscription:refresh_active');
             if (finishFeedback.locked) return;
             if (!IS_PROD_ENV) {
-                WBState.subscriptions.forEach(sub => { sub.ageHours = 0.1; });
+                const active = WBState.subscriptions.find(sub => sub.id === WBState.activeSubId);
+                if (!active) {
+                    finishFeedback('error');
+                    notifyEditorialStatus('暂无可刷新的订阅来源');
+                    return;
+                }
+                active.ageHours = 0.1;
                 WBState.frozenAccountNodeIds = null;
                 finishFeedback('success');
-                notifyEditorialStatus('订阅节点列表已刷新');
+                notifyEditorialStatus(`订阅 ${active.id} 已刷新`);
                 renderEditorialStage(false);
                 return;
             }
             WBState._egressRefreshing = true;
             try {
-                let ids = (WBState.subscriptions || []).map(item => item.id).filter(Boolean);
-                if (ids.length === 0) {
+                let activeSubId = String(WBState.activeSubId || '').trim();
+                if (!activeSubId || !(WBState.subscriptions || []).some(item => item.id === activeSubId)) {
                     const subsRes = await safeApiFetch('/panel/api/meta/subscriptions', {}, 10000);
                     if (Array.isArray(subsRes?.subscriptions)) {
                         WBState.subscriptions = subsRes.subscriptions.map(item => {
@@ -16484,42 +16401,38 @@ window.resetOAuthLoginLink = () => {
                                 url: item.url_preview || '', ageHours: Number.isFinite(refreshed) && refreshed > 0 ? Math.max(0, (Date.now() - refreshed) / 3600000) : null
                             };
                         });
-                        ids = WBState.subscriptions.map(item => item.id).filter(Boolean);
+                        activeSubId = WBState.subscriptions.some(item => item.id === WBState.activeSubId)
+                            ? WBState.activeSubId
+                            : (WBState.subscriptions[0]?.id || '');
+                        if (activeSubId) WBState.activeSubId = activeSubId;
                     }
                 }
-                if (ids.length === 0) {
+                if (!activeSubId) {
                     finishFeedback('error');
                     notifyEditorialStatus('暂无可刷新的订阅来源');
                     return;
                 }
                 const conflictEpoch = revisionConflictEpoch;
-                const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh_all'})}, 65000, true);
+                const result = await safeApiFetch('/panel/api/meta/subscriptions', {method: 'POST', body: JSON.stringify({action: 'refresh', id: activeSubId})}, 65000, true);
                 if (conflictEpoch !== revisionConflictEpoch || !result) {
                     finishFeedback('error');
                     return;
                 }
                 applyMetaInventory(result);
-                const failed = Number.isFinite(result.failed) ? result.failed : 0;
-                const parsedNodes = (Array.isArray(result.results) ? result.results : []).reduce((sum, item) => {
-                    const count = Number(item?.result?.nodes);
-                    return sum + (Number.isFinite(count) ? count : 0);
-                }, 0);
-                const firstErr = (Array.isArray(result.results) ? result.results : []).find(item => item && item.ok === false && item.error)?.error || '';
+                const parsedNodes = Number(result.nodes);
                 WBState.frozenAccountNodeIds = null;
-                if (failed > 0 && failed === ids.length && firstErr) {
-                    notifyEditorialStatus(formatEgressErrorMessage(firstErr, '订阅刷新失败'));
+                if (result.ok === false) {
+                    notifyEditorialStatus(formatEgressErrorMessage(result.error, '订阅刷新失败'));
                 } else {
-                    notifyEditorialStatus(failed
-                        ? `订阅校验完成：${ids.length - failed} 成功，${failed} 失败，已解析 ${parsedNodes} 个节点（未测速）`
-                        : `订阅校验成功，已解析 ${parsedNodes} 个节点（未测速）`);
+                    notifyEditorialStatus(`订阅 ${activeSubId} 刷新成功，已解析 ${Number.isFinite(parsedNodes) ? parsedNodes : 0} 个节点（未测速）`);
                 }
-                finishFeedback(failed ? 'error' : 'success');
+                finishFeedback(result.ok === false ? 'error' : 'success');
                 renderEditorialStage(false);
             } finally {
                 WBState._egressRefreshing = false;
             }
         }
-        window.refreshAccountPickerSubs = refreshAccountPickerSubs;
+        window.refreshActiveSubscription = refreshActiveSubscription;
 
         window.selectSystemDefaultEgress = async (nodeID) => {
             if (!nodeID) return;

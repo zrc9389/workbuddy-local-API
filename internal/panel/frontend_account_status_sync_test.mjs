@@ -43,16 +43,16 @@ function createHarness() {
   };
 }
 
-test('syncOverviewData aligns DISABLED > PAUSED precedence with pool.PrimaryStatus', () => {
+test('syncOverviewData aligns manual disable with pool.PrimaryStatus', () => {
   const {state, syncOverviewData} = createHarness();
   syncOverviewData({
     accounts: [
-      {uid: 'u1', paused: true, disabled: true, manual_disabled: true},
-      {uid: 'u2', paused: true, disabled: false, manual_disabled: false},
+      {uid: 'u1', disabled: true, manual_disabled: true},
+      {uid: 'u2', manual_disabled: true},
     ],
   });
   assert.equal(state.accounts[0].state, 'DISABLED');
-  assert.equal(state.accounts[1].state, 'PAUSED');
+  assert.equal(state.accounts[1].state, 'DISABLED');
 });
 
 test('syncOverviewData clears egressMissing when backend reports egress_missing: false', () => {
@@ -68,10 +68,10 @@ test('syncOverviewData clears egressMissing when backend reports egress_missing:
   assert.equal(state.accounts[0].egressMissing, false);
 });
 
-test('effectiveAccountState preserves DISABLED > PAUSED and keeps single-model cooldown HEALTHY', () => {
+test('effectiveAccountState preserves DISABLED and keeps single-model cooldown HEALTHY', () => {
   const {effectiveAccountState} = createHarness();
   assert.equal(
-    effectiveAccountState({state: 'IMPORT_COOLDOWN', _importActive: false, paused: true, disabled: true}),
+    effectiveAccountState({state: 'IMPORT_COOLDOWN', _importActive: false, disabled: true}),
     'DISABLED',
   );
   assert.equal(

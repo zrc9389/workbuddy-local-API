@@ -20,7 +20,6 @@ const (
 	defaultClientVersion               = defaultClientVersionCN
 	defaultCliVersionCN                = "2.181.0"
 	defaultCliVersionGlobal            = "2.181.0"
-	defaultCliVersion                  = defaultCliVersionCN
 	defaultClientIdentityPlatform      = "windows"
 	defaultClientIdentityProduct       = "WorkBuddy"
 	defaultClientIdentityProductGlobal = "workbuddy-ai"
@@ -40,12 +39,6 @@ const (
 	agentTypeAuxiliary = "auxiliary"
 	agentIntentCraft   = "craft"
 	agentRuntimeLocal  = "local-agent"
-)
-
-// AgentTypeMain / AgentTypeAuxiliary 供 ChatMeta.AgentType 使用。
-const (
-	AgentTypeMain      = agentTypeMain
-	AgentTypeAuxiliary = agentTypeAuxiliary
 )
 
 func (c *Client) clientVersion() string {

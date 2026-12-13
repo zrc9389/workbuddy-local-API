@@ -4,7 +4,7 @@ import {setupDOM} from './frontend_helpers_test.mjs';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-test('egress binds by node ID and refreshes all subscriptions in one action', async () => {
+test('egress binds by node ID and refreshes the active subscription in one action', async () => {
   const dom = setupDOM();
   dom.Element.prototype.getContext = () => ({fillRect(){}, clearRect(){}, beginPath(){}, stroke(){}, fill(){}, moveTo(){}, lineTo(){}, arc(){}, save(){}, restore(){}, setTransform(){}, resetTransform(){}, scale(){}, translate(){}, drawImage(){}, measureText(){return {width:10}}, fillText(){}, strokeText(){}, createImageData(){return {data:[]}}, getImageData(){return {data:[]}}, putImageData(){}, setLineDash(){}, strokeRect(){}});
   dom.Element.prototype.blur = () => {};
@@ -36,10 +36,11 @@ test('egress binds by node ID and refreshes all subscriptions in one action', as
   assert.equal(state.nodes[1].id, 'two');
   state.currentChapter = 'egress'; state.egressTab = 'SUBS'; state.importingSub = false;
   state.subscriptions = [{id:'p1'},{id:'p2'}];
+  state.activeSubId = 'p2';
   await dom.$('btn-page-chord').fire('click');
   for (let i=0;i<20;i++) await new Promise(resolve=>setImmediate(resolve));
   const refreshes = calls.filter(c=>c.url.endsWith('/meta/subscriptions') && c.options.method === 'POST').map(c=>JSON.parse(c.options.body));
-  assert.deepEqual(refreshes, [{action:'refresh_all'}]);
+  assert.deepEqual(refreshes, [{action:'refresh', id:'p2'}]);
   assert.ok(!calls.some(c=>c.url.endsWith('/meta/tests')));
   globalThis.confirm = () => true;
   await globalThis.deleteSubscription('p1');

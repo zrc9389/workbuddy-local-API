@@ -34,14 +34,13 @@ class SemanticColorContractTest {
     }
 
     @Test
-    fun statusMappingsNeverBorrowThemePrimaryOrTreatPausedAsWarning() {
+    fun statusMappingsNeverBorrowThemePrimaryAndKeepDisabledIdle() {
         val ext = extendedColors(PaletteFamily.LAVENDER, darkTheme = false)
         assertEquals(ext.statusOk, statusColor(AccountStatus.HEALTHY, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
         assertEquals(ext.statusWarn, statusColor(AccountStatus.LOW_QUOTA, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
-        assertEquals(ext.statusWarn, statusColor(AccountStatus.CONFLICT, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
-        assertEquals(ext.statusError, statusColor(AccountStatus.DISABLED, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
+        assertEquals(ext.statusIdle, statusColor(AccountStatus.DISABLED, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
         assertEquals(ext.statusError, statusColor(AccountStatus.BANNED, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
-        assertEquals(ext.statusIdle, statusColor(AccountStatus.PAUSED, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
+        assertEquals(ext.statusWarn, statusColor(AccountStatus.COOLDOWN, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
         assertEquals(ext.statusWarn, maintenanceColor(MaintenanceState.SKIPPED, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
         assertEquals(ext.statusIdle, maintenanceColor(MaintenanceState.WAITING, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))
         assertEquals(ext.statusIdle, maintenanceColor(MaintenanceState.NO_PERMISSION, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle))

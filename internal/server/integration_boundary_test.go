@@ -23,13 +23,16 @@ func TestResponsesStableDerivedConversation(t *testing.T) {
 	}
 }
 func TestLogCapabilitiesAndDisabledEndpoints(t *testing.T) {
-	h := NewHandler(Config{})
+	h := NewHandler(Config{Version: "3.2.1"})
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "/panel/api/capabilities", nil))
 	var v map[string]any
 	json.Unmarshal(w.Body.Bytes(), &v)
 	if v["logs"] != false {
 		t.Fatal(v)
+	}
+	if v["version"] != "3.2.1" {
+		t.Fatalf("capabilities version=%v, want 3.2.1", v["version"])
 	}
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "/panel/api/request_logs", nil))

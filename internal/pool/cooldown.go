@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
 func (p *Pool) SetCredits(uid string, credits, total int64) {
@@ -18,6 +19,10 @@ func (p *Pool) SetCredits(uid string, credits, total int64) {
 	var ev *balanceGuardEvent
 	if e, ok := p.byUID[uid]; ok {
 		e.balanceKnown = true
+		clearCreditPackagesLocked(e)
+		e.creditsExpiring = 0
+		e.creditsEarliestExpiry = time.Time{}
+		e.creditsEarliestRemaining = 0
 		e.recalibrateCredits(credits, time.Now())
 		e.creditsTotal = total
 		ev = p.refreshBalanceGuardLocked(uid, e)
@@ -90,6 +95,16 @@ func (p *Pool) NoteCheckinDone(uid string) {
 // 到期批次。earliestAt 为零或不在未来时清空最早批次；expiring/earliestRemaining
 // 均钳到 [0, credits]，避免上游脏数据污染选号。
 func (p *Pool) SetCreditsDetailed(uid string, credits, total, expiring int64, earliestAt time.Time, earliestRemaining int64) {
+	p.setCreditsDetailed(uid, credits, total, expiring, earliestAt, earliestRemaining, nil, 0)
+}
+
+// SetCreditsDetailedWithPackages 在聚合余额之外整体替换逐包明细，并记录本次
+// 快过期窗口的绝对截止，供后续逐请求扣减时重算 creditsExpiring。
+func (p *Pool) SetCreditsDetailedWithPackages(uid string, credits, total, expiring int64, earliestAt time.Time, earliestRemaining int64, packages []upstream.CreditPackage, expiringWindow time.Duration) {
+	p.setCreditsDetailed(uid, credits, total, expiring, earliestAt, earliestRemaining, packages, expiringWindow)
+}
+
+func (p *Pool) setCreditsDetailed(uid string, credits, total, expiring int64, earliestAt time.Time, earliestRemaining int64, packages []upstream.CreditPackage, expiringWindow time.Duration) {
 	p.mu.Lock()
 	var ev *balanceGuardEvent
 	if e, ok := p.byUID[uid]; ok {
@@ -116,6 +131,11 @@ func (p *Pool) SetCreditsDetailed(uid string, credits, total, expiring int64, ea
 		e.balanceKnown = true
 		e.recalibrateCredits(credits, now)
 		e.creditsTotal = total
+		e.creditsPackages = cloneCreditPackages(packages)
+		e.creditsExpiringUntil = time.Time{}
+		if expiringWindow > 0 {
+			e.creditsExpiringUntil = now.Add(expiringWindow)
+		}
 		e.creditsExpiring = expiring
 		e.creditsEarliestExpiry = earliestAt
 		e.creditsEarliestRemaining = earliestRemaining
@@ -135,6 +155,7 @@ func (p *Pool) ClearExpiringSnapshots() {
 		e.creditsExpiring = 0
 		e.creditsEarliestExpiry = time.Time{}
 		e.creditsEarliestRemaining = 0
+		e.creditsExpiringUntil = time.Time{}
 	}
 	p.dirty.Store(true)
 }
@@ -154,6 +175,11 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 		e.until = time.Now().Add(d)
 		e.coolKind = kind
 		e.reason = reason
+		if kind == CoolHard {
+			e.creditsExpiring = 0
+			e.creditsEarliestExpiry = time.Time{}
+			e.creditsEarliestRemaining = 0
+		}
 		// 非模型级冷却入口：清空会参与路由的模型级冷却，避免上一次
 		// 模型豁免泄漏到账号级冷却上；AuditOnly 条目不影响路由，保留展示。
 		clearRoutingModelCooldownsLocked(e)
@@ -407,10 +433,10 @@ func (p *Pool) ModelBlocked(model string) ModelBlockStatus {
 
 	var status ModelBlockStatus
 	for _, acctEntry := range p.byUID {
-		// 暂停选号（paused）号与禁用号同口径跳过：它此刻不可选，「能服务」的
-		// 证明不成立——否则一个暂停的健康号会掩盖「其余号全被模型级冷却挡住」。
-		if acctEntry.manualDisabled || acctEntry.balanceBlocked() || acctEntry.disabled || acctEntry.paused {
-			continue // 禁用/暂停号不参与：它们的不可用与模型无关
+		// 已停用账号跳过：它此刻不可选，「能服务」的证明不成立——否则一个
+		// 手动停用的健康号会掩盖「其余号全被模型级冷却挡住」。
+		if acctEntry.manualDisabled || acctEntry.balanceBlocked() || acctEntry.disabled {
+			continue // 已停用账号不参与：它们的不可用与模型无关
 		}
 		if !acctEntry.modelCooled(now, model) {
 			// 还有账号能服务这个模型 → 不是模型级阻塞。

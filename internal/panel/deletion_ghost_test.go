@@ -54,7 +54,7 @@ func TestStepPoolBreakdownSkipsPendingAndBlacklistedAccounts(t *testing.T) {
 	if bd.total != 1 {
 		t.Fatalf("pool breakdown total=%d want 1: %+v", bd.total, bd)
 	}
-	if bd.paused != 0 || bd.isolated != 0 || bd.banned != 0 || len(bd.preAccounts) != 0 {
+	if bd.disabled != 0 || bd.isolated != 0 || bd.banned != 0 || len(bd.preAccounts) != 0 {
 		t.Fatalf("deleted pool rows leaked into breakdown: %+v", bd)
 	}
 }

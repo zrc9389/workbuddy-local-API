@@ -1,6 +1,10 @@
 package session
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+	"time"
+)
 
 func TestNextHarnessStepBoundedTurnTracking(t *testing.T) {
 	ResetHarnessStepTracking()
@@ -32,4 +36,38 @@ func TestNextHarnessStepBoundedTurnTracking(t *testing.T) {
 	if step != 0 || prev != "" {
 		t.Fatalf("unkeyed request must not accumulate: (%d,%q)", step, prev)
 	}
+}
+
+func TestHarnessStepCapacityEvictsOldestToThreeQuartersInOnePass(t *testing.T) {
+	ResetHarnessStepTracking()
+	t.Cleanup(ResetHarnessStepTracking)
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	harnessStepTracker.Lock()
+	for i := 0; i < harnessStepMaxEntries; i++ {
+		key := fmt.Sprintf("turn-%04d", i)
+		harnessStepTracker.entries[key] = harnessStepState{
+			step:   i,
+			lastID: key,
+			at:     now.Add(time.Duration(i) * time.Second),
+		}
+	}
+	harnessStepTracker.lastSweep = now
+	harnessStepTracker.sweepLocked(now)
+	target := harnessStepMaxEntries * 3 / 4
+	if got := len(harnessStepTracker.entries); got != target {
+		harnessStepTracker.Unlock()
+		t.Fatalf("entries=%d want %d after one-pass capacity eviction", got, target)
+	}
+	for i := 0; i < harnessStepMaxEntries-target; i++ {
+		if _, ok := harnessStepTracker.entries[fmt.Sprintf("turn-%04d", i)]; ok {
+			harnessStepTracker.Unlock()
+			t.Fatalf("oldest entry turn-%04d survived eviction", i)
+		}
+	}
+	if _, ok := harnessStepTracker.entries[fmt.Sprintf("turn-%04d", harnessStepMaxEntries-1)]; !ok {
+		harnessStepTracker.Unlock()
+		t.Fatal("newest entry was evicted")
+	}
+	harnessStepTracker.Unlock()
 }

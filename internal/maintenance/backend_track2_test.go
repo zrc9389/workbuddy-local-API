@@ -39,6 +39,46 @@ func TestFormatNextAvailableCSTNoSeconds(t *testing.T) {
 	}
 }
 
+func TestDonePeriodSkipKeepsCooldownTag(t *testing.T) {
+	now := time.Date(2026, 12, 13, 10, 0, 0, 0, CSTZone)
+	store, err := NewCooldownStoreWithNow("", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []string{"checkin", "activity", "growth"} {
+		store.RecordOutputConfirmed(step, "u-done", "ok", now.Add(-time.Hour))
+		d := store.shouldSkip(step, "u-done", nil, false, now, false)
+		if !d.Skip || d.Tag != "cooldown" || !IsDonePeriodSkip(d.Tag, d.Reason) {
+			t.Fatalf("%s decision=%+v want tag=cooldown and done-period", step, d)
+		}
+	}
+	store.RecordOutputConfirmed("travel", "u-moving", "已派出旅行", now.Add(-20*time.Minute))
+	if d := store.shouldSkip("travel", "u-moving", nil, false, now, false); !d.Skip || IsDonePeriodSkip(d.Tag, d.Reason) {
+		t.Fatalf("in-transit cooldown must not be a done-period skip: %+v", d)
+	}
+	if IsDonePeriodSkip("disabled", "今日已完成，次日 00:00 可用") {
+		t.Fatal("non-cooldown tag must never be a done-period skip")
+	}
+}
+
+func TestStepResultRefreshTracksClaim(t *testing.T) {
+	cases := []struct {
+		name string
+		res  StepResult
+		want bool
+	}{
+		{"pure depart is not tracked", StepResult{Outcome: OutcomeDeparted, RefreshAfterSuccess: true}, false},
+		{"claim then depart is tracked", StepResult{Outcome: OutcomeDeparted, TravelClaimed: true, RefreshAfterSuccess: true}, true},
+		{"claim is tracked", StepResult{Outcome: OutcomeClaimed, TravelClaimed: true, RefreshAfterSuccess: true}, true},
+		{"daily exhausted is tracked", StepResult{Outcome: OutcomeDailyExhausted, TravelClaimed: true, RefreshAfterSuccess: true}, true},
+	}
+	for _, tc := range cases {
+		if got := tc.res.RefreshTracksClaim(); got != tc.want {
+			t.Fatalf("%s: RefreshTracksClaim=%v want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestShouldSkipNextAtCST(t *testing.T) {
 	base := time.Date(2026, 11, 26, 9, 0, 0, 0, CSTZone)
 	cur := base
@@ -65,11 +105,11 @@ func TestShouldSkipNextAtCST(t *testing.T) {
 	store.RecordOutputConfirmed("checkin", "u-checkin", "ok", base)
 	cur = base.Add(5 * time.Hour)
 	d := store.shouldSkip("checkin", "u-checkin", nil, false, cur, false)
-	assertDecision("checkin", d, time.Date(2026, 11, 27, 0, 0, 0, 0, CSTZone), "次日 00:00 可用")
+	assertDecision("checkin", d, time.Date(2026, 11, 27, 0, 0, 0, 0, CSTZone), "今日已完成，次日 00:00 可用")
 
 	store.RecordOutputConfirmed("activity", "u-activity", "ok", base)
 	d = store.shouldSkip("activity", "u-activity", nil, false, cur, false)
-	assertDecision("activity", d, time.Date(2026, 11, 27, 0, 0, 0, 0, CSTZone), "次日 00:00 可用")
+	assertDecision("activity", d, time.Date(2026, 11, 27, 0, 0, 0, 0, CSTZone), "今日已完成，次日 00:00 可用")
 
 	store.RecordOutputConfirmed("travel", "u-travel-moving", "已派出旅行", base)
 	moving := base.Add(20 * time.Minute)
@@ -78,7 +118,7 @@ func TestShouldSkipNextAtCST(t *testing.T) {
 
 	store.RecordOutputConfirmed("travel", "u-travel-limit", "今日旅行次数已用完", base)
 	d = store.shouldSkip("travel", "u-travel-limit", nil, false, base.Add(time.Hour), false)
-	assertDecision("travel daily limit", d, time.Date(2026, 11, 27, 0, 0, 0, 0, CSTZone), "次日 00:00 可用")
+	assertDecision("travel daily limit", d, time.Date(2026, 11, 27, 0, 0, 0, 0, CSTZone), "今日已完成，次日 00:00 可用")
 
 	daytime := time.Date(2026, 11, 26, 14, 0, 0, 0, CSTZone)
 	d = store.shouldSkip("blackcat", "u-blackcat-day", nil, false, daytime, false)
@@ -88,18 +128,24 @@ func TestShouldSkipNextAtCST(t *testing.T) {
 	store.RecordOutputConfirmed("blackcat", "u-blackcat-night", "完成 3 次夜间对话", night)
 	earlyMorning := time.Date(2026, 11, 27, 2, 0, 0, 0, CSTZone)
 	d = store.shouldSkip("blackcat", "u-blackcat-night", nil, false, earlyMorning, false)
-	assertDecision("blackcat same night", d, time.Date(2026, 11, 27, 23, 0, 0, 0, CSTZone), "今日 23:00 可用")
+	assertDecision("blackcat same night", d, time.Date(2026, 11, 27, 23, 0, 0, 0, CSTZone), "今夜已完成，今日 23:00 可用")
 	lateNight := time.Date(2026, 11, 26, 23, 30, 0, 0, CSTZone)
 	d = store.shouldSkip("blackcat", "u-blackcat-night", nil, false, lateNight, false)
-	assertDecision("blackcat next night", d, time.Date(2026, 11, 27, 23, 0, 0, 0, CSTZone), "次日 23:00 可用")
+	assertDecision("blackcat next night", d, time.Date(2026, 11, 27, 23, 0, 0, 0, CSTZone), "今夜已完成，次日 23:00 可用")
 
 	exp := base.Add(10 * 24 * time.Hour).Unix()
 	d = store.shouldSkip("token", "u-token-exp", &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-token-exp", ExpiresAt: exp}, false, base, false)
 	assertDecision("token expiry", d, time.Unix(exp, 0).Add(-TokenForcedRefreshLead), "Token 有效期充足（剩余 >= 24 小时，无需刷新），12月5日 09:00 可用")
+	if d.Tag != SkipReasonNotDue {
+		t.Fatalf("token expiry tag=%q want %q", d.Tag, SkipReasonNotDue)
+	}
 
 	cur = base.Add(24 * time.Hour)
 	d = store.shouldSkip("token", "u-token-ttl", &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-token-ttl"}, false, cur, false)
 	assertDecision("token ttl", d, time.Time{}, "Token 到期时间未知，等待 401 被动刷新")
+	if d.Tag != SkipReasonNotDue {
+		t.Fatalf("token ttl tag=%q want %q", d.Tag, SkipReasonNotDue)
+	}
 
 	store.mu.Lock()
 	nearExp := base.Add(24*time.Hour - time.Second).Unix()
@@ -110,6 +156,9 @@ func TestShouldSkipNextAtCST(t *testing.T) {
 	d = store.shouldSkip("token", "u-token-exhausted", &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-token-exhausted", ExpiresAt: nearExp}, false, base, false)
 	if !d.Skip || !d.NextAt.IsZero() {
 		t.Fatalf("token exhausted decision=%+v want skip with zero NextAt", d)
+	}
+	if d.Tag != SkipReasonNotDue {
+		t.Fatalf("token exhausted tag=%q want %q", d.Tag, SkipReasonNotDue)
 	}
 }
 

@@ -203,6 +203,91 @@ func TestCredentialQuarantinePrunesOnlyAfterSevenDays(t *testing.T) {
 	}
 }
 
+func TestAccountDeletionQuarantinesCredentialBackup(t *testing.T) {
+	dir := t.TempDir()
+	authDir := filepath.Join(dir, "auths")
+	if err := os.MkdirAll(authDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	authPath := filepath.Join(authDir, "workbuddy-u-backup.json")
+	a := &auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u-backup", Nickname: "Backup", AccessToken: "at-1", RefreshToken: "rt-1", FilePath: authPath}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatal(err)
+	}
+	a.AccessToken = "at-2"
+	a.RefreshToken = "rt-2"
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatal(err)
+	}
+	pl := pool.New("")
+	pl.Add(a)
+	quarantine := filepath.Join(dir, "deleted")
+	p := New(Config{
+		Pool:                    pl,
+		AuthDir:                 authDir,
+		DeletionJournalPath:     filepath.Join(dir, "deletions.json"),
+		CredentialQuarantineDir: quarantine,
+	})
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/panel/api/accounts/u-backup/remove", nil)
+	req.SetPathValue("uid", "u-backup")
+	p.accountRemove(r, req)
+	if r.Code != 200 {
+		t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
+	}
+	for _, path := range []string{authPath, authPath + credentialBackupSuffix} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("credential remains in auth dir: %s: %v", path, err)
+		}
+	}
+	entries, err := os.ReadDir(quarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("quarantine entries=%v, want main + .bak", entries)
+	}
+	mainPrefix := filepath.Base(authPath) + ".deleted-"
+	backupPrefix := filepath.Base(authPath) + credentialBackupSuffix + ".deleted-"
+	seenMain, seenBackup := false, false
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.Contains(name, ".deleted-") && !entry.IsDir() {
+			if strings.HasPrefix(name, backupPrefix) {
+				seenBackup = true
+			} else if strings.HasPrefix(name, mainPrefix) {
+				seenMain = true
+			}
+		}
+	}
+	if !seenMain || !seenBackup {
+		t.Fatalf("quarantine entries=%v, want %q and %q", entries, mainPrefix, backupPrefix)
+	}
+}
+
+func TestAccountDeletionVerifyRejectsCredentialBackup(t *testing.T) {
+	dir := t.TempDir()
+	credential := filepath.Join(dir, "workbuddy-u.json")
+	if err := os.WriteFile(credential+credentialBackupSuffix, []byte("backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Config{Pool: pool.New("")})
+	var verify *deletionStage
+	stages := p.accountDeletionStages("u", credential, context.Background())
+	for i := range stages {
+		if stages[i].Name == "verify" {
+			verify = &stages[i]
+			break
+		}
+	}
+	if verify == nil {
+		t.Fatal("verify stage not found")
+	}
+	if err := verify.Run(); err == nil {
+		t.Fatal("verify accepted leftover .bak in active auth directory")
+	}
+}
+
 func TestAccountDeletionPreservesUnattributableLegacyArchive(t *testing.T) {
 	dir := t.TempDir()
 	authPath := filepath.Join(dir, "auth.json")

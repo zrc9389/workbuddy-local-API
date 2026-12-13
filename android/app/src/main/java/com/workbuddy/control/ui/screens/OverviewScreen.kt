@@ -74,6 +74,7 @@ import com.workbuddy.control.ui.components.SoftCard
 import com.workbuddy.control.ui.components.UsageRangeSwitch
 import com.workbuddy.control.ui.components.formatCredits
 import com.workbuddy.control.ui.components.sampleUsageAxisLabels
+import com.workbuddy.control.ui.components.statusColor
 import com.workbuddy.control.ui.theme.LocalWorkBuddyColors
 import com.workbuddy.control.ui.theme.WorkBuddyTheme
 import com.workbuddy.control.ui.theme.tabularNums
@@ -160,12 +161,74 @@ private fun PairBanner(onClick: () -> Unit) {
     }
 }
 
-private data class PoolStat(
+internal data class PoolBucket(
     val key: String,
     val label: String,
     val count: Int,
     val color: Color,
 )
+
+private data class PoolCandidate(
+    val key: String,
+    val label: String,
+    val count: Int,
+    val color: Color,
+    val rank: Int,
+)
+
+private val poolStatusOrder = listOf(
+    AccountStatus.HEALTHY,
+    AccountStatus.IMPORT_COOLDOWN,
+    AccountStatus.LOW_QUOTA,
+    AccountStatus.COOLDOWN,
+    AccountStatus.EXPIRED,
+    AccountStatus.LOCKED,
+    AccountStatus.BANNED,
+    AccountStatus.DISABLED,
+)
+
+private fun AccountStatus.poolKey(): String = when (this) {
+    AccountStatus.HEALTHY -> "Normal"
+    AccountStatus.IMPORT_COOLDOWN -> "ImportCooling"
+    AccountStatus.LOW_QUOTA -> "Low"
+    AccountStatus.COOLDOWN -> "Cooldown"
+    AccountStatus.EXPIRED -> "Expired"
+    AccountStatus.LOCKED -> "Locked"
+    AccountStatus.BANNED -> "Banned"
+    AccountStatus.DISABLED -> "Disabled"
+}
+
+internal fun accountPoolBuckets(
+    accounts: List<AccountSummary>,
+    forceEnabledColor: Color,
+    statusColors: (AccountStatus) -> Color,
+    placeholderColor: Color,
+): List<PoolBucket> {
+    val forceEnabled = accounts.filter { it.isForceEnabledBucket() }
+    val remaining = accounts.filterNot { it.isForceEnabledBucket() }
+    val candidates = buildList {
+        if (forceEnabled.isNotEmpty()) {
+            add(PoolCandidate("Force", "强行启用", forceEnabled.size, forceEnabledColor, 0))
+        }
+        poolStatusOrder.forEachIndexed { index, status ->
+            val count = remaining.count { it.status == status }
+            if (count > 0) {
+                add(PoolCandidate(status.poolKey(), status.label, count, statusColors(status), index + 1))
+            }
+        }
+    }
+    val visible = candidates
+        .sortedWith(compareByDescending<PoolCandidate> { it.count }.thenBy { it.rank })
+        .take(4)
+    return buildList {
+        visible.forEach { candidate ->
+            add(PoolBucket(candidate.key, candidate.label, candidate.count, candidate.color))
+        }
+        while (size < 4) {
+            add(PoolBucket("Placeholder${size + 1}", "", 0, placeholderColor))
+        }
+    }
+}
 
 @Composable
 private fun HeroCard(state: DashboardState, onOpenAccounts: () -> Unit) {
@@ -174,32 +237,16 @@ private fun HeroCard(state: DashboardState, onOpenAccounts: () -> Unit) {
     val scale = remember { Animatable(1f) }
     val ext = LocalWorkBuddyColors.current
     val primary = MaterialTheme.colorScheme.primary
-    val warning = ext.statusWarn
-    val error = ext.statusError
     val forceEnabledCount = state.accounts.count { it.isForceEnabledBucket() }
-    val normalCount = state.accounts.count {
-        it.isAvailable && !it.isForceEnabledBucket()
-    }
-    val lowCount = state.accounts.count {
-        it.status == AccountStatus.LOW_QUOTA && it.enabled && it.lowGuard != LowGuardState.FORCE_ENABLED
-    }
-    val coolingCount = state.accounts.count {
-        it.status == AccountStatus.COOLDOWN &&
-            it.enabled &&
-            !it.hasModelCooldown &&
-            it.lowGuard != LowGuardState.FORCE_ENABLED
-    } + state.accounts.count { it.status == AccountStatus.IMPORT_COOLDOWN }
-    val abnormalCount = (state.accounts.size - forceEnabledCount - normalCount - lowCount - coolingCount)
-        .coerceAtLeast(0)
+    val normalCount = state.accounts.count { it.isNormalBucket() }
     val isDark = MaterialTheme.colorScheme.surface.red < 0.3f
     val forceEnabledColor = if (isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
     val available = normalCount + forceEnabledCount
-    val poolStats = listOf(
-        PoolStat("Normal", "正常", normalCount, ext.statusOk),
-        PoolStat("Force", "强行启用", forceEnabledCount, forceEnabledColor),
-        PoolStat("Low", "低额", lowCount, warning),
-        PoolStat("Cooling", "冷却", coolingCount, ext.statusWarn),
-        PoolStat("Abnormal", "异常", abnormalCount, error),
+    val poolBuckets = accountPoolBuckets(
+        accounts = state.accounts,
+        forceEnabledColor = forceEnabledColor,
+        statusColors = { status -> statusColor(status, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle) },
+        placeholderColor = ext.statusIdle,
     )
     SoftCard(
         shape = RoundedCornerShape(28.dp),
@@ -329,28 +376,30 @@ private fun HeroCard(state: DashboardState, onOpenAccounts: () -> Unit) {
                                 modifier = Modifier.padding(bottom = 4.dp),
                             )
                         }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            poolStats.forEach { stat ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            poolBuckets.forEachIndexed { index, stat ->
                                 Column(
-                                    Modifier.weight(if (stat.label.length >= 3) 1.45f else 0.9f),
+                                    Modifier.weight(1f).testTag("Overview.Pool.Column.$index"),
                                     horizontalAlignment = Alignment.Start,
                                 ) {
+                                    // 占位列沿用与真实列相同的行结构，圆点才会落在同一条文字中线上。
+                                    val placeholder = stat.label.isBlank()
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Box(
                                             Modifier.size(5.dp).clip(CircleShape)
-                                                .background(stat.color),
+                                                .background(stat.color)
+                                                .testTag(if (placeholder) "Overview.Pool.Placeholder.$index" else "Overview.Pool.Dot.$index"),
                                         )
-                                        Text(
-                                            stat.label,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                            Text(
+                                                stat.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
                                     }
                                     Text(
-                                        stat.count.toString(),
+                                        if (placeholder) "" else stat.count.toString(),
                                         style = MaterialTheme.typography.labelMedium.tabularNums(),
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -361,7 +410,7 @@ private fun HeroCard(state: DashboardState, onOpenAccounts: () -> Unit) {
                             }
                         }
                         MultiColorBar(
-                            segments = poolStats.map { stat ->
+                            segments = poolBuckets.map { stat ->
                                 stat.count.toFloat() to stat.color
                             },
                             height = 6.dp,

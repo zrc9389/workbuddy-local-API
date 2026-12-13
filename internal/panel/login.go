@@ -4,7 +4,7 @@
 //	  原方案在 Windows 上不可用），返回授权 URL；
 //	GET  /panel/api/login/poll   → 面板前端每 3s 轮询本接口；未完成返回 done=false，
 //	  完成后取 uid/nickname、凭证落盘 auths/workbuddy-<uid>.json、热加载进池
-//	  （pool.Add + Revive），并顺带签到；签到成功后由刷新队列延迟查余额。
+//	  （pool.Add + Revive），并顺带签到；授权结束不触发余额刷新。
 //
 // 无 PKCE（workbuddy 设备流由服务端签发 state），请求头与上游端点与 cmd/login 保持一致。
 package panel
@@ -375,41 +375,46 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
 
+	// 浏览器授权流程的注册激活、trial 与签到仍属于授权用途，统一通过隔离副本
+	// 显式使用默认出口；原账号的节点绑定与 ProxyURL 保持不变。
+	flowAuth := a
+	if p.cfg.Upstream == nil {
+		flowAuth = nil
+	} else if scoped, err := p.cfg.Upstream.BrowserLoginAuth(a, defProxy); err != nil {
+		flowAuth = nil
+		log.Printf("panel: browser login default egress unavailable uid=%s: %v", acct.UID, err)
+	} else {
+		flowAuth = scoped
+	}
+
 	// 顺带签到（幂等；失败不影响登录结果，只体现在返回字段里）。
 	// realm 分支：CN 走 DailyCheckin；global 无 CN 签到体系，改为注册激活 + trial 领取
 	// （D4 门控同 scheduler：CN 任务端点对 global 不发起任何调用）。
 	checkinMsg := ""
-	checkinSucceeded := false
 	remain := int64(-1)
 	total := int64(0)
-	if sess.realm == "global" {
+	if flowAuth != nil && sess.realm == "global" {
 		// 注册激活（幂等）：region required 时自动补地区（白名单首个，HK）后重新激活。
 		// 失败不阻断登录结果（auth 已落盘），只在返回字段里体现。
-		if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(a); err != nil {
+		if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(flowAuth); err != nil {
 			checkinMsg = "注册激活失败: " + err.Error()
 			log.Printf("panel: global 注册激活 uid=%s: %v", acct.UID, err)
 		} else if activated {
 			log.Printf("panel: global 注册激活 uid=%s 完成", acct.UID)
 		}
 		// trial 加油包（幂等 14051 = 已领过，非错误）。
-		if claimed, err := p.cfg.Upstream.ClaimTrial(a); err != nil {
+		if claimed, err := p.cfg.Upstream.ClaimTrial(flowAuth); err != nil {
 			checkinMsg = joinMsg(checkinMsg, "trial 领取失败: "+err.Error())
 			log.Printf("panel: global trial uid=%s: %v", acct.UID, err)
 		} else if claimed {
 			log.Printf("panel: global trial uid=%s 已领", acct.UID)
 		}
-	} else if !a.IsEnterprise() {
+	} else if flowAuth != nil && !a.IsEnterprise() {
 		// 企业版跳过签到：上游 POST /v2/billing/meter/daily-checkin 对企业号
 		// 400 code 10001「企业账号不支持该操作」，发了只会把该错误写进登录返回。
-		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
+		if err := p.cfg.Upstream.DailyCheckin(flowAuth); err != nil {
 			checkinMsg = err.Error()
-			checkinSucceeded = upstream.IsAlreadyCheckin(err)
-		} else {
-			checkinSucceeded = true
 		}
-	}
-	if checkinSucceeded && p.cfg.Scheduler != nil {
-		p.cfg.Scheduler.ScheduleAccountRefreshAfterTask(acct.UID)
 	}
 	p.loginMu.Lock()
 	delete(p.logins, state)

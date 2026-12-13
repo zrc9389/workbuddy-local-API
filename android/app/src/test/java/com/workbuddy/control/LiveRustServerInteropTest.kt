@@ -231,7 +231,6 @@ class LiveRustServerInteropTest {
         val accountJson = api.fetchAccount(account.uid)
         val accountPayload = accountJson.getJSONObject("account")
         assertTrue(accountPayload.has("revision"))
-        assertTrue("account contract must expose conflict_proxy", accountPayload.has("conflict_proxy"))
         val tasks = api.fetchTasks()
         assertTrue(tasks.optBoolean("ok"))
         assertTrue(tasks.has("steps"))

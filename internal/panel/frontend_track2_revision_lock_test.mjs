@@ -164,9 +164,9 @@ test('authenticated bootstrap skips session and starts all panel reads concurren
 
 test('refresh, account toggle and bind consume one response without redundant GETs', async () => {
     const refreshCalls = [];
-    const refreshSource = between('        async function triggerGlobalDataRefresh() {', "        document.getElementById('btn-refresh-all')");
+    const refreshSource = between('        async function syncLocalPanelData() {', "        document.getElementById('btn-refresh-all')");
     const finishStates = [];
-    const { result: refresh } = runSource(refreshSource, 'triggerGlobalDataRefresh', {
+    const { result: refresh } = runSource(refreshSource, 'syncLocalPanelData', {
         IS_PROD_ENV: true,
         feedbackTarget: null,
         beginActionFeedback: () => { const finish = state => finishStates.push(state); finish.locked = false; return finish; },
@@ -230,12 +230,13 @@ test('account toggle falls back to overview and nodes only when the response sna
     assert.equal(state.nodes[0].id, 'n1');
 });
 
-test('bind and subscription refresh_all consume their returned inventory without extra reads', async () => {
+test('bind and active subscription refresh consume their returned inventory without extra reads', async () => {
     const calls = [];
     const state = {
         accounts: [{ uid: 'a', name: 'A', egressNodeId: 'n1' }],
         nodes: [{ id: 'n1', name: 'N1', timeout: false, status: 'ok' }],
         subscriptions: [{ id: 's1' }],
+        activeSubId: 's1',
         egressTab: 'SUBS',
         _egressRefreshing: false
     };
@@ -272,7 +273,7 @@ test('bind and subscription refresh_all consume their returned inventory without
     });
     await refresh();
     assert.deepEqual(calls.map(call => call[0]), ['/panel/api/meta/subscriptions']);
-    assert.deepEqual(JSON.parse(calls[0][1].body), { action: 'refresh_all' });
+    assert.deepEqual(JSON.parse(calls[0][1].body), { action: 'refresh', id: 's1' });
     assert.ok(!calls.some(call => call[0] === '/panel/api/meta/nodes'));
 });
 

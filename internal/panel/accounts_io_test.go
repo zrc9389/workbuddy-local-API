@@ -225,13 +225,13 @@ func TestImportDoesNotReplacePendingDeletionCredential(t *testing.T) {
 	}
 }
 
-func TestPackagesSkipsTokenIsolatedAccount(t *testing.T) {
+func TestPackagesIncludesTokenIsolatedAccountSnapshot(t *testing.T) {
 	p := ioTestPanel(t)
 	p.cfg.Pool.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "isolated", AccessToken: "fake"})
 	p.cfg.Pool.Disable("isolated", "invalid token")
 	w := httptest.NewRecorder()
 	p.packages(w, httptest.NewRequest("GET", "/", nil))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"accounts":[]`) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"uid":"isolated"`) {
 		t.Fatalf("response: %d %s", w.Code, w.Body.String())
 	}
 }

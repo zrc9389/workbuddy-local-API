@@ -15,6 +15,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/maintenance"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/metacore"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -22,20 +23,17 @@ import (
 
 func TestStepPoolBreakdownClassifiesNodeUnboundAsCooldown(t *testing.T) {
 	p := pool.New("")
-	for _, uid := range []string{"unbound", "manual", "paused", "isolated", "banned"} {
+	for _, uid := range []string{"unbound", "manual", "isolated", "banned"} {
 		p.Add(&auth.Auth{UID: uid})
 	}
 	p.SetManualDisabled("manual", true)
-	if !p.Pause("paused") {
-		t.Fatal("pause fixture failed")
-	}
 	p.Disable("isolated", "UNAUTHORIZED: token expired")
 	p.DisableBanned("banned", "account banned by upstream: account banned")
 
 	panel := New(Config{Pool: p})
-	bd := panel.stepPoolBreakdown(maintenance.Step{Name: "checkin"}, 5)
-	if bd.paused != 2 || bd.cooldown != 1 || bd.isolated != 1 || bd.banned != 1 || bd.total != 5 {
-		t.Fatalf("breakdown paused/cooldown/isolated/banned/total=%d/%d/%d/%d/%d want 2/1/1/1/5", bd.paused, bd.cooldown, bd.isolated, bd.banned, bd.total)
+	bd := panel.stepPoolBreakdown(maintenance.Step{Name: "checkin"}, 4)
+	if bd.disabled != 1 || bd.cooldown != 1 || bd.isolated != 1 || bd.banned != 1 || bd.total != 4 {
+		t.Fatalf("breakdown disabled/cooldown/isolated/banned/total=%d/%d/%d/%d/%d want 1/1/1/1/4", bd.disabled, bd.cooldown, bd.isolated, bd.banned, bd.total)
 	}
 	byUID := make(map[string]maintenance.AccountResult, len(bd.preAccounts))
 	for _, account := range bd.preAccounts {
@@ -47,9 +45,6 @@ func TestStepPoolBreakdownClassifiesNodeUnboundAsCooldown(t *testing.T) {
 	}
 	if manual := byUID["manual"]; manual.SkipReason != "disabled" {
 		t.Fatalf("manual disable must outrank unbound: %+v", manual)
-	}
-	if paused := byUID["paused"]; paused.SkipReason != "disabled" {
-		t.Fatalf("manual pause must outrank unbound: %+v", paused)
 	}
 }
 
@@ -211,7 +206,7 @@ func TestAfterAccountBoundRefreshesOnceAndClearsUnboundSkips(t *testing.T) {
 	if err := a.SetProxyAndSave(srv.URL); err != nil {
 		t.Fatal(err)
 	}
-	panel.afterAccountBound("fresh")
+	panel.afterAccountBound("fresh", true)
 
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && refreshCalls.Load() == 0 {
@@ -230,5 +225,86 @@ func TestAfterAccountBoundRefreshesOnceAndClearsUnboundSkips(t *testing.T) {
 				t.Fatalf("stale unbound skip row survived binding: %+v", acct)
 			}
 		}
+	}
+}
+
+func TestAccountNodeUnboundTracksInitialBindingState(t *testing.T) {
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "fresh"})
+	panel := New(Config{Pool: p})
+	if !panel.accountNodeUnbound("fresh") {
+		t.Fatal("new unbound account must be detected before the first bind")
+	}
+	if !p.SetEgressBound("fresh", true) {
+		t.Fatal("failed to mark account bound")
+	}
+	if panel.accountNodeUnbound("fresh") {
+		t.Fatal("already-bound account must not be treated as onboarding")
+	}
+}
+
+func TestAfterAccountBoundSkipsPreviouslyBoundAccount(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, maintenance.CSTZone)
+	var refreshCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshCalls.Add(1)
+		_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
+	}))
+	defer srv.Close()
+
+	p := pool.New("")
+	a := &auth.Auth{UID: "bound", AccessToken: "at", RefreshToken: "rt", ExpiresAt: now.Add(24 * time.Hour).Unix(), ProxyURL: srv.URL, FilePath: filepath.Join(t.TempDir(), "bound.json")}
+	p.Add(a)
+	if !p.SetEgressBound("bound", true) {
+		t.Fatal("failed to mark account bound")
+	}
+	sch := scheduler.New(scheduler.Config{
+		Pool:     p,
+		Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL},
+	})
+	panel := New(Config{Pool: p, Scheduler: sch})
+	panel.afterAccountBound("bound", false)
+	time.Sleep(250 * time.Millisecond)
+	if got := refreshCalls.Load(); got != 0 {
+		t.Fatalf("node switch triggered %d balance refresh(es), want 0", got)
+	}
+}
+
+func TestMetaBindNodeSwitchDoesNotRefreshPreviouslyBoundAccount(t *testing.T) {
+	var refreshCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshCalls.Add(1)
+		_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
+	}))
+	defer srv.Close()
+
+	p := ioTestPanel(t)
+	m, err := metacore.New(metacore.Options{Dir: t.TempDir(), Demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	p.cfg.Meta = m
+	p.cfg.Upstream = &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	p.cfg.Scheduler = scheduler.New(scheduler.Config{Pool: p.cfg.Pool, Upstream: p.cfg.Upstream})
+	a := &auth.Auth{UID: "bound-switch", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999, ProxyURL: srv.URL, FilePath: filepath.Join(p.cfg.AuthDir, "bound-switch.json")}
+	p.cfg.Pool.Add(a)
+	if !p.cfg.Pool.SetEgressBound(a.UID, true) {
+		t.Fatal("failed to mark account bound")
+	}
+	nodes := m.Nodes().Nodes
+	if len(nodes) == 0 {
+		t.Fatal("demo nodes missing")
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"node":"`+nodes[0].ID+`"}`))
+	req.SetPathValue("uid", a.UID)
+	p.MetaBind(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("node switch failed: %d %s", rec.Code, rec.Body.String())
+	}
+	time.Sleep(250 * time.Millisecond)
+	if got := refreshCalls.Load(); got != 0 {
+		t.Fatalf("MetaBind node switch triggered %d balance refresh(es), want 0", got)
 	}
 }

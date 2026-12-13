@@ -78,7 +78,7 @@ test('04 top-level pure-skip result renders active skips yellow and disabled ski
     assert.match(travelRow, /task-seg-ok[^>]*width:0%/);
     assert.match(travelRow, /task-seg-skip[^>]*left:0%;width:80%;opacity:1/);
     assert.match(travelRow, /task-seg-remaining[^>]*right:0;width:0%/);
-    assert.match(travelRow, /task-seg-paused[^>]*left:80%;width:20%;opacity:1/);
+    assert.match(travelRow, /task-seg-disabled[^>]*left:80%;width:20%;opacity:1/);
     assert.match(travelRow, /task-gray-track[^>]*right:0;width:0%/);
     assert.match(travelRow, /task-seg-fault[^>]*width:0%[^>]*opacity:0/);
     assert.match(travelRow, /style="color:#f0c987;font-weight:500;">4<\/span><span[^>]*>\/<\/span><span class="text-white\/45">0<\/span>/);
@@ -102,7 +102,7 @@ test('04 top-level pure-skip result renders active skips yellow and disabled ski
     assert.doesNotMatch(detailHtml, /<span[^>]*>[^<]*北京时间自然日[^<]*<\/span>/);
 });
 
-test('syncPackagesData never overwrites overview quota with error or invalid package rows', () => {
+test('syncPackagesData maps real credit snapshot without accepting invalid rows', () => {
     globalThis.syncOverviewData({
         accounts: [{ uid: 'quota-1', nickname: 'Quota User', realm: 'cn', credits: 120, credits_total: 500 }]
     });
@@ -110,21 +110,22 @@ test('syncPackagesData never overwrites overview quota with error or invalid pac
     assert.equal(account.balance, 120);
     assert.equal(account.quota, 500);
 
-    globalThis.syncPackagesData({ accounts: [{ uid: 'quota-1', error: 'upstream timeout', remain: 0, size: 0 }] });
+    globalThis.syncPackagesData({ accounts: [{ uid: 'quota-1', error: 'upstream timeout', credits: 0, credits_total: 0 }] });
     assert.equal(account.balance, 120);
     assert.equal(account.quota, 500);
     assert.equal(account.packagesError, true);
 
-    globalThis.syncPackagesData({ accounts: [{ uid: 'quota-1', remain: 'NaN', size: 500, packages: [] }] });
+    globalThis.syncPackagesData({ accounts: [{ uid: 'quota-1', credits: 'NaN', credits_total: 500, packages: [] }] });
     assert.equal(account.balance, 120);
     assert.equal(account.quota, 500);
 
-    globalThis.syncPackagesData({ accounts: [{ uid: 'quota-1', remain: 90, size: 500, packages: [{ size: 500, remain: 90, expires_at: Date.now() + 86400000 }] }] });
+    globalThis.syncPackagesData({ accounts: [{ uid: 'quota-1', credits: 90, credits_total: 500, credits_estimated: true, packages: [{ size: 500, remain: 90, expires_at: Date.now() + 86400000 }] }] });
     assert.equal(account.balance, 90);
     assert.equal(account.quota, 500);
+    assert.equal(account.creditsEstimated, true);
     assert.equal(account.packages.length, 1);
 
-    globalThis.syncPackagesData({ accounts: [{ uid: 'quota-1', remain: null, size: 500, packages: [] }] });
+    globalThis.syncPackagesData({ accounts: [{ uid: 'quota-1', credits: null, credits_total: 500, packages: [] }] });
     assert.equal(account.balance, 90);
     assert.equal(account.quota, 500);
 });

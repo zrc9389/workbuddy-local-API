@@ -11,7 +11,6 @@ package panel
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -124,45 +123,39 @@ type Panel struct {
 	modelsCache       map[string]*panelModelsSnapshot
 	modelsRefreshedAt time.Time
 
-	bootstrapMu sync.Mutex
-	bootstraps  map[string]bootstrapSession
-
 	// logins 进行中的 OAuth 设备授权会话（state → 会话信息）。
 	// poll 成功或超时（loginTTL）后剔除；面板常驻进程，容量天然有界。
 	loginMu sync.Mutex
 	logins  map[string]loginSession
 
-	modelPolicy       *modelpolicy.Store
-	deletionsMu       sync.Mutex
-	deletions         *deletionCoordinator
-	deletedAccounts   *DeletionBlacklistStore
-	customMu          sync.RWMutex
-	customData        map[string]any
-	preferencesRev    int64
-	customizationRev  int64
-	updateMu          sync.Mutex
-	updateArtifact    *UpdateArtifact
-	quarantineWake    chan struct{}
-	packagesMu        sync.RWMutex
-	packagesCache     []map[string]any
-	packagesFetchedAt time.Time
-	configMu          sync.Mutex
-	configRevision    int64
-	scheduleMu        sync.Mutex
-	scheduleRev       int64
-	refreshGuard      refreshFlightGuard
-	egressWriteMu     sync.Mutex
-	egressRevMu       sync.Mutex
-	egressRev         int64
-	accountLocksMu    sync.Mutex
-	accountLocks      map[string]*sync.Mutex
-	accountRevisions  map[string]int64
-	bulkMu            sync.Mutex
-	bulkOps           map[string]bool
-	mobileMu          sync.RWMutex
-	pipelineMu        sync.RWMutex
-	pipelinePaused    bool
-	pipelineReason    string
+	modelPolicy      *modelpolicy.Store
+	deletionsMu      sync.Mutex
+	deletions        *deletionCoordinator
+	deletedAccounts  *DeletionBlacklistStore
+	customMu         sync.RWMutex
+	customData       map[string]any
+	preferencesRev   int64
+	customizationRev int64
+	updateMu         sync.Mutex
+	updateArtifact   *UpdateArtifact
+	quarantineWake   chan struct{}
+	configMu         sync.Mutex
+	configRevision   int64
+	scheduleMu       sync.Mutex
+	scheduleRev      int64
+	refreshGuard     refreshFlightGuard
+	egressWriteMu    sync.Mutex
+	egressRevMu      sync.Mutex
+	egressRev        int64
+	accountLocksMu   sync.Mutex
+	accountLocks     map[string]*sync.Mutex
+	accountRevisions map[string]int64
+	bulkMu           sync.Mutex
+	bulkOps          map[string]bool
+	mobileMu         sync.RWMutex
+	pipelineMu       sync.RWMutex
+	pipelinePaused   bool
+	pipelineReason   string
 }
 
 // loginTTL 授权 URL 的最长有效期：超时的 state 直接回收，
@@ -172,9 +165,8 @@ const loginTTL = 15 * time.Minute
 // 面板模型目录缓存：GET 只读本地快照，24 小时后标记过期；上游失败负缓存 60 秒。
 // 手动刷新冷却 2 分钟，避免面板连点放大上游请求。仅手动刷新允许访问上游。
 const (
-	panelModelsTTL          = 24 * time.Hour
-	panelModelsFailCooldown = 60 * time.Second
-	panelModelsRefreshCool  = 2 * time.Minute
+	panelModelsTTL         = 24 * time.Hour
+	panelModelsRefreshCool = 2 * time.Minute
 )
 
 // panelModelsSnapshot 单域（cn/global）模型目录快照。失败时保留旧 infos，
@@ -275,27 +267,6 @@ type loginSession struct {
 	realm   string // "cn" / "global"，缺省 cn
 }
 
-type bootstrapState struct {
-	Running     bool      `json:"running"`
-	Completed   bool      `json:"completed"`
-	Partial     bool      `json:"partial"`
-	Failed      bool      `json:"failed"`
-	Total       int       `json:"total"`
-	Succeeded   int       `json:"succeeded"`
-	FailedCount int       `json:"failed_count"`
-	Error       string    `json:"error,omitempty"`
-	StartedAt   time.Time `json:"started_at,omitempty"`
-	EndedAt     time.Time `json:"ended_at,omitempty"`
-}
-
-type bootstrapSession struct {
-	state    bootstrapState
-	lastUsed time.Time
-}
-
-const maxBootstrapSessions = 64
-const bootstrapSessionTTL = 24 * time.Hour
-
 // New 构建面板。
 func New(cfg Config) *Panel {
 	if cfg.CredentialQuarantineDir == "" && cfg.AuthDir != "" {
@@ -314,7 +285,6 @@ func New(cfg Config) *Panel {
 		logs:             NewRing(500),
 		modelsCache:      map[string]*panelModelsSnapshot{},
 		logins:           map[string]loginSession{},
-		bootstraps:       map[string]bootstrapSession{},
 		modelPolicy:      cfg.ModelPolicy,
 		preferencesRev:   1,
 		customizationRev: 1,
@@ -497,85 +467,6 @@ func (p *Panel) RunCredentialQuarantine(ctx context.Context) {
 // Logs 返回日志环形缓冲（main 经 MultiWriter 镜像 log 与 chat 表格日志进来）。
 func (p *Panel) Logs() *Ring { return p.logs }
 
-func bootstrapKey(r *http.Request) string {
-	c, err := r.Cookie("wb_local_session")
-	if err != nil || c.Value == "" {
-		return "anonymous"
-	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(c.Value)))
-}
-
-func (p *Panel) bootstrapStatus(w http.ResponseWriter, r *http.Request) {
-	key := bootstrapKey(r)
-	p.bootstrapMu.Lock()
-	state := p.bootstraps[key].state
-	p.bootstrapMu.Unlock()
-	writeJSON(w, http.StatusOK, state)
-}
-
-func (p *Panel) bootstrapStart(w http.ResponseWriter, r *http.Request) {
-	key := bootstrapKey(r)
-	p.bootstrapMu.Lock()
-	entry, exists := p.bootstraps[key]
-	now := time.Now()
-	if exists && !entry.state.Running && now.Sub(entry.lastUsed) > bootstrapSessionTTL {
-		delete(p.bootstraps, key)
-		exists = false
-	}
-	if exists && (entry.state.Running || (entry.state.Completed && !entry.state.Partial && !entry.state.Failed)) {
-		entry.lastUsed = time.Now()
-		p.bootstraps[key] = entry
-		state := entry.state
-		p.bootstrapMu.Unlock()
-		writeJSON(w, http.StatusOK, state)
-		return
-	}
-	for candidate, candidateEntry := range p.bootstraps {
-		if !candidateEntry.state.Running && now.Sub(candidateEntry.lastUsed) > bootstrapSessionTTL {
-			delete(p.bootstraps, candidate)
-		}
-	}
-	if len(p.bootstraps) >= maxBootstrapSessions {
-		oldestKey := ""
-		var oldest time.Time
-		for candidate, candidateEntry := range p.bootstraps {
-			if candidateEntry.state.Running {
-				continue
-			}
-			if oldestKey == "" || candidateEntry.lastUsed.Before(oldest) {
-				oldestKey, oldest = candidate, candidateEntry.lastUsed
-			}
-		}
-		if oldestKey != "" {
-			delete(p.bootstraps, oldestKey)
-		} else if _, exists := p.bootstraps[key]; !exists {
-			p.bootstrapMu.Unlock()
-			writeErr(w, http.StatusTooManyRequests, "too many bootstrap sessions are running")
-			return
-		}
-	}
-	startedAt := time.Now()
-	state := bootstrapState{Running: true, StartedAt: startedAt}
-	p.bootstraps[key] = bootstrapSession{state: state, lastUsed: startedAt}
-	p.bootstrapMu.Unlock()
-	go func() {
-		total := 0
-		if p.cfg.Pool != nil {
-			total = len(p.cfg.Pool.List())
-		}
-		p.bootstrapMu.Lock()
-		p.bootstraps[key] = bootstrapSession{
-			state: bootstrapState{
-				Completed: true, Total: total, Succeeded: total,
-				StartedAt: startedAt, EndedAt: time.Now(),
-			},
-			lastUsed: time.Now(),
-		}
-		p.bootstrapMu.Unlock()
-	}()
-	writeJSON(w, http.StatusAccepted, state)
-}
-
 func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/mobile/status", p.mobileStatus)
 	p.mux.HandleFunc("POST /panel/api/mobile/pair/code", p.mobilePairCode)
@@ -615,8 +506,6 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/overview", p.overview)
 	p.mux.HandleFunc("GET /panel/api/telemetry", p.telemetryHandler)
 	p.mux.HandleFunc("GET /api/telemetry", p.telemetryHandler)
-	p.mux.HandleFunc("GET /panel/api/session/bootstrap/status", p.bootstrapStatus)
-	p.mux.HandleFunc("POST /panel/api/session/bootstrap", p.bootstrapStart)
 	p.mux.HandleFunc("GET /panel/api/logs", p.logsHandler)
 	p.mux.HandleFunc("GET /panel/api/request_metrics", p.requestMetrics)
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.requestLogs)
@@ -628,8 +517,6 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.importCockpit)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.accountRevive)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.accountDisable)
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.accountPause)
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.accountResume)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.accountCheckin)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/refresh", p.accountRefresh)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.accountRemove)
@@ -648,7 +535,6 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/travel_all", p.travelAll)
 	p.mux.HandleFunc("POST /panel/api/activity_all", p.activityAll)
 	p.mux.HandleFunc("POST /panel/api/keepalive_all", p.keepaliveAll)
-	p.mux.HandleFunc("POST /panel/api/balance_all", p.balanceAll)
 	p.mux.HandleFunc("GET /panel/api/packages", p.packages)
 	p.mux.HandleFunc("GET /panel/api/usage", p.usage)
 	p.mux.HandleFunc("POST /panel/api/usage/save", p.usageSave)
@@ -659,24 +545,19 @@ func (p *Panel) routes() {
 	// 账号池综合路由
 	p.mux.HandleFunc("GET /panel/api/accounts", p.accountsList)
 	p.mux.HandleFunc("POST /panel/api/accounts", p.accountsCreateOrUpdate)
-	p.mux.HandleFunc("POST /panel/api/accounts/refresh", p.accountsRefresh)
 
 	// 任务中心综合路由
 	p.mux.HandleFunc("GET /panel/api/tasks", p.tasksList)
 	p.mux.HandleFunc("POST /panel/api/tasks", p.tasksTrigger)
-	p.mux.HandleFunc("POST /panel/api/tasks/refresh", p.tasksTrigger)
 
 	// 模型策略与能力路由
 	p.mux.HandleFunc("GET /panel/api/model_policy", p.modelPolicyGet)
 	p.mux.HandleFunc("POST /panel/api/model_policy", p.modelPolicySet)
-	p.mux.HandleFunc("GET /panel/api/capabilities", p.capabilitiesGet)
 
-	// 页面刷新与数据承接兼容路由
+	// 只读视图方法与数据承接兼容路由
 	p.mux.HandleFunc("POST /panel/api/overview", p.overview)
-	p.mux.HandleFunc("POST /panel/api/overview/refresh", p.accountsRefresh)
 	p.mux.HandleFunc("POST /panel/api/egress", p.EgressMatrix)
 	p.mux.HandleFunc("POST /panel/api/packages", p.packages)
-	p.mux.HandleFunc("POST /panel/api/packages/refresh", p.packages)
 
 	// 个性化配置专门路由（音乐、文案、主题等）
 	p.mux.HandleFunc("GET /panel/api/music", p.musicGet)
@@ -686,9 +567,8 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/customization", p.customizationGet)
 	p.mux.HandleFunc("POST /panel/api/customization", p.customizationSet)
 
-	// 全局刷新与同步路由
-	p.mux.HandleFunc("POST /panel/api/refresh", p.globalRefresh)
-	p.mux.HandleFunc("POST /panel/api/sync", p.globalSync)
+	// 本地数据同步路由（不访问上游）
+	p.mux.HandleFunc("POST /panel/api/refresh", p.syncLocalPanelData)
 
 	// 任务流水线触发与状态启停路由
 	p.mux.HandleFunc("POST /panel/api/tasks/run", p.tasksRun)
@@ -696,8 +576,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/tasks/schedule", p.tasksSchedule)
 	p.mux.HandleFunc("POST /panel/api/tasks/schedule", p.tasksSchedule)
 
-	// 账号池综合刷新与出口测速路由
-	p.mux.HandleFunc("POST /panel/api/pool/refresh", p.poolRefresh)
+	// 出口测速路由
 	p.mux.HandleFunc("POST /panel/api/egress/test", p.egressSpeedtest)
 	p.mux.HandleFunc("POST /panel/api/egress/speedtest", p.egressSpeedtest)
 
@@ -804,13 +683,11 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	runtime.ReadMemStats(&memory)
 	serviceMemory, serviceMemoryAvailable := serviceMemoryBytes()
 	cpuPercent, cpuAvailable := p.cpu.sample(time.Now(), serviceCPUUsage)
-	// 用 WithPaused 而不是 CountsDetailed：后者把暂停号并进 disabled（/status 的
-	// 「不可用」口径），而概况卡片要分开展示。
-	var total, healthy, cooling, disabled, paused, inFlightFull int
+	var total, healthy, cooling, disabled, inFlightFull int
 	var accounts []pool.Status
 	var modelLocks any
 	if p.cfg.Pool != nil {
-		total, healthy, cooling, disabled, paused, inFlightFull = p.cfg.Pool.CountsDetailedWithPaused()
+		total, healthy, cooling, disabled, inFlightFull = p.cfg.Pool.CountsDetailed()
 		accounts = p.cfg.Pool.List()
 		modelLocks = p.cfg.Pool.ModelLockView()
 	} else {
@@ -851,7 +728,6 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"healthy":                  healthy,
 		"cooling":                  cooling,
 		"disabled":                 disabled,
-		"paused":                   paused,
 		"in_flight_full":           inFlightFull,
 		"blocked":                  blocked,
 		"banned":                   banned,
@@ -879,7 +755,6 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"healthy":                  healthy,
 		"cooling":                  cooling,
 		"disabled":                 disabled,
-		"paused":                   paused,
 		"in_flight_full":           inFlightFull,
 		"blocked":                  blocked,
 		"banned":                   banned,
@@ -988,8 +863,18 @@ func (p *Panel) telemetryHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p.TelemetrySnapshot())
 }
 
-// logsHandler 返回日志环形缓冲快照（时间升序，含频道标记 chat/task/sys）。
+// logsHandler 返回日志环形缓冲快照；带 id 时读取对应运维事件详情。
 func (p *Panel) logsHandler(w http.ResponseWriter, r *http.Request) {
+	if id := strings.TrimSpace(r.URL.Query().Get("id")); id != "" {
+		if p.cfg.OpsLog != nil {
+			if ev, ok := p.cfg.OpsLog.Find(id); ok {
+				writeJSON(w, http.StatusOK, map[string]any{"entry": ev})
+				return
+			}
+		}
+		writeErr(w, http.StatusNotFound, "log not found")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": p.logs.Snapshot()})
 }
 
@@ -1542,49 +1427,6 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 	p.writeAccountMutationResult(w, r, uid, p.bumpAccountRevision(uid))
 }
 
-// accountPause 暂停选号：账号退出选号候选，但**照常参与**签到 / 活跃上报 / 保活，
-// 任务成功后也照常排入单账号刷新票。与 disable 的区别：不写 reason、不清冷却域、
-// 不重置计数——账号是「临时
-// 让位」而非「判死」，点「恢复选号」即可立刻回到池子（无需重登或解冻）。
-func (p *Panel) accountPause(w http.ResponseWriter, r *http.Request) {
-	uid := r.PathValue("uid")
-	lock := p.lockAccount(uid)
-	defer lock.Unlock()
-	revision := p.accountRevision(uid)
-	if expected := optionalExpectedRevision(r); expected > 0 && expected != revision {
-		writeRevisionConflict(w, revision, p.accountLatestSnapshot(uid, r))
-		return
-	}
-	name := p.accountDisplayName(uid)
-	if !p.cfg.Pool.Pause(uid) {
-		writeErr(w, http.StatusNotFound, "account not found")
-		return
-	}
-	log.Printf("panel: pause uid=%s（暂停选号，保号任务照常）", uid)
-	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("暂停选号: %s", name), "临时退出网关选号候选，保号任务照常", uid, name, "")
-	p.writeAccountMutationResult(w, r, uid, p.bumpAccountRevision(uid))
-}
-
-// accountResume 解除暂停选号（幂等，对未暂停账号为空操作）。
-func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
-	uid := r.PathValue("uid")
-	lock := p.lockAccount(uid)
-	defer lock.Unlock()
-	revision := p.accountRevision(uid)
-	if expected := optionalExpectedRevision(r); expected > 0 && expected != revision {
-		writeRevisionConflict(w, revision, p.accountLatestSnapshot(uid, r))
-		return
-	}
-	name := p.accountDisplayName(uid)
-	if !p.cfg.Pool.Resume(uid) {
-		writeErr(w, http.StatusNotFound, "account not found")
-		return
-	}
-	log.Printf("panel: resume uid=%s（恢复参与选号）", uid)
-	p.recordAccountState(opslog.StatusOK, "manual", fmt.Sprintf("恢复选号: %s", name), "恢复参与网关选号候选", uid, name, "")
-	p.writeAccountMutationResult(w, r, uid, p.bumpAccountRevision(uid))
-}
-
 // accountCheckin 单号签到；成功后由调度器排入延迟余额刷新票。
 func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
@@ -1694,7 +1536,7 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 			p.cfg.Cooldown.RecordOutputConfirmed("checkin", uid, "签到成功", now)
 		}
 		if p.cfg.Scheduler != nil {
-			p.cfg.Scheduler.ScheduleAccountRefreshAfterTask(uid)
+			p.cfg.Scheduler.ScheduleTaskRefreshAfterSuccess("checkin", uid)
 		}
 	}
 	p.recordSingleTaskOps("checkin", uid, name, opslog.StatusOK,
@@ -1712,22 +1554,55 @@ func (p *Panel) accountRefresh(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "scheduler unavailable")
 		return
 	}
-	result := p.cfg.Scheduler.RefreshAccountNow(uid)
+	var creditsBefore *int64
+	if p.cfg.Pool != nil {
+		if st, ok := p.cfg.Pool.Status(uid); ok && st.CreditsKnown {
+			value := st.Credits
+			creditsBefore = &value
+		}
+	}
+	result := p.cfg.Scheduler.RefreshAccountManually(uid)
+	if result.FromSuccessWindow {
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	if result.CreditsEstimatedBefore == nil {
+		result.CreditsEstimatedBefore = creditsBefore
+	}
+	detail := balanceRefreshDetail(result)
 	if result.Skipped {
-		p.recordSingleTaskOps("balance", uid, name, opslog.StatusOK,
-			"余额刷新（手动）· 跳过", result.SkipReason, 0, 0, true, result.SkipReason)
+		p.recordSingleTaskOpsDetail("balance", uid, name, opslog.StatusOK,
+			"余额刷新（手动）· 跳过", result.SkipReason, detail, 0, 0, true, result.SkipReason)
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
 	if !result.OK {
-		p.recordSingleTaskOps("balance", uid, name, opslog.StatusError,
-			fmt.Sprintf("余额刷新（手动）· %s · 失败", name), result.Error, 0, durationMSBetween(startedAt, time.Now()), false, "")
+		p.recordSingleTaskOpsDetail("balance", uid, name, opslog.StatusError,
+			fmt.Sprintf("余额刷新（手动）· %s · 失败", name), result.Error, detail, 0, durationMSBetween(startedAt, time.Now()), false, "")
 		writeJSON(w, http.StatusBadGateway, result)
 		return
 	}
-	p.recordSingleTaskOps("balance", uid, name, opslog.StatusOK,
-		fmt.Sprintf("余额刷新（手动）· %s · 余额 %d", name, result.CreditsValue()), "", 0, durationMSBetween(startedAt, time.Now()), false, "")
+	p.recordSingleTaskOpsDetail("balance", uid, name, opslog.StatusOK,
+		fmt.Sprintf("余额刷新（手动）· %s · 余额 %d", name, result.CreditsValue()), "", detail, 0, durationMSBetween(startedAt, time.Now()), false, "")
 	writeJSON(w, http.StatusOK, result)
+}
+
+func balanceRefreshDetail(result scheduler.AccountRefreshResult) string {
+	payload := map[string]any{}
+	if result.CreditsEstimatedBefore != nil {
+		payload["credits_estimated_before"] = *result.CreditsEstimatedBefore
+	}
+	if result.Credits != nil {
+		payload["credits_fetched"] = *result.Credits
+	}
+	if len(payload) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 // accountRemove 移除账号：先出池（立即落盘 state），再删 auth 文件。
@@ -1821,6 +1696,8 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+const credentialBackupSuffix = ".bak"
+
 func (p *Panel) accountDeletionStages(uid, credential string, parent context.Context) []deletionStage {
 	return []deletionStage{
 		{Name: "freeze", Run: func() error {
@@ -1911,14 +1788,22 @@ func (p *Panel) accountDeletionStages(uid, credential string, parent context.Con
 			if err := os.MkdirAll(p.cfg.CredentialQuarantineDir, 0700); err != nil {
 				return err
 			}
-			if _, err := os.Stat(credential); os.IsNotExist(err) {
-				return nil
-			} else if err != nil {
-				return err
+			suffix := ".deleted-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+			moved := false
+			for _, path := range []string{credential, credential + credentialBackupSuffix} {
+				if _, err := os.Lstat(path); os.IsNotExist(err) {
+					continue
+				} else if err != nil {
+					return err
+				}
+				name := filepath.Base(path) + suffix
+				if err := os.Rename(path, filepath.Join(p.cfg.CredentialQuarantineDir, name)); err != nil {
+					return err
+				}
+				moved = true
 			}
-			name := filepath.Base(credential) + ".deleted-" + time.Now().UTC().Format("20060102T150405.000000000Z")
-			if err := os.Rename(credential, filepath.Join(p.cfg.CredentialQuarantineDir, name)); err != nil {
-				return err
+			if !moved {
+				return nil
 			}
 			select {
 			case p.quarantineWake <- struct{}{}:
@@ -1938,10 +1823,12 @@ func (p *Panel) accountDeletionStages(uid, credential string, parent context.Con
 				return fmt.Errorf("account remains in pool")
 			}
 			if credential != "" {
-				if _, err := os.Stat(credential); err == nil {
-					return fmt.Errorf("credential remains in active auth directory")
-				} else if !os.IsNotExist(err) {
-					return err
+				for _, path := range []string{credential, credential + credentialBackupSuffix} {
+					if _, err := os.Lstat(path); err == nil {
+						return fmt.Errorf("credential or backup remains in active auth directory")
+					} else if !os.IsNotExist(err) {
+						return err
+					}
 				}
 			}
 			return nil
@@ -2114,20 +2001,6 @@ func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 	writeErr(w, http.StatusForbidden, "访问令牌续期仅允许系统自动执行，无手动执行权限")
 }
 
-// balanceAll 保留原路由，只返回本地账号池快照，不再请求上游余额。
-func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
-	total, healthy, cooling, disabled, paused, inFlightFull := 0, 0, 0, 0, 0, 0
-	if p.cfg.Pool != nil {
-		total, healthy, cooling, disabled, paused, inFlightFull = p.cfg.Pool.CountsDetailedWithPaused()
-	}
-	log.Printf("panel: 手动余额刷新入口只返回本地快照")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "local_only": true, "upstream_refresh": "disabled",
-		"total": total, "completed": 0, "failed": 0, "isolated": 0, "failed_accounts": []any{},
-		"healthy": healthy, "cooling": cooling, "disabled": disabled, "paused": paused, "in_flight_full": inFlightFull,
-	})
-}
-
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
@@ -2209,52 +2082,110 @@ func (p *Panel) usageSave(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// packages returns the in-memory package snapshot. Nothing fills this cache in
-// the local-only refresh model, so a fresh process returns an empty account list;
-// totals still come from the pool's current credits.
+// packages 返回账号池最近一次刷新落盘的积分包快照，不访问上游。
 func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
-	accounts := []map[string]any{}
-	var fetchedAt any
-	p.packagesMu.RLock()
-	if len(p.packagesCache) > 0 {
-		accounts = append(accounts, p.packagesCache...)
-	}
-	if !p.packagesFetchedAt.IsZero() {
-		fetchedAt = p.packagesFetchedAt.UTC()
-	}
-	p.packagesMu.RUnlock()
+	writeJSON(w, http.StatusOK, p.packagesResponse(time.Now()))
+}
 
-	var totalRemainCredits int64
+// packagesResponse 汇总本地逐包快照。accounts[].packages 保留
+// upstream.CreditPackage 的字段名，汇总值同时供 Web 与 APK 使用。
+func (p *Panel) packagesResponse(now time.Time) map[string]any {
+	accounts := []map[string]any{}
 	if p.cfg.Pool != nil {
-		for _, st := range p.cfg.Pool.List() {
-			totalRemainCredits += st.Credits
+		accounts = p.cfg.Pool.PackagesSnapshot(now)
+	}
+
+	const expiringWindow = 24 * time.Hour
+	expiringLimit := now.Add(expiringWindow)
+	var totalRemainCredits, expiringCreditsTotal, earliestCredits int64
+	var totalPackagesCount, expiringPackagesCount int
+	earliestDays := 0
+	var latestUpdatedAt int64
+	for _, account := range accounts {
+		if credits, ok := account["credits"].(int64); ok {
+			totalRemainCredits += credits
 		}
+		if updated, ok := account["credits_updated_at"].(int64); ok && updated > latestUpdatedAt {
+			latestUpdatedAt = updated
+		}
+		packages, _ := account["packages"].([]upstream.CreditPackage)
+		for _, pack := range packages {
+			if pack.Remain <= 0 {
+				continue
+			}
+			totalPackagesCount++
+			expiresAt, ok := creditPackageExpiryTime(pack)
+			if !ok || !expiresAt.After(now) {
+				continue
+			}
+			days := int(math.Ceil(expiresAt.Sub(now).Hours() / 24))
+			if earliestDays == 0 || days < earliestDays {
+				earliestDays = days
+				earliestCredits = pack.Remain
+			} else if days == earliestDays {
+				earliestCredits += pack.Remain
+			}
+			if !expiresAt.After(expiringLimit) {
+				expiringPackagesCount++
+				expiringCreditsTotal += pack.Remain
+			}
+		}
+	}
+
+	var packagesFetchedAt any
+	if latestUpdatedAt > 0 {
+		packagesFetchedAt = time.Unix(latestUpdatedAt, 0).UTC()
+	}
+	progress := 0.0
+	if totalRemainCredits > 0 {
+		progress = float64(expiringCreditsTotal) / float64(totalRemainCredits)
 	}
 	resultData := map[string]any{
 		"accounts":                accounts,
 		"expiring_soon_window":    "24h",
-		"expiring_packages_count": 0,
-		"expiring_credits_total":  0,
-		"earliest_days":           0,
-		"earliest_credits":        0,
-		"total_packages_count":    0,
+		"expiring_packages_count": expiringPackagesCount,
+		"expiring_credits_total":  expiringCreditsTotal,
+		"earliest_days":           earliestDays,
+		"earliest_credits":        earliestCredits,
+		"total_packages_count":    totalPackagesCount,
 		"total_remain_credits":    totalRemainCredits,
-		"packages_fetched_at":     fetchedAt,
+		"packages_fetched_at":     packagesFetchedAt,
+		"packages": []map[string]any{
+			{"label": "即将到期", "amount": fmt.Sprintf("%d", expiringCreditsTotal), "progress": progress},
+			{"label": "账户总额", "amount": fmt.Sprintf("%d", totalRemainCredits), "progress": 1.0},
+		},
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"ok":                      true,
 		"local_only":              true,
 		"accounts":                accounts,
 		"expiring_soon_window":    "24h",
-		"expiring_packages_count": 0,
-		"expiring_credits_total":  0,
-		"earliest_days":           0,
-		"earliest_credits":        0,
-		"total_packages_count":    0,
+		"expiring_packages_count": expiringPackagesCount,
+		"expiring_credits_total":  expiringCreditsTotal,
+		"earliest_days":           earliestDays,
+		"earliest_credits":        earliestCredits,
+		"total_packages_count":    totalPackagesCount,
 		"total_remain_credits":    totalRemainCredits,
-		"packages_fetched_at":     fetchedAt,
+		"packages_fetched_at":     packagesFetchedAt,
+		"packages":                resultData["packages"],
 		"data":                    resultData,
-	})
+	}
+}
+
+func creditPackageExpiryTime(pack upstream.CreditPackage) (time.Time, bool) {
+	if pack.ExpiresAt > 0 {
+		return time.UnixMilli(pack.ExpiresAt), true
+	}
+	if pack.EndTime == "" {
+		return time.Time{}, false
+	}
+	if at, err := time.Parse(time.RFC3339, pack.EndTime); err == nil {
+		return at, true
+	}
+	if at, err := time.ParseInLocation("2006-01-02 15:04:05", pack.EndTime, time.FixedZone("CST", 8*60*60)); err == nil {
+		return at, true
+	}
+	return time.Time{}, false
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

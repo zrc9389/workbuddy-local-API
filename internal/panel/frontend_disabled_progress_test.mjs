@@ -51,16 +51,20 @@ function approx(actual, expected, label) {
   assert.ok(Math.abs(actual - expected) < 0.01, label + ': got ' + actual + ', want ' + expected);
 }
 
-test('paused/isolated/banned accounts pre-render on a zero-progress track', () => {
+test('disabled/isolated/banned accounts pre-render on a zero-progress track', () => {
   const h = harness([]);
   const step = h.buildTaskViewModel({
     name: 'activity', state: 'pending', display_state: 'waiting', total: 10, completed: 0, skipped: 0, failed: 0,
-    paused_accounts: 2, isolated_accounts: 1, banned_accounts: 1, pool_total: 10,
+    isolated_accounts: 1, banned_accounts: 1, pool_total: 10,
     accounts: [],
+    pre_accounts: [
+      {uid: 'm1', state: 'skipped', skip_reason: 'disabled', disabled_skipped: true},
+      {uid: 'm2', state: 'skipped', skip_reason: 'disabled', disabled_skipped: true},
+    ],
   }, 1);
   const metrics = h.computeTaskTrackMetrics(step);
   approx(metrics.currentWhitePct, 0, 'white progress');
-  approx(metrics.pausedPct, 20, 'paused slate');
+  approx(metrics.disabledPct, 20, 'disabled slate');
   approx(metrics.redPct, 20, 'isolated+banned red');
   approx(metrics.grayTargetPct, 60, 'remaining light gray');
   assert.equal(h.resolveTaskStatePresentation(step, 1).stateLabel, '待执行');
@@ -71,26 +75,26 @@ test('non-runnable failures do not turn a runnable pending step into 报错', ()
     {uid: 'a'}, {uid: 'b'}, {uid: 'c'}, {uid: 'd'}, {uid: 'e'}, {uid: 'f'},
     {uid: 'iso', blocked: true, state: 'BLOCKED'},
     {uid: 'ban', blocked: true, banned: true, state: 'BANNED'},
-    {uid: 'pause', paused: true, state: 'PAUSED'},
+    {uid: 'disabled', manualOn: false, disabled: true, state: 'DISABLED'},
   ];
   const h = harness(accounts);
   const step = h.buildTaskViewModel({
     name: 'checkin', state: 'pending', display_state: 'pending_run', total: 9, completed: 1, skipped: 1, failed: 0,
-    paused_accounts: 2, isolated_accounts: 1, banned_accounts: 1, pool_total: 9,
+    isolated_accounts: 1, banned_accounts: 1, pool_total: 9,
     accounts: [
       {uid: 'a', state: 'done'},
-      {uid: 'pause', state: 'skipped', skip_reason: 'disabled', disabled_skipped: true},
+      {uid: 'disabled', state: 'skipped', skip_reason: 'disabled', disabled_skipped: true},
     ],
   }, 1);
   const metrics = h.computeTaskTrackMetrics(step);
   approx(metrics.redPct, 200 / 9, 'pre-isolated + pre-banned red');
-  approx(metrics.pausedPct, 200 / 9, 'pre-paused + disabled-skipped slate');
+  approx(metrics.disabledPct, 100 / 9, 'disabled-skipped slate');
   const presentation = h.resolveTaskStatePresentation(step, 1);
   assert.equal(presentation.stateLabel, '待完成');
 });
 
-test('geometric.js defines the muted paused segment and no-horizontal scroll contract', () => {
-  assert.match(source, /class="task-seg-paused absolute top-0 bottom-0"/);
+test('geometric.js defines the muted disabled segment and no-horizontal scroll contract', () => {
+  assert.match(source, /class="task-seg-disabled absolute top-0 bottom-0"/);
   assert.match(source, /background-color:#5b6472/);
   assert.match(source, /task-list-scroll[^>]*max-height:224px;overflow-x:hidden;overflow-y:auto;padding-right:0;overscroll-behavior:contain/);
 });
@@ -131,17 +135,18 @@ test('single isolated account stays count 1 (never 3) and marks completed steps 
   assert.equal(presToken.stateLabel, '报错');
 });
 
-test('pre-rendered paused accounts never overlap or overflow the remaining segment', () => {
+test('pre-rendered disabled accounts never overlap or overflow the remaining segment', () => {
   const h = harness([]);
   const step = h.buildTaskViewModel({
     name: 'activity', state: 'partial', total: 3, completed: 2, skipped: 0, failed: 0,
-    paused_accounts: 1, isolated_accounts: 0, banned_accounts: 0, pool_total: 3,
+    isolated_accounts: 0, banned_accounts: 0, pool_total: 3,
     accounts: [{uid: 'a', state: 'done'}, {uid: 'b', state: 'done'}],
+    pre_accounts: [{uid: 'm', state: 'skipped', skip_reason: 'disabled', disabled_skipped: true}],
   }, 1);
   const metrics = h.computeTaskTrackMetrics(step);
   approx(metrics.doneTargetPct, 200 / 3, 'completed white');
-  approx(metrics.pausedPct, 100 / 3, 'paused slate');
+  approx(metrics.disabledPct, 100 / 3, 'disabled slate');
   approx(metrics.grayTargetPct, 0, 'no double-counted gray remainder');
-  const total = metrics.doneTargetPct + metrics.skipTargetPct + metrics.pausedTargetPct + metrics.redTargetPct + metrics.grayTargetPct;
+  const total = metrics.doneTargetPct + metrics.skipTargetPct + metrics.disabledTargetPct + metrics.redTargetPct + metrics.grayTargetPct;
   approx(total, 100, 'segments must stay exactly proportional');
 });

@@ -151,42 +151,6 @@ private fun AccountsSummary(accounts: List<AccountSummary>) {
                 containerColor = ext.statusOkContainer,
             )
         }
-        AccountStatusLegend()
-    }
-}
-
-@Composable
-private fun AccountStatusLegend() {
-    val ext = LocalWorkBuddyColors.current
-    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        AccountStatus.values().toList().chunked(5).forEach { row ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                row.forEach { status ->
-                    val color = statusColor(status, ext.statusOk, ext.statusWarn, ext.statusError, ext.statusIdle)
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("Accounts.StatusLegend.${status.name}")
-                            .semantics { contentDescription = "状态 ${status.label}" },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Box(Modifier.size(5.dp).clip(CircleShape).background(color))
-                        Text(
-                            status.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                repeat(5 - row.size) { Spacer(Modifier.weight(1f)) }
-            }
-        }
     }
 }
 
@@ -241,10 +205,9 @@ private fun AccountListCard(account: AccountSummary, onClick: () -> Unit) {
 internal fun AccountSummary.listStatusLabel(): String = when {
     status == AccountStatus.BANNED -> "封号"
     status == AccountStatus.LOCKED -> "令牌隔离"
-    status == AccountStatus.PAUSED -> "已暂停"
     status == AccountStatus.DISABLED -> "已停用"
     status == AccountStatus.IMPORT_COOLDOWN -> AccountStatus.IMPORT_COOLDOWN.label
-    !enabled && lowGuard == LowGuardState.MANUAL_DISABLED -> "已暂停"
+    !enabled && lowGuard == LowGuardState.MANUAL_DISABLED -> "已停用"
     !enabled -> "自动停用"
     status == AccountStatus.EXPIRED -> "过期"
     else -> status.label
@@ -382,11 +345,15 @@ fun AccountDetailScreen(
                 val visibleBalanceParts = detail.balanceParts
                     .filter { it.label == "可用积分" }
                     .ifEmpty { detail.balanceParts.take(1) }
+                val creditParts = visibleBalanceParts + detail.creditPackages
                 SoftCard {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("积分构成", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        visibleBalanceParts.forEach { part ->
-                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        creditParts.forEachIndexed { index, part ->
+                            Column(
+                                modifier = Modifier.testTag("Account.Credits.Row.$index"),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
                                 LabelValueRow(part.label, part.amount)
                                 Box(
                                     Modifier
@@ -556,7 +523,6 @@ private fun AccountActionCard(
 ) {
     val ext = LocalWorkBuddyColors.current
     val isLocked = summary.status.isAccessLocked
-    val isConflict = summary.status == AccountStatus.CONFLICT
     val isImportCooling = summary.status == AccountStatus.IMPORT_COOLDOWN
     val isEnabled = (summary.enabled || isImportCooling) && !isLocked
     val isForceEnabled = isEnabled && summary.lowGuard == LowGuardState.FORCE_ENABLED
@@ -578,13 +544,12 @@ private fun AccountActionCard(
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         when {
-                            isConflict -> "绑定冲突 · ${summary.conflictProxy ?: "另一订阅"}"
                             summary.boundNodeMissing -> "绑定节点已失效"
                             summary.boundNodeOffline -> "节点已下线"
                             else -> "出口节点"
                         },
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (isConflict || nodeWarning != null) {
+                        color = if (nodeWarning != null) {
                             ext.statusWarn
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -612,14 +577,14 @@ private fun AccountActionCard(
                 Surface(
                     onClick = onRebindClick,
                     shape = RoundedCornerShape(50),
-                    color = if (isConflict) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
                     modifier = Modifier.testTag("Account.Rebind"),
                 ) {
                     Text(
-                        text = if (isConflict) "重新绑定" else "改绑",
+                        text = "改绑",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (isConflict) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
                         maxLines = 1,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                     )

@@ -164,7 +164,7 @@ func TestGlobalRefreshReturnsInFlightForWebAndMobile(t *testing.T) {
 	p.refreshGuard.inFlight = true
 
 	rec := httptest.NewRecorder()
-	p.globalRefresh(rec, httptest.NewRequest(http.MethodPost, "/panel/api/refresh", strings.NewReader(`{}`)))
+	p.syncLocalPanelData(rec, httptest.NewRequest(http.MethodPost, "/panel/api/refresh", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("web refresh status=%d body=%s", rec.Code, rec.Body.String())
 	}

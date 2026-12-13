@@ -189,6 +189,10 @@ func demoCheckinOpslog(accounts []maintenance.AccountResult) ([]opslog.FailedAcc
 // SeedAudit 面向 -demo 模式自动填充全品类（B2/B3/B4/B5/B7）运维审计事件与含跳过明细的任务快照。
 func SeedAudit(opsLog *opslog.Store, maint *maintenance.Service) {
 	now := time.Now()
+	// 刚过零点时把演示时间抬到 00:20，避免“最近一次运行”落到前一天，被任务状态归档为昨日。
+	if cst := now.In(maintenance.CSTZone); cst.Hour() == 0 && cst.Minute() < 20 {
+		now = time.Date(cst.Year(), cst.Month(), cst.Day(), 0, 20, 0, 0, maintenance.CSTZone)
+	}
 	if opsLog != nil && len(opsLog.Read(5, "")) == 0 {
 		planDate := now.In(maintenance.CSTZone).Format("2006-01-02")
 		failedCheckins, checkinReturns := demoCheckinOpslog(demoStepAccounts("checkin"))

@@ -19,7 +19,7 @@ android {
         applicationId = "com.workbuddy.control"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
+        versionCode = 9
         versionName = "3.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

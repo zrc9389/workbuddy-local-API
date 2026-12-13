@@ -11,7 +11,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelpolicy"
 )
 
-const globalRefreshDebounce = 2 * time.Second
+const localSyncDebounce = 2 * time.Second
 
 type refreshFlightGuard struct {
 	mu           sync.Mutex
@@ -39,7 +39,7 @@ func (g *refreshFlightGuard) tryAcquire(now time.Time, debounce time.Duration) (
 
 // accountsList 返回当前账号池完整清单及按状态聚合统计
 func (p *Panel) accountsList(w http.ResponseWriter, r *http.Request) {
-	total, healthy, cooling, disabled, paused, inFlightFull := p.cfg.Pool.CountsDetailedWithPaused()
+	total, healthy, cooling, disabled, inFlightFull := p.cfg.Pool.CountsDetailed()
 	accts := p.cfg.Pool.List()
 	blocked := 0
 	banned := 0
@@ -56,7 +56,6 @@ func (p *Panel) accountsList(w http.ResponseWriter, r *http.Request) {
 		"healthy":        healthy,
 		"cooling":        cooling,
 		"disabled":       disabled,
-		"paused":         paused,
 		"in_flight_full": inFlightFull,
 		"blocked":        blocked,
 		"banned":         banned,
@@ -72,11 +71,6 @@ func (p *Panel) accountsCreateOrUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeErr(w, http.StatusNotImplemented, "account import requires multipart data")
-}
-
-// accountsRefresh 承接账号刷新操作，只返回本地账号池快照。
-func (p *Panel) accountsRefresh(w http.ResponseWriter, r *http.Request) {
-	p.balanceAll(w, r)
 }
 
 // tasksList 返回当前任务队列与各账号任务状态
@@ -128,16 +122,6 @@ func (ri *responseInterceptor) Write(b []byte) (int, error) {
 func (ri *responseInterceptor) flush() {
 	ri.ResponseWriter.WriteHeader(ri.code)
 	_, _ = ri.ResponseWriter.Write(ri.body)
-}
-
-// capabilitiesGet 返回面板各项特性的启用状态
-func (p *Panel) capabilitiesGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"logs":        p.cfg.RequestLog != nil,
-		"maintenance": p.cfg.Maintenance != nil,
-		"demo":        p.cfg.Demo,
-		"version":     p.cfg.Version,
-	})
 }
 
 // modelPolicyGet 返回当前模型策略快照
@@ -267,15 +251,15 @@ func (p *Panel) customizationSet(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(outBytes)
 }
 
-// globalRefresh 通用全局刷新入口
-func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
+// syncLocalPanelData 同步本地快照，不访问上游余额、积分包或出口。
+func (p *Panel) syncLocalPanelData(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Scheduler != nil {
-		release, ok := p.refreshGuard.tryAcquire(time.Now(), globalRefreshDebounce)
+		release, ok := p.refreshGuard.tryAcquire(time.Now(), localSyncDebounce)
 		if !ok {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
 				"ok":      false,
 				"error":   "refresh_in_flight",
-				"message": "全局刷新正在进行中，请稍候",
+				"message": "本地数据同步正在进行中，请稍候",
 			})
 			return
 		}
@@ -316,27 +300,14 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 		result["errors"] = map[string]any{"ok": true, "recent": len(s.Recent), "failed": s.Failed}
 		anyOK = true
 	}
-	// Reuse the packages handler to include the same local-only cache snapshot.
 	if p.cfg.Pool == nil {
 		result["packages"] = map[string]any{"ok": false, "error": "pool unavailable"}
 		allOK = false
 	} else {
-		rec := &responseInterceptor{ResponseWriter: w, code: http.StatusOK}
-		p.packages(rec, r)
-		if rec.code >= 400 {
-			result["packages"] = map[string]any{"ok": false, "error": "package refresh failed", "status": rec.code}
-			allOK = false
-		} else {
-			var body map[string]any
-			if json.Unmarshal(rec.body, &body) == nil {
-				result["packages"] = map[string]any{"ok": true, "data": body}
-				packagesSnapshot = body
-				anyOK = true
-			} else {
-				result["packages"] = map[string]any{"ok": false, "error": "invalid package response"}
-				allOK = false
-			}
-		}
+		body := p.packagesResponse(time.Now())
+		result["packages"] = map[string]any{"ok": true, "data": body}
+		packagesSnapshot = body
+		anyOK = true
 	}
 	status := http.StatusOK
 	if p.cfg.Pool == nil || !anyOK {
@@ -359,9 +330,4 @@ func (p *Panel) globalRefresh(w http.ResponseWriter, r *http.Request) {
 		},
 		"refreshed_at": time.Now().UTC(),
 	})
-}
-
-// globalSync 通用状态同步确认入口
-func (p *Panel) globalSync(w http.ResponseWriter, r *http.Request) {
-	writeErr(w, http.StatusNotImplemented, "sync operation is not configured")
 }

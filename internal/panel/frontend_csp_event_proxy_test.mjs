@@ -32,7 +32,6 @@ test('production geometric.js event delegation processes all actions without eva
             selectedLogId: 'log_old',
             packageView: 'MODEL',
             selectedPackageUid: 'pkg_old',
-            packageExpiringOnly: false,
             tasks: { selectedStepCode: 'old_step' },
             customization: {
                 currentTab: 'slogan',

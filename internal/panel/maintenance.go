@@ -41,7 +41,7 @@ func (p *Panel) eligibleMaintenanceAccounts() int {
 }
 
 type stepPoolBreakdown struct {
-	paused      int
+	disabled    int
 	cooldown    int
 	isolated    int
 	banned      int
@@ -198,7 +198,7 @@ func poolStatusMessage(st pool.Status, fallback string) string {
 
 // stepPoolBreakdown pre-classifies pool accounts that are not yet represented
 // in this step's account results, so the progress bar and step detail can
-// render paused / token-isolated / banned accounts before the executor reaches them.
+// render manually disabled / token-isolated / banned accounts before the executor reaches them.
 func (p *Panel) stepPoolBreakdown(step maintenance.Step, eligibleTotal int) stepPoolBreakdown {
 	out := stepPoolBreakdown{total: eligibleTotal}
 	if p == nil || p.cfg.Pool == nil {
@@ -222,7 +222,7 @@ func (p *Panel) stepPoolBreakdown(step maintenance.Step, eligibleTotal int) step
 		skipReason := strings.TrimSpace(res.SkipReason)
 		switch {
 		case res.DisabledSkipped || strings.EqualFold(skipReason, "disabled"):
-			out.paused++
+			out.disabled++
 		case strings.EqualFold(skipReason, maintenance.SkipReasonNodeUnbound):
 			out.cooldown++
 		}
@@ -252,8 +252,8 @@ func (p *Panel) stepPoolBreakdown(step maintenance.Step, eligibleTotal int) step
 				FailureKind: "isolated",
 				Message:     poolStatusMessage(st, "令牌已隔离"),
 			})
-		case st.ManualDisabled || st.Paused:
-			out.paused++
+		case st.ManualDisabled:
+			out.disabled++
 			out.preAccounts = append(out.preAccounts, maintenance.AccountResult{
 				UID:             st.UID,
 				State:           "skipped",
@@ -271,7 +271,7 @@ func (p *Panel) stepPoolBreakdown(step maintenance.Step, eligibleTotal int) step
 			})
 		}
 	}
-	// poolTotal already includes paused/isolated/banned rows. Taking max keeps
+	// poolTotal already includes disabled/isolated/banned rows. Taking max keeps
 	// the historical eligible_total contract while allowing token (whose
 	// eligibleTotal is 0) to expose real pre-rendered progress.
 	out.total = eligibleTotal
@@ -334,7 +334,6 @@ func (p *Panel) maintenanceStatus(w http.ResponseWriter, r *http.Request) {
 			}
 			step.EligibleTotal = eligibleTotal
 			step.PoolTotal = bd.total
-			step.PausedAccounts = bd.paused
 			step.IsolatedAccounts = bd.isolated
 			step.BannedAccounts = bd.banned
 			step.PreAccounts = bd.preAccounts
@@ -346,7 +345,6 @@ func (p *Panel) maintenanceStatus(w http.ResponseWriter, r *http.Request) {
 		step.EligibleTotal = eligibleTotal
 		bd := p.stepPoolBreakdown(*step, eligibleTotal)
 		step.PoolTotal = bd.total
-		step.PausedAccounts = bd.paused
 		step.IsolatedAccounts = bd.isolated
 		step.BannedAccounts = bd.banned
 		step.PreAccounts = bd.preAccounts
@@ -478,7 +476,7 @@ func (p *Panel) toggleDisabled(w http.ResponseWriter, r *http.Request) {
 	if wasManualDisabled && !*v.Disabled && p.cfg.Maintenance != nil {
 		steps := p.cfg.Maintenance.ReenableManualDisabled(uid)
 		if p.cfg.Scheduler != nil && len(steps) > 0 {
-			if _, err := p.cfg.Scheduler.ReenableManualPaused(uid, steps); err != nil {
+			if _, err := p.cfg.Scheduler.ReenableManualDisabled(uid, steps); err != nil {
 				fmt.Printf("panel: manual re-enable reschedule uid=%s failed: %v\n", uid, err)
 			}
 		}

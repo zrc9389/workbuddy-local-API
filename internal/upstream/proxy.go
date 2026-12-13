@@ -209,24 +209,25 @@ func (c *Client) accountTransport(base *http.Client, a *auth.Auth) http.RoundTri
 		raw = strings.TrimSpace(a.ProxyURLValue())
 		uid = a.UID
 	}
+	if raw == "" && a == nil {
+		raw = strings.TrimSpace(c.DefaultProxy())
+	}
 	if raw == "" {
-		def := c.DefaultProxy()
-		if def != "" {
-			raw = def
-		} else {
-			c.ForgetTransport(uid)
-			// 若 base.Transport 是非网络测试 Mock（如单测中的自定义 RoundTripper），则直接放行供单测断言；
-			// 若是真实的生产网络 Transport（*http.Transport）或 DefaultTransport，则绝对禁止向公网外部上游直连，
-			// 挂载 failClosedDirectTransport 实施严格的熔断防御拦截！
-			if _, isNetTr := base.Transport.(*http.Transport); !isNetTr && base.Transport != nil {
-				return base.Transport
-			}
-			var baseTr http.RoundTripper = http.DefaultTransport
-			if base.Transport != nil {
-				baseTr = base.Transport
-			}
-			return failClosedDirectTransport{base: baseTr, uid: uid}
+		c.ForgetTransport(uid)
+		// 带账号上下文的请求只认账号自己的 ProxyURL，绝不回退系统默认出口。
+		// 浏览器授权流程通过 BrowserLoginAuth 显式声明默认出口；无账号的全局
+		// 服务请求（如 models.dev 目录）才允许沿用默认出口。
+		// 若 base.Transport 是非网络测试 Mock（如单测中的自定义 RoundTripper），则直接放行供单测断言；
+		// 若是真实的生产网络 Transport（*http.Transport）或 DefaultTransport，则绝对禁止向公网外部上游直连，
+		// 挂载 failClosedDirectTransport 实施严格的熔断防御拦截！
+		if _, isNetTr := base.Transport.(*http.Transport); !isNetTr && base.Transport != nil {
+			return base.Transport
 		}
+		var baseTr http.RoundTripper = http.DefaultTransport
+		if base.Transport != nil {
+			baseTr = base.Transport
+		}
+		return failClosedDirectTransport{base: baseTr, uid: uid}
 	}
 	if auth.ValidateProxyURL(raw) != nil {
 		// 显式配置了出口但格式非法时：拒绝静默直连外泄，严格保持 Fail-Closed
@@ -406,11 +407,7 @@ func (t accountLeaseTransport) RoundTrip(r *http.Request) (*http.Response, error
 	}
 
 	if t.c.AccountLease != nil && t.a != nil && r.URL != nil {
-		proxyURL := strings.TrimSpace(t.a.ProxyURLValue())
-		if proxyURL == "" {
-			proxyURL = t.c.DefaultProxy()
-		}
-		if proxyURL != "" {
+		if proxyURL := strings.TrimSpace(t.a.ProxyURLValue()); proxyURL != "" {
 			log.Printf("[upstream] leased egress: account=%s egress=%s target=%s", logfmt.UID8(t.a.UID), proxyURL, r.URL.Host)
 		}
 	}

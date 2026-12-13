@@ -40,6 +40,7 @@ func TestExpiredSlotSkipsCleanlyWhenManualAlreadyDone(t *testing.T) {
 	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1", AccessToken: "tok1"})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	runDone := make(chan struct{})
 	roundCh := make(chan maintenance.RoundSummary, 4)
 	s := New(Config{
 		Pool:              p,
@@ -57,7 +58,10 @@ func TestExpiredSlotSkipsCleanlyWhenManualAlreadyDone(t *testing.T) {
 		AccountStaggerMax: -1,
 		OnRoundComplete:   func(sum maintenance.RoundSummary) { roundCh <- sum },
 	})
-	go s.Run(ctx)
+	go func() {
+		s.Run(ctx)
+		close(runDone)
+	}()
 	waitUntil(t, 3*time.Second, func() bool {
 		plan, err := loadDailyPlanFile(path)
 		return err == nil && plan != nil && plan.Accounts["u1"].Slots["checkin"].Executed
@@ -77,4 +81,11 @@ func TestExpiredSlotSkipsCleanlyWhenManualAlreadyDone(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("missing round summary")
 	}
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not stop after cancel")
+	}
+	s.waitStateFlusher(2 * time.Second)
 }

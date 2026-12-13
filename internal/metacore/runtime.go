@@ -183,15 +183,6 @@ func (m *Manager) rebuildCatalog(ctx context.Context, s diskState) (map[string]N
 	return nodes, nil
 }
 
-func containsCatalogNode(nodes []catalogNode, id string) bool {
-	for _, node := range nodes {
-		if node.ID == id {
-			return true
-		}
-	}
-	return false
-}
-
 func activeNodeIDs(s diskState) map[string]struct{} {
 	result := make(map[string]struct{}, len(s.Bindings))
 	for _, binding := range s.Bindings {

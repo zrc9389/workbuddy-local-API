@@ -288,8 +288,8 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		if realm != "" && (e.a == nil || e.a.Realm() != realm) {
 			continue // 域过滤：池内跨 realm 的冷却账号不参与本 realm 兜底
 		}
-		if e.manualDisabled || e.balanceBlocked() || e.disabled || e.paused {
-			continue // 禁用/暂停选号的账号永不参与兜底
+		if e.manualDisabled || e.balanceBlocked() || e.disabled {
+			continue // 已停用账号永不参与兜底
 		}
 		if e.nodeUnbound() {
 			continue // 未绑定节点：绝不进入兜底，防止绕过健康检查直连上游

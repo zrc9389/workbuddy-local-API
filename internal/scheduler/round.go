@@ -332,7 +332,7 @@ func (rt *roundTracker) tokenMeta(uid string) (int64, int64) {
 }
 
 func (rt *roundTracker) tokenSkipReason(uid, tag, reason string) string {
-	if rt == nil || rt.step != "token" || tag != "cooldown" {
+	if rt == nil || rt.step != "token" || (tag != "cooldown" && tag != maintenance.SkipReasonNotDue) {
 		return reason
 	}
 	exp := int64(0)

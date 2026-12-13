@@ -16,6 +16,16 @@ import (
 const (
 	taskRefreshDelayMin = 20 * time.Second
 	taskRefreshDelayMax = 40 * time.Second
+
+	// refreshAccountTimeout 是单次余额刷新的硬上限；从 Background 派生，不继承
+	// 面板请求 context，用户关闭页面不会取消后台刷新。
+	refreshAccountTimeout = 30 * time.Second
+	// refreshTokenStepTimeout 独立于余额刷新上限，避免 30 秒到点时中断一次性
+	// refresh token 的换取与保存。
+	refreshTokenStepTimeout = 60 * time.Second
+
+	// manualRefreshSuccessWindow 是单账号最近成功刷新后拦截手动入口的窗口。
+	manualRefreshSuccessWindow = 60 * time.Second
 )
 
 // AccountRefreshResult is the structured result of one single-account balance refresh.
@@ -25,7 +35,14 @@ type AccountRefreshResult struct {
 	SkipReason   string `json:"skip_reason,omitempty"`
 	Credits      *int64 `json:"credits,omitempty"`
 	CreditsTotal *int64 `json:"credits_total,omitempty"`
-	Error        string `json:"error,omitempty"`
+	// CreditsEstimatedBefore / WasEstimated 是发起上游请求前的本地估算快照，
+	// 供运维日志对比刷新前后的估算偏差。余额从未校准过时 CreditsEstimatedBefore 为 nil。
+	CreditsEstimatedBefore *int64 `json:"credits_estimated_before,omitempty"`
+	WasEstimated           bool   `json:"was_estimated"`
+	Error                  string `json:"error,omitempty"`
+	// FromSuccessWindow 标记本次手动刷新命中最近成功窗口。该字段不进入 JSON
+	// 契约；面板据此跳过上游刷新运维日志，也不回填上游专属的刷新前明细。
+	FromSuccessWindow bool `json:"-"`
 }
 
 // CreditsValue returns the refreshed balance, or -1 when no balance was read.
@@ -66,15 +83,53 @@ func (s *Scheduler) ScheduleAccountRefresh(uid string, delay time.Duration) {
 	if s.refreshWake == nil {
 		s.refreshWake = make(chan struct{}, 1)
 	}
+	changed := false
 	if current, ok := s.refreshTickets[uid]; !ok || due.Before(current) {
 		s.refreshTickets[uid] = due
+		changed = true
 	}
 	wake := s.refreshWake
 	s.refreshMu.Unlock()
+	if changed {
+		s.markStateDirty()
+	}
 	select {
 	case wake <- struct{}{}:
 	default:
 	}
+}
+
+// RecentlyRefreshed 报告 uid 是否仍处于最近一次成功刷新的防频繁窗口内。
+// 窗口起点来自所有刷新入口的成功结果，重启后 map 为空。
+func (s *Scheduler) RecentlyRefreshed(uid string) bool {
+	if s == nil {
+		return false
+	}
+	now := s.now()
+	s.refreshSuccessMu.Lock()
+	at, ok := s.refreshSuccessAt[uid]
+	s.refreshSuccessMu.Unlock()
+	return ok && now.Sub(at) < manualRefreshSuccessWindow
+}
+
+func (s *Scheduler) recordRefreshSuccess(uid string) {
+	now := s.now()
+	s.refreshSuccessMu.Lock()
+	if s.refreshSuccessAt == nil {
+		s.refreshSuccessAt = make(map[string]time.Time)
+	}
+	for id, at := range s.refreshSuccessAt {
+		if now.Sub(at) >= manualRefreshSuccessWindow {
+			delete(s.refreshSuccessAt, id)
+		}
+	}
+	s.refreshSuccessAt[uid] = now
+	s.refreshSuccessMu.Unlock()
+
+	s.refreshMu.Lock()
+	delete(s.refreshTickets, uid)
+	s.refreshMu.Unlock()
+	s.markStateDirty()
 }
 
 // StartRefreshQueue starts the single refresh worker bound to ctx. Repeated calls
@@ -107,7 +162,9 @@ func (s *Scheduler) runRefreshQueue(ctx context.Context) {
 			return
 		}
 		if uid, ok := s.takeDueRefreshTicket(time.Now()); ok {
-			result := s.refreshAccount(ctx, uid)
+			refreshCtx, cancel := context.WithTimeout(context.Background(), refreshAccountTimeout)
+			result := s.refreshAccount(refreshCtx, uid)
+			cancel()
 			if !result.OK && !result.Skipped {
 				log.Printf("refresh %s: %s", logfmt.UID8(uid), result.Error)
 			}
@@ -162,6 +219,7 @@ func (s *Scheduler) takeDueRefreshTicket(now time.Time) (string, bool) {
 	}
 	uid := pickRefreshUID(due)
 	delete(s.refreshTickets, uid)
+	s.markStateDirty()
 	return uid, true
 }
 
@@ -197,12 +255,27 @@ func (s *Scheduler) refreshQueueFinished() <-chan struct{} {
 	return s.refreshQueueDone
 }
 
-// RefreshAccountNow performs one immediate single-account refresh without queueing.
+// RefreshAccountNow performs one immediate single-account refresh without queueing
+// or applying the manual refresh success window.
 func (s *Scheduler) RefreshAccountNow(uid string) AccountRefreshResult {
-	return s.refreshAccount(context.Background(), uid)
+	ctx, cancel := context.WithTimeout(context.Background(), refreshAccountTimeout)
+	defer cancel()
+	return s.refreshAccount(ctx, uid)
+}
+
+// RefreshAccountManually performs the user-triggered single-account refresh. It
+// applies the success window only after all account eligibility checks pass.
+func (s *Scheduler) RefreshAccountManually(uid string) AccountRefreshResult {
+	ctx, cancel := context.WithTimeout(context.Background(), refreshAccountTimeout)
+	defer cancel()
+	return s.refreshAccountWithWindow(ctx, uid, true)
 }
 
 func (s *Scheduler) refreshAccount(ctx context.Context, uid string) AccountRefreshResult {
+	return s.refreshAccountWithWindow(ctx, uid, false)
+}
+
+func (s *Scheduler) refreshAccountWithWindow(ctx context.Context, uid string, respectSuccessWindow bool) AccountRefreshResult {
 	if s == nil || s.cfg.Pool == nil {
 		return AccountRefreshResult{Error: "scheduler unavailable"}
 	}
@@ -226,6 +299,16 @@ func (s *Scheduler) refreshAccount(ctx context.Context, uid string) AccountRefre
 	if st.Blocked || st.Banned {
 		return AccountRefreshResult{Skipped: true, SkipReason: "blocked", OK: true}
 	}
+	if respectSuccessWindow && s.RecentlyRefreshed(uid) {
+		credits, total := st.Credits, st.CreditsTotal
+		return AccountRefreshResult{
+			OK:                true,
+			Credits:           &credits,
+			CreditsTotal:      &total,
+			WasEstimated:      st.CreditsEstimated,
+			FromSuccessWindow: true,
+		}
+	}
 	if s.cfg.Upstream == nil {
 		return AccountRefreshResult{Error: "scheduler unavailable"}
 	}
@@ -233,13 +316,23 @@ func (s *Scheduler) refreshAccount(ctx context.Context, uid string) AccountRefre
 	if a == nil {
 		return AccountRefreshResult{Skipped: true, SkipReason: "account_not_found", OK: true}
 	}
+	var creditsBefore *int64
+	if st.CreditsKnown {
+		v := st.Credits
+		creditsBefore = &v
+	}
+	withBefore := func(r AccountRefreshResult) AccountRefreshResult {
+		r.CreditsEstimatedBefore = creditsBefore
+		r.WasEstimated = st.CreditsEstimated
+		return r
+	}
 
 	fail := func(err error) AccountRefreshResult {
 		reason := "余额刷新失败"
 		if err != nil && strings.TrimSpace(err.Error()) != "" {
 			reason = err.Error()
 		}
-		return AccountRefreshResult{Error: reason}
+		return withBefore(AccountRefreshResult{Error: reason})
 	}
 	recordSessionDead := func(err error) AccountRefreshResult {
 		log.Printf("refresh %s: confirmed session dead: %v", logfmt.Label(uid, a.NicknameValue()), err)
@@ -250,12 +343,19 @@ func (s *Scheduler) refreshAccount(ctx context.Context, uid string) AccountRefre
 	}
 
 	expiringSoon := s.ExpiringSoonWindow()
-	query := func() (int64, int64, int64, time.Time, int64, error) {
-		return s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
+	query := func() (upstream.ResourcePackages, error) {
+		return s.cfg.Upstream.UserResourceWithPackages(ctx, a, expiringSoon)
 	}
 
 	atBefore := a.AccessTokenValue()
-	remain, total, expiring, earliestAt, earliestRemaining, err := query()
+	var remain, total, expiring int64
+	var earliestAt time.Time
+	var earliestRemaining int64
+	res, err := query()
+	if err == nil {
+		remain, total, expiring = res.Remain, res.Total, res.Expiring
+		earliestAt, earliestRemaining = res.EarliestAt, res.EarliestRemaining
+	}
 	if err != nil && upstream.IsConfirmedSessionDead(err) {
 		return recordSessionDead(err)
 	}
@@ -263,7 +363,10 @@ func (s *Scheduler) refreshAccount(ctx context.Context, uid string) AccountRefre
 		log.Printf("refresh %s: auth failure, refreshing before penalty: %v", logfmt.Label(uid, a.NicknameValue()), err)
 		reusedRotatedAT := atBefore != "" && a.AccessTokenValue() != atBefore
 		if !reusedRotatedAT {
-			if refreshErr := s.cfg.Upstream.RefreshTokenContext(ctx, a); refreshErr != nil {
+			tokenCtx, tokenCancel := context.WithTimeout(context.Background(), refreshTokenStepTimeout)
+			refreshErr := s.cfg.Upstream.RefreshTokenContext(tokenCtx, a)
+			tokenCancel()
+			if refreshErr != nil {
 				if upstream.IsConfirmedSessionDead(refreshErr) {
 					return recordSessionDead(refreshErr)
 				}
@@ -275,7 +378,11 @@ func (s *Scheduler) refreshAccount(ctx context.Context, uid string) AccountRefre
 				log.Printf("refresh %s: refresh save failed: %v", logfmt.Label(uid, a.NicknameValue()), saveErr)
 			}
 		}
-		remain, total, expiring, earliestAt, earliestRemaining, err = query()
+		res, err = query()
+		if err == nil {
+			remain, total, expiring = res.Remain, res.Total, res.Expiring
+			earliestAt, earliestRemaining = res.EarliestAt, res.EarliestRemaining
+		}
 		if err != nil {
 			log.Printf("refresh %s: replay after auth refresh failed: %v", logfmt.Label(uid, a.NicknameValue()), err)
 			if upstream.IsConfirmedSessionDead(err) {
@@ -306,6 +413,7 @@ func (s *Scheduler) refreshAccount(ctx context.Context, uid string) AccountRefre
 	}
 	s.cfg.Pool.ClearSessionDead(uid)
 	s.cfg.Pool.ReenableIfCredits(uid, remain, total)
-	s.cfg.Pool.SetCreditsDetailed(uid, remain, total, expiring, earliestAt, earliestRemaining)
-	return AccountRefreshResult{OK: true, Credits: &remain, CreditsTotal: &total}
+	s.cfg.Pool.SetCreditsDetailedWithPackages(uid, remain, total, expiring, earliestAt, earliestRemaining, res.Packages, expiringSoon)
+	s.recordRefreshSuccess(uid)
+	return withBefore(AccountRefreshResult{OK: true, Credits: &remain, CreditsTotal: &total})
 }

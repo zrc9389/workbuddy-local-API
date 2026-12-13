@@ -134,8 +134,8 @@ test('actual geometry refresh calls the component endpoint and treats partial re
   const calls = [], notices = [], frameStates = [];
   const components = {balance: {ok: true}, usage: {ok: true}, errors: {ok: true}, packages: {ok: false}};
   const refresh = runFunction(
-    functionSource('        async function triggerGlobalDataRefresh() {', '        document.getElementById(\'btn-refresh-all\')'),
-    'triggerGlobalDataRefresh',
+    functionSource('        async function syncLocalPanelData() {', '        document.getElementById(\'btn-refresh-all\')'),
+    'syncLocalPanelData',
     {
       feedbackTarget: null,
       beginActionFeedback: () => { frameStates.push('busy'); return state => frameStates.push(state); },
@@ -157,11 +157,11 @@ test('actual geometry refresh calls the component endpoint and treats partial re
   assert.ok(frameStates.includes('error'), 'partial result must not flash success');
 });
 
-test('global refresh applies partial snapshots and refreshes active 6H usage without upstream balance wording', async () => {
+test('local sync applies partial snapshots and refreshes active 6H usage without upstream balance wording', async () => {
   const calls = [], applied = [], notices = [], finishStates = [];
   const refresh = runFunction(
-    functionSource('        async function triggerGlobalDataRefresh() {', '        document.getElementById(\'btn-refresh-all\')'),
-    'triggerGlobalDataRefresh',
+    functionSource('        async function syncLocalPanelData() {', '        document.getElementById(\'btn-refresh-all\')'),
+    'syncLocalPanelData',
     {
       feedbackTarget: null,
       beginActionFeedback: () => { const finish = state => finishStates.push(state); finish.locked = false; return finish; },
@@ -178,7 +178,7 @@ test('global refresh applies partial snapshots and refreshes active 6H usage wit
           snapshot: {
             overview: {accounts: [{uid: 'u1', credits: 9}]},
             nodes: {nodes: [{id: 'n1'}]},
-            packages: {accounts: [{uid: 'u1', remain: 9, size: 20, packages: []}]},
+            packages: {accounts: [{uid: 'u1', credits: 9, credits_total: 20, credits_estimated: true, packages: []}]},
             logs: {entries: []},
             usage: {totals: {prompt_tokens: 1, completion_tokens: 2}, by_model: [], series: []}
           }

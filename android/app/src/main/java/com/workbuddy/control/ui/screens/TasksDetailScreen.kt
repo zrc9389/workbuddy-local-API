@@ -1044,7 +1044,9 @@ internal fun MaintenanceAccountResult.isDoneTaskAccount(): Boolean =
     state.trim().lowercase() in taskDoneStates
 
 internal fun MaintenanceAccountResult.isSkippedTaskAccount(): Boolean =
-    disabledSkipped || state.trim().lowercase() in taskSkippedStates
+    disabledSkipped ||
+        state.trim().lowercase() in taskSkippedStates ||
+        skipReason.trim().equals("not_due", ignoreCase = true)
 
 internal fun MaintenanceAccountResult.isExpiredTaskAccount(): Boolean =
     expired ||
@@ -1120,6 +1122,7 @@ internal fun compactTaskDescription(message: String): String {
         lower == "import_cooldown" || lower == "import_cooling" ||
             lower == "post_import_grace" || lower == "node_unbound" -> "未绑定节点"
         lower == "disabled" -> "停用跳过"
+        lower == "not_due" -> "跳过"
         lower == "cooldown" -> "本轮已执行，等待冷却"
         containsAny(
             lower,
@@ -1212,13 +1215,20 @@ internal fun summarizeSkipDescription(
     if (account.isImportCooldownTaskAccount()) return "未绑定节点"
     if (account.isDisabledSkipTaskAccount()) return "停用跳过"
     val skipReason = account.skipReason.trim()
+    if (skipReason.equals("not_due", ignoreCase = true)) return "跳过"
     val reasonSource = if (isKnownTaskSkipReasonCode(skipReason) && account.message.isNotBlank()) {
         account.message
     } else {
         skipReason.ifBlank { account.message }
     }
+    val completedPrefix = when {
+        reasonSource.trimStart().startsWith("今日已完成") -> "今日已完成"
+        reasonSource.trimStart().startsWith("今夜已完成") -> "今夜已完成"
+        else -> null
+    }
     val reason = compactTaskDescription(reasonSource)
     val base = when {
+        completedPrefix != null -> completedPrefix
         reason.isBlank() -> "当日已实质完成"
         reason == "当日已实质完成" -> reason
         reason.contains("成长任务") -> reason

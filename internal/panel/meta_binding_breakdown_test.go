@@ -38,15 +38,11 @@ func TestMetaNodesExposeActiveAccountAndSystemDefaultBindings(t *testing.T) {
 	for _, a := range []*auth.Auth{
 		{UID: "active", Nickname: "Active"},
 		{UID: "deleting", Nickname: "Deleting"},
-		{UID: "paused", Nickname: "Paused"},
 		{UID: "disabled", Nickname: "Disabled"},
 	} {
 		p.cfg.Pool.Add(a)
 	}
 	p.cfg.Pool.BeginAccountDeletion("deleting")
-	if !p.cfg.Pool.Pause("paused") {
-		t.Fatal("paused fixture account was not found")
-	}
 	if !p.cfg.Pool.SetManualDisabled("disabled", true) {
 		t.Fatal("disabled fixture account was not found")
 	}
@@ -68,7 +64,6 @@ func TestMetaNodesExposeActiveAccountAndSystemDefaultBindings(t *testing.T) {
 	}
 	mustBind("active", "demo/Local A")
 	mustBind("deleting", "demo/Local A")
-	mustBind("paused", "demo/Local B")
 	mustBind("disabled", "demo/Local B")
 	mustBind(metacore.SystemDefaultEgressUID, "demo/Local C")
 
@@ -90,7 +85,7 @@ func TestMetaNodesExposeActiveAccountAndSystemDefaultBindings(t *testing.T) {
 	} else if !n.Occupied || n.OccupiedReason != "account" || n.OccupiedBy != "active" || n.BoundUID != "active" {
 		t.Fatalf("Local A occupancy = %+v", n)
 	}
-	if n := got["demo/Local B"]; n.BindingCount != 2 || n.ActiveAccountBindingCount != 0 || n.SystemDefaultBound {
+	if n := got["demo/Local B"]; n.BindingCount != 1 || n.ActiveAccountBindingCount != 0 || n.SystemDefaultBound {
 		t.Fatalf("Local B counts = %+v", n)
 	} else if !n.Occupied || n.OccupiedReason != "deleted_account" || n.OccupiedBy == "" || n.BoundUID != n.OccupiedBy {
 		t.Fatalf("Local B residual occupancy = %+v", n)

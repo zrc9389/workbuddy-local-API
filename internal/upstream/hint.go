@@ -3,7 +3,7 @@
 // 纪律（任务书 gateway-hint）：
 //   - error.message 永远是上游 body 原文透传（5755fe3 透传原则不动）；
 //     gateway_hint 只做与 message **并列**的网关视角补充说明，绝不替换/包装 message。
-//   - 文案集中在本文件（一张 Kind 表 + 11133/11135 形态判定），按 ErrKind + 上下文
+//   - 文案集中在本文件（一张 Kind 表 + 11133/11150/11135 形态判定），按 ErrKind + 上下文
 //     （请求带图/模型目录能力）映射，不散落 handler 的 if-else。
 //   - 未覆盖形态返回空串 → 响应不带该字段（不编造）。
 //   - hint 措辞是英文（错误响应面向客户端工具链，英文是通用口径）。
@@ -25,9 +25,9 @@ import (
 //   - Model / ModelInCatalog / ModelSupportsImages：模型目录对该模型的
 //     supports_images 声明（目录未收录 → 不做「不支持」判定，防查不到误判成不支持）。
 //
-// 判定次序：11133/11135 上游业务码**先于** Kind 表——实测这两族归 ErrClient/
-// ErrBadParams 皆有可能（Classify 词表不含 11133），hint 层自带判定（hint 是补充
-// 说明非权威分类，误判代价只是多一条中性补充说明）；其余走 Kind 一对一映射。
+// 判定次序：11133/11150/11135 上游业务码先于 Kind 表——图片能力判断需要直接
+// 读取原始 body，hint 层保留自己的形态判定（hint 是补充说明非权威分类，误判代价
+// 只是多一条中性补充说明）；其余走 Kind 一对一映射。
 func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 	// 11133 model_param_invalid 家族（图片回归实测：不支持图片的模型传图，或任意
 	// 参数被模型供应商拒绝）。只有请求确实带图、且目录能对该模型做出「不支持图片」
@@ -128,15 +128,53 @@ func FrameKind(payload string) ErrKind {
 	return Classify(http.StatusBadRequest, f.Error.Message)
 }
 
-// isModelParamInvalid 上游 11133 body 判定（code 11133 / extError.code=
-// model_param_invalid / msg 文案家族）。子串口径：hint 是补充说明非权威分类，
-// 宁宽勿漏。
+// isModelParamInvalid 上游模型参数拒绝 body 判定（11133 / 11150 / extError.code=
+// model_param_invalid / reasoning effort 文案家族）。子串口径：hint 是补充说明
+// 非权威分类，宁宽勿漏。
 func isModelParamInvalid(body string) bool {
 	lower := strings.ToLower(body)
-	return codeMarker(lower, "11133") ||
+	return codeMarker(lower, "11133") || codeMarker(lower, "11150") ||
+		strings.Contains(lower, "reasoning effort") ||
 		strings.Contains(lower, "model_param_invalid") ||
 		strings.Contains(lower, "invalid request parameters") ||
 		strings.Contains(lower, "request parameters do not meet the current model requirements")
+}
+
+// thinkingParamInvalidMarkers thinking 参数被模型/接口拒绝的文案词。
+// thinkingParamNames thinking 参数名在上游拒绝文案里的写法。只有正文出现参数名
+// 时才把拒绝词当作参数错误，避免“正文里恰好提到 thinking 一词”被误判。
+var thinkingParamNames = []string{
+	"thinking.type", "thinking type", "thinking_config", "thinking config",
+	"enable_thinking", "budget_tokens", "thinking.budget",
+	"thinking is", "thinking mode", "thinking parameter",
+}
+
+// thinkingParamRejections 与参数名同时出现的拒绝词。
+var thinkingParamRejections = []string{
+	"invalid", "not supported", "unsupported", "not allowed", "must be",
+}
+
+// isThinkingParamInvalid 上游 HTTP 400 的 thinking 参数拒绝文案判定：
+// 正文小写后同时含任一参数名与任一拒绝词。同 body 换账号结果不变，调用方据此
+// 归入请求级错误（ErrModelParamInvalid），避免换号与累加连败。
+func isThinkingParamInvalid(body string) bool {
+	lower := strings.ToLower(body)
+	named := false
+	for _, name := range thinkingParamNames {
+		if strings.Contains(lower, name) {
+			named = true
+			break
+		}
+	}
+	if !named {
+		return false
+	}
+	for _, marker := range thinkingParamRejections {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // isInvalidImageData 上游 11135 body 判定（code 11135 / invalid_image_data /

@@ -189,7 +189,6 @@ type Step struct {
 	State            string          `json:"state"`
 	EligibleTotal    int             `json:"eligible_total,omitempty"`
 	PoolTotal        int             `json:"pool_total,omitempty"`
-	PausedAccounts   int             `json:"paused_accounts"`
 	IsolatedAccounts int             `json:"isolated_accounts"`
 	BannedAccounts   int             `json:"banned_accounts"`
 	PrevSummary      string          `json:"prev_summary,omitempty"`
@@ -296,6 +295,14 @@ func (s *Service) isAccountDeletedLocked(uid string) bool {
 		return false
 	}
 	if s.deleted != nil && s.deleted[uid] {
+		// 账号已重新入池且删除墓碑已清除（显式恢复导入 / 全新 OAuth 登录）时，
+		// 内存里的旧标记自愈，避免继续丢弃该账号的任务结果。删除进行中的账号
+		// （仍在池里、待删除）与没有墓碑查询手段的场景都不自愈。
+		if st, inPool := s.p.Status(uid); s.p != nil && inPool && !st.DeletionPending &&
+			s.deletedLookup != nil && !s.deletedLookup(uid) {
+			delete(s.deleted, uid)
+			return false
+		}
 		return true
 	}
 	return s.deletedLookup != nil && s.deletedLookup(uid)

@@ -158,10 +158,10 @@ func TestModelBlockedThenClear(t *testing.T) {
 	}
 }
 
-// TestModelBlockedPausedDoesNotMaskBlock 暂停号不构成「能服务」的证明：
-// 除暂停号外全部模型冷却时仍应判定阻塞（合并 #113 时补的口径——
-// 否则一个暂停的健康号会掩盖「其余号全被模型级冷却挡住」）。
-func TestModelBlockedPausedDoesNotMaskBlock(t *testing.T) {
+// TestModelBlockedManualDisabledDoesNotMaskBlock 手动停用号不构成「能服务」的证明：
+// 除停用号外全部模型冷却时仍应判定阻塞，否则一个停用的健康号会掩盖
+// 「其余号全被模型级冷却挡住」。
+func TestModelBlockedManualDisabledDoesNotMaskBlock(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u1"})
 	p.Add(&auth.Auth{ProxyURL: nodeUnboundTestProxyURL, UID: "u2"})
@@ -169,15 +169,15 @@ func TestModelBlockedPausedDoesNotMaskBlock(t *testing.T) {
 	p.byUID["u1"].modelCooldowns = map[string]modelCooldown{
 		"glm-5.3": {Until: time.Now().Add(time.Hour), Reason: "11102 ..."},
 	}
-	p.byUID["u2"].paused = true // 唯一「健康」的号在暂停让位
+	p.byUID["u2"].manualDisabled = true // 唯一「健康」的号已手动停用
 	p.mu.Unlock()
 
 	st := p.ModelBlocked("glm-5.3")
 	if !st.Blocked {
-		t.Fatalf("暂停号不得掩盖模型级阻塞：%+v", st)
+		t.Fatalf("手动停用号不得掩盖模型级阻塞：%+v", st)
 	}
 	if st.Count != 1 {
-		t.Errorf("Count=%d want 1（暂停号不计入）", st.Count)
+		t.Errorf("Count=%d want 1（手动停用号不计入）", st.Count)
 	}
 }
 

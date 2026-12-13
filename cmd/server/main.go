@@ -48,7 +48,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-var appVersion = "3.2.0"
+var appVersion = "3.2.1"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -397,7 +397,7 @@ func run() error {
 		}
 		panel.RecordAccountStateOps(opsLog, opslog.StatusWarn, "system",
 			fmt.Sprintf("低额保护自动触发: %s（余额 %d < 阈值 %d）", label, credits, low),
-			"余额跌破低额保护阈值：暂停选号，保号任务照常；可在面板强行启用", uid, label, "")
+			"余额跌破低额保护阈值：账号已退出选号；可在面板强行启用", uid, label, "")
 	})
 	// model.json 本地缓存接线（context_length/max_output_tokens 四级查找链第 3 级）：
 	// 数据目录与 state.json 同风格（Docker volume 持久化路径）。首次缺失/损坏自动
@@ -510,7 +510,9 @@ func run() error {
 		AccountStaggerMax: 2200 * time.Millisecond,
 		Coordinator:       coordinator,
 	})
-	taskService.SetAccountRefreshHook(sch.ScheduleAccountRefreshAfterTask)
+	taskService.SetAccountRefreshHook(func(uid string) {
+		sch.ScheduleTaskRefreshAfterSuccess("growth", uid)
+	})
 	maintenanceResultAction := maintenance.UpstreamResultAction(p, up)
 	maint := maintenance.New(p, nil)
 	if deletedBlacklist != nil {
@@ -530,7 +532,14 @@ func run() error {
 				return maintenance.StepResult{Message: msg}, err
 			}
 			result, err := maintenanceResultAction(ctx, step, uid)
-			scheduleMaintenanceRefresh(step, uid, result, err, sch.ScheduleAccountRefreshAfterTask)
+			scheduleMaintenanceRefresh(step, uid, result, err, func(uid string) {
+				// 手动批量执行与系统排程共用按天去重；旅行“出发”那一次不记，口径一致。
+				if result.RefreshAfterSuccess && !result.RefreshTracksClaim() {
+					sch.ScheduleAccountRefreshAfterTask(uid)
+					return
+				}
+				sch.ScheduleTaskRefreshAfterSuccess(maintenance.CanonicalStep(step), uid)
+			})
 			if err != nil && step == "token" {
 				if status, ok := p.Status(uid); ok && status.Blocked {
 					requestLog.Begin()
@@ -566,7 +575,7 @@ func run() error {
 	maint.SetOnPauseChange(func(bool) { sch.NotifyPauseChanged() })
 	accountActive := func(uid string) bool {
 		st, ok := p.Status(uid)
-		return ok && !st.Disabled && !st.ManualDisabled && !st.Paused && !st.DeletionPending
+		return ok && !st.Disabled && !st.ManualDisabled && !st.DeletionPending
 	}
 	metaManager, err := metacore.New(metacore.Options{
 		Dir:             stateSibling(cfg.StateFile, "meta"),
@@ -826,6 +835,7 @@ func run() error {
 	h := server.NewHandler(server.Config{
 		StrictContext: cfg.Features.StrictContext,
 		Spool:         diskQueue,
+		Version:       appVersion,
 		OnSystemError: func(summary, detail string) {
 			opsLog.Record(opslog.Event{
 				Time:    time.Now(),
@@ -963,6 +973,19 @@ func run() error {
 	if err := serveHTTP(ctx, srv, ln, 30*time.Second); err != nil {
 		return fmt.Errorf("http: %w", err)
 	}
+	if ctx.Err() != nil {
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 35*time.Second)
+		waitErr := up.WaitRefreshIdle(waitCtx)
+		waitCancel()
+		if waitErr != nil {
+			log.Printf("shutdown: waiting for token refresh: %v", waitErr)
+		} else {
+			log.Printf("shutdown: token refresh drained")
+		}
+	}
+	if err := sch.FlushState(); err != nil {
+		log.Printf("shutdown: scheduler state flush: %v", err)
+	}
 	p.Flush()
 
 	if restartRequested.Load() {
@@ -1095,17 +1118,6 @@ func taskDisplayName(kind string) string {
 	default:
 		return kind
 	}
-}
-
-// panelListenPath 从 listen 地址提取 ":port" 形式，用于启动日志拼面板 URL
-// （":7863" 或 "0.0.0.0:7863" → ":7863"；异常输入原样返回）。
-func panelListenPath(listen string) string {
-	for i := len(listen) - 1; i >= 0; i-- {
-		if listen[i] == ':' {
-			return listen[i:]
-		}
-	}
-	return listen
 }
 
 // saveConfig 面板保存配置：校验 → 落盘 → 热应用 → 返回需重启的字段列表。

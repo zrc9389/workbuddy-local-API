@@ -119,18 +119,121 @@ func explicitOutputBudget(obj map[string]any) (int64, bool) {
 }
 
 func thinkingDisabled(obj map[string]any) bool {
-	if th, ok := obj["thinking"].(map[string]any); ok {
-		if typ, _ := th["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "disabled") {
-			return true
-		}
+	// enable_thinking 显式开启的优先级最高：它表示客户端明确要思考。此时档位类
+	// 关闭写法（none/off/disabled/disable/false/"0"）以及 thinking.type=disabled
+	// 都不成立，否则会发出 thinking.type=disabled 与 enable_thinking=true 并存的矛盾体。
+	if enableThinkingExplicitlyOn(obj) {
+		return false
 	}
+	if thinkingObjectDisabled(obj) || thinkingObjectBudgetZero(obj) {
+		return true
+	}
+	if th, ok := obj["thinking"].(bool); ok && !th {
+		return true
+	}
+	if reasoningEffortClosing(obj) {
+		return true
+	}
+	switch val := obj["enable_thinking"].(type) {
+	case bool:
+		return !val
+	case string:
+		return strings.EqualFold(strings.TrimSpace(val), "false")
+	}
+	return false
+}
+
+// enableThinkingExplicitlyOn 识别客户端显式开启思考的两种写法（布尔 true / 字符串 "true"）。
+func enableThinkingExplicitlyOn(obj map[string]any) bool {
+	switch val := obj["enable_thinking"].(type) {
+	case bool:
+		return val
+	case string:
+		return strings.EqualFold(strings.TrimSpace(val), "true")
+	}
+	return false
+}
+
+// thinkingObjectDisabled 识别 thinking 对象的显式关闭 type。
+func thinkingObjectDisabled(obj map[string]any) bool {
+	th, ok := obj["thinking"].(map[string]any)
+	if !ok {
+		return false
+	}
+	typ, _ := th["type"].(string)
+	return strings.EqualFold(strings.TrimSpace(typ), "disabled")
+}
+
+// thinkingObjectBudgetZero 识别 Anthropic 客户端 thinking.type=enabled 且预算为零的关闭写法。
+// budget_tokens 缺省或为正数时保持开启。
+func thinkingObjectBudgetZero(obj map[string]any) bool {
+	th, ok := obj["thinking"].(map[string]any)
+	if !ok {
+		return false
+	}
+	typ, _ := th["type"].(string)
+	if !strings.EqualFold(strings.TrimSpace(typ), "enabled") {
+		return false
+	}
+	budget, ok := th["budget_tokens"]
+	if !ok {
+		return false
+	}
+	return thinkingBudgetIsZero(budget)
+}
+
+// thinkingBudgetIsZero 报告 budget_tokens 是否为零（数字 0 或字符串 "0"）。
+func thinkingBudgetIsZero(budget any) bool {
+	if numericEquals(budget, 0) {
+		return true
+	}
+	raw, ok := budget.(string)
+	return ok && strings.TrimSpace(raw) == "0"
+}
+
+// reasoningEffortClosing 报告 reasoning_effort / reasoningEffort 是否携带关闭意图。
+// 布尔 false、数字 0、字符串 "0" 与 none/off/disabled/disable/false 同义；null、
+// 布尔 true、数字 1 视为未设置，不在此处判关闭。
+func reasoningEffortClosing(obj map[string]any) bool {
 	for _, key := range []string{"reasoning_effort", "reasoningEffort"} {
-		if val, ok := obj[key].(string); ok {
-			switch strings.ToLower(strings.TrimSpace(val)) {
-			case "off", "none", "disabled":
+		val, ok := obj[key]
+		if !ok {
+			continue
+		}
+		switch typed := val.(type) {
+		case bool:
+			if !typed {
+				return true
+			}
+		case string:
+			switch strings.ToLower(strings.TrimSpace(typed)) {
+			case "off", "none", "disabled", "disable", "false", "0":
+				return true
+			}
+		default:
+			if numericEquals(typed, 0) {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// numericEquals 判断 JSON 解码或测试构造出的整型/浮点值是否等于 want。
+func numericEquals(val any, want float64) bool {
+	switch typed := val.(type) {
+	case float64:
+		return typed == want
+	case float32:
+		return float64(typed) == want
+	case int:
+		return float64(typed) == want
+	case int64:
+		return float64(typed) == want
+	case uint:
+		return float64(typed) == want
+	case uint64:
+		return float64(typed) == want
 	}
 	return false
 }

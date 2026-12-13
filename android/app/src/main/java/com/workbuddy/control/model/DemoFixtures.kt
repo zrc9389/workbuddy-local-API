@@ -69,14 +69,14 @@ object DemoFixtures {
         ),
         AccountSummary(
             "wb-demo-theta",
-            "共享账号 · Theta",
-            AccountStatus.CONFLICT,
+            "停用账号 · Theta",
+            AccountStatus.DISABLED,
             "5,430 积分",
-            "绑定冲突",
-            LowGuardState.LOW_GUARD,
+            "已停用",
+            LowGuardState.MANUAL_DISABLED,
             5_430,
             "JP-TYO-07 · Hysteria2",
-            conflictProxy = "HK-VPS-01 · SS 2022",
+            enabled = false,
             creditsExpiring = 210,
             revision = 16,
         ),
@@ -117,10 +117,10 @@ object DemoFixtures {
         ),
         AccountSummary(
             "wb-demo-omega",
-            "暂停账号 · Omega",
-            AccountStatus.PAUSED,
+            "停用账号 · Omega",
+            AccountStatus.DISABLED,
             "1,760 积分",
-            "暂停调度",
+            "已停用",
             LowGuardState.MANUAL_DISABLED,
             1_760,
             "—",
@@ -367,9 +367,9 @@ object DemoFixtures {
                     ),
                     result(
                         "wb-demo-omega",
-                        "暂停账号 · Omega",
+                        "停用账号 · Omega",
                         "disabled_skipped",
-                        "账号已暂停",
+                        "账号已停用",
                         skipReason = "disabled",
                         disabledSkipped = true,
                     ),
@@ -379,7 +379,7 @@ object DemoFixtures {
                 disabledSkippedCount = 1,
                 failedCount = 1,
                 expiredCount = 0,
-                pausedAccountsCount = 1,
+                pausedAccountsCount = 0,
                 isolatedAccountsCount = 1,
                 bannedAccountsCount = 1,
                 totalCount = 13,
@@ -620,17 +620,6 @@ object DemoFixtures {
             resultType = "done",
         ),
         LogSummary(
-            "log-demo-conflict",
-            "06:44:15",
-            "ops",
-            LogLevel.WARN,
-            "共享账号 Theta 出口绑定冲突，等待改绑",
-            "共享账号 · Theta",
-            kind = "account_conflict",
-            kindLabel = "账号巡检",
-            resultType = "skipped",
-        ),
-        LogSummary(
             "log-demo-token",
             "06:40:02",
             "auth",
@@ -729,6 +718,14 @@ object DemoFixtures {
                 else -> "可立即使用"
             },
             modelCooldownItems = cooldowns,
+            creditPackages = if (summary.credits > 0) {
+                listOf(
+                    BalancePart("首登赠送", "6,000 / 10,000 积分", 0.6f),
+                    BalancePart("活动奖励", "1,200 / 2,000 积分", 0.6f),
+                )
+            } else {
+                emptyList()
+            },
         )
     }
 

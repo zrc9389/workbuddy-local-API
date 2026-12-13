@@ -28,11 +28,10 @@ import (
 )
 
 const (
-	recentLimit     = 100
-	defaultFileMax  = int64(16 << 20)
-	defaultQueue    = 1024
-	defaultReadMax  = 1000
-	archiveFileGlob = "requests-*.jsonl"
+	recentLimit    = 100
+	defaultFileMax = int64(16 << 20)
+	defaultQueue   = 1024
+	defaultReadMax = 1000
 
 	errorRetention     = 24 * time.Hour
 	errorMaxEvents     = 1000
@@ -126,17 +125,6 @@ func normalizeConfig(cfg Config) Config {
 			cfg.MaxBytes = cfg.MaxEventBytes + 1
 		}
 	}
-	return cfg
-}
-
-func (c Config) errorPolicy() Config {
-	cfg := c
-	cfg.ErrorsOnly = true
-	cfg.RetentionDays = 1
-	cfg.MaxEvents = errorMaxEvents
-	cfg.MaxEventBytes = errorMaxEventBytes
-	cfg.MaxBytes = errorMaxBytes
-	cfg.FileMaxBytes = errorFileMaxBytes
 	return cfg
 }
 
@@ -348,19 +336,6 @@ func (r *Recorder) DeleteAccount(uid string) error {
 	r.recent = kept
 	r.mu.Unlock()
 	return nil
-}
-
-// WithErrorOnlyPolicy 返回独立持有的错误日志记录器，供 production 组合层使用。
-// 原记录器及其事件流不受影响，避免测试或其他调用方被静默改变语义。
-func (r *Recorder) WithErrorOnlyPolicy() *Recorder {
-	if r == nil || r.archive == nil {
-		return nil
-	}
-	cfg := r.archive.cfg.errorPolicy()
-	if !r.archive.cfg.Enabled {
-		cfg.Enabled = false
-	}
-	return New(cfg)
 }
 
 func round1(v float64) float64 {

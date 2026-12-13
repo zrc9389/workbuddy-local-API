@@ -219,16 +219,6 @@ func TestMetaSingleHopInventorySnapshots(t *testing.T) {
 		t.Fatalf("meta tests missing nodes snapshot: %v", body)
 	}
 
-	refreshAll := httptest.NewRecorder()
-	p.MetaSubscriptions(refreshAll, httptest.NewRequest(http.MethodPost, "/panel/api/meta/subscriptions", strings.NewReader(`{"action":"refresh_all"}`)))
-	if refreshAll.Code != http.StatusOK {
-		t.Fatalf("refresh_all: %d %s", refreshAll.Code, refreshAll.Body.String())
-	}
-	refreshBody := decodePanelJSON(t, refreshAll)
-	if refreshBody["subscriptions"] == nil || refreshBody["nodes_list"] == nil || refreshBody["snapshot"] == nil {
-		t.Fatalf("refresh_all missing inventory: %v", refreshBody)
-	}
-
 	nodes := m.Nodes().Nodes
 	if len(nodes) == 0 {
 		t.Fatal("demo manager returned no nodes")

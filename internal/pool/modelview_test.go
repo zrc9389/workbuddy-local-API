@@ -140,9 +140,9 @@ func TestModelLockViewSkipsExpired(t *testing.T) {
 	}
 }
 
-// TestModelLockViewSkipsDisabledAndPaused 禁用号/暂停号的不可用与模型无关：
+// TestModelLockViewSkipsStoppedAccounts 停用账号的不可用与模型无关：
 // 既不计入分母 Total，也不该被算成「还能服务的证明」。
-func TestModelLockViewSkipsDisabledAndPaused(t *testing.T) {
+func TestModelLockViewSkipsStoppedAccounts(t *testing.T) {
 	p := lockViewPool(t)
 	setModelCooldown(p, "u1", "glm-5.3", time.Now().Add(time.Hour), "6004", false)
 	p.mu.Lock()
@@ -162,12 +162,12 @@ func TestModelLockViewSkipsDisabledAndPaused(t *testing.T) {
 
 	p.mu.Lock()
 	p.byUID["u2"].disabled = false
-	p.byUID["u2"].paused = true
+	p.byUID["u2"].manualDisabled = true
 	p.mu.Unlock()
 
 	rows = p.ModelLockView()
 	if len(rows) != 1 || rows[0].Total != 1 {
-		t.Errorf("暂停号同样不计入分母：%+v", rows)
+		t.Errorf("手动停用号同样不计入分母：%+v", rows)
 	}
 }
 

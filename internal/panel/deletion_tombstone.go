@@ -248,6 +248,17 @@ func (p *Panel) rememberDeletedAccount(uid string) error {
 	return p.deletedAccounts.Add(uid)
 }
 
+// clearDeletionTombstone 清除删除墓碑，使维护服务不再把该 UID 当作已删除而丢弃任务结果。
+// 只在凭证已成功写入并入池后调用（全新 OAuth 登录、显式恢复导入）。
+func (p *Panel) clearDeletionTombstone(uid string) {
+	if p == nil || p.deletedAccounts == nil || !validUID(uid) {
+		return
+	}
+	if err := p.deletedAccounts.Remove(uid); err != nil {
+		log.Printf("panel: clear deletion blacklist uid=%s: %v", uid, err)
+	}
+}
+
 // loginPollWithBlacklist wraps loginPoll so only a completed OAuth login that
 // successfully wrote and added the credential clears its deletion tombstone.
 func (p *Panel) loginPollWithBlacklist(w http.ResponseWriter, r *http.Request) {
@@ -268,7 +279,5 @@ func (p *Panel) applyLoginBlacklist(status int, body []byte) {
 	if json.Unmarshal(body, &response) != nil || !response.Done || !validUID(response.UID) {
 		return
 	}
-	if err := p.deletedAccounts.Remove(response.UID); err != nil {
-		log.Printf("panel: clear deletion blacklist uid=%s: %v", response.UID, err)
-	}
+	p.clearDeletionTombstone(response.UID)
 }

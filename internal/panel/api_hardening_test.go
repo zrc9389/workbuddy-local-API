@@ -168,37 +168,6 @@ func TestTasksToggleValidation(t *testing.T) {
 	}
 }
 
-// 4. 账号池刷新接口测试
-func TestPoolRefreshStandardJSON(t *testing.T) {
-	p := newTestPanel()
-
-	// Case 1: 畸形 JSON 报错
-	req := httptest.NewRequest("POST", "/panel/api/pool/refresh", strings.NewReader(`{"bad":`))
-	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for malformed json, got %d", rec.Code)
-	}
-
-	// Case 2: 正常触发并返回结构化数据
-	req = httptest.NewRequest("POST", "/panel/api/pool/refresh", strings.NewReader(""))
-	rec = httptest.NewRecorder()
-	p.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for pool refresh, got %d", rec.Code)
-	}
-	var resp struct {
-		OK   bool           `json:"ok"`
-		Data map[string]any `json:"data"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal error: %v", err)
-	}
-	if !resp.OK || resp.Data == nil {
-		t.Fatalf("expected standard ok:true and data map, got: %v", resp)
-	}
-}
-
 // 5. 出口测速接口校验测试
 func TestEgressSpeedtestValidation(t *testing.T) {
 	p := newTestPanel()

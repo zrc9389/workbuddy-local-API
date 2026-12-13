@@ -66,6 +66,9 @@ func (p *Pool) SetBalanceGuard(low int64) {
 		dispatchBalanceGuardEvent(ev)
 	}
 }
+
+// SetManualDisabled 设置账号的手动停用状态。内存状态立即生效；写盘失败时由
+// 后台 flusher 依据 dirty 标记重试。返回值只反映账号是否存在。
 func (p *Pool) SetManualDisabled(uid string, v bool) bool {
 	p.mu.Lock()
 	e := p.byUID[uid]
@@ -78,14 +81,15 @@ func (p *Pool) SetManualDisabled(uid string, v bool) bool {
 		e.forceEnabled = false
 	}
 	p.dirty.Store(true)
-	p.saveLocked()
+	snap := p.persistSnapshotLocked()
 	p.mu.Unlock()
+	p.writePersistSnapshot(snap)
 	return true
 }
 
-// SetForceEnabled 人工强行启用/取消强行启用低额账号，并立即落盘。
+// SetForceEnabled 人工强行启用/取消强行启用低额账号，并立即尝试落盘。
 // 强行启用会同时解除手动停用，确保三态互斥；取消后如余额仍在低额区间，
-// 账号自然回到低额保护（balanceBlocked=true）。
+// 账号自然回到低额保护（balanceBlocked=true）。写盘失败时由后台重试。
 func (p *Pool) SetForceEnabled(uid string, force bool) error {
 	p.mu.Lock()
 	e := p.byUID[uid]
@@ -98,8 +102,9 @@ func (p *Pool) SetForceEnabled(uid string, force bool) error {
 		e.manualDisabled = false
 	}
 	p.dirty.Store(true)
-	p.saveLocked()
+	snap := p.persistSnapshotLocked()
 	p.mu.Unlock()
+	p.writePersistSnapshot(snap)
 	return nil
 }
 

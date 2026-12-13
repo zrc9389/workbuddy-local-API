@@ -11,7 +11,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -42,7 +41,7 @@ const (
 	ErrPromptTooLong                    // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
 	ErrImageInvalid                     // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
 	ErrClient                           // 其他 4xx / 业务错误
-	ErrModelParamInvalid                // 11133 模型参数拒绝 → 请求级错误：不罚号、不轮转
+	ErrModelParamInvalid                // 11133/11150 模型或思考档位参数拒绝 → 请求级错误：不罚号、不轮转
 	ErrUpstreamBusy                     // 6020/6021 排队满、11134 供应商过载 → 容量信号：不罚号不解绑粘性
 	ErrToolMismatch                     // 11148 工具调用与结果不匹配 → 请求级错误：不罚号、不轮转
 	ErrEmptyContent                     // 11151 空 text 段 → 请求级错误：不罚号、不轮转
@@ -258,7 +257,6 @@ func isPromptTooLongStatus(status int) bool {
 // 实测 code=10001/14001 "今天已签到"/"今日已签到"）。只对 *Error.Msg 做包含匹配，
 // 网络层/解析层错误不在此识别（见 IsAlreadyCheckin）。
 var alreadyCheckinMarkers = []string{"已签到", "already"}
-var badParamsMarkerCode = `"code":11101`
 
 // softRateResetLoc 上游 429 6004 文案中的重置时间固定按 UTC+8 解释（上游文案如此，
 // 与容器时区无关）。
@@ -602,7 +600,7 @@ func ParseRateReset(body string) (time.Time, bool) {
 //  10. IsWafBlocked —— 403 且无业务信封（HTML 拦截页/空体/纯文本）：APISIX WAF
 //     拦截形态。判在通用 4xx 兜底**之前**：此前该形态落 ErrClient → 只换号不罚 →
 //     连环 403。带业务信封的 403 已被上方各层捕获，走不到本层。
-//  11. 内容策略/参数错误/其他 4xx —— 通用兜底。
+//  11. 内容策略/thinking 参数拒绝/11101/其他 4xx —— 通用兜底。
 //
 // ErrorClassificationMetrics 错误分类可观测度量快照
 type ErrorClassificationMetrics struct {
@@ -761,7 +759,11 @@ func classifyRaw(status int, body string) ErrKind {
 			}
 		}
 	}
-	if status == http.StatusBadRequest && isModelParamInvalid(body) {
+	// 11150 / "reasoning effort" 是模型不支持当前思考档位的确定性请求级拒绝：
+	// 同一 body 换任何账号都会失败，必须与 11133 一样在通用 4xx 兜底前分流，
+	// 否则会被归为 ErrClient 并给每个撞上的账号记连败。
+	if status == http.StatusBadRequest &&
+		(isModelParamInvalid(body) || hasBusinessCode(body, "11150") || strings.Contains(lower, "reasoning effort")) {
 		return ErrModelParamInvalid
 	}
 	if status == http.StatusBadRequest && hasBusinessCode(body, "11151") {
@@ -781,8 +783,15 @@ func classifyRaw(status int, body string) ErrKind {
 		// 归 ErrBadParams：不冷却/不熔断/不计错，且**不轮转**——11101 发生在上游解析
 		// 请求体阶段，还没走到模型路由，所以"不同账号可能有不同模型权限"其实是
 		// 11102（ErrModelBlocked）的理由，那里已有 (账号,模型) 负缓存避让。
-		if strings.Contains(body, badParamsMarkerMsg) || strings.Contains(body, badParamsMarkerCode) {
+		// code 判定统一走 codeMarker，容忍 `"code": 11101` 与字符串 code 的空白形态。
+		if strings.Contains(body, badParamsMarkerMsg) || codeMarker(lower, "11101") {
 			return ErrBadParams
+		}
+		// thinking 类型/开关被上游判为非法是确定性的请求级错误：同 body 换账号
+		// 结果不变，必须在通用 4xx 兜底前归入 ErrModelParamInvalid，避免换号并
+		// 给健康账号累加连败。排在内容策略与 11101 之后，不抢它们的既有分类。
+		if status == http.StatusBadRequest && isThinkingParamInvalid(body) {
+			return ErrModelParamInvalid
 		}
 		return ErrClient
 	}
@@ -1135,7 +1144,13 @@ func (c *Client) doJSON(req *http.Request, a *auth.Auth) (json.RawMessage, error
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		if d, ok := ParseRetryAfter(resp.Header); ok {
+			ue.RetryAfter = d
+		} else if d := extractUpstreamRetryAfter(string(raw)); d > 0 {
+			ue.RetryAfter = d
+		}
+		return nil, ue
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -1146,7 +1161,13 @@ func (c *Client) doJSON(req *http.Request, a *auth.Auth) (json.RawMessage, error
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		if d, ok := ParseRetryAfter(resp.Header); ok {
+			ue.RetryAfter = d
+		} else if d := extractUpstreamRetryAfter(string(raw)); d > 0 {
+			ue.RetryAfter = d
+		}
+		return nil, ue
 	}
 	return env.Data, nil
 }
@@ -1219,6 +1240,32 @@ func (c *Client) RefreshTokenContext(parentCtx context.Context, a *auth.Auth) er
 		return err
 	}
 	return c.doRefreshTokenContext(parentCtx, a)
+}
+
+// WaitRefreshIdle 等待当前所有令牌续期完成后返回；ctx 到期则返回 ctx 错误。
+// 每观察完一批在途续期后会重新检查，覆盖等待期间新发起的续期。
+func (c *Client) WaitRefreshIdle(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		c.refreshMu.Lock()
+		flights := make([]*refreshFlight, 0, len(c.refreshInFlight))
+		for _, flight := range c.refreshInFlight {
+			flights = append(flights, flight)
+		}
+		c.refreshMu.Unlock()
+		if len(flights) == 0 {
+			return nil
+		}
+		for _, flight := range flights {
+			select {
+			case <-flight.done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
 }
 
 func (c *Client) doRefreshTokenContext(parentCtx context.Context, a *auth.Auth) error {
@@ -2105,22 +2152,6 @@ func (c *Client) GlobalEffortSnapshot() (efforts map[string][]string, defaults m
 	return c.effortsSnapshot("global"), c.defaultEffortsSnapshot("global")
 }
 
-// v3ConfigDomain /v3/config 的 X-Domain：优先账号落盘 domain，否则 chatBase host。
-func v3ConfigDomain(a *auth.Auth, chatBase string) string {
-	if a != nil {
-		// Domain 加锁快照（见 auth.DomainValue：keepalive 刷新在 a.mu 内改写）。
-		if d := strings.TrimSpace(a.DomainValue()); d != "" {
-			d = strings.TrimPrefix(d, "https://")
-			d = strings.TrimPrefix(d, "http://")
-			return strings.TrimSuffix(d, "/")
-		}
-	}
-	if u, err := url.Parse(chatBase); err == nil && u.Host != "" {
-		return u.Host
-	}
-	return "www.workbuddy.cn"
-}
-
 // fetchV3ConfigModelMap 拉官方配置目录，按模型 id 建能力表。
 func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]ModelInfo, error) {
 	req, err := http.NewRequest(http.MethodGet, c.chatBase(a)+"/v3/config", nil)
@@ -2662,7 +2693,8 @@ func truncate(s string, n int) string {
 	return logfmt.Truncate(s, n)
 }
 
-// SetDefaultProxy 动态更新未指定节点账号的全局兜底代理通道（并发安全）
+// SetDefaultProxy 动态更新默认出口通道（并发安全）。默认出口仅用于浏览器
+// 授权登录握手与无账号上下文的全局服务请求；已入池账号绝不回退到该通道。
 func (c *Client) SetDefaultProxy(raw string) {
 	if c == nil {
 		return

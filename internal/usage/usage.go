@@ -30,9 +30,6 @@ const DefaultRetentionWindow = 24 * time.Hour
 // flushInterval 防抖落盘间隔。
 const flushInterval = 30 * time.Second
 
-// maxBuckets 桶数硬上限。超过时立即触发一次折叠，避免异常流量把内存/文件撑爆。
-const maxBuckets = 400_000
-
 // hourLayout / dayLayout 分片键的时间格式（本地时区，与用户直觉一致）。
 const (
 	hourLayout = "2006-01-02T15"
