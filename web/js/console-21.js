@@ -2933,7 +2933,7 @@
               </div>
               ${s.endpointEditing ? `
                 <div style="display:grid;gap:10px">
-                  <div class="input-wrap"><input id="mobile-public-endpoint" type="url" value="${esc(s.endpoint)}" placeholder="https://example.com:27864"></div>
+                  <div class="input-wrap"><input id="mobile-public-endpoint" type="url" value="${esc(effEndpoint)}" placeholder="https://45.135.162.53:27864"></div>
                   <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
                     <button type="button" class="btn btn-sm" data-action="cancel-mobile-endpoint">取消</button>
                     <button type="button" class="btn btn-sm" data-action="restore-mobile-endpoint">恢复自动</button>
@@ -4956,22 +4956,38 @@
         renderSettings();
       }
       else if (act === 'restore-mobile-endpoint') {
-        state.settings.endpoint = state.settings.autoEndpointUrl;
-        state.settings.endpointEditing = false;
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.updatePairing(state.settings.endpoint).catch(() => {}); }
-        burstSparks(e.clientX, e.clientY);
-        renderSettings();
-        sonner('已恢复自动检测接入地址');
+        const target = state.settings.autoEndpointUrl;
+        if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+        actEl.disabled = true;
+        window.WB_BRIDGE.updatePairing(target).then(res => {
+          state.settings.endpoint = res?.endpoint || target;
+          state.settings.autoEndpointUrl = res?.auto_endpoint || state.settings.autoEndpointUrl;
+          state.settings.endpointEditing = false;
+          burstSparks(e.clientX, e.clientY);
+          renderSettings();
+          sonner('已恢复自动检测接入地址');
+        }).catch(err => {
+          sonner(err.message || '恢复接入地址失败', 'error');
+        }).finally(() => { actEl.disabled = false; });
       }
       else if (act === 'save-mobile-endpoint') {
-        const val = ($('mobile-public-endpoint')?.value || '').trim();
-        if (!val) { sonner('请输入有效的接入地址', 'error'); return; }
-        state.settings.endpoint = val;
-        state.settings.endpointEditing = false;
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.updatePairing(val).catch(() => {}); }
-        burstSparks(e.clientX, e.clientY);
-        renderSettings();
-        sonner('安卓端接入地址已保存');
+        const val = ($('mobile-public-endpoint')?.value || '').trim().replace(/\/+$/, '');
+        if (!val || (!val.startsWith('https://') && !val.startsWith('http://'))) {
+          sonner('请输入以 https:// 或 http:// 开头的有效地址', 'error');
+          return;
+        }
+        if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+        actEl.disabled = true;
+        window.WB_BRIDGE.updatePairing(val).then(res => {
+          state.settings.endpoint = res?.endpoint || val;
+          state.settings.autoEndpointUrl = res?.auto_endpoint || state.settings.autoEndpointUrl;
+          state.settings.endpointEditing = false;
+          burstSparks(e.clientX, e.clientY);
+          renderSettings();
+          sonner('安卓端接入地址已保存');
+        }).catch(err => {
+          sonner(err.message || '保存接入地址失败', 'error');
+        }).finally(() => { actEl.disabled = false; });
       }
       else if (act === 'begin-mobile-tls-rotate') {
         state.settings.tlsConfirm = true;

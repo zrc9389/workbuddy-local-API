@@ -314,21 +314,33 @@ pub fn import_vps_snapshot(
 
             let src = &state_json["accounts"][uid];
             let manual_disabled = src["manual_disabled"].as_bool().unwrap_or(false);
-            let disabled = manual_disabled || src["disabled"].as_bool().unwrap_or(false);
+            let raw_disabled = src["disabled"].as_bool().unwrap_or(false);
+            let reason_lower = src["reason"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_token_isolated = !manual_disabled
+                && (reason_lower.contains("12153")
+                    || reason_lower.contains("session dead")
+                    || reason_lower.contains("token")
+                    || reason_lower.contains("令牌")
+                    || reason_lower.contains("unauthorized"));
             let cool_kind = src["cool_kind"].as_i64().unwrap_or(0);
             let until_active = src["until"]
                 .as_str()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .is_some_and(|dt| dt.with_timezone(&Utc) > now);
 
-            let status = if disabled {
-                "disabled"
+            let (status, disabled) = if is_token_isolated {
+                ("locked", false)
+            } else if manual_disabled || raw_disabled {
+                ("disabled", true)
             } else if until_active && cool_kind == 2 {
-                "locked"
+                ("locked", false)
             } else if until_active {
-                "cooldown"
+                ("cooldown", false)
             } else {
-                "healthy"
+                ("healthy", false)
             };
 
             let mut acc = ManagedAccount::new(uid.to_string(), nickname.clone(), realm, status);

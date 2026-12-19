@@ -3402,7 +3402,7 @@ async fn update_preferences(
     Json(json!({ "revision": rev, "preferences": prefs })).into_response()
 }
 
-fn build_pairing_json(state: &AppState) -> Value {
+fn build_pairing_json_with_cfg(state: &AppState, cfg: &crate::state::PairingConfig) -> Value {
     let now = Utc::now();
     let win = state.pairing.current_window(now);
     let devices: Vec<Value> = state
@@ -3420,18 +3420,42 @@ fn build_pairing_json(state: &AppState) -> Value {
             })
         })
         .collect();
-    let cfg = state.runtime.read().data.pairing_config.clone();
+    let env_public = std::env::var("WB_MOBILE_PUBLIC_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let auto_endpoint = if cfg.auto_endpoint.contains("127.0.0.1") {
+        env_public.clone().unwrap_or_else(|| cfg.auto_endpoint.clone())
+    } else {
+        cfg.auto_endpoint.clone()
+    };
+    let endpoint = if cfg.endpoint.trim().is_empty() || cfg.endpoint.contains("127.0.0.1") {
+        env_public.unwrap_or_else(|| {
+            if cfg.endpoint.trim().is_empty() {
+                auto_endpoint.clone()
+            } else {
+                cfg.endpoint.clone()
+            }
+        })
+    } else {
+        cfg.endpoint.clone()
+    };
     json!({
         "revision": cfg.revision,
         "enabled": cfg.enabled,
-        "endpoint": cfg.endpoint,
-        "auto_endpoint": cfg.auto_endpoint,
+        "endpoint": endpoint,
+        "auto_endpoint": auto_endpoint,
         "pair_code": win.as_ref().map(|w| w.code.clone()),
         "pairing_id": win.as_ref().map(|w| w.pairing_id.clone()),
         "expires_at": win.as_ref().map(|w| w.expires_at),
         "spki": state.mobile_tls.spki_base64url(),
         "devices": devices
     })
+}
+
+fn build_pairing_json(state: &AppState) -> Value {
+    let cfg = state.runtime.read().data.pairing_config.clone();
+    build_pairing_json_with_cfg(state, &cfg)
 }
 
 async fn get_pairing(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -3469,25 +3493,41 @@ async fn update_pairing(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
-    {
+    let normalized_ep = match body.endpoint {
+        Some(raw) => {
+            let trimmed = raw.trim().trim_end_matches('/').to_string();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("https://")
+                && !trimmed.starts_with("http://")
+            {
+                return json_err(StatusCode::BAD_REQUEST, "接入地址必须以 https:// 或 http:// 开头");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let latest_cfg = {
         let mut rt = state.runtime.write();
+        // 严禁在持有 runtime.write() 时调用 build_pairing_json(&state) 重入 read() 造成死锁
+        let cur_cfg = rt.data.pairing_config.clone();
         if let Err(c) = check_revision(
             body.expected_revision,
-            rt.data.pairing_config.revision,
-            build_pairing_json(&state),
+            cur_cfg.revision,
+            build_pairing_json_with_cfg(&state, &cur_cfg),
         ) {
             return c;
         }
-        if let Some(ep) = body.endpoint {
+        if let Some(ep) = normalized_ep {
             rt.data.pairing_config.endpoint = ep;
         }
         if let Some(en) = body.enabled {
             rt.data.pairing_config.enabled = en;
         }
         rt.data.pairing_config.revision += 1;
-    }
+        rt.data.pairing_config.clone()
+    };
     let _ = state.persist_runtime();
-    Json(build_pairing_json(&state)).into_response()
+    Json(build_pairing_json_with_cfg(&state, &latest_cfg)).into_response()
 }
 
 async fn rotate_spki(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

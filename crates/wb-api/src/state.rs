@@ -833,7 +833,11 @@ pub struct PersistedRuntime {
 impl PersistedRuntime {
     pub fn default_with_config(app: AppConfig, mobile_port: u16) -> Self {
         let now = Utc::now();
-        let auto_endpoint = format!("https://127.0.0.1:{mobile_port}");
+        let auto_endpoint = std::env::var("WB_MOBILE_PUBLIC_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("https://127.0.0.1:{mobile_port}"));
         Self {
             revision: 1,
             accounts: Vec::new(),

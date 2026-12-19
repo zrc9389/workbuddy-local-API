@@ -1363,4 +1363,80 @@ mod integration_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn update_pairing_never_deadlocks_on_matching_or_stale_revision() {
+        let dir = std::env::temp_dir().join(format!("wb-pair-dl-{}", uuid::Uuid::new_v4()));
+        let state = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+        let app = build_main_router(state);
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"admin-password-123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = json_body(login).await["csrf_token"].as_str().unwrap().to_string();
+
+        // Matching revision -> 200 OK (no RwLock deadlock!)
+        let ok_resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.clone().oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/panel/api/pairing")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        r#"{"endpoint":"https://45.135.162.53:27864/","expected_revision":1}"#,
+                    ))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("PATCH /panel/api/pairing deadlocked!")
+        .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let j = json_body(ok_resp).await;
+        assert_eq!(j["endpoint"], "https://45.135.162.53:27864");
+        assert_eq!(j["revision"], 2);
+
+        // Stale revision -> 409 Conflict (no RwLock deadlock!)
+        let stale_resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/panel/api/pairing")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        r#"{"endpoint":"https://stale.example:27864","expected_revision":1}"#,
+                    ))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("stale PATCH /panel/api/pairing deadlocked!")
+        .unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
