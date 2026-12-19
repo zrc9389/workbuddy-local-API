@@ -29,6 +29,13 @@ const INFO_PASSWORD: &[u8] = b"WorkBuddy-SPAKE2-v2-password";
 const INFO_CONFIRM: &[u8] = b"WorkBuddy-SPAKE2-v2-confirm";
 const TRANSCRIPT_PREFIX: &[u8] = b"WBS2";
 
+/// P-256 field prime `p` in big-endian bytes:
+/// FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+const P256_P_BE: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+];
+
 /// P-256 curve order `n` in big-endian bytes:
 /// FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 const P256_ORDER_BE: [u8; 32] = [
@@ -52,9 +59,12 @@ pub fn hash_to_curve(label: &[u8]) -> ProjectivePoint {
         let mut hasher = Sha256::new();
         hasher.update(label);
         hasher.update([0x00u8, counter]);
-        let digest = hasher.finalize();
-        // Reduce 256-bit hash mod p (since p256 prime p > 2^255, FieldElement::from_bytes checks < p).
-        let x_opt = FieldElement::from_bytes(&digest);
+        let mut digest: [u8; 32] = hasher.finalize().into();
+        // Match Go `x.Mod(x, p256P)` exactly (since 2^256 < 2*p, one subtraction suffices).
+        if cmp_be32(&digest, &P256_P_BE) != std::cmp::Ordering::Less {
+            sub_be32_in_place(&mut digest, &P256_P_BE);
+        }
+        let x_opt = FieldElement::from_bytes(&digest.into());
         let x = if bool::from(x_opt.is_some()) {
             x_opt.unwrap()
         } else {
@@ -277,29 +287,75 @@ pub struct PairStartRequest {
     pub pairing_id: String,
     pub client_share: String,
     pub channel_binding: String,
+    #[serde(default)]
     pub device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairStartResponse {
+    pub ok: bool,
     pub session_id: String,
     pub server_share: String,
     pub server_confirm: String,
+    pub expires_in: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairFinishRequest {
-    pub session_id: String,
+    #[serde(default)]
+    pub pairing_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub client_confirm: String,
     pub channel_binding: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub paired_at: i64,
+    pub created_at: i64,
+    pub last_seen: i64,
+    pub masked_ip: String,
+    pub expires_at: i64,
+    pub revoked: bool,
+}
+
+impl PairedDevice {
+    pub fn to_public(&self) -> PublicDevice {
+        PublicDevice {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            platform: if self.platform.trim().is_empty() {
+                "Android".into()
+            } else {
+                self.platform.clone()
+            },
+            paired_at: self.paired_at.timestamp(),
+            created_at: self.paired_at.timestamp(),
+            last_seen: self.last_seen_at.timestamp(),
+            masked_ip: self.last_ip_redacted.clone(),
+            expires_at: self.expires_at.timestamp(),
+            revoked: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairFinishResponse {
     pub ok: bool,
+    pub token: String,
+    pub account_label: String,
+    pub expires_at: i64,
+    pub device: PublicDevice,
     pub device_id: String,
     pub device_token: String,
-    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +366,7 @@ pub struct ActivePairingWindow {
 }
 
 struct PendingPairSession {
+    pairing_id: String,
     client_ip: String,
     expected_client_confirm: [u8; 32],
     channel_binding: [u8; 32],
@@ -323,10 +380,16 @@ struct IpFailState {
     locked_until: Option<DateTime<Utc>>,
 }
 
+fn default_platform() -> String {
+    "Android".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedDevice {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_platform")]
+    pub platform: String,
     pub token_sha256: String,
     pub paired_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -419,10 +482,13 @@ impl PairingManager {
             Some(w) if now < w.expires_at => w,
             _ => {
                 inner.window = None;
-                return Err((403, "pairing window closed".into()));
+                return Err((404, "pairing window is closed".into()));
             }
         };
-        if req.pairing_id != win.pairing_id {
+        // Match Go v3.2.2 PairingPolicy.Start: client chooses pairing_id (e.g. "pair-" + code)
+        // and both HKDF password scalar and transcript hash bind to req.pairing_id.
+        let pairing_id = req.pairing_id.trim();
+        if pairing_id.is_empty() || pairing_id.len() > 128 {
             record_pair_failure(&mut inner, client_ip, now);
             return Err((401, "invalid pairing_id".into()));
         }
@@ -442,7 +508,7 @@ impl PairingManager {
         let mut x_arr = [0u8; 65];
         x_arr.copy_from_slice(&x_bytes);
 
-        let w = derive_password_scalar(&win.code, &win.pairing_id).map_err(|e| (500, e))?;
+        let w = derive_password_scalar(&win.code, pairing_id).map_err(|e| (500, e))?;
         let y = random_nonzero_scalar();
         let y_point = (ProjectivePoint::GENERATOR * y) + (point_n() * w);
         let y_arr = encode_uncompressed(&y_point).map_err(|e| (500, e))?;
@@ -450,7 +516,7 @@ impl PairingManager {
         let k_point = (x_point - (point_m() * w)) * y;
         let k_arr = encode_uncompressed(&k_point).map_err(|e| (401, e))?;
 
-        let th = transcript_hash(&win.pairing_id, &x_arr, &y_arr, expected_spki_sha256);
+        let th = transcript_hash(pairing_id, &x_arr, &y_arr, expected_spki_sha256);
         let (client_confirm, server_confirm) =
             derive_confirm_macs(&k_arr, &th).map_err(|e| (500, e))?;
 
@@ -461,6 +527,7 @@ impl PairingManager {
         inner.pending.insert(
             session_id.clone(),
             PendingPairSession {
+                pairing_id: pairing_id.to_string(),
                 client_ip: client_ip.to_string(),
                 expected_client_confirm: client_confirm,
                 channel_binding: *expected_spki_sha256,
@@ -474,10 +541,13 @@ impl PairingManager {
             },
         );
 
+        let expires_in = (win.expires_at - now).num_seconds().max(1);
         Ok(PairStartResponse {
+            ok: true,
             session_id,
             server_share: URL_SAFE_NO_PAD.encode(y_arr),
             server_confirm: URL_SAFE_NO_PAD.encode(server_confirm),
+            expires_in,
         })
     }
 
@@ -490,9 +560,41 @@ impl PairingManager {
         let mut inner = self.inner.lock();
         check_ip_lockout(&mut inner, client_ip, now)?;
 
-        let Some(sess) = inner.pending.remove(&req.session_id) else {
-            record_pair_failure(&mut inner, client_ip, now);
-            return Err((401, "unknown or expired pairing session".into()));
+        if inner.window.as_ref().is_none_or(|w| now >= w.expires_at) {
+            inner.window = None;
+            return Err((404, "pairing window is closed".into()));
+        }
+
+        // Look up by session_id (Rust clients) or pairing_id (Go v3.2.2 / Android APK parity).
+        let lookup_key = if let Some(sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if inner.pending.contains_key(sid) {
+                Some(sid.to_string())
+            } else {
+                None
+            }
+        } else if let Some(pid) = req.pairing_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            inner
+                .pending
+                .iter()
+                .filter(|(_, s)| s.pairing_id == pid && s.client_ip == client_ip)
+                .map(|(k, _)| k.clone())
+                .next()
+                .or_else(|| {
+                    inner
+                        .pending
+                        .iter()
+                        .find(|(_, s)| s.pairing_id == pid)
+                        .map(|(k, _)| k.clone())
+                })
+        } else {
+            return Err((400, "missing pairing_id or session_id".into()));
+        };
+
+        let Some(key) = lookup_key else {
+            return Err((404, "pairing session not found".into()));
+        };
+        let Some(sess) = inner.pending.remove(&key) else {
+            return Err((404, "pairing session not found".into()));
         };
         if now >= sess.expires_at || sess.client_ip != client_ip {
             record_pair_failure(&mut inner, client_ip, now);
@@ -530,25 +632,46 @@ impl PairingManager {
         let device_token = format!("wbt_{}", URL_SAFE_NO_PAD.encode(tok_bytes));
         let token_sha256 = sha256_hex(device_token.as_bytes());
         let expires_at = now + Duration::days(90);
+        let device_name: String = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sess.device_name)
+            .chars()
+            .take(64)
+            .collect();
+        let platform: String = req
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Android")
+            .chars()
+            .take(32)
+            .collect();
 
-        inner.devices.insert(
-            device_id.clone(),
-            PairedDevice {
-                id: device_id.clone(),
-                name: sess.device_name,
-                token_sha256,
-                paired_at: now,
-                expires_at,
-                last_seen_at: now,
-                last_ip_redacted: redact_ip(client_ip),
-            },
-        );
+        let dev = PairedDevice {
+            id: device_id.clone(),
+            name: device_name,
+            platform,
+            token_sha256,
+            paired_at: now,
+            expires_at,
+            last_seen_at: now,
+            last_ip_redacted: redact_ip(client_ip),
+        };
+        let public_dev = dev.to_public();
+        inner.devices.insert(device_id.clone(), dev);
 
         Ok(PairFinishResponse {
             ok: true,
+            token: device_token.clone(),
+            account_label: "WorkBuddy VPS".into(),
+            expires_at: expires_at.timestamp(),
+            device: public_dev,
             device_id,
             device_token,
-            expires_at,
         })
     }
 
@@ -705,20 +828,25 @@ mod tests {
             .finish(
                 "192.168.1.10",
                 PairFinishRequest {
-                    session_id: start_resp.session_id,
+                    pairing_id: None,
+                    session_id: Some(start_resp.session_id),
                     client_confirm: URL_SAFE_NO_PAD.encode(c_mac),
                     channel_binding: cb_b64.clone(),
+                    name: None,
+                    platform: None,
                 },
                 now,
             )
             .unwrap();
         assert!(fin.ok);
-        assert!(fin.device_token.starts_with("wbt_"));
+        assert!(fin.token.starts_with("wbt_"));
+        assert_eq!(fin.token, fin.device_token);
+        assert_eq!(fin.account_label, "WorkBuddy VPS");
         assert!(mgr.verify_device_token(&fin.device_token, now).is_some());
         // Window closes after successful pair
         assert!(mgr.current_window(now).is_none());
 
-        // Test wrong password -> 3 consecutive fails -> 429 lockout
+        // Test wrong pairing_id / empty -> 401 and 3 consecutive fails -> 429 lockout
         let win2 = mgr.open_window(now);
         for attempt in 0..3 {
             let err = mgr
@@ -726,7 +854,7 @@ mod tests {
                     "10.0.0.5",
                     &cb,
                     PairStartRequest {
-                        pairing_id: "wrong-id".into(),
+                        pairing_id: "   ".into(),
                         client_share: URL_SAFE_NO_PAD.encode(x_arr),
                         channel_binding: cb_b64.clone(),
                         device_name: None,
@@ -750,5 +878,67 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(locked.0, 429);
+    }
+
+    #[test]
+    fn go_v322_client_pairing_protocol_parity() {
+        let mgr = PairingManager::new();
+        let now = Utc::now();
+        let win = mgr.open_window(now);
+        let cb = [0x99u8; 32];
+        let cb_b64 = URL_SAFE_NO_PAD.encode(cb);
+        // Go v3.2.2 server_test.go sends client-chosen "pair-" + code and omits session_id.
+        let client_pid = format!("pair-{}", win.code);
+        let w = derive_password_scalar(&win.code, &client_pid).unwrap();
+        let x = Scalar::from(7u64);
+        let x_pt = (ProjectivePoint::GENERATOR * x) + (point_m() * w);
+        let x_arr = encode_uncompressed(&x_pt).unwrap();
+
+        let start_resp = mgr
+            .start(
+                "203.0.113.10",
+                &cb,
+                PairStartRequest {
+                    pairing_id: client_pid.clone(),
+                    client_share: URL_SAFE_NO_PAD.encode(x_arr),
+                    channel_binding: cb_b64.clone(),
+                    device_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(start_resp.ok);
+        assert!(start_resp.expires_in > 0 && start_resp.expires_in <= 60);
+
+        let y_bytes = URL_SAFE_NO_PAD.decode(&start_resp.server_share).unwrap();
+        let y_pt = decode_uncompressed(&y_bytes).unwrap();
+        let mut y_arr = [0u8; 65];
+        y_arr.copy_from_slice(&y_bytes);
+        let k_client = (y_pt - (point_n() * w)) * x;
+        let k_arr = encode_uncompressed(&k_client).unwrap();
+        let th = transcript_hash(&client_pid, &x_arr, &y_arr, &cb);
+        let (c_mac, s_mac) = derive_confirm_macs(&k_arr, &th).unwrap();
+        assert_eq!(URL_SAFE_NO_PAD.encode(s_mac), start_resp.server_confirm);
+
+        let fin = mgr
+            .finish(
+                "203.0.113.10",
+                PairFinishRequest {
+                    pairing_id: Some(client_pid),
+                    session_id: None,
+                    client_confirm: URL_SAFE_NO_PAD.encode(c_mac),
+                    channel_binding: cb_b64,
+                    name: Some("My Android".into()),
+                    platform: Some("android".into()),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(fin.ok);
+        assert!(fin.token.starts_with("wbt_"));
+        assert_eq!(fin.device.name, "My Android");
+        assert_eq!(fin.device.platform, "android");
+        assert_eq!(fin.expires_at, fin.device.expires_at);
+        assert!(fin.expires_at > now.timestamp());
     }
 }

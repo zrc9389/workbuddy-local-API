@@ -1451,6 +1451,15 @@ impl ControlRuntime {
                 && in_rec
                 && (waiting_claim_slots > 0 || planned_pending_slots > 0 || running_slots > 0);
 
+            let all_non_disabled_isolated = total > 0
+                && isolated_slots > 0
+                && planned_pending_slots == 0
+                && running_slots == 0
+                && waiting_claim_slots == 0
+                && done_slots == 0
+                && skipped_slots == 0
+                && failed_slots == 0;
+
             let (disp, zh) = if running_slots > 0 {
                 ("running", "系统执行中")
             } else if total > 0 && disabled_slots == total {
@@ -1461,7 +1470,9 @@ impl ControlRuntime {
                 ("waiting_claim", "待回收")
             } else if sys_lit {
                 ("scheduled_running", "执行中")
-            } else if total > 0 && eff_fail > 0 {
+            } else if total > 0 && (failed_slots > 0 || all_non_disabled_isolated) {
+                // 仅实际运行时失败/节点超时（或全部可用账号均为隔离态）才把任务窗标记为红色报错；
+                // 预隔离账号不额外执行，不应在未到时间窗前就把后续任务误标为“报错”。
                 ("error", "报错")
             } else if total > 0 && terminal >= total && waiting_claim_slots == 0 {
                 if skipped_slots == total {

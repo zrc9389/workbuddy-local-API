@@ -764,6 +764,7 @@ pub fn import_vps_snapshot(
                     devs.push(PairedDevice {
                         id: id.to_string(),
                         name: d["name"].as_str().unwrap_or("Android").to_string(),
+                        platform: d["platform"].as_str().unwrap_or("Android").to_string(),
                         token_sha256: hash.to_string(),
                         paired_at,
                         expires_at,

@@ -1044,6 +1044,7 @@ mod integration_tests {
             vec![crate::spake2::PairedDevice {
                 id: "dev_parity_1".into(),
                 name: "Pixel 9".into(),
+                platform: "Android".into(),
                 token_sha256: sha_hex,
                 paired_at: now,
                 expires_at: now + chrono::Duration::days(30),

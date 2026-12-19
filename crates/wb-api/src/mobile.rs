@@ -319,12 +319,36 @@ fn verify_device(
         })
 }
 
+fn pairing_error_code(status: u16, msg: &str) -> &'static str {
+    if status == 429 {
+        if msg.contains("flood") {
+            "pairing_session_flood"
+        } else {
+            "pairing_ip_cooldown"
+        }
+    } else if status == 404 {
+        if msg.contains("session") {
+            "pairing_not_found"
+        } else {
+            "pairing_closed"
+        }
+    } else if status == 400 {
+        "bad_request"
+    } else {
+        "pairing_rejected"
+    }
+}
+
 async fn mobile_ping(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let now = Utc::now();
     Json(json!({
         "ok": true,
-        "protocol": "wbs2",
+        "service": "wb2api-go",
+        "protocol": "WBS2",
         "version": "4.0.0",
         "tls": "1.3",
+        "uptime_sec": (now - state.started_at).num_seconds().max(0),
+        "timestamp": now.timestamp(),
         "spki_sha256": state.mobile_tls.spki_base64url(),
     }))
 }
@@ -333,17 +357,32 @@ async fn mobile_pair_start(
     State(state): State<Arc<AppState>>,
     ConnectInfo(MobilePeerAddr(addr)): ConnectInfo<MobilePeerAddr>,
     Json(req): Json<PairStartRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<Value>, (StatusCode, HeaderMap, Json<Value>)> {
+    let peer_ip = addr.ip().to_string();
     let spki = state.mobile_tls.spki_sha256();
     let res = state
         .pairing
-        .start(&addr.ip().to_string(), &spki, req, Utc::now())
+        .start(&peer_ip, &spki, req, Utc::now())
         .map_err(|(code, msg)| {
+            tracing::warn!(status = code, peer = %peer_ip, reason = %msg, "mobile pair/start rejected");
+            let mut hdrs = HeaderMap::new();
+            if let Some(secs) = msg
+                .strip_prefix("retry_after=")
+                .and_then(|s| s.strip_suffix('s'))
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                if let Ok(v) = secs.to_string().parse() {
+                    hdrs.insert("retry-after", v);
+                }
+            }
+            let err_code = pairing_error_code(code, &msg);
             (
                 StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED),
-                Json(json!({ "error": msg })),
+                hdrs,
+                Json(json!({ "ok": false, "code": err_code, "error": msg })),
             )
         })?;
+    tracing::info!(peer = %peer_ip, "mobile pair/start accepted");
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
@@ -351,17 +390,32 @@ async fn mobile_pair_finish(
     State(state): State<Arc<AppState>>,
     ConnectInfo(MobilePeerAddr(addr)): ConnectInfo<MobilePeerAddr>,
     Json(req): Json<PairFinishRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<Value>, (StatusCode, HeaderMap, Json<Value>)> {
+    let peer_ip = addr.ip().to_string();
     let res = state
         .pairing
-        .finish(&addr.ip().to_string(), req, Utc::now())
+        .finish(&peer_ip, req, Utc::now())
         .map_err(|(code, msg)| {
+            tracing::warn!(status = code, peer = %peer_ip, reason = %msg, "mobile pair/finish rejected");
+            let mut hdrs = HeaderMap::new();
+            if let Some(secs) = msg
+                .strip_prefix("retry_after=")
+                .and_then(|s| s.strip_suffix('s'))
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                if let Ok(v) = secs.to_string().parse() {
+                    hdrs.insert("retry-after", v);
+                }
+            }
+            let err_code = pairing_error_code(code, &msg);
             (
                 StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED),
-                Json(json!({ "error": msg })),
+                hdrs,
+                Json(json!({ "ok": false, "code": err_code, "error": msg })),
             )
         })?;
     let _ = state.persist_devices();
+    tracing::info!(peer = %peer_ip, device_id = %res.device_id, "mobile pair/finish succeeded");
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
@@ -903,8 +957,13 @@ async fn mobile_devices(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let _dev_id = verify_device(&state, &headers)?;
-    let devices = state.pairing.list_devices(Utc::now());
-    Ok(Json(json!({ "devices": devices })))
+    let devices: Vec<_> = state
+        .pairing
+        .list_devices(Utc::now())
+        .into_iter()
+        .map(|d| d.to_public())
+        .collect();
+    Ok(Json(json!({ "ok": true, "devices": devices })))
 }
 
 async fn mobile_revoke_device(
