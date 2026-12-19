@@ -249,11 +249,40 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 }
 .feed-item { animation: feedSlide 0.24s var(--spring) both; }
 .stacked-meter .sm-seg { transition: width 0.56s var(--spring); }
-.ichart-line { stroke-dasharray: 1600; stroke-dashoffset: 0; animation: chartLineDraw 0.62s cubic-bezier(0.22, 1, 0.36, 1) both; }
-.ichart-area { animation: chartAreaReveal 0.42s cubic-bezier(0.22, 1, 0.36, 1) both; }
-.ichart-morphing .ichart-line, .ichart-morphing .ichart-area { animation: none !important; stroke-dasharray: none !important; stroke-dashoffset: 0 !important; }
-@keyframes chartLineDraw { from { stroke-dashoffset: 1600; } to { stroke-dashoffset: 0; } }
-@keyframes chartAreaReveal { from { opacity: 1; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+/* 折线图统一由左向右揭示动画（仅在切换页面与手动刷新时触发，后台轮询平滑过渡） */
+.ichart-line,
+.ichart-area,
+.kpi-spark {
+  clip-path: inset(0 0% 0 0);
+  animation: chartSweepLTR 0.68s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ichart-morphing .ichart-line,
+.ichart-morphing .ichart-area {
+  animation: none !important;
+  clip-path: none !important;
+}
+@keyframes chartSweepLTR {
+  from { clip-path: inset(0 100% 0 0); }
+  to { clip-path: inset(0 0% 0 0); }
+}
+/* 后台 2 秒轮询数值变更微滚动反馈（未变化数值完全静止） */
+.live-val-tick {
+  display: inline-block;
+  animation: liveValTick 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes liveValTick {
+  0% { transform: translateY(2px); filter: brightness(1.32); }
+  100% { transform: translateY(0); filter: brightness(1); }
+}
+/* 实时遥测折线平滑形变过渡 */
+#chart-sys svg path,
+#chart-net svg path {
+  transition: d 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+}
+#chart-sys svg circle,
+#chart-net svg circle {
+  transition: cx 0.52s cubic-bezier(0.22, 1, 0.36, 1), cy 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+}
 
 /* Bencho MorphButton */
 .btn, .btn-primary, .btn-icon {
@@ -302,22 +331,22 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
   65% { transform: scaleX(1.015); }
   100% { transform: scaleX(1); filter: brightness(1); }
 }
-.fx-svg-redraw path[fill="none"] {
-  animation: fxSvgPulse 0.46s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both;
+/* 折线图手动刷新与切页统一从左向右扫描揭示 */
+.fx-svg-redraw {
+  overflow: hidden;
 }
-.fx-svg-redraw circle {
-  transform-box: fill-box; transform-origin: center;
-  animation: fxDotPulse 0.46s cubic-bezier(0.22, 1, 0.36, 1) calc(var(--ri, 0ms) + 80ms) both;
+.fx-svg-redraw > svg,
+svg.fx-svg-redraw {
+  animation: chartSweepLTR 0.68s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both;
 }
-@keyframes fxSvgPulse {
-  0% { filter: brightness(1); }
-  45% { filter: brightness(1.45); }
-  100% { filter: brightness(1); }
+/* 卡片/方块定向扫描动效（取代简单上下抖动） */
+.fx-tile-sweep {
+  animation: fxTileSweep 0.48s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both;
 }
-@keyframes fxDotPulse {
-  0% { transform: scale(1); }
-  45% { transform: scale(1.75); }
-  100% { transform: scale(1); }
+@keyframes fxTileSweep {
+  0% { transform: translateX(-3px); border-color: rgba(63, 185, 122, 0.42); }
+  55% { transform: translateX(0); border-color: rgba(255, 255, 255, 0.16); }
+  100% { transform: translateX(0); }
 }
 .fx-bar-spring { transform-origin: bottom center; transform-box: fill-box; animation: fxBarSpring 0.44s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxBarSpring {
@@ -646,8 +675,12 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .hm-cell.k2, .hm-cell.lv1 { background: #e56565; opacity: 0.92; }
 .hm-cell:hover { transform: scaleY(1.38); filter: brightness(1.22); opacity: 1; }
 .hm-cell:hover + .hm-cell, .hm-cell:has(+ .hm-cell:hover) { transform: scaleY(1.16); opacity: 0.96; }
-.heatmap.wave .hm-cell { animation: hmWave 0.42s var(--spring) both; animation-delay: calc(var(--ci, 0) * 14ms); }
-@keyframes hmWave { 0%, 100% { transform: scaleY(1); } 45% { transform: scaleY(1.3); filter: brightness(1.2); } }
+.heatmap.wave .hm-cell { animation: hmWave 0.56s cubic-bezier(0.22, 1, 0.36, 1) both; animation-delay: calc(var(--ci, 0) * 18ms); }
+@keyframes hmWave {
+  0% { transform: scaleY(1) translateY(0); filter: brightness(1); }
+  38% { transform: scaleY(1.26) translateY(-1px); filter: brightness(1.28); }
+  100% { transform: scaleY(1) translateY(0); filter: brightness(1); }
+}
 .acc-node-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--ink-2); }
 .acc-balance { padding: 11px 0 2px; border-radius: 0; background: transparent; border: 0; border-top: 1px solid var(--border); }
 .acc-bal-top { display: flex; align-items: baseline; justify-content: space-between; }
@@ -1017,9 +1050,27 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .ver-tab.on, .ver-tab-btn.on { color: var(--primary-ink); background: var(--primary-bg); border-color: var(--primary-bg); }
 .ver-detail-box { min-height: 240px; max-height: 288px; overflow-y: auto; scrollbar-width: none; -ms-overflow-style: none; padding: 16px; border-radius: var(--r-md); background: var(--bg); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
 .ver-detail-box::-webkit-scrollbar { display: none; }
-.ver-progress-wrap { display: grid; gap: 6px; margin-top: 10px; }
-.ver-progress-track { height: 6px; border-radius: 3px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; }
-.ver-progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--sky)); transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1); }
+/* 版本检查/更新内联状态与底边细线进度（无突兀外挂进度条） */
+.ver-main-card { position: relative; overflow: hidden; }
+.ver-inline-status {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11.5px; color: var(--muted); white-space: nowrap;
+  transition: color 0.2s ease, opacity 0.24s ease;
+}
+.ver-inline-status.is-ok { color: var(--accent); }
+.ver-inline-status.is-err { color: var(--err); }
+.ver-card-hairline {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+  pointer-events: none; background: transparent; overflow: hidden;
+}
+.ver-card-hairline > i {
+  display: block; height: 100%; width: 0%;
+  background: linear-gradient(90deg, transparent, var(--accent) 40%, var(--sky));
+  transition: width 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.32s ease;
+  opacity: 0;
+}
+.ver-card-hairline.active > i { opacity: 1; }
+.ver-card-hairline.is-err > i { background: var(--err); opacity: 1; }
 .pair-ep-display {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   min-height: 54px; padding: 12px 14px; border-radius: var(--r-md);
@@ -1071,12 +1122,12 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
   animation: chartMorph 0.42s var(--spring) both;
 }
 .pair-dev-meta { display: inline-flex; align-items: center; gap: 10px; font-size: 11.5px; color: var(--muted); margin-top: 3px; }
-/* Precision 6-box pairing code with tall architectural keycap proportion */
-.otp-row { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; width: 100%; max-width: 440px; margin: 2px 0; perspective: 600px; }
+/* 6 位配对码方块保持标准 1:1 正方形比例 */
+.otp-row { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; width: 100%; max-width: 440px; margin: 2px 0; perspective: 600px; }
 .otp-box {
-  height: 82px; width: 100%; max-width: 68px; justify-self: center;
+  aspect-ratio: 1 / 1; height: auto; width: 100%; max-width: 64px; justify-self: center;
   border-radius: var(--r-md); background: var(--bg); border: 1px solid var(--border-strong);
-  display: grid; place-items: center; font: 650 24px var(--mono); color: var(--ink);
+  display: grid; place-items: center; font: 650 22px var(--mono); color: var(--ink);
   transition: transform 0.32s var(--spring), border-color 0.2s, color 0.2s;
 }
 .otp-box:hover { transform: translateY(-2px); border-color: var(--ink); }
@@ -1464,7 +1515,7 @@ body.console-locked .canvas { opacity: 0 !important; }
   .drawer-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .oauth-realm-grid, .oauth-node-chips, .comp-matrix { grid-template-columns: 1fr; }
   .otp-row { gap: 6px; }
-  .otp-box { height: 56px; font-size: 20px; max-width: none; }
+  .otp-box { aspect-ratio: 1 / 1; height: auto; font-size: 19px; max-width: 56px; }
   .log-row { grid-template-columns: 96px 56px 1fr auto; gap: 8px; padding: 11px 12px; font-size: 12px; }
   .pair-grid .set-card { padding: 16px; }
   .pair-ep-display { flex-direction: column; align-items: flex-start; }

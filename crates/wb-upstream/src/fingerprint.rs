@@ -34,6 +34,7 @@ impl RawHeader {
     }
 }
 
+/// 上游请求指纹配置：严格保留 HTTP/1.1 头大小写与顺序，并要求传输层声明支持的 TLS ClientHello。
 #[derive(Debug, Clone)]
 pub struct FingerprintConfig {
     pub profile: FingerprintProfile,
@@ -152,11 +153,15 @@ impl WireRequest {
         validate_headers(&self.headers)?;
 
         let mut host_count = 0usize;
+        let mut auth_count = 0usize;
         let mut content_lengths = Vec::new();
         let mut transfer_encoding = false;
         for header in &self.headers {
             if header.name.eq_ignore_ascii_case("host") {
                 host_count += 1;
+            }
+            if header.name.eq_ignore_ascii_case("authorization") {
+                auth_count += 1;
             }
             if header.name.eq_ignore_ascii_case("content-length") {
                 content_lengths.push(parse_content_length(&header.value)?);
@@ -168,8 +173,16 @@ impl WireRequest {
         if host_count != 1 {
             return Err(FingerprintError::HostHeaderCount(host_count));
         }
+        // 拒绝重复的 Authorization 头，避免上游代理或网关解析歧义
+        if auth_count > 1 {
+            return Err(FingerprintError::DuplicateHeader("Authorization".into()));
+        }
         if transfer_encoding {
             return Err(FingerprintError::TransferEncodingUnsupported);
+        }
+        // 禁止重复的 Content-Length 头（包含空请求体），彻底杜绝 HTTP 请求走私风险
+        if content_lengths.len() > 1 {
+            return Err(FingerprintError::ContentLengthMismatch);
         }
         if (!self.body.is_empty()
             && (content_lengths.len() != 1 || content_lengths[0] != self.body.len() as u64))
@@ -355,6 +368,8 @@ pub enum FingerprintError {
     InvalidHeaderValue,
     #[error("exactly one Host header is required, found {0}")]
     HostHeaderCount(usize),
+    #[error("duplicate singleton HTTP header is not allowed: {0}")]
+    DuplicateHeader(String),
     #[error("Transfer-Encoding is not supported by the exact-byte serializer")]
     TransferEncodingUnsupported,
     #[error("Content-Length does not match the supplied body")]
@@ -408,6 +423,25 @@ mod tests {
         assert_eq!(
             request.serialize_http1(),
             Err(FingerprintError::ContentLengthMismatch)
+        );
+        // 空请求体同样拒绝重复 Content-Length，以及重复 Authorization
+        request.headers = vec![
+            RawHeader::new("Host", "x"),
+            RawHeader::new("Content-Length", "0"),
+            RawHeader::new("content-length", "0"),
+        ];
+        assert_eq!(
+            request.serialize_http1(),
+            Err(FingerprintError::ContentLengthMismatch)
+        );
+        request.headers = vec![
+            RawHeader::new("Host", "x"),
+            RawHeader::new("Authorization", "Bearer a"),
+            RawHeader::new("authorization", "Bearer b"),
+        ];
+        assert_eq!(
+            request.serialize_http1(),
+            Err(FingerprintError::DuplicateHeader("Authorization".into()))
         );
     }
 

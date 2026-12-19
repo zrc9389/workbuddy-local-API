@@ -115,6 +115,8 @@
     rtFeedSig: '',
     settingsTab: 'basic',
     settingsDirty: false,
+    settingsBaseline: null,
+    verTimer: null,
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true,
       maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60,
@@ -468,6 +470,7 @@
         state.settings.maxConcurrent = st.maxConcurrent ?? state.settings.maxConcurrent;
         state.settings.minDiskFreeGb = st.minDiskFreeGb ?? state.settings.minDiskFreeGb;
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
+        captureSettingsBaseline();
       }
       lastAccSig = computeAccSig();
 
@@ -591,38 +594,116 @@
       });
     };
 
+    // 仅在手动刷新与切页时触发统一从左向右扫描揭示，与卡片定向扫掠动效
     if (id === 'view-overview') {
-      pulseCls(viewEl.querySelectorAll('.kpi-val, .chart-legend b'), 'fx-num-roll', 40, 520);
-      pulseCls(viewEl.querySelectorAll('#chart-sys, #chart-net'), 'fx-svg-redraw', 90, 760);
-      pulseCls(viewEl.querySelectorAll('#ov-vol-tbody tr'), 'fx-log-slide', 28, 560);
+      pulseCls(viewEl.querySelectorAll('.kpi-val, .chart-legend b'), 'fx-num-roll', 36, 520);
+      pulseCls(viewEl.querySelectorAll('.kpi-card, .chart-card'), 'fx-tile-sweep', 32, 520);
+      pulseCls(viewEl.querySelectorAll('#chart-sys, #chart-net, .kpi-spark'), 'fx-svg-redraw', 60, 740);
+      pulseCls(viewEl.querySelectorAll('#ov-vol-tbody tr'), 'fx-log-slide', 26, 540);
     } else if (id === 'view-tasks') {
-      pulseCls(viewEl.querySelectorAll('.health-box strong'), 'fx-num-roll', 45, 520);
-      pulseCls(viewEl.querySelectorAll('.timeline-track'), 'fx-timeline-sweep', 55, 740);
+      pulseCls(viewEl.querySelectorAll('.health-box strong'), 'fx-num-roll', 42, 520);
+      pulseCls(viewEl.querySelectorAll('.task-row-unit'), 'fx-tile-sweep', 40, 520);
+      pulseCls(viewEl.querySelectorAll('.timeline-track'), 'fx-timeline-sweep', 50, 740);
     } else if (id === 'view-people') {
-      pulseCls(viewEl.querySelectorAll('.acc-card .meter > i'), 'fx-meter-rebound', 38, 680);
-      pulseCls(viewEl.querySelectorAll('.acc-card .acc-bal-top b, .acc-card .acc-counts b'), 'fx-num-roll', 22, 480);
+      pulseCls(viewEl.querySelectorAll('.acc-card'), 'fx-tile-sweep', 26, 520);
+      pulseCls(viewEl.querySelectorAll('.acc-card .meter > i'), 'fx-meter-rebound', 34, 660);
+      pulseCls(viewEl.querySelectorAll('.acc-card .acc-bal-top b, .acc-card .acc-counts b'), 'fx-num-roll', 20, 480);
     } else if (id === 'view-exit') {
-      pulseCls(viewEl.querySelectorAll('.node-card .node-flag'), 'fx-node-ping', 36, 680);
-      pulseCls(viewEl.querySelectorAll('.node-card .stacked-meter .sm-seg'), 'fx-meter-rebound', 36, 680);
-      pulseCls(viewEl.querySelectorAll('.node-card b.mono'), 'fx-num-roll', 30, 500);
+      pulseCls(viewEl.querySelectorAll('.node-card'), 'fx-tile-sweep', 22, 500);
+      pulseCls(viewEl.querySelectorAll('.node-card .node-flag'), 'fx-node-ping', 32, 660);
+      pulseCls(viewEl.querySelectorAll('.node-card .stacked-meter .sm-seg'), 'fx-meter-rebound', 32, 660);
+      pulseCls(viewEl.querySelectorAll('.node-card b.mono'), 'fx-num-roll', 28, 480);
     } else if (id === 'view-box') {
-      pulseCls(viewEl.querySelectorAll('.model-card .model-mark'), 'fx-node-ping', 45, 680);
-      pulseCls(viewEl.querySelectorAll('.model-card svg'), 'fx-svg-redraw', 55, 740);
+      pulseCls(viewEl.querySelectorAll('.model-card'), 'fx-tile-sweep', 30, 520);
+      pulseCls(viewEl.querySelectorAll('.model-card .model-mark'), 'fx-node-ping', 40, 660);
+      pulseCls(viewEl.querySelectorAll('.model-card svg'), 'fx-svg-redraw', 50, 740);
     } else if (id === 'view-pie') {
       animateCountUps(viewEl);
-      pulseCls(viewEl.querySelectorAll('#pts-hero-chart-box svg'), 'fx-svg-redraw', 0, 760);
-      pulseCls(viewEl.querySelectorAll('.stacked-meter .sm-seg'), 'fx-meter-rebound', 24, 680);
-      pulseCls(viewEl.querySelectorAll('.pts-card-val'), 'fx-num-roll', 32, 500);
+      pulseCls(viewEl.querySelectorAll('#pts-hero-chart-box svg'), 'fx-svg-redraw', 0, 740);
+      pulseCls(viewEl.querySelectorAll('.pts-card'), 'fx-tile-sweep', 28, 520);
+      pulseCls(viewEl.querySelectorAll('.stacked-meter .sm-seg'), 'fx-meter-rebound', 24, 660);
+      pulseCls(viewEl.querySelectorAll('.pts-card-val'), 'fx-num-roll', 30, 480);
     } else if (id === 'view-bar') {
       animateCountUps(viewEl);
-      pulseCls(viewEl.querySelectorAll('svg'), 'fx-svg-redraw', 70, 760);
-      pulseCls(viewEl.querySelectorAll('.meter > i, .stacked-meter .sm-seg'), 'fx-meter-rebound', 30, 660);
-      pulseCls(viewEl.querySelectorAll('.kpi-val'), 'fx-num-roll', 36, 500);
+      pulseCls(viewEl.querySelectorAll('svg'), 'fx-svg-redraw', 50, 740);
+      pulseCls(viewEl.querySelectorAll('.meter > i, .stacked-meter .sm-seg'), 'fx-meter-rebound', 28, 660);
+      pulseCls(viewEl.querySelectorAll('.kpi-val'), 'fx-num-roll', 34, 480);
     } else if (id === 'view-logs') {
-      pulseCls(viewEl.querySelectorAll('.log-row'), 'fx-log-slide', 34, 580);
+      pulseCls(viewEl.querySelectorAll('.log-row'), 'fx-log-slide', 32, 560);
     } else if (id === 'view-settings') {
-      pulseCls(viewEl.querySelectorAll('.limit-tile, .set-row'), 'fx-set-pulse', 32, 620);
+      pulseCls(viewEl.querySelectorAll('.limit-tile, .set-card'), 'fx-tile-sweep', 28, 520);
     }
+  }
+
+  /* 切页后对当前视图内所有折线图统一执行一次由左向右揭示动画 */
+  function triggerChartSweepLTR(viewEl) {
+    if (!viewEl || reducedMotion()) return;
+    const targets = viewEl.querySelectorAll('#chart-sys, #chart-net, .kpi-spark, .model-card svg, #pts-hero-chart-box svg');
+    targets.forEach((el, idx) => {
+      el.classList.remove('fx-svg-redraw');
+      el.style.setProperty('--ri', `${Math.min(idx, 6) * 45}ms`);
+      void el.offsetWidth;
+      el.classList.add('fx-svg-redraw');
+      setTimeout(() => el.classList.remove('fx-svg-redraw'), 820 + Math.min(idx, 6) * 45);
+    });
+  }
+
+  /* 将设置项规范化为与后端 update_settings 完全一致的有效值，防止滑块抖动误报未保存 */
+  function normalizeSettingsSnapshot(src) {
+    const s = src || {};
+    const thr = Math.max(0, Number.isFinite(Number(s.threshold)) ? Number(s.threshold) : 100);
+    const ref = Math.max(1, Math.round(Number.isFinite(Number(s.refreshHours)) ? Number(s.refreshHours) : 12));
+    const rawBody = Number(s.maxBodyMb);
+    const maxBodyMb = (!Number.isFinite(rawBody) || rawBody <= 0 || rawBody >= 128) ? 0 : Math.max(1, Math.round(rawBody));
+    const rawCon = Number(s.maxConcurrent);
+    const maxConcurrent = (!Number.isFinite(rawCon) || rawCon <= 0 || rawCon >= 64) ? 0 : Math.max(1, Math.round(rawCon));
+    const rawDisk = Number(s.minDiskFreeGb);
+    const minDiskFreeGb = Number((Math.min(50, Math.max(0.5, Number.isFinite(rawDisk) ? rawDisk : 1))).toFixed(1));
+    const rawQ = Number(s.queueTimeoutSec);
+    const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0 || rawQ >= 120) ? 0 : Math.max(5, Math.round(rawQ));
+    return {
+      threshold: thr,
+      refreshHours: ref,
+      dailyTasks: !!s.dailyTasks,
+      maxBodyMb,
+      maxConcurrent,
+      minDiskFreeGb,
+      queueTimeoutSec
+    };
+  }
+
+  function captureSettingsBaseline() {
+    state.settingsBaseline = normalizeSettingsSnapshot(state.settings);
+    state.settingsDirty = false;
+  }
+
+  function computeSettingsFormNormalized() {
+    const readNum = (id, fallback) => {
+      const el = $(id);
+      if (!el || el.value === '') return fallback;
+      const n = Number(el.value);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    return normalizeSettingsSnapshot({
+      threshold: readNum('s-threshold', state.settings.threshold),
+      refreshHours: readNum('s-refresh', state.settings.refreshHours),
+      dailyTasks: state.settings.dailyTasks,
+      maxBodyMb: readNum('s-body', state.settings.maxBodyMb),
+      maxConcurrent: readNum('s-con', state.settings.maxConcurrent),
+      minDiskFreeGb: readNum('s-disk', state.settings.minDiskFreeGb),
+      queueTimeoutSec: readNum('s-queue', state.settings.queueTimeoutSec)
+    });
+  }
+
+  function syncSettingsDirtyUi() {
+    if (!state.settingsBaseline) captureSettingsBaseline();
+    const cur = computeSettingsFormNormalized();
+    const base = state.settingsBaseline;
+    const dirty = JSON.stringify(cur) !== JSON.stringify(base);
+    state.settingsDirty = dirty;
+    const sb = $('save-settings-btn');
+    if (sb) sb.textContent = dirty ? '保存设置 · 未保存' : '保存设置';
+    return dirty;
   }
 
   function morphActionBtn(btn, msg) {
@@ -1735,7 +1816,36 @@
     renderHostCharts();
   }
 
-  function renderHostCharts(force = false) {
+  /* 后台 2 秒轮询平滑更新遥测 SVG 路径与圆点坐标（避免 innerHTML 重绘硬切） */
+  function morphHostSvg(hostEl, seriesList, w = 520, h = 142, yMax = 100, scaleLabel = '') {
+    const svg = hostEl?.querySelector('svg');
+    if (!svg) return false;
+    const valid = seriesList.filter(s => Array.isArray(s.values) && s.values.length > 0);
+    const areaPaths = svg.querySelectorAll('path:not([fill="none"])');
+    const linePaths = svg.querySelectorAll('path[fill="none"]');
+    const circles = svg.querySelectorAll('circle');
+    if (!valid.length || linePaths.length !== valid.length || areaPaths.length !== valid.length) return false;
+    const plotTop = 14, plotBot = h - 8, plotH = plotBot - plotTop;
+    valid.forEach((s, i) => {
+      const maxV = Math.max(1, Number(s.max || yMax));
+      const pts = s.values.map((v, idx) => [
+        s.values.length === 1 ? w : +(idx * w / Math.max(1, s.values.length - 1)).toFixed(1),
+        +(plotBot - (Math.min(maxV, Math.max(0, Number(v) || 0)) / maxV) * plotH).toFixed(1)
+      ]);
+      const line = smoothBezierPath(pts);
+      const last = pts.at(-1);
+      areaPaths[i].setAttribute('d', `${line} L ${last[0]} ${plotBot} L ${pts[0][0]} ${plotBot} Z`);
+      linePaths[i].setAttribute('d', line);
+      const cHalo = circles[i * 2], cDot = circles[i * 2 + 1];
+      if (cHalo) { cHalo.setAttribute('cx', last[0]); cHalo.setAttribute('cy', last[1]); }
+      if (cDot) { cDot.setAttribute('cx', last[0]); cDot.setAttribute('cy', last[1]); }
+    });
+    const tag = hostEl.querySelector('.svg-scale-tag');
+    if (tag && scaleLabel) tag.textContent = scaleLabel;
+    return true;
+  }
+
+  function renderHostCharts(force = false, silent = false) {
     const nextHostSig = computeHostSig();
     if (!force && nextHostSig === lastHostSig && $('chart-sys')?.querySelector('svg')) return;
     lastHostSig = nextHostSig;
@@ -1746,28 +1856,41 @@
     const netAll = [...state.host.up, ...state.host.down].map(v => Math.max(0, Number(v) || 0));
     const netPeak = netAll.length ? Math.max(...netAll, 0) : 0;
     const netMax = niceCeiling(netPeak, 128, [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]);
-    if ($('chart-sys')) {
-      $('chart-sys').innerHTML = dualAreaSvg(
-        [
-          { values: state.host.cpu, color: '#3fb97a', max: cpuMax },
-          { values: state.host.mem, color: '#6b9bd2', max: memMax }
-        ],
-        520, 142, 100, { idPrefix: 'dg_sys', scaleLabel: `顶 ${memMax} MB` }
-      );
+    const sysSeries = [
+      { values: state.host.cpu, color: '#3fb97a', max: cpuMax },
+      { values: state.host.mem, color: '#6b9bd2', max: memMax }
+    ];
+    const netSeries = [
+      { values: state.host.up, color: '#3fb97a', max: netMax },
+      { values: state.host.down, color: '#b4b4bc', max: netMax }
+    ];
+    const sysEl = $('chart-sys');
+    if (sysEl) {
+      if (!silent || force || !morphHostSvg(sysEl, sysSeries, 520, 142, 100, `顶 ${memMax} MB`)) {
+        sysEl.innerHTML = dualAreaSvg(sysSeries, 520, 142, 100, { idPrefix: 'dg_sys', scaleLabel: `顶 ${memMax} MB` });
+      }
     }
-    if ($('chart-net')) {
-      $('chart-net').innerHTML = dualAreaSvg(
-        [
-          { values: state.host.up, color: '#3fb97a', max: netMax },
-          { values: state.host.down, color: '#b4b4bc', max: netMax }
-        ],
-        520, 142, netMax, { idPrefix: 'dg_net', scaleLabel: `顶 ${fmtRate(netMax)}` }
-      );
+    const netEl = $('chart-net');
+    if (netEl) {
+      if (!silent || force || !morphHostSvg(netEl, netSeries, 520, 142, netMax, `顶 ${fmtRate(netMax)}`)) {
+        netEl.innerHTML = dualAreaSvg(netSeries, 520, 142, netMax, { idPrefix: 'dg_net', scaleLabel: `顶 ${fmtRate(netMax)}` });
+      }
     }
-    if ($('h-cpu')) $('h-cpu').textContent = state.host.cpu.length ? state.host.cpu.at(-1) + '%' : '—';
-    if ($('h-mem')) $('h-mem').textContent = state.host.mem.length ? fmtMem(state.host.mem.at(-1)) : '—';
-    if ($('h-up')) $('h-up').textContent = state.host.up.length ? fmtRate(state.host.up.at(-1)) : '—';
-    if ($('h-down')) $('h-down').textContent = state.host.down.length ? fmtRate(state.host.down.at(-1)) : '—';
+    const setLegendDiff = (id, text) => {
+      const el = $(id);
+      if (!el || el.textContent === text) return;
+      el.textContent = text;
+      if (silent && !reducedMotion()) {
+        el.classList.remove('live-val-tick');
+        void el.offsetWidth;
+        el.classList.add('live-val-tick');
+        setTimeout(() => el.classList.remove('live-val-tick'), 380);
+      }
+    };
+    setLegendDiff('h-cpu', state.host.cpu.length ? state.host.cpu.at(-1) + '%' : '—');
+    setLegendDiff('h-mem', state.host.mem.length ? fmtMem(state.host.mem.at(-1)) : '—');
+    setLegendDiff('h-up', state.host.up.length ? fmtRate(state.host.up.at(-1)) : '—');
+    setLegendDiff('h-down', state.host.down.length ? fmtRate(state.host.down.at(-1)) : '—');
   }
 
   function slotStatusMeta(st, taskKey = '') {
@@ -2782,7 +2905,6 @@
       `;
     } else {
       const effEndpoint = s.endpoint || s.autoEndpointUrl;
-      const isCustomEp = !!(s.endpoint && s.endpoint !== s.autoEndpointUrl);
       content = `
         <div class="settings-stack">
           <div class="pair-grid">
@@ -2906,7 +3028,7 @@
       </div>
 
       <div class="ver-grid">
-        <section class="panel stagger" style="--i:0;padding:22px;display:flex;flex-direction:column;justify-content:space-between;gap:18px">
+        <section class="panel ver-main-card stagger" style="--i:0;padding:22px;display:flex;flex-direction:column;justify-content:space-between;gap:18px">
           <div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
               <div style="display:flex;align-items:center;gap:10px">
@@ -2932,17 +3054,15 @@
             </div>
           </div>
 
-          <div style="display:grid;gap:10px;padding-top:14px;border-top:1px solid var(--border)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-top:14px;border-top:1px solid var(--border)">
             <div style="display:flex;gap:10px;flex-wrap:wrap">
               <button class="btn-primary" data-action="check-version">${icon('reset', 13)}检查更新</button>
               <button class="btn" id="ver-apply-btn" data-action="apply-version-update">更新并重启</button>
               <button class="btn" data-nav="logs">查看运行日志</button>
             </div>
-            <div class="ver-progress-wrap" id="ver-progress-wrap" style="${state.verUpdateState ? '' : 'display:none'}">
-              <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted)"><span id="ver-progress-msg">${esc(state.verUpdateMsg || '就绪')}</span><span class="mono" id="ver-progress-pct">${state.verUpdatePct || 0}%</span></div>
-              <div class="ver-progress-track"><div class="ver-progress-fill" id="ver-progress-fill" style="width:${state.verUpdatePct || 0}%"></div></div>
-            </div>
+            <span class="ver-inline-status${state.verUpdateState === 'ok' ? ' is-ok' : state.verUpdateState === 'err' ? ' is-err' : ''}" id="ver-inline-status">${esc(state.verUpdateMsg || '')}</span>
           </div>
+          <div class="ver-card-hairline${state.verUpdateState === 'running' ? ' active' : state.verUpdateState === 'err' ? ' is-err' : ''}" id="ver-card-hairline"><i id="ver-hairline-fill" style="width:${state.verUpdatePct || 0}%"></i></div>
         </section>
 
         <section class="panel stagger" style="--i:1;padding:22px;display:flex;flex-direction:column">
@@ -3856,7 +3976,10 @@
     $('crumb-page').textContent = META[key][1];
     drawMenu(changed);
     RENDERERS[key]();
-    if (changed) window.scrollTo({ top: 0, behavior: 'instant' });
+    if (changed) {
+      triggerChartSweepLTR($('view-' + key));
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
   }
 
   function openCmdk() { $('cmdk-input').value = ''; renderCmdList(''); if (!$('cmdk').open) $('cmdk').showModal(); $('cmdk-input').focus(); }
@@ -3886,9 +4009,7 @@
 
   document.addEventListener('input', e => {
     if (e.target.matches('[data-set-input]')) {
-      state.settingsDirty = true;
-      const sb = $('save-settings-btn');
-      if (sb) sb.textContent = '保存设置 · 未保存';
+      syncSettingsDirtyUi();
     }
   });
 
@@ -4189,7 +4310,7 @@
       state.settingsTab = next; state.settingsDirty = false; renderSettings(dir); return;
     }
     const sp = e.target.closest('[data-set-preset]');
-    if (sp) { state.settings.threshold = +sp.dataset.setPreset; state.settingsDirty = true; renderSettings(); sonner(`退池阈值已预设为 ${state.settings.threshold} 积分`); return; }
+    if (sp) { state.settings.threshold = +sp.dataset.setPreset; renderSettings(); syncSettingsDirtyUi(); sonner(`退池阈值已预设为 ${state.settings.threshold} 积分`); return; }
     const rd = e.target.closest('[data-revoke-dev]');
     if (rd) { revokeDeviceWithParticles(rd.dataset.revokeDev, rd); return; }
     const sv = e.target.closest('[data-sel-ver]');
@@ -4214,7 +4335,7 @@
       const act = actEl.dataset.action;
       if (act === 'refresh-ov') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderHostCharts(false)).catch(() => {}); }
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderHostCharts(true, false)).catch(() => {}); }
         animateCountUps($('view-overview'));
         morphActionBtn(actEl, '已刷新本地快照');
       }
@@ -4310,18 +4431,6 @@
           hydrateFromRust().then(() => { if ($('drawer').open) openAccountDrawer(acc.i); });
           sonner(enable ? `已强行启用「${acc.name}」` : `已恢复「${acc.name}」低额保护检查`);
         }).catch(err => sonner(err.message || '操作失败', 'error'));
-      }
-      else if (act === 'toggle-tasks-pause') {
-        if (!window.WB_BRIDGE?.isLive) return;
-        window.WB_BRIDGE.togglePauseMaintenance().then(res => {
-          const paused = !!res.paused;
-          state.maintMeta.paused = paused;
-          state.settings.dailyTasks = !paused;
-          const btn = $('tasks-pause-btn');
-          if (btn) btn.innerHTML = `${icon(paused ? 'play' : 'pause', 14)}<span>${paused ? '已暂停调度' : '自动调度中'}</span>`;
-          hydrateFromRust({ rerender: false }).then(() => { if (state.page === 'tasks') updateTasksLiveInPlace(); });
-          sonner(paused ? '已暂停自动每日任务调度' : '已恢复自动每日任务调度');
-        }).catch(err => sonner(err.message || '切换调度状态失败', 'error'));
       }
       else if (act === 'save-acc-notes') {
         const acc = getAcc(+actEl.dataset.accId);
@@ -4449,75 +4558,81 @@
           sonner(`${entry[0]} 测速完成`);
         }).catch(err => sonner(err.message || '节点测速失败', 'error'));
       }
-      else if (act === 'check-version') {
+      else if (act === 'check-version' || act === 'apply-version-update') {
         if (!window.WB_BRIDGE?.isLive) return;
-        const setVerProg = (pct, msg) => {
-          state.verUpdateState = 'running';
+        const setVerProg = (pct, msg, mode = 'running') => {
+          clearTimeout(state.verTimer);
+          state.verUpdateState = mode;
           state.verUpdatePct = pct;
           state.verUpdateMsg = msg;
-          const wrap = $('ver-progress-wrap'), fill = $('ver-progress-fill'), pEl = $('ver-progress-pct'), mEl = $('ver-progress-msg');
-          if (wrap) wrap.style.display = '';
+          const bar = $('ver-card-hairline'), fill = $('ver-hairline-fill'), st = $('ver-inline-status');
+          if (bar) {
+            bar.classList.toggle('active', mode === 'running' || (mode === 'ok' && pct > 0));
+            bar.classList.toggle('is-err', mode === 'err');
+          }
           if (fill) fill.style.width = `${pct}%`;
-          if (pEl) pEl.textContent = `${pct}%`;
-          if (mEl) mEl.textContent = msg;
+          if (st) {
+            st.classList.toggle('is-ok', mode === 'ok');
+            st.classList.toggle('is-err', mode === 'err');
+            st.textContent = msg;
+          }
+          if (mode === 'ok') {
+            state.verTimer = setTimeout(() => {
+              state.verUpdateState = null;
+              state.verUpdatePct = 0;
+              const b = $('ver-card-hairline'), f = $('ver-hairline-fill');
+              if (b) b.classList.remove('active', 'is-err');
+              if (f) f.style.width = '0%';
+            }, 900);
+          }
         };
-        setVerProg(24, '正在校验二进制 SHA-256…');
-        window.WB_BRIDGE.checkVersion()
-          .then(chk => {
-            setVerProg(72, '正在同步版本元数据…');
-            return window.WB_BRIDGE.getVersion().then(res => ({ chk, res }));
-          })
-          .then(({ chk, res }) => {
-            state.versionInfo = res;
-            setVerProg(100, chk.integrity_ok !== false ? '完整性校验通过 · 当前已是最新版本' : '完整性校验异常');
-            if (state.page === 'version') renderVersion();
-            const ok = chk.integrity_ok !== false;
-            sonner(ok ? `完整性校验通过：SHA-256 一致 · WAL v${chk.db_revision || '—'}` : '完整性校验异常，请检查运行日志', ok ? 'ok' : 'error');
-          })
-          .catch(err => {
-            setVerProg(0, '校验失败');
-            sonner(err.message || '版本校验失败', 'error');
-          });
-      }
-      else if (act === 'apply-version-update') {
-        if (!window.WB_BRIDGE?.isLive) return;
-        const setVerProg = (pct, msg) => {
-          state.verUpdateState = 'running';
-          state.verUpdatePct = pct;
-          state.verUpdateMsg = msg;
-          const wrap = $('ver-progress-wrap'), fill = $('ver-progress-fill'), pEl = $('ver-progress-pct'), mEl = $('ver-progress-msg');
-          if (wrap) wrap.style.display = '';
-          if (fill) fill.style.width = `${pct}%`;
-          if (pEl) pEl.textContent = `${pct}%`;
-          if (mEl) mEl.textContent = msg;
-        };
-        setVerProg(18, '正在验证更新包状态…');
-        setTimeout(() => setVerProg(56, '正在触发优雅重启…'), 260);
-        window.WB_BRIDGE.applyVersionUpdate()
-          .then(res => {
-            setVerProg(82, res.message || '服务重启中，正在等待重连…');
-            sonner(res.message || '正在优雅重启服务');
-            let tries = 0;
-            const waitBack = setInterval(async () => {
-              tries++;
-              try {
-                const r = await fetch('/healthz', { cache: 'no-store' });
-                if (r.ok && tries >= 2) {
+        if (act === 'check-version') {
+          setVerProg(28, '正在校验二进制 SHA-256…', 'running');
+          window.WB_BRIDGE.checkVersion()
+            .then(chk => {
+              setVerProg(76, '正在同步版本元数据…', 'running');
+              return window.WB_BRIDGE.getVersion().then(res => ({ chk, res }));
+            })
+            .then(({ chk, res }) => {
+              state.versionInfo = res;
+              const ok = chk.integrity_ok !== false;
+              setVerProg(100, ok ? '已是最新版本' : '完整性校验异常', ok ? 'ok' : 'err');
+              if (state.page === 'version') renderVersion();
+              sonner(ok ? `完整性校验通过：SHA-256 一致 · WAL v${chk.db_revision || '—'}` : '完整性校验异常，请检查运行日志', ok ? 'ok' : 'error');
+            })
+            .catch(err => {
+              setVerProg(100, '校验失败', 'err');
+              sonner(err.message || '版本校验失败', 'error');
+            });
+        } else {
+          setVerProg(22, '正在校验更新包…', 'running');
+          setTimeout(() => { if (state.verUpdateState === 'running') setVerProg(58, '正在优雅重启…', 'running'); }, 260);
+          window.WB_BRIDGE.applyVersionUpdate()
+            .then(res => {
+              setVerProg(84, res.message || '等待重连…', 'running');
+              sonner(res.message || '正在优雅重启服务');
+              let tries = 0;
+              const waitBack = setInterval(async () => {
+                tries++;
+                try {
+                  const r = await fetch('/healthz', { cache: 'no-store' });
+                  if (r.ok && tries >= 2) {
+                    clearInterval(waitBack);
+                    setVerProg(100, '服务已恢复，正在刷新…', 'ok');
+                    setTimeout(() => location.reload(), 650);
+                  }
+                } catch {}
+                if (tries >= 20) {
                   clearInterval(waitBack);
-                  setVerProg(100, '服务已重启恢复，即将刷新界面');
-                  setTimeout(() => location.reload(), 650);
+                  setVerProg(100, '重连超时，请手动刷新', 'err');
                 }
-              } catch {}
-              if (tries >= 20) {
-                clearInterval(waitBack);
-                setVerProg(100, '重连超时，请手动刷新页面确认');
-              }
-            }, 1200);
-          })
-          .catch(err => {
-            setVerProg(0, '更新失败');
-            sonner(err.message || '更新或重启失败', 'error');
-          });
+              }, 1200);
+            })
+            .catch(err => {
+              setVerProg(100, '更新失败', 'err');
+              sonner(err.message || '更新或重启失败', 'error');
+            });
+        }
       }
       else if (act === 'acc-sort') { state.accDir = state.accSort === 'credit' ? -state.accDir : -1; state.accSort = 'credit'; persistPreferences(); renderPeople(true); }
       else if (act === 'open-acc-add') { stopOAuthPolling(); state.oauthLink = ''; state.oauthSessionId = ''; state.oauthStatus = ''; state.uploadedFileName = ''; openAccountAddDrawer(false); }
@@ -4666,33 +4781,19 @@
       }
       else if (act === 'toggle-daily') {
         state.settings.dailyTasks = !state.settings.dailyTasks;
-        state.settingsDirty = true;
         actEl.setAttribute('aria-checked', String(state.settings.dailyTasks));
         const ph = $('daily-status-pill');
         if (ph) ph.innerHTML = pill(state.settings.dailyTasks ? '已开启' : '已暂停', state.settings.dailyTasks ? 's0' : 's4');
-        const sb = $('save-settings-btn');
-        if (sb) sb.textContent = '保存设置 · 未保存';
+        syncSettingsDirtyUi();
       }
       else if (act === 'save-all-settings') {
-        if ($('s-threshold')) state.settings.threshold = Number($('s-threshold').value);
-        if ($('s-refresh')) state.settings.refreshHours = Number($('s-refresh').value);
-        if ($('s-body')) { const v = Number($('s-body').value); state.settings.maxBodyMb = v >= 128 ? 0 : Math.max(1, v); }
-        if ($('s-con')) { const v = Number($('s-con').value); state.settings.maxConcurrent = v >= 64 ? 0 : Math.max(1, v); }
-        if ($('s-disk')) { const v = Math.max(0.5, parseFloat($('s-disk').value) || 1); state.settings.minDiskFreeGb = v; }
-        if ($('s-queue')) { const v = Number($('s-queue').value); state.settings.queueTimeoutSec = v >= 120 ? 0 : Math.max(5, v); }
-        const payload = {
-          threshold: state.settings.threshold,
-          refreshHours: state.settings.refreshHours,
-          dailyTasks: state.settings.dailyTasks,
-          maxBodyMb: state.settings.maxBodyMb,
-          maxConcurrent: state.settings.maxConcurrent,
-          minDiskFreeGb: state.settings.minDiskFreeGb,
-          queueTimeoutSec: state.settings.queueTimeoutSec
-        };
+        const norm = computeSettingsFormNormalized();
+        Object.assign(state.settings, norm);
+        const payload = { ...norm };
         if (window.WB_BRIDGE?.isLive) {
           actEl.disabled = true;
           window.WB_BRIDGE.saveSettings(payload).then(() => {
-            state.settingsDirty = false;
+            captureSettingsBaseline();
             const sb = $('save-settings-btn');
             if (sb) sb.textContent = '保存设置';
             state.maintMeta.paused = !state.settings.dailyTasks;
@@ -4705,7 +4806,9 @@
             actEl.disabled = false;
           });
         } else {
-          state.settingsDirty = false;
+          captureSettingsBaseline();
+          const sb = $('save-settings-btn');
+          if (sb) sb.textContent = '保存设置';
           burstSparks(e.clientX, e.clientY);
           sonner('已更新本地设置');
         }
@@ -4866,20 +4969,16 @@
     if (rng) {
       const id = rng.dataset.limitRange, inp = $(id);
       if (inp) inp.value = rng.value;
-      state.settingsDirty = true;
-      const sb = $('save-settings-btn');
-      if (sb) sb.textContent = '保存设置 · 未保存';
       syncLimitTile(id, rng.value, false);
+      syncSettingsDirtyUi();
       return;
     }
     const lin = e.target.closest('[data-limit-input]');
     if (lin) {
       const id = lin.dataset.limitInput, r = $(id + '-rng');
       if (r && lin.value !== '') r.value = lin.value;
-      state.settingsDirty = true;
-      const sb = $('save-settings-btn');
-      if (sb) sb.textContent = '保存设置 · 未保存';
       syncLimitTile(id, lin.value, false);
+      syncSettingsDirtyUi();
     }
   });
 
@@ -4979,7 +5078,7 @@
       } else if (act === 'reset-basic') {
         state.settings.threshold = 100; state.settings.refreshHours = 12; state.settings.dailyTasks = true;
         state.settings.maxBodyMb = 16; state.settings.maxConcurrent = 4; state.settings.minDiskFreeGb = 1; state.settings.queueTimeoutSec = 60;
-        state.settingsDirty = false;
+        captureSettingsBaseline();
         if (window.WB_BRIDGE?.isLive) {
           window.WB_BRIDGE.saveSettings({
             threshold: 100, refreshHours: 12, dailyTasks: true,
@@ -5410,14 +5509,40 @@
         const el = $(id);
         if (!el) return;
         const s = String(val);
-        if (el.textContent !== s) el.textContent = s;
+        if (el.textContent !== s) {
+          // 仅对实际发生变化的数值触发轻量微滚动反馈，未变化数值保持绝对静止
+          const oldClean = parseFloat(String(el.textContent || '').replace(/,/g, ''));
+          const newClean = rawNum != null ? Number(rawNum) : NaN;
+          if (Number.isFinite(oldClean) && Number.isFinite(newClean) && Math.abs(newClean - oldClean) > 0 && !reducedMotion()) {
+            const dec = String(val).includes('.') ? (String(val).split('.')[1]?.length || 0) : 0;
+            const t0 = performance.now();
+            const dur = 360;
+            const tick = now => {
+              const p = Math.min(1, (now - t0) / dur);
+              const e = 1 - Math.pow(1 - p, 3);
+              const cur = oldClean + (newClean - oldClean) * e;
+              el.textContent = dec > 0 ? cur.toFixed(dec) : fmt(Math.round(cur));
+              if (p < 1) requestAnimationFrame(tick);
+              else el.textContent = s;
+            };
+            requestAnimationFrame(tick);
+          } else {
+            el.textContent = s;
+          }
+          if (!reducedMotion()) {
+            el.classList.remove('live-val-tick');
+            void el.offsetWidth;
+            el.classList.add('live-val-tick');
+            setTimeout(() => el.classList.remove('live-val-tick'), 380);
+          }
+        }
         if (el.dataset.countTo != null) {
           const nextNum = String(rawNum != null ? rawNum : String(val).replace(/,/g, ''));
           if (el.dataset.countTo !== nextNum) el.dataset.countTo = nextNum;
         }
       };
       if (state.page === 'overview') {
-        renderHostCharts(false);
+        renderHostCharts(false, true);
         const t = totals();
         const availPct = state.accounts.length ? Math.round((t.available / state.accounts.length) * 100) : 0;
         setTxtDiff('ov-avail-pct', `${availPct}% 在线`);

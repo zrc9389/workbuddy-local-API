@@ -385,25 +385,16 @@ impl LiveUpstreamClient {
             None => url.host_str().unwrap_or("").to_string(),
         };
 
-        let mut headers = vec![
-            RawHeader::new("Host", host_hdr),
-            RawHeader::new("User-Agent", "WorkBuddy/4.0.0"),
-            RawHeader::new("Accept", "application/json"),
-            RawHeader::new("Origin", base.trim_end_matches('/').to_string()),
-            RawHeader::new("Referer", format!("{}/", base.trim_end_matches('/'))),
-        ];
-        if !token.is_empty() {
-            headers.push(RawHeader::new("Authorization", format!("Bearer {token}")));
-        }
-        for (k, v) in extra_headers {
-            headers.push(RawHeader::new(*k, (*v).to_string()));
-        }
+        // 统一构建规范化 HTTP/1.1 头序并去重 extra_headers，防止重复头污染指纹
         let body_bytes = body.unwrap_or_default();
-        if !body_bytes.is_empty() {
-            headers.push(RawHeader::new("Content-Type", "application/json"));
-            headers.push(RawHeader::new("Content-Length", body_bytes.len().to_string()));
-        }
-        headers.push(RawHeader::new("Connection", "close"));
+        let headers = build_upstream_headers(
+            &host_hdr,
+            base.trim_end_matches('/'),
+            "application/json",
+            token,
+            extra_headers,
+            body_bytes.len(),
+        );
 
         let wire = WireRequest {
             method: method.to_string(),
@@ -444,19 +435,15 @@ impl LiveUpstreamClient {
             Some(p) => format!("{}:{p}", url.host_str().unwrap_or("")),
             None => url.host_str().unwrap_or("").to_string(),
         };
-        let mut headers = vec![
-            RawHeader::new("Host", host_hdr),
-            RawHeader::new("User-Agent", "WorkBuddy/4.0.0"),
-            RawHeader::new("Accept", "text/event-stream, application/json"),
-            RawHeader::new("Content-Type", "application/json"),
-            RawHeader::new("Origin", base.trim_end_matches('/').to_string()),
-            RawHeader::new("Referer", format!("{}/", base.trim_end_matches('/'))),
-        ];
-        if !token.is_empty() {
-            headers.push(RawHeader::new("Authorization", format!("Bearer {token}")));
-        }
-        headers.push(RawHeader::new("Content-Length", body.len().to_string()));
-        headers.push(RawHeader::new("Connection", "close"));
+        // 与普通 API 请求复用同一套规范头序构建器，保障流式与非流式指纹一致
+        let headers = build_upstream_headers(
+            &host_hdr,
+            base.trim_end_matches('/'),
+            "text/event-stream, application/json",
+            token,
+            &[],
+            body.len(),
+        );
 
         let wire = WireRequest {
             method: "POST".into(),
@@ -898,7 +885,7 @@ impl LiveUpstreamClient {
                 None => current.host_str().unwrap_or("").to_string(),
             };
             let req = format!(
-                "GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WorkBuddy-Rust/4.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+                "GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WorkBuddy/4.0.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
             );
             timeout(Duration::from_secs(10), io.write_all(req.as_bytes()))
                 .await
@@ -1288,6 +1275,61 @@ fn validate_base(base: &str) -> Result<Url, LiveClientError> {
     Ok(u)
 }
 
+/// 统一构建上游 HTTP/1.1 请求头：
+/// 1) 固定基础头顺序与大小写，保持流式与非流式指纹一致；
+/// 2) 对 `extra_headers` 进行大小写无关去重/覆盖，防止重复发送 `User-Agent`/`Accept`/`Authorization`；
+/// 3) 拒绝调用方通过 `extra_headers` 注入或覆盖 `Host`/`Content-Length`/`Transfer-Encoding`/`Connection` 等帧头。
+fn build_upstream_headers(
+    host_hdr: &str,
+    origin: &str,
+    default_accept: &str,
+    token: &str,
+    extra_headers: &[(&str, &str)],
+    body_len: usize,
+) -> Vec<RawHeader> {
+    let mut headers = vec![
+        RawHeader::new("Host", host_hdr.to_string()),
+        RawHeader::new("User-Agent", "WorkBuddy/4.0.0"),
+        RawHeader::new("Accept", default_accept.to_string()),
+        RawHeader::new("Origin", origin.to_string()),
+        RawHeader::new("Referer", format!("{origin}/")),
+    ];
+    if !token.is_empty() {
+        headers.push(RawHeader::new("Authorization", format!("Bearer {token}")));
+    }
+    let mut has_content_type = false;
+    for (k, v) in extra_headers {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        // 严禁外部参数覆盖分帧/连接/Host 头，防止走私与重复头
+        if key.eq_ignore_ascii_case("host")
+            || key.eq_ignore_ascii_case("content-length")
+            || key.eq_ignore_ascii_case("transfer-encoding")
+            || key.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        if let Some(existing) = headers.iter_mut().find(|h| h.name.eq_ignore_ascii_case(key)) {
+            existing.value = Bytes::from((*v).to_string());
+        } else {
+            headers.push(RawHeader::new(key, (*v).to_string()));
+        }
+    }
+    if body_len > 0 {
+        if !has_content_type {
+            headers.push(RawHeader::new("Content-Type", "application/json"));
+        }
+        headers.push(RawHeader::new("Content-Length", body_len.to_string()));
+    }
+    headers.push(RawHeader::new("Connection", "close"));
+    headers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1349,5 +1391,38 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, CanonicalEvent::TextDelta { text } if text == "hello")));
         assert!(events.iter().any(|e| matches!(e, CanonicalEvent::Finish { reason: FinishReason::Stop })));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn upstream_header_builder_deduplicates_and_guards_framing() {
+        let hdrs = build_upstream_headers(
+            "api.example.test",
+            "https://api.example.test",
+            "application/json",
+            "tok_1",
+            &[
+                ("accept", "text/event-stream"),
+                ("Host", "evil.test"),
+                ("Content-Length", "999"),
+                ("Transfer-Encoding", "chunked"),
+                ("X-Custom", "ok"),
+                ("content-type", "application/json; charset=utf-8"),
+            ],
+            2,
+        );
+        // Host 唯一且未被覆盖
+        let hosts: Vec<_> = hdrs.iter().filter(|h| h.name.eq_ignore_ascii_case("host")).collect();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].value.as_ref(), b"api.example.test");
+        // Accept 原位覆盖且不重复
+        let accepts: Vec<_> = hdrs.iter().filter(|h| h.name.eq_ignore_ascii_case("accept")).collect();
+        assert_eq!(accepts.len(), 1);
+        assert_eq!(accepts[0].value.as_ref(), b"text/event-stream");
+        // 禁止注入 Transfer-Encoding，Content-Length 严格等于真实 body_len
+        assert!(!hdrs.iter().any(|h| h.name.eq_ignore_ascii_case("transfer-encoding")));
+        let cls: Vec<_> = hdrs.iter().filter(|h| h.name.eq_ignore_ascii_case("content-length")).collect();
+        assert_eq!(cls.len(), 1);
+        assert_eq!(cls[0].value.as_ref(), b"2");
+        assert!(hdrs.iter().any(|h| h.name == "X-Custom" && h.value.as_ref() == b"ok"));
     }
 }

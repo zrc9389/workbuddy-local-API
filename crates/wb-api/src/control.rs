@@ -545,6 +545,7 @@ async fn panel_telemetry(State(state): State<Arc<AppState>>, headers: HeaderMap)
     .into_response()
 }
 
+/// 无界面兼容接口：返回完整账号列表（控制台主视图通过 `/panel/api/bootstrap` 或 `/panel/api/overview` 拉取）。
 async fn list_accounts(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_session(&state, &headers) {
         return e;
@@ -1775,6 +1776,7 @@ struct ImportNodeReq {
     region: Option<String>,
 }
 
+/// 无界面兼容接口：手动导入单个代理节点（控制台统一通过管理订阅维护）。
 async fn import_node(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2405,6 +2407,7 @@ async fn run_maintenance(
     .into_response()
 }
 
+/// 无界面兼容接口：切换全局自动任务暂停态，与 `settings.daily_tasks` 双向同步。
 async fn pause_maintenance(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
@@ -2910,6 +2913,7 @@ async fn get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     Json(serde_json::to_value(&rt.data.settings).unwrap_or_default()).into_response()
 }
 
+/// 无界面兼容接口：执行单模型轻量健康探针。
 async fn probe_model(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
