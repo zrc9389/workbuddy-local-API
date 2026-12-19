@@ -55,8 +55,8 @@
   --mono: 'JetBrains Mono', 'Cascadia Code', 'SF Mono', Consolas, monospace;
 }
 
-*, *::before, *::after { box-sizing: border-box; }
-html { height: 100%; overflow-y: scroll; scrollbar-gutter: stable; }
+*, *::before, *::after { box-sizing: border-box; scrollbar-width: none; -ms-overflow-style: none; }
+html { height: 100%; overflow-y: auto; scrollbar-width: none; -ms-overflow-style: none; }
 body { height: 100%; }
 body {
   margin: 0;
@@ -84,10 +84,9 @@ svg { vertical-align: middle; flex-shrink: 0; }
 .amber { color: var(--warn); }
 .red { color: var(--err); }
 
-::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.11); border-radius: 99px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
+::-webkit-scrollbar, *::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; background: transparent !important; }
+::-webkit-scrollbar-track, *::-webkit-scrollbar-track { display: none !important; background: transparent !important; }
+::-webkit-scrollbar-thumb, *::-webkit-scrollbar-thumb { display: none !important; background: transparent !important; }
 
 /* ==========================================================================
    Shell: Sidebar + Sticky Header + Canvas
@@ -886,9 +885,9 @@ svg.fx-svg-redraw {
 .task-seg-legend { display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .task-seg-legend span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; color: var(--ink-2); }
 .task-seg-legend i { width: 5.5px; height: 5.5px; border-radius: 1px; display: inline-block; }
-.task-queue-win { width: 276px; min-height: 316px; padding: 15px; display: flex; flex-direction: column; gap: 10px; background: var(--surface); border-color: var(--border); transition: border-color 0.2s ease, background 0.2s ease; }
-.task-queue-win.is-active { border-color: rgba(240, 239, 233, 0.36); }
-.task-queue-win.is-rec-active { border-color: rgba(107, 155, 210, 0.52); }
+.task-queue-win { width: 276px; min-height: 316px; padding: 15px; display: flex; flex-direction: column; gap: 10px; background: var(--surface); border-color: var(--border); transition: background 0.2s ease; }
+.task-queue-win.is-active,
+.task-queue-win.is-rec-active { border-color: var(--border); }
 .tq-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--muted); padding-bottom: 10px; border-bottom: 1px solid var(--border); transition: color 0.16s ease; }
 .tq-head:hover { color: var(--ink); }
 .tq-head b { color: var(--ink); font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
@@ -951,7 +950,7 @@ svg.fx-svg-redraw {
 
 .data-table th.sort-col { cursor: pointer; user-select: none; transition: color 0.14s, background 0.14s; }
 .data-table th.sort-col:hover { color: var(--ink); }
-.data-table th.sort-col.active { color: var(--accent); background: rgba(63, 185, 122, 0.08); }
+.data-table th.sort-col.active { color: var(--ink); background: rgba(255, 255, 255, 0.05); }
 .data-table td.sort-col-active { color: var(--ink); font-weight: 650; }
 .log-row { position: relative; width: 100%; display: grid; grid-template-columns: 118px 64px 1fr auto; align-items: center; gap: 12px; padding: 12px 18px 12px 20px; border-bottom: 1px solid var(--border); text-align: left; font-size: 12.5px; transition: background 0.14s; }
 .log-row::before { content: ''; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px; background: var(--tone, var(--accent)); }

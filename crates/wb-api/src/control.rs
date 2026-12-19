@@ -31,9 +31,13 @@ use crate::{
     },
     state::{
         AppState, MODEL_REFRESH_COOLDOWN_SECS, ManagedAccount, ManagedNode, ManagedSubscription,
-        NodeHistoryPoint, OAuthLoginSession, cst_date_str, parse_task_kind, task_window_state,
+        NodeHistoryPoint, OAuthLoginSession, cst_date_str, parse_task_kind,
+        task_official_window_open, task_window_state,
     },
 };
+
+/// 实时路由活跃事件保留窗口（秒）：无活跃流且超过该时间未调用时视为空闲，绝不挂满历史账号。
+const LIVE_ROUTE_TTL_SECS: i64 = 120;
 
 const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 
@@ -434,11 +438,12 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         );
     }
     let qps = rt.current_qps(now);
+    let active_streams = rt.active_streams;
     let recent_routes: Vec<_> = rt
         .data
         .recent_routing_events
         .iter()
-        .filter(|e| e.live)
+        .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
         .cloned()
         .collect();
     let accounts = rt.data.accounts.clone();
@@ -628,14 +633,6 @@ async fn refresh_account_credits(
                 };
                 rt.sync_account_pool();
                 rt.record_credit_snapshot(now);
-                rt.push_log(
-                    "积分",
-                    format!("{} · 手动余额校准完成", acc.name),
-                    "完成",
-                    "s0",
-                    "已通过 LiveUpstreamClient 实时拉取上游账户积分与积分包明细。",
-                    vec![("账号".into(), uid.clone())],
-                );
                 out
             };
             let _ = state.persist_runtime();
@@ -2012,19 +2009,46 @@ async fn test_node(
     Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
 }
 
-async fn test_all_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct TestAllNodesReq {
+    #[serde(default)]
+    sub_id: Option<String>,
+    #[serde(default)]
+    node_ids: Option<Vec<String>>,
+}
+
+async fn test_all_nodes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<TestAllNodesReq>>,
+) -> Response {
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
+    let filter = body.map(|b| b.0).unwrap_or_default();
+    let sub_filter = filter
+        .sub_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let id_filter: Option<std::collections::HashSet<String>> = filter
+        .node_ids
+        .filter(|v| !v.is_empty())
+        .map(|v| v.into_iter().collect());
     let nodes: Vec<(String, String)> = state
         .runtime
         .read()
         .data
         .nodes
         .iter()
+        .filter(|n| {
+            let sub_ok = sub_filter.is_none_or(|sf| n.subscription_id.as_deref() == Some(sf));
+            let id_ok = id_filter.as_ref().is_none_or(|set| set.contains(&n.id));
+            sub_ok && id_ok
+        })
         .map(|n| (n.id.clone(), n.uri.clone()))
         .collect();
-    // Bounded concurrent TCP probe (concurrency 12); skip redacted snapshot nodes (port 0) so existing VPS latencies are never clobbered.
+    // Bounded concurrent real-tunnel probe (concurrency 24); skip redacted snapshot nodes so existing VPS latencies are never clobbered.
     let mut probeable = Vec::new();
     let mut skipped_readonly = 0usize;
     for (id, uri) in nodes {
@@ -2034,7 +2058,7 @@ async fn test_all_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             skipped_readonly += 1;
         }
     }
-    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+    let sem = Arc::new(tokio::sync::Semaphore::new(24));
     let mut handles = Vec::with_capacity(probeable.len());
     for (id, uri) in probeable {
         let sem = sem.clone();
@@ -2210,14 +2234,20 @@ async fn run_maintenance(
                 "访问令牌续期（token）禁止手动触发，仅由系统自动执行",
             );
         }
-        if t.eq_ignore_ascii_case("night") || t.eq_ignore_ascii_case("blackcat") {
-            let (in_night, _) = task_window_state("night", now);
-            if !in_night {
-                return json_err(
-                    StatusCode::CONFLICT,
-                    "夜间对话仅限夜间窗口（23:15–次日 06:30 CST）执行，当前休眠中",
-                );
-            }
+        if !task_official_window_open(&t.to_ascii_lowercase(), now) {
+            let (name, off_win) = {
+                let rt = state.runtime.read();
+                rt.data
+                    .tasks
+                    .iter()
+                    .find(|x| x.key.eq_ignore_ascii_case(t))
+                    .map(|x| (x.name.clone(), x.off_win.clone()))
+                    .unwrap_or_else(|| (t.clone(), "官方执行窗".into()))
+            };
+            return json_err(
+                StatusCode::CONFLICT,
+                format!("「{name}」当前不在官方执行窗（{off_win} CST）内，禁止执行"),
+            );
         }
     }
     let no_auto = state
@@ -2243,7 +2273,11 @@ async fn run_maintenance(
                 .tasks
                 .iter()
                 .map(|t| t.key.clone())
-                .filter(|k| k != "token" && !exclude.iter().any(|e| e.eq_ignore_ascii_case(k)))
+                .filter(|k| {
+                    k != "token"
+                        && !exclude.iter().any(|e| e.eq_ignore_ascii_case(k))
+                        && task_official_window_open(k, now)
+                })
                 .collect()
         };
         let mut slot_map: HashMap<(String, String), String> = HashMap::new();
@@ -2266,6 +2300,13 @@ async fn run_maintenance(
             proxy_map,
         )
     };
+
+    if target_keys.is_empty() {
+        return json_err(
+            StatusCode::CONFLICT,
+            "当前没有任何任务处于官方执行窗内，已拦截全量执行",
+        );
+    }
 
     let should_run_acc = |key: &str, acc: &ManagedAccount| -> bool {
         if acc.disabled || acc.status == "locked" || acc.status == "banned" {
@@ -3649,15 +3690,16 @@ async fn get_routing_recent(State(state): State<Arc<AppState>>, headers: HeaderM
     let now = Utc::now();
     let mut rt = state.runtime.write();
     let qps = rt.current_qps(now);
+    let active_streams = rt.active_streams;
     let recent: Vec<_> = rt
         .data
         .recent_routing_events
         .iter()
-        .filter(|e| e.live)
+        .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
         .cloned()
         .collect();
     Json(json!({
-        "active_streams": rt.active_streams,
+        "active_streams": active_streams,
         "qps": qps,
         "recent": recent,
     }))
@@ -3917,15 +3959,16 @@ async fn routing_events_sse(
     let snapshot_json = {
         let mut rt = state.runtime.write();
         let qps = rt.current_qps(now);
+        let active_streams = rt.active_streams;
         let recent: Vec<_> = rt
             .data
             .recent_routing_events
             .iter()
-            .filter(|e| e.live)
+            .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
             .cloned()
             .collect();
         json!({
-            "active_streams": rt.active_streams,
+            "active_streams": active_streams,
             "qps": qps,
             "recent": recent,
         })

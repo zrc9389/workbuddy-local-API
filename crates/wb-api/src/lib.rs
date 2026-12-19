@@ -259,7 +259,27 @@ mod integration_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
 
-        // Manual run of activity enqueues refresh ticket for cn_personal only (global doesn't earn CN activity credits)
+        // Verify official-window guard: outside 06:00-23:30 CST, activity returns 409 CONFLICT
+        let act_open = crate::state::task_official_window_open("activity", chrono::Utc::now());
+        if !act_open {
+            let blocked = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/panel/api/maintenance/run")
+                        .header(header::COOKIE, &cookie)
+                        .header("X-CSRF-Token", &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({"task": "activity"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        }
+
+        // Manual run of checkin (00:00-24:00 official window) enqueues refresh ticket for cn_personal only
         let resp = app
             .clone()
             .oneshot(
@@ -269,7 +289,7 @@ mod integration_tests {
                     .header(header::COOKIE, &cookie)
                     .header("X-CSRF-Token", &csrf)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({"task": "activity"}).to_string()))
+                    .body(Body::from(json!({"task": "checkin"}).to_string()))
                     .unwrap(),
             )
             .await

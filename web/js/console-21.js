@@ -433,6 +433,7 @@
             tone: t.tone || 's4',
             display_state: t.display_state || 'waiting',
             in_window: !!t.in_window,
+            in_off_window: t.in_off_window !== false,
             in_sys_window: !!t.in_sys_window,
             in_rec_window: !!t.in_rec_window,
             sys_lit: !!t.sys_lit,
@@ -461,9 +462,9 @@
         state.rtActiveCount = Number(routingSrc.active_streams || 0);
         state.rtQps = Number(routingSrc.qps || 0);
         if (Array.isArray(routingSrc.recent)) {
-          const liveEvs = routingSrc.recent.filter(ev => ev && ev.live === true);
-          state.rtFeed = liveEvs.slice(0, 4).map(formatRoutingRow);
-          syncRoutingEntitiesFromEvents(liveEvs, false);
+          const freshEvs = filterFreshLiveRoutingEvents(routingSrc.recent, state.rtActiveCount);
+          state.rtFeed = freshEvs.slice(0, 4).map(formatRoutingRow);
+          syncRoutingEntitiesFromEvents(freshEvs, false);
         }
       }
 
@@ -1184,6 +1185,28 @@
      4. REAL-TIME SSE ROUTING TOPOLOGY (IDLE GATEWAY ONLY / LIVE EXPAND)
      ======================================================================== */
   const MAX_RT_COL_ITEMS = 8;
+  const LIVE_ROUTE_TTL_MS = 120 * 1000;
+  const filterFreshLiveRoutingEvents = (events, activeStreams = 0) => {
+    if (!Array.isArray(events)) return [];
+    const nowMs = Date.now();
+    return events.filter(ev => {
+      if (!ev || ev.live !== true) return false;
+      if (activeStreams > 0) return true;
+      const ts = ev.time ? Date.parse(ev.time) : NaN;
+      return Number.isFinite(ts) && (nowMs - ts) <= LIVE_ROUTE_TTL_MS;
+    });
+  };
+  const clearRoutingStageIfIdle = () => {
+    state.rtFeed = [];
+    state.rtFeedSig = '';
+    state.rtModelIds = [];
+    state.rtAccUids = [];
+    state.rtModelMeta.clear();
+    state.rtAccMeta.clear();
+    if ($('rt-feed')) $('rt-feed').innerHTML = '';
+    if ($('rt-models-list')) $('rt-models-list').innerHTML = '';
+    if ($('rt-accounts-list')) $('rt-accounts-list').innerHTML = '';
+  };
   const rtEngine = { rafId: null, es: null, beams: [], resizeObs: null, flashTimers: new Map() };
   const routingAccounts = () => state.accounts.filter(a => a.s !== 4);
   const hasLiveRouting = () => state.rtActiveCount > 0 || state.rtFeed.length > 0 || state.rtAccUids.length > 0;
@@ -1209,11 +1232,14 @@
     };
   }
 
-  // 仅从实际执行过的实时路由事件提取模型与账号（去重、最新在前、上限 8 项，绝不挂满空闲账号）
+  // 仅从实际正在执行或近 2 分钟内活跃的实时路由事件提取模型与账号（去重、最新在前、上限 8 项，无调用时清空）
   function syncRoutingEntitiesFromEvents(events, animate = false) {
     if (!Array.isArray(events)) return;
-    const liveEvs = events.filter(ev => ev && ev.live === true);
-    if (!liveEvs.length) return;
+    const liveEvs = filterFreshLiveRoutingEvents(events, state.rtActiveCount);
+    if (!liveEvs.length) {
+      if (state.rtActiveCount === 0) clearRoutingStageIfIdle();
+      return;
+    }
     const modelsList = $('rt-models-list');
     const accsList = $('rt-accounts-list');
     const nextModelIds = [];
@@ -1676,7 +1702,7 @@
           if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
           if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
           if (Array.isArray(snap.recent)) {
-            const liveEvs = snap.recent.filter(ev => ev && ev.live === true);
+            const liveEvs = filterFreshLiveRoutingEvents(snap.recent, state.rtActiveCount);
             const liveRows = liveEvs.slice(0, 4).map(formatRoutingRow);
             const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
             if (nextFeedSig !== state.rtFeedSig) {
@@ -2034,10 +2060,11 @@
           isPlaceholder: true
         };
 
-    // 第二行：当前正在执行（绿框）或等待执行（白框）；无执行/等待账号时不变色
+    // 第二行：仅在官方执行窗内才点亮当前账号方框（执行中绿框、等待白框）；非官方执行窗一律不大框/单框亮起
+    const allowRowGlow = !!t.in_off_window;
     const upcoming = [...running, ...waiting, ...planned];
     const row2AndRest = upcoming.map((r, idx) => {
-      if (idx === 0) {
+      if (idx === 0 && allowRowGlow) {
         const curCls = r.cat === 'running' ? 'is-cur-running' : (r.cat === 'pending' || r.cat === 'waiting') ? 'is-cur-waiting' : 'is-plain';
         return { ...r, isNext: true, cls: curCls };
       }
@@ -2212,9 +2239,18 @@
       }
       const fill = unit.querySelector('.timeline-fill');
       if (fill) {
-        const hasRuntimeFail = Array.isArray(t.failed) ? t.failed.length > 0 : Math.max(0, (t.fail || 0) - (t.isolated_count || 0)) > 0;
-        const fillCls = `timeline-fill ${t.sys_lit ? 'active' : t.display_state === 'done' ? 'done' : hasRuntimeFail ? 'error' : 'muted'}`;
+        const fillCls = `timeline-fill ${taskTimelineFillCls(t)}`;
         if (fill.className !== fillCls) fill.className = fillCls;
+      }
+      const qRunBtn = unit.querySelector('[data-quick-run]');
+      if (qRunBtn) {
+        qRunBtn.disabled = !t.in_off_window;
+        qRunBtn.title = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
+      }
+      const qRetryBtn = unit.querySelector('[data-quick-retry]');
+      if (qRetryBtn) {
+        qRetryBtn.disabled = !t.in_off_window;
+        qRetryBtn.title = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
       }
       const rec = unit.querySelector('.timeline-recover');
       if (rec) {
@@ -2262,11 +2298,25 @@
       }
       const qWin = unit.querySelector('.task-queue-win');
       if (qWin) {
-        qWin.classList.toggle('is-active', !!t.sys_lit);
-        qWin.classList.toggle('is-rec-active', !!t.rec_lit);
+        // 整个右侧执行窗外框永远不亮起；仅在官方执行窗且系统/回收窗点亮时保留小圆点指示
+        qWin.classList.remove('is-active', 'is-rec-active');
+        const dot = qWin.querySelector('.tq-live-dot');
+        if (dot) {
+          dot.style.background = (t.in_off_window && t.rec_lit && !t.sys_lit) ? 'var(--sky)' : (t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)';
+        }
       }
       updateTaskQueueFlip(i, t, silent);
     });
+  }
+
+  function taskTimelineFillCls(t) {
+    const hasRuntimeFail = Array.isArray(t.failed)
+      ? t.failed.length > 0
+      : Math.max(0, (t.fail || 0) - (t.isolated_count || 0)) > 0;
+    if (t.sys_lit && t.in_off_window) return 'active';
+    if (t.display_state === 'done') return 'done';
+    if (hasRuntimeFail) return 'error';
+    return 'muted';
   }
 
   function renderTasks() {
@@ -2299,12 +2349,12 @@
 
       <div class="task-list-stack">
         ${TASKS.map((t, i) => {
-          const hasRuntimeFail = Array.isArray(t.failed) ? t.failed.length > 0 : Math.max(0, (t.fail || 0) - (t.isolated_count || 0)) > 0;
-          const fillCls = t.sys_lit ? 'active' : t.display_state === 'done' ? 'done' : hasRuntimeFail ? 'error' : 'muted';
+          const fillCls = taskTimelineFillCls(t);
           const offEnd = Math.min(100, +(t.owl + t.oww).toFixed(1));
           const nowAcc = getTaskNowAcc(t);
           const { segs, metaTags } = buildTaskSegsAndMeta(t);
-          const liveDesc = t.rec_lit && !t.sys_lit ? '回收窗已点亮' : t.sys_lit ? '执行窗已点亮' : t.display_state === 'done' ? '今日已完成' : '未到时间窗';
+          const liveDesc = !t.in_off_window ? '非官方执行窗' : (t.rec_lit && !t.sys_lit ? '回收窗已点亮' : t.sys_lit ? '执行窗已点亮' : t.display_state === 'done' ? '今日已完成' : '未到时间窗');
+          const offTitle = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
           return `
             <div class="task-row-unit stagger" data-task-unit="${i}" style="--i:${i + 2}">
               <article class="panel spotlight task-card" data-task-idx="${i}" role="button" tabindex="0">
@@ -2334,8 +2384,8 @@
                     <span class="task-live-acc">${liveDesc} · <b>${esc(nowAcc?.name || '—')}</b></span>
                   </div>
                   <div class="task-quick-actions">
-                    ${t.key !== 'token' && (t.failed?.length || 0) > 0 ? `<button type="button" class="task-quick-btn warn" data-quick-retry="${i}">${icon('reset', 12)}重试 ${t.failed.length}</button>` : ''}
-                    ${t.key !== 'token' ? `<button type="button" class="task-quick-btn" data-quick-run="${i}">${icon('play', 12)}立即执行</button>` : ''}
+                    ${t.key !== 'token' && (t.failed?.length || 0) > 0 ? `<button type="button" class="task-quick-btn warn" data-quick-retry="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>${icon('reset', 12)}重试 ${t.failed.length}</button>` : ''}
+                    ${t.key !== 'token' ? `<button type="button" class="task-quick-btn" data-quick-run="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>${icon('play', 12)}立即执行</button>` : ''}
                   </div>
                 </div>
 
@@ -2348,8 +2398,8 @@
                 </div>
               </article>
 
-              <aside class="panel task-queue-win${t.sys_lit ? ' is-active' : ''}${t.rec_lit ? ' is-rec-active' : ''}" aria-label="${esc(t.name)}执行队列">
-                <div class="tq-head" style="cursor:pointer" data-task-sched="${i}:-1" title="查看今日全部账号排程"><div style="display:inline-flex;align-items:center;gap:6px"><span class="tq-live-dot"></span><b>执行窗</b></div><span>今日排程 ↗</span></div>
+              <aside class="panel task-queue-win" aria-label="${esc(t.name)}执行队列">
+                <div class="tq-head" style="cursor:pointer" data-task-sched="${i}:-1" title="查看今日全部账号排程"><div style="display:inline-flex;align-items:center;gap:6px"><span class="tq-live-dot" style="background:${(t.in_off_window && t.rec_lit && !t.sys_lit) ? 'var(--sky)' : (t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)'}"></span><b>执行窗</b></div><span>今日排程 ↗</span></div>
                 <div class="tq-list" id="tq-list-${i}">${renderTaskQueueRows(t, i)}</div>
               </aside>
             </div>
@@ -2723,11 +2773,10 @@
     const allModels = Array.isArray(set.models) ? set.models.slice() : [];
     const top5Models = allModels.slice().sort((a, b) => (b.req || 0) - (a.req || 0)).slice(0, 5);
     const sortKey = state.usageSort === 'req' ? 'req' : 'tokens';
-    const dir = state.usageDir || -1;
     const sortedModels = allModels.sort((a, b) => {
       const av = sortKey === 'req' ? Number(a.req || 0) : Number(a.tokens_raw || 0);
       const bv = sortKey === 'req' ? Number(b.req || 0) : Number(b.tokens_raw || 0);
-      if (av !== bv) return dir * (av - bv);
+      if (av !== bv) return bv - av;
       return Number(b.req || 0) - Number(a.req || 0);
     });
     const todayTokText = set.today_tokens || fmtTok(allModels.reduce((s, m) => s + Number(m.tokens_raw || 0), 0));
@@ -2768,9 +2817,9 @@
           <thead>
             <tr>
               <th>模型</th>
-              <th class="sort-col ${sortKey === 'tokens' ? 'active' : ''}" data-usage-sort="tokens">消耗 Token ${sortKey === 'tokens' ? (dir === -1 ? '↓' : '↑') : ''}</th>
+              <th class="sort-col ${sortKey === 'tokens' ? 'active' : ''}" data-usage-sort="tokens">消耗 Token</th>
               <th>成功率</th>
-              <th class="sort-col ${sortKey === 'req' ? 'active' : ''}" data-usage-sort="req">请求数 ${sortKey === 'req' ? (dir === -1 ? '↓' : '↑') : ''}</th>
+              <th class="sort-col ${sortKey === 'req' ? 'active' : ''}" data-usage-sort="req">请求数</th>
               <th>估算积分</th>
               <th>首字延迟</th>
             </tr>
@@ -3679,7 +3728,9 @@
     if (!t) return;
     const cstNow = new Date(Date.now() + 8 * 3600000);
     const nowPct = (((cstNow.getUTCHours() * 60) + cstNow.getUTCMinutes()) / 14.4).toFixed(1);
-    const fillCls = t.sys_lit ? 'active' : t.display_state === 'done' ? 'done' : t.fail > 0 ? 'error' : 'muted';
+    const fillCls = taskTimelineFillCls(t);
+    const runtimeFailCnt = Array.isArray(t.failed) ? t.failed.length : 0;
+    const offTitle = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
     const offStart = Math.max(0.8, Math.min(99.2, t.owl));
     const offEnd = Math.max(0.8, Math.min(99.2, t.owl + t.oww));
     const rows = getTaskScheduleList(t).slice().sort((a, b) => a.rank - b.rank || a.time.localeCompare(b.time));
@@ -3687,7 +3738,7 @@
       <div class="drawer-stats">
         <div class="d-stat"><span>已处理</span><b>${t.processed}/${t.total}</b></div>
         <div class="d-stat"><span>待回收</span><b class="sky">${t.key === 'travel' ? (t.waiting_claim ?? t.waiting.length) : 0}</b></div>
-        <div class="d-stat"><span>跳过 / 报错</span><b class="${t.fail ? 'red' : ''}">${t.skip} / ${t.fail}</b></div>
+        <div class="d-stat"><span>跳过 / 报错</span><b class="${runtimeFailCnt ? 'red' : ''}">${t.skip} / ${runtimeFailCnt}</b></div>
         <div class="d-stat"><span>本轮耗时</span><b>${t.duration}</b></div>
       </div>
       <div class="d-card">
@@ -3714,8 +3765,8 @@
       avatar: icon('tasks', 16),
       pill: pill(t.state, t.tone),
       foot: t.key === 'token' ? '' : `
-        ${t.failed?.length ? `<button class="btn btn-sm" data-retry-task="${i}">仅重试失败 (${t.failed.length})</button>` : ''}
-        <button class="btn-primary btn-sm" data-run-task="${i}">${icon('play', 12)}立即执行</button>
+        ${t.failed?.length ? `<button class="btn btn-sm" data-retry-task="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>仅重试失败 (${t.failed.length})</button>` : ''}
+        <button class="btn-primary btn-sm" data-run-task="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>${icon('play', 12)}立即执行</button>
       `
     });
   }
@@ -4144,6 +4195,7 @@
     if (retryTask) {
       const idx = +retryTask.dataset.retryTask, t = TASKS[idx];
       if (!t || !window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+      if (!t.in_off_window) { sonner(`「${t.name}」当前不在官方执行窗（${t.offWin} CST）内，禁止执行`, 'error'); return; }
       window.WB_BRIDGE.runTask(t.key, { onlyFailed: true }).then(res => {
         burstSparks(e.clientX, e.clientY);
         hydrateFromRust({ rerender: false }).then(() => {
@@ -4159,6 +4211,7 @@
     if (runTask) {
       const idx = +runTask.dataset.runTask, t = TASKS[idx];
       if (!t || !window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+      if (!t.in_off_window) { sonner(`「${t.name}」当前不在官方执行窗（${t.offWin} CST）内，禁止执行`, 'error'); return; }
       window.WB_BRIDGE.runTask(t.key).then(res => {
         burstSparks(e.clientX, e.clientY);
         hydrateFromRust().then(() => { if ($('drawer').open) openTaskDrawer(idx); });
@@ -4363,8 +4416,9 @@
     const uSort = e.target.closest('[data-usage-sort]');
     if (uSort) {
       const col = uSort.dataset.usageSort;
-      if (state.usageSort === col) state.usageDir = -(state.usageDir || -1);
-      else { state.usageSort = col; state.usageDir = -1; }
+      if (state.usageSort === col) return;
+      state.usageSort = col;
+      state.usageDir = -1;
       renderUsage(true);
       return;
     }
@@ -4373,6 +4427,7 @@
     if (qRetry) {
       e.stopPropagation();
       const idx = +qRetry.dataset.quickRetry, t = TASKS[idx];
+      if (!t?.in_off_window) { sonner(`「${t?.name || '任务'}」当前不在官方执行窗内，禁止执行`, 'error'); return; }
       if (t && window.WB_BRIDGE?.isLive) {
         window.WB_BRIDGE.runTask(t.key, { onlyFailed: true }).then(res => {
           burstSparks(e.clientX, e.clientY);
@@ -4386,6 +4441,7 @@
     if (qRun) {
       e.stopPropagation();
       const idx = +qRun.dataset.quickRun, t = TASKS[idx];
+      if (!t?.in_off_window) { sonner(`「${t?.name || '任务'}」当前不在官方执行窗内，禁止执行`, 'error'); return; }
       if (t && window.WB_BRIDGE?.isLive) {
         window.WB_BRIDGE.runTask(t.key).then(res => {
           burstSparks(e.clientX, e.clientY);
@@ -5225,9 +5281,10 @@
         });
       } else if (act === 'scan-nodes') {
         if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
-        window.WB_BRIDGE.testAllNodes().then(res => {
+        const curSub = state.nodeSub && state.nodeSub !== 'all' ? state.nodeSub : undefined;
+        window.WB_BRIDGE.testAllNodes({ subId: curSub }).then(res => {
           hydrateFromRust({ rerender: false }).then(() => {
-            if (computeExitSig() !== lastExitSig) renderExit(true, true);
+            renderExit(true, true);
             markHoldDone(act, 'view-exit');
           });
           const extra = res.skipped_readonly ? ` · 保留脱敏快照 ${res.skipped_readonly}` : '';
@@ -5602,7 +5659,7 @@
         if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
         if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
         if (Array.isArray(ov.routing.recent)) {
-          const liveEvs = ov.routing.recent.filter(ev => ev && ev.live === true);
+          const liveEvs = filterFreshLiveRoutingEvents(ov.routing.recent, state.rtActiveCount);
           const liveRows = liveEvs.slice(0, 4).map(formatRoutingRow);
           const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
           if (nextFeedSig !== state.rtFeedSig) {
@@ -5645,7 +5702,7 @@
             waiting_claim: t.key === 'travel' ? (t.waiting_claim ?? waiting.length) : 0,
             duration: t.duration || '—', state: t.state || '待执行', tone: t.tone || 's4',
             display_state: t.display_state || 'waiting',
-            in_window: !!t.in_window, in_sys_window: !!t.in_sys_window, in_rec_window: !!t.in_rec_window,
+            in_window: !!t.in_window, in_off_window: t.in_off_window !== false, in_sys_window: !!t.in_sys_window, in_rec_window: !!t.in_rec_window,
             sys_lit: !!t.sys_lit, rec_lit: !!t.rec_lit, is_active: !!t.is_active,
             done, running, skipped, failed, isolated, disabled, waiting,
             prev: t.prev || '昨日 0/0', schedule_slots: slots

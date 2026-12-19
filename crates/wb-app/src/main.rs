@@ -775,14 +775,6 @@ async fn async_main() -> ExitCode {
                                     rt.refresh_queue.succeeded(ticket, now);
                                     rt.evaluate_task_windows(now);
                                     rt.upsert_daily_task_pinned_log(now);
-                                    rt.push_log(
-                                        "积分",
-                                        format!("{} · 后置余额刷新完成", acc.name),
-                                        "完成",
-                                        "s0",
-                                        "已通过上游拉取最新积分与积分包明细，并同步当日汇总。",
-                                        vec![("账号".into(), uid)],
-                                    );
                                     rt.record_credit_snapshot(now);
                                 }
                                 Err(e) => {
@@ -795,25 +787,7 @@ async fn async_main() -> ExitCode {
                                     );
                                     let transient = !permanent;
                                     let mut rt = worker_state.runtime.write();
-                                    if permanent {
-                                        rt.push_log(
-                                            "积分",
-                                            format!("{} · 余额刷新鉴权失效，已终止重试", acc.name),
-                                            "异常",
-                                            "s1",
-                                            format!("上游返回永久性鉴权错误：{e}"),
-                                            vec![("账号".into(), uid)],
-                                        );
-                                    } else if ticket.attempt >= 2 {
-                                        rt.push_log(
-                                            "积分",
-                                            format!("{} · 余额刷新多次重试仍失败", acc.name),
-                                            "告警",
-                                            "s2",
-                                            format!("已达退避重试上限：{e}"),
-                                            vec![("账号".into(), uid)],
-                                        );
-                                    }
+                                    // 单账号余额刷新不写入日志，避免逐号刷屏（仅更新退避与任务汇总）
                                     rt.refresh_queue.failed(ticket, now, transient, permanent);
                                 }
                             }

@@ -153,6 +153,19 @@ pub fn cst_date_str(dt: DateTime<Utc>) -> String {
     cst_date(dt).format("%Y-%m-%d").to_string()
 }
 
+/// 判断给定时间点 CST 是否在各任务**官方执行窗**内（非官方窗禁止手动/自动执行）。
+pub fn task_official_window_open(key: &str, now: DateTime<Utc>) -> bool {
+    let cst = cst_now_dt(now);
+    let mins = cst.hour() * 60 + cst.minute();
+    match key {
+        "checkin" | "growth" => true,
+        "activity" | "travel" => mins >= 6 * 60 && mins <= 23 * 60 + 30,
+        "night" | "blackcat" => mins >= 22 * 60 || mins < 7 * 60,
+        "token" => mins >= 8 * 60,
+        _ => false,
+    }
+}
+
 /// 判断给定时间点 CST 是否在各任务系统执行窗与二段回收窗内（对照 Go 3.2.2 scheduler.TaskWindowAt）。
 /// 返回 (in_sys_window, in_rec_window)。
 pub fn task_window_state(key: &str, now: DateTime<Utc>) -> (bool, bool) {
@@ -558,6 +571,8 @@ pub struct ManagedTask {
     pub display_state: String,
     #[serde(default)]
     pub in_window: bool,
+    #[serde(default)]
+    pub in_off_window: bool,
     #[serde(default)]
     pub in_sys_window: bool,
     #[serde(default)]
@@ -1301,7 +1316,9 @@ impl ControlRuntime {
             if t.total == 0 && default_total > 0 {
                 t.total = default_total;
             }
+            let in_off = task_official_window_open(&t.key, now);
             let (in_sys, in_rec) = task_window_state(&t.key, now);
+            t.in_off_window = in_off;
             t.in_sys_window = in_sys;
             t.in_rec_window = in_rec;
             t.in_window = in_sys || in_rec;
@@ -1337,6 +1354,10 @@ impl ControlRuntime {
                         if s.reason.is_empty() {
                             s.reason = "令牌隔离".into();
                         }
+                    } else if s.state == "disabled" || s.state == "isolated" || s.state == "banned" {
+                        // 账号手动启用或恢复健康后，同步解除旧的停用/隔离槽位状态，避免假“已停用”残留
+                        s.state = "planned".into();
+                        s.reason.clear();
                     }
                 }
                 match s.state.as_str() {
@@ -1446,8 +1467,9 @@ impl ControlRuntime {
             } else {
                 pending > 0
             };
-            let sys_lit = running_slots > 0 || (in_sys && has_planned_work);
-            let rec_lit = is_travel
+            let sys_lit = in_off && (running_slots > 0 || (in_sys && has_planned_work));
+            let rec_lit = in_off
+                && is_travel
                 && in_rec
                 && (waiting_claim_slots > 0 || planned_pending_slots > 0 || running_slots > 0);
 
@@ -2512,6 +2534,7 @@ fn default_tasks() -> Vec<ManagedTask> {
             tone: "s4".into(),
             display_state: "no_permission".into(),
             in_window: false,
+            in_off_window: true,
             in_sys_window: false,
             in_rec_window: false,
             sys_lit: false,
@@ -2547,6 +2570,7 @@ fn default_tasks() -> Vec<ManagedTask> {
             tone: "s4".into(),
             display_state: "waiting".into(),
             in_window: false,
+            in_off_window: true,
             in_sys_window: false,
             in_rec_window: false,
             sys_lit: false,
@@ -2582,6 +2606,7 @@ fn default_tasks() -> Vec<ManagedTask> {
             tone: "s4".into(),
             display_state: "waiting".into(),
             in_window: false,
+            in_off_window: true,
             in_sys_window: false,
             in_rec_window: false,
             sys_lit: false,
@@ -2617,6 +2642,7 @@ fn default_tasks() -> Vec<ManagedTask> {
             tone: "s4".into(),
             display_state: "waiting".into(),
             in_window: false,
+            in_off_window: true,
             in_sys_window: false,
             in_rec_window: false,
             sys_lit: false,
@@ -2652,6 +2678,7 @@ fn default_tasks() -> Vec<ManagedTask> {
             tone: "s4".into(),
             display_state: "waiting".into(),
             in_window: false,
+            in_off_window: true,
             in_sys_window: false,
             in_rec_window: false,
             sys_lit: false,
@@ -2687,6 +2714,7 @@ fn default_tasks() -> Vec<ManagedTask> {
             tone: "s4".into(),
             display_state: "dormant".into(),
             in_window: false,
+            in_off_window: true,
             in_sys_window: false,
             in_rec_window: false,
             sys_lit: false,

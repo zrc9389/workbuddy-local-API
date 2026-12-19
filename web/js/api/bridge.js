@@ -172,7 +172,7 @@
       return api(`/panel/api/login/poll?id=${encodeURIComponent(id)}`);
     },
     async testNode(id) {
-      return api(`/panel/api/egress/nodes/${encodeURIComponent(id)}/test`, { method: 'POST', body: {} });
+      return api(`/panel/api/egress/nodes/${encodeURIComponent(id)}/test`, { method: 'POST', body: {}, timeoutMs: 25000 });
     },
     async forceEnableAccount(uid, forceEnabled, rev) {
       return api(`/panel/api/meta/accounts/${encodeURIComponent(uid)}/force-enable`, {
@@ -269,19 +269,24 @@
         body: {},
       });
     },
-    async testAllNodes() {
-      return api('/panel/api/egress/test', { method: 'POST', body: {} });
+    async testAllNodes(opts = {}) {
+      const payload = {};
+      if (opts.subId && opts.subId !== 'all') payload.sub_id = opts.subId;
+      if (Array.isArray(opts.nodeIds) && opts.nodeIds.length) payload.node_ids = opts.nodeIds;
+      return api('/panel/api/egress/test', { method: 'POST', body: payload, timeoutMs: 120000 });
     },
     async runTask(taskKey, opts = {}) {
       return api('/panel/api/maintenance/run', {
         method: 'POST',
         body: { task: taskKey, incremental: !opts.onlyFailed, only_failed: !!opts.onlyFailed },
+        timeoutMs: 90000,
       });
     },
     async runAllTasks() {
       return api('/panel/api/maintenance/run', {
         method: 'POST',
         body: { incremental: true, exclude: ['token'] },
+        timeoutMs: 90000,
       });
     },
     async refreshModels() {
