@@ -132,8 +132,8 @@ pub fn task_window_state(key: &str, now: DateTime<Utc>) -> (bool, bool) {
             (sys, rec)
         }
         "growth" => (mins >= 90 && mins <= 23 * 60 + 59, false),
-        "night" | "blackcat" => (mins >= 23 * 60 || mins < 8 * 60, false),
-        "token" => (false, false),
+        "night" | "blackcat" => (mins >= 23 * 60 + 15 || mins < 6 * 60 + 30, false),
+        "token" => (mins >= 9 * 60 && mins <= 23 * 60, false),
         _ => (false, false),
     }
 }
@@ -962,16 +962,82 @@ impl ControlRuntime {
             .collect();
 
         for t in &mut self.data.tasks {
-            // 同步原版 WorkBuddy 3.2.2 标准任务名称
-            t.name = match t.key.as_str() {
-                "token" => "访问令牌续期".into(),
-                "checkin" => "每日定时签到".into(),
-                "activity" => "每日活跃上报".into(),
-                "travel" => "猫猫旅行状态".into(),
-                "growth" => "成长任务".into(),
-                "night" | "blackcat" => "夜猫子对话".into(),
-                _ => t.name.clone(),
-            };
+            // 同步原版 WorkBuddy 3.2.2 标准任务名称与严格受限在官方窗口内的系统执行窗
+            match t.key.as_str() {
+                "token" => {
+                    t.name = "访问令牌续期".into();
+                    t.off_win = "08:00–24:00".into();
+                    t.owl = 33.3;
+                    t.oww = 66.7;
+                    t.sys_win = "09:00–23:00".into();
+                    t.wl = 37.5;
+                    t.ww = 58.3;
+                    t.rec_win = None;
+                    t.rec_wl = None;
+                    t.rec_ww = None;
+                }
+                "checkin" => {
+                    t.name = "每日定时签到".into();
+                    t.off_win = "00:00–24:00".into();
+                    t.owl = 0.0;
+                    t.oww = 100.0;
+                    t.sys_win = "07:30–22:30".into();
+                    t.wl = 31.25;
+                    t.ww = 62.5;
+                    t.rec_win = None;
+                    t.rec_wl = None;
+                    t.rec_ww = None;
+                }
+                "activity" => {
+                    t.name = "每日活跃上报".into();
+                    t.off_win = "06:00–23:30".into();
+                    t.owl = 25.0;
+                    t.oww = 72.9;
+                    t.sys_win = "07:30–22:30".into();
+                    t.wl = 31.25;
+                    t.ww = 62.5;
+                    t.rec_win = None;
+                    t.rec_wl = None;
+                    t.rec_ww = None;
+                }
+                "travel" => {
+                    t.name = "猫猫旅行状态".into();
+                    t.off_win = "06:00–23:30".into();
+                    t.owl = 25.0;
+                    t.oww = 72.9;
+                    t.sys_win = "07:30–11:30".into();
+                    t.wl = 31.25;
+                    t.ww = 16.7;
+                    t.rec_win = Some("15:30–22:30".into());
+                    t.rec_wl = Some(64.6);
+                    t.rec_ww = Some(29.2);
+                }
+                "growth" => {
+                    t.name = "成长任务".into();
+                    t.off_win = "00:00–24:00".into();
+                    t.owl = 0.0;
+                    t.oww = 100.0;
+                    t.sys_win = "01:30–23:59".into();
+                    t.wl = 6.25;
+                    t.ww = 93.68;
+                    t.rec_win = None;
+                    t.rec_wl = None;
+                    t.rec_ww = None;
+                }
+                "night" | "blackcat" => {
+                    t.name = "夜猫子对话".into();
+                    t.off_win = "22:00–次日 07:00".into();
+                    t.owl = 0.0;
+                    t.oww = 29.2;
+                    t.sys_win = "23:15–次日 06:30".into();
+                    t.wl = 0.0;
+                    t.ww = 27.1;
+                    t.rec_win = None;
+                    t.rec_wl = None;
+                    t.rec_ww = None;
+                }
+                _ => {}
+            }
 
             if t.total == 0 && default_total > 0 {
                 t.total = default_total;
@@ -1089,7 +1155,8 @@ impl ControlRuntime {
 
             if t.key == "token" {
                 // 访问令牌续期置顶展示；默认无手动执行权限（灰色“无权限”），
-                // 预隔离账号不额外执行，仅在真实运行或本轮执行失败时切换标签
+                // 预隔离账号不额外执行；到达 09:00–23:00 系统窗时进度条正常点亮
+                let has_token_work = running_slots > 0 || planned_pending_slots > 0 || (!has_slots && pending > 0);
                 if running_slots > 0 {
                     t.display_state = "running".into();
                     t.state = "系统执行中".into();
@@ -1101,16 +1168,16 @@ impl ControlRuntime {
                     t.display_state = "error".into();
                     t.state = "报错".into();
                     t.tone = canonical_status_tone("error").into();
-                    t.sys_lit = false;
+                    t.sys_lit = !paused && in_sys && has_token_work;
                     t.rec_lit = false;
-                    t.is_active = false;
+                    t.is_active = t.sys_lit;
                 } else {
                     t.display_state = "no_permission".into();
                     t.state = "无权限".into();
                     t.tone = canonical_status_tone("no_permission").into();
-                    t.sys_lit = false;
+                    t.sys_lit = !paused && in_sys && has_token_work;
                     t.rec_lit = false;
-                    t.is_active = false;
+                    t.is_active = t.sys_lit;
                 }
                 continue;
             }
@@ -1911,7 +1978,7 @@ fn default_tasks() -> Vec<ManagedTask> {
             oww: 100.0,
             sys_win: "01:30–23:59".into(),
             wl: 6.25,
-            ww: 93.75,
+            ww: 93.68,
             rec_win: None,
             rec_wl: None,
             rec_ww: None,
@@ -1944,9 +2011,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             off_win: "22:00–次日 07:00".into(),
             owl: 0.0,
             oww: 29.2,
-            sys_win: "23:00–次日 08:00".into(),
+            sys_win: "23:15–次日 06:30".into(),
             wl: 0.0,
-            ww: 33.3,
+            ww: 27.1,
             rec_win: None,
             rec_wl: None,
             rec_ww: None,
@@ -2043,10 +2110,32 @@ mod state_tests {
         assert_eq!(token.name, "访问令牌续期");
         assert_eq!(token.state, "无权限");
         assert_eq!(token.tone, "s4");
-        assert!(!token.sys_lit);
+        assert!(token.sys_lit, "token system window should light up at 09:30 CST");
         assert_eq!(token.isolated, 1);
         assert_eq!(token.disabled_count, 1);
         assert_eq!(token.skip, 0);
+
+        // Every task's system and recovery windows must remain strictly within its official window
+        for t in &rt.data.tasks {
+            assert!(
+                t.wl >= t.owl - 0.05 && t.wl + t.ww <= t.owl + t.oww + 0.05,
+                "task {} sys window ({}, {}) exceeds official ({}, {})",
+                t.key, t.wl, t.ww, t.owl, t.oww
+            );
+            if let (Some(rwl), Some(rww)) = (t.rec_wl, t.rec_ww) {
+                assert!(
+                    rwl >= t.owl - 0.05 && rwl + rww <= t.owl + t.oww + 0.05,
+                    "task {} rec window ({}, {}) exceeds official ({}, {})",
+                    t.key, rwl, rww, t.owl, t.oww
+                );
+            }
+        }
+        let night = rt.data.tasks.iter().find(|t| t.key == "night").unwrap();
+        assert_eq!(night.sys_win, "23:15–次日 06:30");
+        assert!((night.ww - 27.1).abs() < 0.01);
+        assert!(task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 19, 15, 30, 0).unwrap()).0); // 23:30 CST
+        assert!(!task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 19, 15, 5, 0).unwrap()).0); // 23:05 CST
+        assert!(!task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 18, 22, 45, 0).unwrap()).0); // 06:45 CST
 
         // Travel sys window lit at 09:30 CST
         let travel_m = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();

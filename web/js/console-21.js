@@ -156,7 +156,47 @@
   };
   const SUB_DETAILS = [];
   let lastAccSig = '';
-  const computeAccSig = () => state.accounts.map(a => `${a.uid}:${a.s}:${a.credit}:${a.ok}:${a.bad}:${a.ping}:${a.nodeId}`).join('|');
+  let lastHostSig = '';
+  let lastExitSig = '';
+  let lastModelSig = '';
+  let lastLogSig = '';
+  let lastNavPage = '';
+  let lastNavCount = -1;
+  const computeAccSig = () => state.accounts.map(a => {
+    const hSig = Array.isArray(a.hourly_24h) ? a.hourly_24h.map(b => `${b?.ok || 0}/${b?.failed || 0}`).join(',') : '';
+    return `${a.uid}:${a.s}:${a.credit}:${a.ok}:${a.bad}:${a.ping}:${a.nodeId}:${a.bonus}:${hSig}`;
+  }).join('|');
+  const computeHostSig = () => `${state.host.cpu.join(',')}|${state.host.mem.join(',')}|${state.host.up.join(',')}|${state.host.down.join(',')}`;
+  const computeExitSig = () => `${state.nodeSub}|${state.hideTimeoutNodes}|${ALL_NODES.map(n => `${n[3]}:${n[0]}:${n[1]}:${n[4]}`).join(',')}|${state.accounts.map(a => `${a.uid}:${a.nodeId}:${a.ping}`).join(',')}`;
+  const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${m.id}:${m.request_count}:${m.ttft}:${m.synced}`).join(',')}`;
+  const computeLogSig = () => `${state.logFilter}|${LOGS.slice(0, 80).map(l => `${l.id}:${l.tone}:${l.pinned}:${l.msg}`).join('|')}`;
+
+  function buildAccountHeatmapHtml(a, withDelay = false) {
+    const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
+    return Array.from({ length: 24 }, (_, j) => {
+      const hIdx = (curH - 23 + j + 24) % 24;
+      const b = Array.isArray(a.hourly_24h)
+        ? (a.hourly_24h.find(x => Number(x?.hour) === hIdx) ?? a.hourly_24h[hIdx])
+        : null;
+      const ok = Number(b?.ok || 0);
+      const fail = Number(b?.failed || 0);
+      const st = (ok + fail) === 0 ? 0 : fail > 0 ? 2 : 1;
+      const hh = String(hIdx).padStart(2, '0');
+      const nh = String((hIdx + 1) % 24).padStart(2, '0');
+      const desc = st === 0 ? '无调用' : fail > 0 ? `成功 ${ok} · 失败 ${fail}` : `成功 ${ok}`;
+      const delayAttr = withDelay ? ` style="--ci:${j}"` : '';
+      return `<span class="hm-cell k${st}"${delayAttr} data-tip="${esc(a.name)} · ${hh}:00–${nh}:00 · ${desc}"></span>`;
+    }).join('');
+  }
+
+  function rollTextSlot(el, nextText) {
+    if (!el) return;
+    const prevText = el.dataset.curVal || el.textContent || '—';
+    el.dataset.curVal = nextText;
+    if (reducedMotion() || prevText === nextText) { el.textContent = nextText; return; }
+    el.innerHTML = `<span class="slot-roll-wrap"><span class="slot-roll-item slot-roll-out">${esc(prevText)}</span><span class="slot-roll-item slot-roll-in">${esc(nextText)}</span></span>`;
+    setTimeout(() => { if (el.dataset.curVal === nextText) el.textContent = nextText; }, 440);
+  }
 
   const fmtMem = mb => (mb < 100 ? `${Number(mb).toFixed(2)} MB` : `${Math.round(mb).toLocaleString('en-US')} MB`);
   const fmtRate = kbps => {
@@ -534,13 +574,13 @@
     if (id === 'view-overview') {
       pulseCls(viewEl.querySelectorAll('.kpi-val, .chart-legend b'), 'fx-num-roll', 40, 520);
       pulseCls(viewEl.querySelectorAll('#chart-sys, #chart-net'), 'fx-svg-redraw', 90, 760);
-      pulseCls(viewEl.querySelectorAll('#ov-vol-chart .bar-col, #ov-vol-chart rect'), 'fx-bar-spring', 26, 620);
+      pulseCls(viewEl.querySelectorAll('#ov-vol-tbody tr'), 'fx-log-slide', 28, 560);
     } else if (id === 'view-tasks') {
       pulseCls(viewEl.querySelectorAll('.health-box strong'), 'fx-num-roll', 45, 520);
       pulseCls(viewEl.querySelectorAll('.timeline-track'), 'fx-timeline-sweep', 55, 740);
     } else if (id === 'view-people') {
       pulseCls(viewEl.querySelectorAll('.acc-card .meter > i'), 'fx-meter-rebound', 38, 680);
-      pulseCls(viewEl.querySelectorAll('.acc-card .acc-metric b'), 'fx-num-roll', 22, 480);
+      pulseCls(viewEl.querySelectorAll('.acc-card .acc-bal-top b, .acc-card .acc-counts b'), 'fx-num-roll', 22, 480);
     } else if (id === 'view-exit') {
       pulseCls(viewEl.querySelectorAll('.node-card .node-flag'), 'fx-node-ping', 36, 680);
       pulseCls(viewEl.querySelectorAll('.node-card .stacked-meter .sm-seg'), 'fx-meter-rebound', 36, 680);
@@ -963,8 +1003,9 @@
       return +(plotBot - norm * plotH).toFixed(1);
     };
     let defs = '<defs>', paths = '';
+    const gidBase = opts.idPrefix || 'dg';
     valid.forEach((s, i) => {
-      const gid = 'dg_' + i + '_' + Math.random().toString(36).slice(2, 6);
+      const gid = `${gidBase}_${i}`;
       defs += `<linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${s.color}" stop-opacity="0.22"/><stop offset="100%" stop-color="${s.color}" stop-opacity="0"/></linearGradient>`;
       const avg = opts.sharedAvg != null
         ? opts.sharedAvg
@@ -1491,7 +1532,7 @@
           <div class="kpi-val"><span id="ov-req-num" data-count-to="${t.req}">${fmt(t.req)}</span></div>
         </article>
         <article class="panel spotlight tilt-card kpi-card stagger" style="--i:2">
-          <div class="kpi-top"><span class="kpi-label">成功率 24h</span><span id="ov-rate-pill">${pill(`${fmt(t.ok)}/${fmt(t.req)}`, rateTone)}</span></div>
+          <div class="kpi-top"><span class="kpi-label">成功率 24h</span><span id="ov-rate-pill" data-sig="${fmt(t.ok)}/${fmt(t.req)}:${rateTone}">${pill(`${fmt(t.ok)}/${fmt(t.req)}`, rateTone)}</span></div>
           <div class="kpi-val"><span id="ov-rate-num" data-count-to="${t.rate.toFixed(1)}" data-count-dec="1">${t.rate.toFixed(1)}</span><small>%</small></div>
         </article>
         <article class="panel spotlight tilt-card kpi-card stagger" style="--i:3">
@@ -1608,20 +1649,23 @@
     renderHostCharts();
   }
 
-  function renderHostCharts() {
+  function renderHostCharts(force = false) {
+    const nextHostSig = computeHostSig();
+    if (!force && nextHostSig === lastHostSig && $('chart-sys')?.querySelector('svg')) return;
+    lastHostSig = nextHostSig;
     const netAll = [...state.host.up, ...state.host.down].map(v => Math.max(0, Number(v) || 0));
     const netAvg = netAll.length ? netAll.reduce((a, b) => a + b, 0) / netAll.length : 0;
     const netPeak = netAll.length ? Math.max(...netAll, 0) : 0;
     if ($('chart-sys')) {
       $('chart-sys').innerHTML = dualAreaSvg(
         [{ values: state.host.cpu, color: '#3fb97a' }, { values: state.host.mem, color: '#6b9bd2' }],
-        520, 136, 100, { anchorMeanAtOneThird: true }
+        520, 136, 100, { anchorMeanAtOneThird: true, idPrefix: 'dg_sys' }
       );
     }
     if ($('chart-net')) {
       $('chart-net').innerHTML = dualAreaSvg(
         [{ values: state.host.up, color: '#3fb97a' }, { values: state.host.down, color: '#b4b4bc' }],
-        520, 136, 10, { anchorMeanAtOneThird: true, sharedAvg: netAvg, sharedPeak: netPeak }
+        520, 136, 10, { anchorMeanAtOneThird: true, sharedAvg: netAvg, sharedPeak: netPeak, idPrefix: 'dg_net' }
       );
     }
     if ($('h-cpu')) $('h-cpu').textContent = state.host.cpu.length ? state.host.cpu.at(-1) + '%' : '—';
@@ -1687,13 +1731,37 @@
     const isolated = list.filter(x => x.cat === 'isolated');
     const disabled = list.filter(x => x.cat === 'disabled');
 
-    const lastExecuted = executed.length ? [executed[executed.length - 1]] : [];
-    const upcoming = [...running, ...waiting, ...planned];
-    const focusRows = upcoming.map((r, idx) => (idx === 0 ? { ...r, isNext: true, cls: `${r.cls ? r.cls + ' ' : ''}is-now` } : r));
+    // 第一行：上一个执行过的账号（失败时文字变红，成功保持默认；无记录时占位以保证第二行恒为当前账号）
+    const prevItem = executed.length ? executed[executed.length - 1] : null;
+    const row1 = prevItem
+      ? {
+          ...prevItem,
+          cls: prevItem.cat === 'fail' ? 'is-last-fail' : prevItem.cat === 'skip' ? 'is-last-skip' : 'is-last-done'
+        }
+      : {
+          acc: { i: -1, uid: '__prev_empty__', name: '暂无上个执行' },
+          time: '--:--',
+          recTime: '',
+          rawState: 'empty',
+          cat: 'empty',
+          cls: 'is-last-empty',
+          isPlaceholder: true
+        };
 
-    // 首页顺序：[上一个已执行账号, 下一个/正在执行账号, 其余待执行..., 令牌隔离(红), 已停用(灰,放末尾)]
-    const combined = [...lastExecuted, ...focusRows, ...isolated, ...disabled];
-    return combined.slice(0, 6);
+    // 第二行：当前正在执行（绿框）或等待执行（白框）；无执行/等待账号时不变色
+    const upcoming = [...running, ...waiting, ...planned];
+    const row2AndRest = upcoming.map((r, idx) => {
+      if (idx === 0) {
+        const curCls = r.cat === 'running' ? 'is-cur-running' : (r.cat === 'pending' || r.cat === 'waiting') ? 'is-cur-waiting' : 'is-plain';
+        return { ...r, isNext: true, cls: curCls };
+      }
+      return { ...r, cls: 'is-plain' };
+    });
+
+    const isoRows = isolated.map(r => ({ ...r, cls: 'is-iso' }));
+    const disRows = disabled.map(r => ({ ...r, cls: 'is-disabled' }));
+
+    return [row1, ...row2AndRest, ...isoRows, ...disRows].slice(0, 6);
   }
 
   function getTaskNowAcc(t) {
@@ -1706,6 +1774,9 @@
   }
 
   function makeTqRowHtml(i, row) {
+    if (row.isPlaceholder) {
+      return `<div class="tq-row is-last-empty" data-slot-uid="${esc(row.acc.uid)}"><time>${esc(row.time)}</time><span>${esc(row.acc.name)}</span></div>`;
+    }
     const timeText = row.recTime && row.cat === 'waiting' ? row.recTime : row.time;
     return `<button type="button" class="tq-row${row.cls ? ' ' + row.cls : ''}" data-slot-uid="${esc(row.acc.uid || '')}" data-task-sched="${i}:${row.acc.i}"><time>${esc(timeText)}</time><span>${esc(row.acc.name || '—')}</span></button>`;
   }
@@ -1716,7 +1787,7 @@
     return slice.map(row => makeTqRowHtml(i, row)).join('');
   }
 
-  function updateTaskQueueFlip(i, t) {
+  function updateTaskQueueFlip(i, t, silent = false) {
     const container = $(`tq-list-${i}`);
     if (!container) return;
     const prevRows = [...container.querySelectorAll('.tq-row')];
@@ -1727,28 +1798,41 @@
     tmp.innerHTML = nextHtml;
     const nextSig = [...tmp.querySelectorAll('.tq-row')].map(el => `${el.dataset.slotUid}:${el.className}:${el.textContent}`).join('|');
     if (prevSig === nextSig) return;
-    container.innerHTML = nextHtml;
-    if (!reducedMotion()) {
-      const newRows = [...container.querySelectorAll('.tq-row')];
-      newRows.forEach(el => {
-        const oldTop = prevTops.get(el.dataset.slotUid);
-        if (oldTop == null) {
-          el.style.transform = 'translate3d(0, 12px, 0)';
-        } else {
-          const dy = oldTop - el.getBoundingClientRect().top;
-          if (Math.abs(dy) > 0.5) el.style.transform = `translate3d(0, ${dy}px, 0)`;
-        }
-      });
-      void container.offsetHeight;
-      requestAnimationFrame(() => {
+    const prevRow0 = prevRows[0];
+    const nextRow0 = tmp.querySelector('.tq-row');
+    const row0Evicted = prevRow0 && nextRow0
+      && prevRow0.dataset.slotUid !== nextRow0.dataset.slotUid
+      && !prevRow0.classList.contains('is-last-empty')
+      && prevRows.length >= 2;
+    const applyNext = () => {
+      container.innerHTML = nextHtml;
+      if (!silent && !reducedMotion()) {
+        const newRows = [...container.querySelectorAll('.tq-row')];
         newRows.forEach(el => {
-          if (!el.style.transform) return;
-          el.style.transition = 'transform 0.42s cubic-bezier(0.22, 1, 0.36, 1)';
-          el.style.transform = 'translate3d(0, 0, 0)';
-          setTimeout(() => { el.style.transition = ''; el.style.transform = ''; }, 460);
+          const oldTop = prevTops.get(el.dataset.slotUid);
+          if (oldTop == null) {
+            el.style.transform = 'translate3d(0, 12px, 0)';
+          } else {
+            const dy = oldTop - el.getBoundingClientRect().top;
+            if (Math.abs(dy) > 0.5) el.style.transform = `translate3d(0, ${dy}px, 0)`;
+          }
         });
-      });
+        void container.offsetHeight;
+        requestAnimationFrame(() => {
+          newRows.forEach(el => {
+            if (!el.style.transform) return;
+            el.style.transition = 'transform 0.42s cubic-bezier(0.22, 1, 0.36, 1)';
+            el.style.transform = 'translate3d(0, 0, 0)';
+            setTimeout(() => { el.style.transition = ''; el.style.transform = ''; }, 460);
+          });
+        });
+      }
+    };
+    if (row0Evicted && !silent && !reducedMotion() && typeof disintegrateElement === 'function') {
+      disintegrateElement(prevRow0, { mode: 'row', direction: 'up-right', accent: '#6b9bd2', erodeDur: 300, particleLife: 440, onEroded: applyNext });
+      return;
     }
+    applyNext();
   }
 
   function computeTaskSummaryCounts() {
@@ -1790,52 +1874,93 @@
     return { segs, metaTags };
   }
 
-  function updateTasksLiveInPlace() {
+  function updateTasksLiveInPlace(silent = false) {
     if (state.page !== 'tasks') return;
     const cstNow = new Date(Date.now() + 8 * 3600000);
     const nowPct = (((cstNow.getUTCHours() * 60) + cstNow.getUTCMinutes()) / 14.4).toFixed(1);
     const c = computeTaskSummaryCounts();
-    if ($('ts-running')) $('ts-running').textContent = c.runningAccs;
-    if ($('ts-pending')) $('ts-pending').textContent = c.pendingAccs;
-    if ($('ts-waiting')) $('ts-waiting').textContent = c.waitingAccs;
-    if ($('ts-retry')) { $('ts-retry').textContent = c.retryAccs; $('ts-retry').className = c.retryAccs ? 'red' : ''; }
-    if ($('ts-done')) $('ts-done').textContent = c.doneAccs;
+    const setTxt = (id, val) => { const el = $(id); if (el && el.textContent !== String(val)) el.textContent = String(val); };
+    setTxt('ts-running', c.runningAccs);
+    setTxt('ts-pending', c.pendingAccs);
+    setTxt('ts-waiting', c.waitingAccs);
+    if ($('ts-retry')) {
+      setTxt('ts-retry', c.retryAccs);
+      const cls = c.retryAccs ? 'red' : '';
+      if ($('ts-retry').className !== cls) $('ts-retry').className = cls;
+    }
+    setTxt('ts-done', c.doneAccs);
 
     TASKS.forEach((t, i) => {
       const unit = document.querySelector(`.task-row-unit[data-task-unit="${i}"]`);
       if (!unit) return;
       const pillHost = unit.querySelector('.task-title-line .pill');
-      if (pillHost) { pillHost.outerHTML = pill(t.state, t.tone); }
+      const nextPillCls = `pill ${t.tone}`;
+      if (pillHost && (pillHost.className !== nextPillCls || pillHost.textContent !== t.state)) {
+        pillHost.className = nextPillCls;
+        pillHost.textContent = t.state;
+      }
       const ratio = unit.querySelector('.task-ratio');
-      if (ratio) ratio.textContent = `${t.processed}/${t.total}`;
+      const nextRatio = `${t.processed}/${t.total}`;
+      if (ratio && ratio.textContent !== nextRatio) ratio.textContent = nextRatio;
       const track = unit.querySelector('.timeline-track');
-      if (track) track.style.setProperty('--now', `${nowPct}%`);
+      if (track && track.style.getPropertyValue('--now') !== `${nowPct}%`) {
+        track.style.setProperty('--now', `${nowPct}%`);
+      }
       const fill = unit.querySelector('.timeline-fill');
       if (fill) {
-        const fillCls = t.sys_lit ? 'active' : t.display_state === 'done' ? 'done' : t.fail > 0 ? 'error' : 'muted';
-        fill.className = `timeline-fill ${fillCls}`;
+        const fillCls = `timeline-fill ${t.sys_lit ? 'active' : t.display_state === 'done' ? 'done' : t.fail > 0 ? 'error' : 'muted'}`;
+        if (fill.className !== fillCls) fill.className = fillCls;
       }
       const rec = unit.querySelector('.timeline-recover');
-      if (rec) rec.className = `timeline-recover${t.rec_lit ? ' active' : ''}`;
+      if (rec) {
+        const recCls = `timeline-recover${t.rec_lit ? ' active' : ''}`;
+        if (rec.className !== recCls) rec.className = recCls;
+      }
       const dot = unit.querySelector('.task-pulse-dot');
-      if (dot) dot.className = `task-pulse-dot${t.rec_lit && !t.sys_lit ? ' is-rec' : t.is_active ? '' : ' idle'}`;
+      if (dot) {
+        const dotCls = `task-pulse-dot${t.rec_lit && !t.sys_lit ? ' is-rec' : t.is_active ? '' : ' idle'}`;
+        if (dot.className !== dotCls) dot.className = dotCls;
+      }
       const accTxt = unit.querySelector('.task-live-acc');
       if (accTxt) {
         const nowAcc = getTaskNowAcc(t);
         const liveDesc = t.rec_lit && !t.sys_lit ? '回收窗已点亮' : t.sys_lit ? '执行窗已点亮' : t.display_state === 'done' ? '今日已完成' : '未到时间窗';
-        accTxt.innerHTML = `${liveDesc} · <b>${esc(nowAcc?.name || '—')}</b>`;
+        const nextName = nowAcc?.name || '—';
+        const bEl = accTxt.querySelector('b');
+        const nextDescPrefix = `${liveDesc} · `;
+        if (accTxt.firstChild && accTxt.firstChild.nodeType === 3) {
+          if (accTxt.firstChild.nodeValue !== nextDescPrefix) accTxt.firstChild.nodeValue = nextDescPrefix;
+        }
+        if (bEl && bEl.textContent !== nextName) {
+          if (!silent) rollTextSlot(bEl, nextName);
+          else bEl.textContent = nextName;
+        } else if (!bEl) {
+          accTxt.innerHTML = `${liveDesc} · <b>${esc(nextName)}</b>`;
+        }
       }
       const { segs, metaTags } = buildTaskSegsAndMeta(t);
       const meter = unit.querySelector('.stacked-meter');
-      if (meter) meter.innerHTML = segs;
+      if (meter) {
+        if (meter.dataset.segSig == null) meter.dataset.segSig = meter.innerHTML;
+        if (meter.dataset.segSig !== segs) {
+          meter.dataset.segSig = segs;
+          meter.innerHTML = segs;
+        }
+      }
       const legend = unit.querySelector('.task-seg-legend');
-      if (legend) legend.innerHTML = metaTags;
+      if (legend) {
+        if (legend.dataset.legSig == null) legend.dataset.legSig = legend.innerHTML;
+        if (legend.dataset.legSig !== metaTags) {
+          legend.dataset.legSig = metaTags;
+          legend.innerHTML = metaTags;
+        }
+      }
       const qWin = unit.querySelector('.task-queue-win');
       if (qWin) {
         qWin.classList.toggle('is-active', !!t.sys_lit);
         qWin.classList.toggle('is-rec-active', !!t.rec_lit);
       }
-      updateTaskQueueFlip(i, t);
+      updateTaskQueueFlip(i, t, silent);
     });
   }
 
@@ -1848,7 +1973,7 @@
       <div class="page-head">
         <div><h1>任务管理</h1></div>
         <div class="head-actions">
-          <button type="button" class="btn" id="tasks-pause-btn" data-action="toggle-tasks-pause">${icon(state.maintMeta.paused ? 'play' : 'pause', 14)}<span>${state.maintMeta.paused ? '已暂停调度' : '自动调度中'}</span></button>
+          <button type="button" class="btn" id="tasks-pause-btn" data-paused="${String(!!state.maintMeta.paused)}" data-action="toggle-tasks-pause">${icon(state.maintMeta.paused ? 'play' : 'pause', 14)}<span>${state.maintMeta.paused ? '已暂停调度' : '自动调度中'}</span></button>
           <div class="hold-group">
             <button type="button" class="hold-btn" data-hold-action="run-all-tasks">
               <svg class="hold-ring" viewBox="0 0 18 18"><circle class="bg" cx="9" cy="9" r="6.5"/><circle class="fg" cx="9" cy="9" r="6.5"/></svg>
@@ -1929,7 +2054,8 @@
     animateCountUps($('view-tasks'));
   }
 
-  function renderPeople(gridOnly = false) {
+  function renderPeople(gridOnly = false, silent = false) {
+    lastAccSig = computeAccSig();
     const t = totals();
     const list = state.accounts
       .filter(a => {
@@ -1940,17 +2066,11 @@
       })
       .sort((a, b) => state.accDir * (state.accSort === 'credit' ? (a.credit ?? -1) - (b.credit ?? -1) : a.i - b.i));
     const cardsHtml = list.map((a, idx) => {
-      const hm = Array.from({ length: 24 }, (_, j) => {
-        const b = Array.isArray(a.hourly_24h) ? a.hourly_24h[j] : null;
-        const ok = Number(b?.ok || 0);
-        const fail = Number(b?.failed || 0);
-        const st = (ok + fail) === 0 ? 0 : fail > 0 ? 2 : 1;
-        const hr = j === 23 ? '近 1 小时' : `${24 - j}–${23 - j} 小时前`;
-        return `<span class="hm-cell k${st}" style="--ci:${j}" data-tip="${esc(a.name)} · ${hr} · ${['无请求', '全部成功', '含失败'][st]}"></span>`;
-      }).join('');
+      const hm = buildAccountHeatmapHtml(a, true);
       const pct = Math.min(100, Math.round((a.credit || 0) / 100));
+      const animCls = silent ? '' : (gridOnly ? 'morph-item' : 'stagger');
       return `
-        <article class="panel spotlight acc-card ${gridOnly ? 'morph-item' : 'stagger'} ${a.s === 4 ? 'is-off' : ''}" data-acc-card="${a.i}" data-status="${a.s}" style="--i:${idx}">
+        <article class="panel spotlight acc-card ${animCls} ${a.s === 4 ? 'is-off' : ''}" data-acc-card="${a.i}" data-status="${a.s}" style="--i:${idx}">
           <div class="acc-head">
             <button type="button" class="acc-name" data-acc-detail="${a.i}"><b>${esc(a.name)}</b></button>
             <span data-acc-pill="${a.i}">${pill(STATES[a.s], 's' + a.s)}</span>
@@ -2019,7 +2139,8 @@
     if (inp) inp.oninput = e => { state.accQuery = e.target.value; renderPeople(true); };
   }
 
-  function renderExit(gridOnly = false) {
+  function renderExit(gridOnly = false, silent = false) {
+    lastExitSig = computeExitSig();
     const nodes = ALL_NODES.map(([name, basePing, _uri, id, subId, region, protocol], idx) => {
       const bound = state.accounts.find(a => (a.nodeId && id && a.nodeId === id) || a.node === name);
       const st = bound ? 'occupied' : 'free';
@@ -2040,8 +2161,9 @@
       const hiddenCls = (state.hideTimeoutNodes && isTimeout) ? 'is-hidden-node' : '';
       const latPct = isTimeout ? 0 : Math.min(100, Math.max(8, Math.round((n.ping / 1200) * 100)));
       const latColor = latencyColor(n.ping);
+      const enterCls = silent ? '' : (gridOnly ? 'morph-item' : 'stagger');
       return `
-        <article class="panel spotlight node-card ${gridOnly ? '' : 'stagger'} ${n.st === 'free' ? 'is-free' : ''} ${isTimeout ? 'is-timeout' : ''} ${hiddenCls}" style="--i:${Math.min(i, 24)}" data-node-idx="${n.idx}" tabindex="0">
+        <article class="panel spotlight node-card ${enterCls} ${n.st === 'free' ? 'is-free' : ''} ${isTimeout ? 'is-timeout' : ''} ${hiddenCls}" style="--i:${Math.min(i, 24)}" data-node-idx="${n.idx}" tabindex="0">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <div style="display:flex;align-items:center;gap:10px;min-width:0">
               <div class="node-flag">${icon('node', 16)}</div>
@@ -2100,13 +2222,15 @@
     if (inp) inp.oninput = e => { state.nodeQuery = e.target.value; renderExit(true); };
   }
 
-  function renderModels(gridOnly = false) {
+  function renderModels(gridOnly = false, silent = false) {
+    lastModelSig = computeModelSig();
     const filtered = MODELS
       .filter(m => state.modelRealm === 'ALL' || m.realm === state.modelRealm)
       .slice()
       .sort((a, b) => (b.request_count - a.request_count) || ((b.ttft > 0) - (a.ttft > 0)));
+    const animCls = silent ? '' : (gridOnly ? 'morph-item' : 'stagger');
     const cardsHtml = filtered.map((m, i) => `
-      <article class="panel spotlight model-card ${gridOnly ? 'morph-item' : 'stagger'}" style="--i:${Math.min(i, 20)}" data-model="${m.id}" tabindex="0">
+      <article class="panel spotlight model-card ${animCls}" style="--i:${Math.min(i, 20)}" data-model="${m.id}" tabindex="0">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
           <div style="display:flex;align-items:center;gap:10px;min-width:0">
             <div class="model-mark" style="color:${m.color}">${esc((m.name || m.id || 'M')[0])}</div>
@@ -2377,7 +2501,8 @@
     animateCountUps($('view-bar'));
   }
 
-  function renderLogs(listOnly = false) {
+  function renderLogs(listOnly = false, silent = false) {
+    lastLogSig = computeLogSig();
     const shown = LOGS.map((e, idx) => ({ e, idx })).filter(({ e }) => {
       if (state.logFilter === 'ok' && e.tone !== 's0') return false;
       if (state.logFilter === 'exec' && e.tone !== 's3' && e.tone !== 's5') return false;
@@ -2385,8 +2510,9 @@
       if (state.logFilter === 'err' && e.tone !== 's1') return false;
       return true;
     });
+    const animCls = silent ? '' : (listOnly ? 'morph-item' : '');
     const rowsHtml = shown.map(({ e, idx }, k) => `
-      <button type="button" class="log-row ${e.tone} ${e.pinned ? 'is-pinned' : ''} ${listOnly ? 'morph-item' : ''}" style="--i:${Math.min(k, 25)}" data-log-idx="${idx}">
+      <button type="button" class="log-row ${e.tone} ${e.pinned ? 'is-pinned' : ''} ${animCls}" style="--i:${Math.min(k, 25)}" data-log-idx="${idx}">
         <time class="mono muted">${esc(e.time)}</time>
         ${e.pinned ? '<span class="log-pin-tag">置顶</span>' : `<span class="log-type">${esc(e.type)}</span>`}
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.msg)}</span>
@@ -2943,13 +3069,7 @@
     const succRate = reqTotal ? (a.ok / reqTotal * 100).toFixed(1) + '%' : '—';
     const nodeIdx = ALL_NODES.findIndex(([nm, , , nid]) => (a.nodeId && nid === a.nodeId) || nm === a.node);
     const packs = (PACKAGES[a.i] || []).slice().sort((x, y) => x.days - y.days);
-    const hm = Array.from({ length: 24 }, (_, j) => {
-      const b = Array.isArray(a.hourly_24h) ? a.hourly_24h[j] : null;
-      const ok = Number(b?.ok || 0), fail = Number(b?.failed || 0);
-      const st = (ok + fail) === 0 ? 0 : fail > 0 ? 2 : 1;
-      const hr = j === 23 ? '近 1 小时' : `${24 - j}–${23 - j} 小时前`;
-      return `<span class="hm-cell k${st}" data-tip="${esc(a.name)} · ${hr} · ${['无请求', '全部成功', '含失败'][st]}"></span>`;
-    }).join('');
+    const hm = buildAccountHeatmapHtml(a, false);
     const showForceBtn = a.s === 5 || a.forceEnabled;
     openDrawer(a.name, `
       <div class="drawer-stats">
@@ -3460,18 +3580,25 @@
       menuBuilt = true;
     }
     const badge = $('nav-badge-people');
-    if (badge) badge.textContent = String(state.accounts.length);
-    menu.querySelectorAll('.navitem').forEach(btn => {
-      const isNow = btn.dataset.nav === state.page;
-      btn.classList.toggle('active', isNow);
-      if (isNow && triggerAnim) {
-        btn.classList.remove('just-activated');
-        void btn.offsetWidth;
-        btn.classList.add('just-activated');
-        setTimeout(() => btn.classList.remove('just-activated'), 520);
-      }
-    });
-    requestAnimationFrame(() => syncNavSlider(triggerAnim));
+    if (badge && lastNavCount !== state.accounts.length) {
+      lastNavCount = state.accounts.length;
+      badge.textContent = String(state.accounts.length);
+    }
+    const pageChanged = lastNavPage !== state.page;
+    if (pageChanged || triggerAnim) {
+      lastNavPage = state.page;
+      menu.querySelectorAll('.navitem').forEach(btn => {
+        const isNow = btn.dataset.nav === state.page;
+        btn.classList.toggle('active', isNow);
+        if (isNow && triggerAnim) {
+          btn.classList.remove('just-activated');
+          void btn.offsetWidth;
+          btn.classList.add('just-activated');
+          setTimeout(() => btn.classList.remove('just-activated'), 520);
+        }
+      });
+      requestAnimationFrame(() => syncNavSlider(triggerAnim));
+    }
   }
 
   let enterTimer = null;
@@ -3818,21 +3945,29 @@
       const act = actEl.dataset.action;
       if (act === 'refresh-ov') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderHostCharts()).catch(() => {}); }
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderHostCharts(true)).catch(() => {}); }
+        else renderHostCharts(true);
         morphActionBtn(actEl, '已刷新本地快照');
       }
       else if (act === 'refresh-tasks') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => updateTasksLiveInPlace()).catch(() => {}); }
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => updateTasksLiveInPlace(false)).catch(() => {}); }
+        else updateTasksLiveInPlace(false);
         morphActionBtn(actEl, '已刷新今日任务计划');
       }
       else if (act === 'refresh-people') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderPeople(true)).catch(() => {}); }
-        document.querySelectorAll('#view-people .heatmap').forEach(hm => {
-          hm.classList.remove('wave'); void hm.offsetWidth; hm.classList.add('wave');
-          setTimeout(() => hm.classList.remove('wave'), 900);
-        });
+        const runWave = () => {
+          document.querySelectorAll('#view-people .heatmap').forEach(hm => {
+            hm.classList.remove('wave'); void hm.offsetWidth; hm.classList.add('wave');
+            setTimeout(() => hm.classList.remove('wave'), 900);
+          });
+        };
+        if (window.WB_BRIDGE?.isLive) {
+          window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => { renderPeople(true, false); runWave(); }).catch(() => {});
+        } else {
+          runWave();
+        }
         morphActionBtn(actEl, '已刷新账号池状态');
       }
       else if (act === 'refresh-exit' || act === 'refresh-points' || act === 'refresh-usage' || act === 'refresh-logs') {
@@ -4100,6 +4235,12 @@
         cards.forEach(c => {
           if (c.classList.contains('is-timeout')) {
             c.classList.toggle('is-hidden-node', next);
+            if (!next && !reducedMotion()) {
+              c.classList.remove('timeout-entering');
+              void c.offsetWidth;
+              c.classList.add('timeout-entering');
+              setTimeout(() => c.classList.remove('timeout-entering'), 360);
+            }
           }
         });
         if (reducedMotion()) return;
@@ -4861,49 +5002,72 @@
         state.maintMeta.paused = snap.maintenance.paused;
       }
       drawMenu(false);
+      const setTxtDiff = (id, val) => { const el = $(id); if (el && el.textContent !== String(val)) el.textContent = String(val); };
       if (state.page === 'overview') {
-        renderHostCharts();
+        renderHostCharts(false);
         const t = totals();
         const availPct = state.accounts.length ? Math.round((t.available / state.accounts.length) * 100) : 0;
-        if ($('ov-avail-pct')) $('ov-avail-pct').textContent = `${availPct}% 在线`;
-        if ($('ov-avail-num')) $('ov-avail-num').textContent = t.available;
-        if ($('ov-avail-tot')) $('ov-avail-tot').textContent = `/ ${state.accounts.length}`;
-        if ($('ov-req-num')) $('ov-req-num').textContent = fmt(t.req);
-        if ($('ov-rate-num')) $('ov-rate-num').textContent = t.rate.toFixed(1);
-        if ($('ov-rate-pill')) $('ov-rate-pill').innerHTML = pill(`${fmt(t.ok)}/${fmt(t.req)}`, t.rate >= 95 ? 's0' : t.rate >= 80 ? 's2' : 's1');
-        if ($('ov-credit-num')) $('ov-credit-num').textContent = fmt(t.credit);
-        if ($('ov-bonus-chip')) $('ov-bonus-chip').textContent = `今日 +${fmt(t.bonus)}`;
-        if ($('ov-src-pair')) $('ov-src-pair').textContent = `${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}`;
-        if ($('ov-unknown-num')) $('ov-unknown-num').textContent = t.unknown;
+        setTxtDiff('ov-avail-pct', `${availPct}% 在线`);
+        setTxtDiff('ov-avail-num', t.available);
+        setTxtDiff('ov-avail-tot', `/ ${state.accounts.length}`);
+        setTxtDiff('ov-req-num', fmt(t.req));
+        setTxtDiff('ov-rate-num', t.rate.toFixed(1));
+        const rateEl = $('ov-rate-pill');
+        if (rateEl) {
+          const nextRateSig = `${fmt(t.ok)}/${fmt(t.req)}:${t.rate >= 95 ? 's0' : t.rate >= 80 ? 's2' : 's1'}`;
+          if (rateEl.dataset.sig !== nextRateSig) {
+            rateEl.dataset.sig = nextRateSig;
+            rateEl.innerHTML = pill(`${fmt(t.ok)}/${fmt(t.req)}`, t.rate >= 95 ? 's0' : t.rate >= 80 ? 's2' : 's1');
+          }
+        }
+        setTxtDiff('ov-credit-num', fmt(t.credit));
+        setTxtDiff('ov-bonus-chip', `今日 +${fmt(t.bonus)}`);
+        setTxtDiff('ov-src-pair', `${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}`);
+        setTxtDiff('ov-unknown-num', t.unknown);
         const inpTok = state.cache.input_tokens || 0;
         const hitTok = state.cache.cached_tokens || 0;
         const cacheRate = inpTok > 0 ? +((hitTok / inpTok) * 100).toFixed(1) : 0;
         const ringCirc = 2 * Math.PI * 36;
-        if ($('ov-cache-rate')) $('ov-cache-rate').textContent = `${cacheRate}%`;
-        if ($('ov-cache-arc')) $('ov-cache-arc').setAttribute('stroke-dashoffset', (ringCirc * (1 - Math.min(100, cacheRate) / 100)).toFixed(1));
-        if ($('ov-inp-tok')) $('ov-inp-tok').textContent = fmtTok(inpTok);
-        if ($('ov-hit-tok')) $('ov-hit-tok').textContent = fmtTok(hitTok);
-        if ($('ov-cache-pts')) $('ov-cache-pts').textContent = fmt(state.cache.points || 0);
+        setTxtDiff('ov-cache-rate', `${cacheRate}%`);
+        const arc = $('ov-cache-arc');
+        if (arc) {
+          const dashOff = (ringCirc * (1 - Math.min(100, cacheRate) / 100)).toFixed(1);
+          if (arc.getAttribute('stroke-dashoffset') !== dashOff) arc.setAttribute('stroke-dashoffset', dashOff);
+        }
+        setTxtDiff('ov-inp-tok', fmtTok(inpTok));
+        setTxtDiff('ov-hit-tok', fmtTok(hitTok));
+        setTxtDiff('ov-cache-pts', fmt(state.cache.points || 0));
       } else if (state.page === 'tasks') {
         const pb = $('tasks-pause-btn');
-        if (pb) pb.innerHTML = `${icon(state.maintMeta.paused ? 'play' : 'pause', 14)}<span>${state.maintMeta.paused ? '已暂停调度' : '自动调度中'}</span>`;
-        updateTasksLiveInPlace();
+        if (pb) {
+          const wantPaused = String(!!state.maintMeta.paused);
+          if (pb.dataset.paused !== wantPaused) {
+            pb.dataset.paused = wantPaused;
+            pb.innerHTML = `${icon(state.maintMeta.paused ? 'play' : 'pause', 14)}<span>${state.maintMeta.paused ? '已暂停调度' : '自动调度中'}</span>`;
+          }
+        }
+        updateTasksLiveInPlace(true);
       } else if (state.page === 'people' && !isTyping) {
         const t = totals();
-        if ($('people-avail-chip')) $('people-avail-chip').textContent = `${t.available}/${state.accounts.length}`;
-        if ($('people-credit-chip')) $('people-credit-chip').textContent = `已知积分 ${fmt(t.credit)}`;
-        if ($('people-bonus-chip')) $('people-bonus-chip').textContent = `今日 +${fmt(t.bonus)}`;
+        setTxtDiff('people-avail-chip', `${t.available}/${state.accounts.length}`);
+        setTxtDiff('people-credit-chip', `已知积分 ${fmt(t.credit)}`);
+        setTxtDiff('people-bonus-chip', `今日 +${fmt(t.bonus)}`);
         const nextSig = computeAccSig();
         if (nextSig !== lastAccSig) {
-          lastAccSig = nextSig;
-          renderPeople(true);
+          renderPeople(true, true);
         }
       } else if (state.page === 'exit' && !isTyping && snap.egress) {
-        renderExit(true);
+        if (computeExitSig() !== lastExitSig) {
+          renderExit(true, true);
+        }
       } else if (state.page === 'box' && !isTyping && snap.models) {
-        renderModels(true);
+        if (computeModelSig() !== lastModelSig) {
+          renderModels(true, true);
+        }
       } else if (state.page === 'logs' && !isTyping && snap.logs) {
-        renderLogs(true);
+        if (computeLogSig() !== lastLogSig) {
+          renderLogs(true, true);
+        }
       }
     } catch {} finally {
       globalSyncBusy = false;
