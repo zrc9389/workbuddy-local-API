@@ -529,7 +529,7 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .rt-node.st-warn { border-color: rgba(217, 155, 56, 0.55); background: #191610; }
 .rt-node.st-fail { border-color: rgba(214, 90, 98, 0.58); background: #1a1213; }
 
-.port { position: absolute; top: 50%; width: 6px; height: 6px; border-radius: 50%; background: var(--bg); border: 1px solid rgba(255, 255, 255, 0.28); transform: translateY(-50%); transition: border-color 0.2s ease, background 0.2s ease; }
+.port { position: absolute; top: 50%; width: 6px; height: 6px; border-radius: 50%; background: var(--bg); border: 1px solid rgba(255, 255, 255, 0.28); transform: translateY(-50%); transition: all 0.22s var(--spring); }
 .port-r { right: -3.5px; }
 .port-l { left: -3.5px; }
 .rt-node.st-call .port { background: var(--sky); border-color: var(--sky); }
@@ -702,10 +702,11 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .sub-link-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; min-height: 36px; flex-wrap: wrap; }
 .sub-link-pills { display: flex; align-items: center; gap: 6px; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
 .node-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-.node-card { padding: 15px; display: flex; flex-direction: column; gap: 11px; cursor: pointer; transition: border-color 0.18s, background 0.18s, transform 0.34s var(--spring); }
+.node-card { padding: 15px; display: flex; flex-direction: column; gap: 11px; cursor: pointer; transition: border-color 0.18s, background 0.18s, opacity 0.24s ease, transform 0.34s var(--spring); }
 .node-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
 .node-card.is-free { border-style: dashed; }
 .node-card.is-timeout { border-color: var(--border); }
+.node-card.timeout-leaving { opacity: 0; transform: scale(0.92) translateY(-6px); pointer-events: none; }
 .node-card.is-hidden-node { display: none !important; }
 .node-card.timeout-entering { animation: nodeFadeIn 0.3s var(--spring) both; }
 @keyframes nodeFadeIn { from { opacity: 0; transform: scale(0.94) translateY(6px); } to { opacity: 1; transform: scale(1) translateY(0); } }
@@ -813,7 +814,7 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .task-queue-win.is-active .tq-live-dot { background: var(--task-run); animation: beaconPulse 2.2s ease-in-out infinite; }
 .task-queue-win.is-rec-active .tq-live-dot { background: var(--sky); animation: beaconPulse 2.2s ease-in-out infinite; }
 .tq-list { display: flex; flex-direction: column; gap: 4px; flex: 1; overflow: hidden; position: relative; }
-.tq-row { position: relative; height: 34px; display: grid; grid-template-columns: 56px 1fr; align-items: center; gap: 10px; padding: 0 22px 0 10px; border-radius: var(--r-sm); font-size: 12px; background: transparent; border: 1px solid transparent; cursor: pointer; text-align: left; flex: none; overflow: hidden; transition: background 0.22s var(--spring), border-color 0.22s var(--spring), transform 0.22s var(--spring); }
+.tq-row { position: relative; height: 34px; display: grid; grid-template-columns: 56px 1fr; align-items: center; gap: 10px; padding: 0 22px 0 10px; border-radius: var(--r-sm); font-size: 12px; background: transparent; border: 1px solid transparent; cursor: pointer; text-align: left; flex: none; overflow: hidden; transition: background 0.28s var(--spring), border-color 0.28s var(--spring), opacity 0.28s ease, transform 0.22s var(--spring); }
 .tq-row::after { content: '›'; position: absolute; right: 8px; top: 50%; transform: translate(-4px, -50%); font: 500 13px var(--mono); color: var(--muted); opacity: 0; transition: opacity 0.18s ease, transform 0.22s var(--spring); }
 .tq-row:hover { background: var(--surface-2); border-color: var(--border); transform: translateX(2px); }
 .tq-row:hover::after { opacity: 1; transform: translate(0, -50%); }
@@ -844,7 +845,8 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .tq-row.is-iso time, .tq-row.is-iso span { color: var(--err); opacity: 0.85; }
 .tq-row.is-disabled { background: transparent; border-color: transparent; opacity: 0.56; }
 .tq-row.is-disabled time, .tq-row.is-disabled span { color: var(--task-disabled); }
-.tq-row.tq-enter { transform: translateY(14px); }
+@keyframes tqScan { 0%, 100% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } }
+.tq-row.tq-enter { opacity: 0; transform: translateY(20px); }
 .task-live-acc b.tick-roll { animation: tickRoll 0.36s var(--spring) both; }
 @keyframes tickRoll { 0% { opacity: 0; transform: translateY(8px); } 100% { opacity: 1; transform: translateY(0); } }
 .slot-roll-wrap { display: inline-grid; vertical-align: bottom; overflow: hidden; height: 1.38em; line-height: 1.38em; position: relative; }

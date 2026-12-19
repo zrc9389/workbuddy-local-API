@@ -587,24 +587,14 @@ async fn main() -> ExitCode {
                     rt.refresh_queue.take_due(now)
                 };
                 if !due_tickets.is_empty() {
-                    let override_ep = worker_state
-                        .runtime
-                        .read()
-                        .data
-                        .settings
-                        .app
-                        .upstream_endpoint
-                        .clone();
                     for ticket in due_tickets {
                         let uid = ticket.uid.clone();
-                        let acc_opt = worker_state
-                            .runtime
-                            .read()
-                            .data
-                            .accounts
-                            .iter()
-                            .find(|a| a.uid == uid)
-                            .cloned();
+                        let (acc_opt, override_ep, eff_proxy) = {
+                            let rt = worker_state.runtime.read();
+                            let acc = rt.data.accounts.iter().find(|a| a.uid == uid).cloned();
+                            let px = acc.as_ref().and_then(|a| rt.resolve_account_proxy(a));
+                            (acc, rt.data.settings.app.upstream_endpoint.clone(), px)
+                        };
                         let Some(acc) = acc_opt else {
                             worker_state
                                 .runtime
@@ -622,7 +612,7 @@ async fn main() -> ExitCode {
                                     &base,
                                     &c.access_token,
                                     acc.enterprise_id.as_deref(),
-                                    acc.proxy_url.as_deref(),
+                                    eff_proxy.as_deref(),
                                 )
                                 .await
                             {

@@ -1731,8 +1731,9 @@
     const isolated = list.filter(x => x.cat === 'isolated');
     const disabled = list.filter(x => x.cat === 'disabled');
 
-    // 第一行：上一个执行过的账号（失败时文字变红，成功保持默认；无记录时占位以保证第二行恒为当前账号）
-    const prevItem = executed.length ? executed[executed.length - 1] : null;
+    // 第一行：上一个执行过的账号（按时间取最新已执行；失败时文字变红，成功保持默认；无记录时占位以保证第二行恒为当前账号）
+    const executedSorted = executed.slice().sort((a, b) => (a.time || '').localeCompare(b.time || ''));
+    const prevItem = executedSorted.length ? executedSorted[executedSorted.length - 1] : null;
     const row1 = prevItem
       ? {
           ...prevItem,
@@ -1806,20 +1807,27 @@
       && prevRows.length >= 2;
     const applyNext = () => {
       container.innerHTML = nextHtml;
-      if (!silent && !reducedMotion()) {
+      if (!reducedMotion()) {
         const newRows = [...container.querySelectorAll('.tq-row')];
         newRows.forEach(el => {
           const oldTop = prevTops.get(el.dataset.slotUid);
           if (oldTop == null) {
-            el.style.transform = 'translate3d(0, 12px, 0)';
+            el.classList.add('tq-enter');
           } else {
             const dy = oldTop - el.getBoundingClientRect().top;
-            if (Math.abs(dy) > 0.5) el.style.transform = `translate3d(0, ${dy}px, 0)`;
+            if (Math.abs(dy) > 0.5) {
+              el.style.transition = 'none';
+              el.style.transform = `translate3d(0, ${dy}px, 0)`;
+            }
           }
         });
         void container.offsetHeight;
         requestAnimationFrame(() => {
           newRows.forEach(el => {
+            if (el.classList.contains('tq-enter')) {
+              el.classList.remove('tq-enter');
+              return;
+            }
             if (!el.style.transform) return;
             el.style.transition = 'transform 0.42s cubic-bezier(0.22, 1, 0.36, 1)';
             el.style.transform = 'translate3d(0, 0, 0)';
@@ -1828,8 +1836,12 @@
         });
       }
     };
-    if (row0Evicted && !silent && !reducedMotion() && typeof disintegrateElement === 'function') {
-      disintegrateElement(prevRow0, { mode: 'row', direction: 'up-right', accent: '#6b9bd2', erodeDur: 300, particleLife: 440, onEroded: applyNext });
+    if (row0Evicted && !reducedMotion() && typeof disintegrateElement === 'function') {
+      disintegrateElement(prevRow0, { mode: 'row', direction: 'up-right', accent: '#6b9bd2', erodeDur: 340, particleLife: 480, onEroded: applyNext });
+      return;
+    }
+    if (silent) {
+      container.innerHTML = nextHtml;
       return;
     }
     applyNext();
@@ -3615,7 +3627,7 @@
     });
     clearTimeout(enterTimer);
     if (changed) {
-      enterTimer = setTimeout(() => { $('view-' + key)?.classList.remove('entering'); }, 340);
+      enterTimer = setTimeout(() => { $('view-' + key)?.classList.remove('entering'); }, 960);
     }
     $('crumb-group').textContent = META[key][0];
     $('crumb-page').textContent = META[key][1];
@@ -3945,14 +3957,14 @@
       const act = actEl.dataset.action;
       if (act === 'refresh-ov') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderHostCharts(true)).catch(() => {}); }
-        else renderHostCharts(true);
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => { renderHostCharts(true); animateCountUps($('view-overview')); }).catch(() => {}); }
+        else { renderHostCharts(true); animateCountUps($('view-overview')); }
         morphActionBtn(actEl, '已刷新本地快照');
       }
       else if (act === 'refresh-tasks') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => updateTasksLiveInPlace(false)).catch(() => {}); }
-        else updateTasksLiveInPlace(false);
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => { updateTasksLiveInPlace(false); animateCountUps($('view-tasks')); }).catch(() => {}); }
+        else { updateTasksLiveInPlace(false); animateCountUps($('view-tasks')); }
         morphActionBtn(actEl, '已刷新今日任务计划');
       }
       else if (act === 'refresh-people') {
@@ -4228,14 +4240,57 @@
         if (!grid) { renderExit(true); return; }
         const cards = [...grid.querySelectorAll('.node-card')];
         if (!cards.length) { renderExit(true); return; }
+        const flipFrom = firstRectsMap => {
+          if (reducedMotion()) return;
+          const moving = [];
+          cards.forEach(c => {
+            if (c.classList.contains('is-hidden-node')) return;
+            const f = firstRectsMap.get(c);
+            const l = c.getBoundingClientRect();
+            if (f) {
+              const dx = f.left - l.left;
+              const dy = f.top - l.top;
+              if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+                c.style.transition = 'none';
+                c.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+                moving.push(c);
+              }
+            }
+          });
+          if (moving.length) {
+            void grid.offsetHeight;
+            requestAnimationFrame(() => {
+              moving.forEach(c => {
+                c.style.transition = 'transform 0.38s cubic-bezier(0.22, 1, 0.36, 1)';
+                c.style.transform = 'translate3d(0, 0, 0)';
+                const clean = () => { c.style.transition = ''; c.style.transform = ''; c.removeEventListener('transitionend', clean); };
+                c.addEventListener('transitionend', clean);
+                setTimeout(clean, 430);
+              });
+            });
+          }
+        };
+        if (next) {
+          const timeoutCards = cards.filter(c => c.classList.contains('is-timeout') && !c.classList.contains('is-hidden-node'));
+          if (timeoutCards.length && !reducedMotion()) {
+            timeoutCards.forEach(c => { c.classList.remove('timeout-entering'); c.classList.add('timeout-leaving'); });
+            setTimeout(() => {
+              const firstRects = new Map();
+              cards.forEach(c => { if (!c.classList.contains('is-hidden-node')) firstRects.set(c, c.getBoundingClientRect()); });
+              timeoutCards.forEach(c => { c.classList.remove('timeout-leaving'); c.classList.add('is-hidden-node'); });
+              flipFrom(firstRects);
+            }, 250);
+          } else {
+            timeoutCards.forEach(c => c.classList.add('is-hidden-node'));
+          }
+          return;
+        }
         const firstRects = new Map();
-        cards.forEach(c => {
-          if (!c.classList.contains('is-hidden-node')) firstRects.set(c, c.getBoundingClientRect());
-        });
+        cards.forEach(c => { if (!c.classList.contains('is-hidden-node')) firstRects.set(c, c.getBoundingClientRect()); });
         cards.forEach(c => {
           if (c.classList.contains('is-timeout')) {
-            c.classList.toggle('is-hidden-node', next);
-            if (!next && !reducedMotion()) {
+            c.classList.remove('timeout-leaving', 'is-hidden-node');
+            if (!reducedMotion()) {
               c.classList.remove('timeout-entering');
               void c.offsetWidth;
               c.classList.add('timeout-entering');
@@ -4243,38 +4298,7 @@
             }
           }
         });
-        if (reducedMotion()) return;
-        const moving = [];
-        cards.forEach(c => {
-          if (c.classList.contains('is-hidden-node')) return;
-          const f = firstRects.get(c);
-          const l = c.getBoundingClientRect();
-          if (f) {
-            const dx = f.left - l.left;
-            const dy = f.top - l.top;
-            if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-              c.style.transition = 'none';
-              c.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
-              moving.push(c);
-            }
-          } else {
-            c.style.transition = 'none';
-            c.style.transform = 'translate3d(0, 14px, 0)';
-            moving.push(c);
-          }
-        });
-        if (moving.length) {
-          void grid.offsetHeight;
-          requestAnimationFrame(() => {
-            moving.forEach(c => {
-              c.style.transition = 'transform 0.38s cubic-bezier(0.22, 1, 0.36, 1)';
-              c.style.transform = 'translate3d(0, 0, 0)';
-              const clean = () => { c.style.transition = ''; c.style.transform = ''; c.removeEventListener('transitionend', clean); };
-              c.addEventListener('transitionend', clean);
-              setTimeout(clean, 430);
-            });
-          });
-        }
+        flipFrom(firstRects);
       }
       else if (act === 'download-logs') {
         const lines = LOGS.map(l => `[${l.time}] [${l.tone === 's1' ? 'ERROR' : l.tone === 's2' ? 'WARN' : 'INFO'}] [${l.type}] ${l.id} - ${l.msg} (${l.status})`).join('\n');
@@ -4571,7 +4595,8 @@
             renderExit(true);
             markHoldDone(act, 'view-exit');
           });
-          sonner(`探测完成 · ${res.tested ?? ALL_NODES.length} 个节点`);
+          const extra = res.skipped_readonly ? ` · 保留脱敏快照 ${res.skipped_readonly}` : '';
+          sonner(`探测完成 · 正常 ${res.ok ?? 0} / 超时 ${res.timeout ?? 0}${extra}`);
         }).catch(err => {
           restoreHoldBtn(hb);
           sonner(err.message || '节点延迟扫描失败', 'error');
@@ -4800,10 +4825,11 @@
       authErr = err;
     });
 
-    // Always flip slots 0 -> 4 sequentially while awaiting server verification
+    // Always flip slots 0 -> 4 sequentially while awaiting server verification (Rev-21 3D flip)
     for (let k = 0; k < lastIdx; k++) {
       if (token !== loginAnimToken) return;
-      slots[k].classList.add('lit');
+      slots[k].classList.add('flipping', 'lit');
+      setTimeout(() => slots[k]?.classList.remove('flipping'), 320);
       await sleep(55);
     }
     if (token !== loginAnimToken) return;
@@ -4817,7 +4843,8 @@
     slots[lastIdx].classList.remove('waiting');
 
     if (authOk) {
-      slots[lastIdx].classList.add('lit');
+      slots[lastIdx].classList.add('flipping', 'lit');
+      setTimeout(() => slots[lastIdx]?.classList.remove('flipping'), 320);
       loginInitialized = true;
       clearLoginLockTimer();
       $('login-pwd').value = '';
@@ -4844,7 +4871,7 @@
       await sleep(340);
       if (token !== loginAnimToken) return;
       for (let k = lastIdx; k >= 0; k--) {
-        slots[k].classList.remove('err', 'lit', 'waiting');
+        slots[k].classList.remove('err', 'lit', 'waiting', 'flipping');
         await sleep(55);
         if (token !== loginAnimToken) return;
       }
@@ -4998,8 +5025,11 @@
 
       // Silent in-place refresh for current page (never interrupts typing/open drawers)
       const isTyping = !!document.activeElement?.matches?.('input, textarea, select');
-      if (snap.maintenance && typeof snap.maintenance.paused === 'boolean') {
-        state.maintMeta.paused = snap.maintenance.paused;
+      if (snap.maintenance) {
+        if (typeof snap.maintenance.paused === 'boolean') state.maintMeta.paused = snap.maintenance.paused;
+        if (typeof snap.maintenance.night_window_active === 'boolean') state.maintMeta.night_window_active = snap.maintenance.night_window_active;
+        if (snap.maintenance.today_credits_gained != null) state.maintMeta.today_credits_gained = Number(snap.maintenance.today_credits_gained || 0);
+        if (snap.maintenance.server_cst_date) state.maintMeta.server_cst_date = snap.maintenance.server_cst_date;
       }
       drawMenu(false);
       const setTxtDiff = (id, val) => { const el = $(id); if (el && el.textContent !== String(val)) el.textContent = String(val); };

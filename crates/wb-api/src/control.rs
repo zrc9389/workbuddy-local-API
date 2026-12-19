@@ -140,6 +140,11 @@ async fn security_headers_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let path = req.uri().path().to_owned();
+    let is_static_asset = path == "/"
+        || path.ends_with(".html")
+        || path.ends_with(".css")
+        || path.ends_with(".js");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -155,6 +160,13 @@ async fn security_headers_middleware(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    if is_static_asset {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
+        );
+        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
     resp
 }
 
@@ -518,18 +530,7 @@ async fn panel_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
-    // Strictly local snapshot refresh: 0 upstream calls!
-    {
-        let mut rt = state.runtime.write();
-        rt.push_log(
-            "网关路由",
-            "本地快照刷新完成 · 0 次上游请求",
-            "完成",
-            "s0",
-            "面板刷新仅读取本地 SQLite WAL 与内存快照，不触发任何上游网络请求。",
-            vec![("上游请求".into(), "0".into())],
-        );
-    }
+    // Strictly local snapshot refresh: 0 upstream calls and no log spam.
     Json(build_overview_json(&state)).into_response()
 }
 
@@ -599,12 +600,13 @@ async fn refresh_account_credits(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
-    let (acc, override_ep) = {
+    let (acc, override_ep, eff_proxy) = {
         let rt = state.runtime.read();
         let Some(acc) = rt.data.accounts.iter().find(|a| a.uid == uid).cloned() else {
             return json_err(StatusCode::NOT_FOUND, "账号不存在");
         };
-        (acc, rt.data.settings.app.upstream_endpoint.clone())
+        let px = rt.resolve_account_proxy(&acc);
+        (acc, rt.data.settings.app.upstream_endpoint.clone(), px)
     };
     let cred = match state.creds.load(&uid) {
         Ok(Some(c)) if !c.access_token.is_empty() => c,
@@ -620,7 +622,7 @@ async fn refresh_account_credits(
             &base,
             &cred.access_token,
             acc.enterprise_id.as_deref(),
-            acc.proxy_url.as_deref(),
+            eff_proxy.as_deref(),
         )
         .await
     {
@@ -935,16 +937,22 @@ async fn bind_account(
             let node_uri = rt.data.nodes[node_idx].uri.clone();
             rt.data.nodes[node_idx].account_uid = Some(uid.clone());
             rt.data.nodes[node_idx].account_name = Some(acc_name.clone());
-            rt.data.nodes[node_idx].status = "occupied".into();
+            rt.data.nodes[node_idx].status = if node_lat.is_some() { "occupied" } else { "timeout" }.into();
             rt.data.nodes[node_idx].revision += 1;
 
             rt.data.accounts[acc_idx].node_id = Some(nid.clone());
             rt.data.accounts[acc_idx].node_name = node_name.clone();
             rt.data.accounts[acc_idx].latency_ms = node_lat;
+            if node_lat.is_none() && rt.data.accounts[acc_idx].status == "healthy" {
+                rt.data.accounts[acc_idx].status = "node_timeout".into();
+            } else if node_lat.is_some() && rt.data.accounts[acc_idx].status == "node_timeout" {
+                rt.data.accounts[acc_idx].status = "healthy".into();
+            }
             if crate::state::ControlRuntime::is_usable_proxy_uri(&node_uri) {
                 rt.data.accounts[acc_idx].proxy_url = Some(node_uri);
             }
             rt.data.accounts[acc_idx].revision += 1;
+            rt.sync_account_pool();
             rt.push_log(
                 "节点订阅",
                 format!("账号 {acc_name} 已绑定出口节点 {node_name}"),
@@ -967,7 +975,11 @@ async fn bind_account(
             rt.data.accounts[acc_idx].node_name = "默认出口".into();
             rt.data.accounts[acc_idx].latency_ms = None;
             rt.data.accounts[acc_idx].proxy_url = None;
+            if rt.data.accounts[acc_idx].status == "node_timeout" {
+                rt.data.accounts[acc_idx].status = "healthy".into();
+            }
             rt.data.accounts[acc_idx].revision += 1;
+            rt.sync_account_pool();
             rt.push_log(
                 "节点订阅",
                 format!("账号 {acc_name} 已解除出口节点绑定"),
@@ -1871,56 +1883,21 @@ async fn test_node(
         };
         n.uri.clone()
     };
+    if !is_probeable_node_uri(&uri) {
+        return json_err(
+            StatusCode::CONFLICT,
+            "该节点为只读快照脱敏节点（不含真实主机端口），已保留原有 VPS 延迟数据；如需实机测速请先通过订阅刷新或导入真实节点。",
+        );
+    }
     let latency = probe_node_tcp(&uri).await;
     let now = Utc::now();
     let updated = {
         let mut rt = state.runtime.write();
-        let Some(n) = rt.data.nodes.iter_mut().find(|n| n.id == id) else {
-            return json_err(StatusCode::NOT_FOUND, "节点不存在");
-        };
-        n.latency_ms = latency;
-        n.sampled_at = Some(now);
-        if let Some(ms) = latency {
-            n.node_history.push(NodeHistoryPoint {
-                time: now,
-                latency_ms: ms,
-            });
-            if n.node_history.len() > 24 {
-                n.node_history.remove(0);
-            }
-            n.status = if n.account_uid.is_some() {
-                "occupied".into()
-            } else {
-                "idle".into()
+        let owner_uid_opt;
+        let out = {
+            let Some(n) = rt.data.nodes.iter_mut().find(|n| n.id == id) else {
+                return json_err(StatusCode::NOT_FOUND, "节点不存在");
             };
-        } else {
-            n.status = "timeout".into();
-        }
-        n.revision += 1;
-        n.clone()
-    };
-    let _ = state.persist_runtime();
-    Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
-}
-
-async fn test_all_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = require_csrf(&state, &headers) {
-        return e;
-    }
-    let nodes: Vec<(String, String)> = state
-        .runtime
-        .read()
-        .data
-        .nodes
-        .iter()
-        .map(|n| (n.id.clone(), n.uri.clone()))
-        .collect();
-    let mut tested = 0usize;
-    let now = Utc::now();
-    for (id, uri) in nodes {
-        let latency = probe_node_tcp(&uri).await;
-        let mut rt = state.runtime.write();
-        if let Some(n) = rt.data.nodes.iter_mut().find(|x| x.id == id) {
             n.latency_ms = latency;
             n.sampled_at = Some(now);
             if let Some(ms) = latency {
@@ -1939,17 +1916,152 @@ async fn test_all_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             } else {
                 n.status = "timeout".into();
             }
-            if let Some(ref owner) = n.account_uid {
-                let owner_uid = owner.clone();
-                if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == owner_uid) {
-                    acc.latency_ms = latency;
+            n.revision += 1;
+            owner_uid_opt = n.account_uid.clone();
+            n.clone()
+        };
+        for acc in &mut rt.data.accounts {
+            let bound_here = acc.node_id.as_deref() == Some(id.as_str())
+                || owner_uid_opt.as_deref() == Some(acc.uid.as_str());
+            if bound_here {
+                acc.latency_ms = latency;
+                if latency.is_none() && acc.status == "healthy" {
+                    acc.status = "node_timeout".into();
+                } else if latency.is_some() && acc.status == "node_timeout" {
+                    acc.status = "healthy".into();
                 }
             }
-            tested += 1;
+        }
+        rt.sync_account_pool();
+        out
+    };
+    let _ = state.persist_runtime();
+    Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
+}
+
+async fn test_all_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let nodes: Vec<(String, String)> = state
+        .runtime
+        .read()
+        .data
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.uri.clone()))
+        .collect();
+    // Bounded concurrent TCP probe (concurrency 12); skip redacted snapshot nodes (port 0) so existing VPS latencies are never clobbered.
+    let mut probeable = Vec::new();
+    let mut skipped_readonly = 0usize;
+    for (id, uri) in nodes {
+        if is_probeable_node_uri(&uri) {
+            probeable.push((id, uri));
+        } else {
+            skipped_readonly += 1;
         }
     }
+    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+    let mut handles = Vec::with_capacity(probeable.len());
+    for (id, uri) in probeable {
+        let sem = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let latency = probe_node_tcp(&uri).await;
+            (id, latency)
+        }));
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            results.push(r);
+        }
+    }
+    let now = Utc::now();
+    let mut tested = 0usize;
+    let mut ok_cnt = 0usize;
+    let mut timeout_cnt = 0usize;
+    {
+        let mut rt = state.runtime.write();
+        for (id, latency) in results {
+            let owner_uid_opt;
+            if let Some(n) = rt.data.nodes.iter_mut().find(|x| x.id == id) {
+                n.latency_ms = latency;
+                n.sampled_at = Some(now);
+                if let Some(ms) = latency {
+                    n.node_history.push(NodeHistoryPoint {
+                        time: now,
+                        latency_ms: ms,
+                    });
+                    if n.node_history.len() > 24 {
+                        n.node_history.remove(0);
+                    }
+                    n.status = if n.account_uid.is_some() {
+                        "occupied".into()
+                    } else {
+                        "idle".into()
+                    };
+                    ok_cnt += 1;
+                } else {
+                    n.status = "timeout".into();
+                    timeout_cnt += 1;
+                }
+                owner_uid_opt = n.account_uid.clone();
+                tested += 1;
+            } else {
+                continue;
+            }
+            for acc in &mut rt.data.accounts {
+                let bound_here = acc.node_id.as_deref() == Some(id.as_str())
+                    || owner_uid_opt.as_deref() == Some(acc.uid.as_str());
+                if bound_here {
+                    acc.latency_ms = latency;
+                    if latency.is_none() && acc.status == "healthy" {
+                        acc.status = "node_timeout".into();
+                    } else if latency.is_some() && acc.status == "node_timeout" {
+                        acc.status = "healthy".into();
+                    }
+                }
+            }
+        }
+        rt.sync_account_pool();
+        let msg = if skipped_readonly > 0 {
+            format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt} · 保留脱敏快照 {skipped_readonly} 个")
+        } else {
+            format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt}（共 {tested}）")
+        };
+        rt.push_log(
+            "节点订阅",
+            msg,
+            if ok_cnt == 0 && timeout_cnt > 0 { "告警" } else { "完成" },
+            if ok_cnt == 0 && timeout_cnt > 0 { "s2" } else { "s0" },
+            "已按并发上限 12 执行 TCP 连通性探测；只读脱敏快照节点（端口 0）已自动跳过以保留原 VPS 延迟。",
+            vec![
+                ("正常".into(), ok_cnt.to_string()),
+                ("超时".into(), timeout_cnt.to_string()),
+                ("保留快照".into(), skipped_readonly.to_string()),
+            ],
+        );
+    }
     let rev = state.persist_runtime().unwrap_or(1);
-    Json(json!({ "tested": tested, "revision": rev })).into_response()
+    Json(json!({
+        "tested": tested,
+        "ok": ok_cnt,
+        "timeout": timeout_cnt,
+        "skipped_readonly": skipped_readonly,
+        "revision": rev
+    }))
+    .into_response()
+}
+
+fn is_probeable_node_uri(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri.trim()) else {
+        return false;
+    };
+    parsed.host_str().is_some_and(|h| !h.is_empty())
+        && parsed.port().is_some_and(|p| p > 0)
+        && !uri.contains(":0#")
+        && !uri.trim().ends_with(":0")
 }
 
 async fn probe_node_tcp(uri: &str) -> Option<u64> {
@@ -2053,7 +2165,7 @@ async fn run_maintenance(
             if !in_night {
                 return json_err(
                     StatusCode::CONFLICT,
-                    "夜间对话仅限夜间窗口（23:00–08:00 CST）执行，当前休眠中",
+                    "夜间对话仅限夜间窗口（23:15–次日 06:30 CST）执行，当前休眠中",
                 );
             }
         }
@@ -2388,7 +2500,7 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         .no_auto_upstream
         .load(std::sync::atomic::Ordering::Relaxed)
     {
-        let (candidate, override_ep) = {
+        let (candidate, override_ep, eff_proxy) = {
             let rt = state.runtime.read();
             let acc = rt
                 .data
@@ -2396,7 +2508,8 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 .iter()
                 .find(|a| !a.disabled && (a.domain.is_some() || rt.data.settings.app.upstream_endpoint.is_some()))
                 .cloned();
-            (acc, rt.data.settings.app.upstream_endpoint.clone())
+            let px = acc.as_ref().and_then(|a| rt.resolve_account_proxy(a));
+            (acc, rt.data.settings.app.upstream_endpoint.clone(), px)
         };
         if let Some(acc) = candidate {
             if let Ok(Some(cred)) = state.creds.load(&acc.uid) {
@@ -2404,7 +2517,7 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     let base = acc.upstream_base(override_ep.as_deref());
                     if let Ok(up_models) = state
                         .upstream
-                        .fetch_models(&base, &cred.access_token, acc.proxy_url.as_deref())
+                        .fetch_models(&base, &cred.access_token, eff_proxy.as_deref())
                         .await
                     {
                         if !up_models.is_empty() {
