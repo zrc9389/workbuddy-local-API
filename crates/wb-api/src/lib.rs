@@ -1186,6 +1186,30 @@ mod integration_tests {
         }
         let app = build_main_router(state.clone());
 
+        // 0. GET /v1/models returns local catalog (0 upstream calls, includes enabled glm-5.2)
+        let models_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(models_before.status(), StatusCode::OK);
+        let mb_json = json_body(models_before).await;
+        assert_eq!(mb_json["object"], "list");
+        assert!(
+            mb_json["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "glm-5.2"),
+            "enabled model glm-5.2 must appear in /v1/models"
+        );
+
         // 1. Orphan tool history rejected with 400 BEFORE hitting upstream
         let resp = app
             .clone()
@@ -1297,6 +1321,29 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        // 3b. Disabled model must be omitted from GET /v1/models
+        let models_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(models_after.status(), StatusCode::OK);
+        let ma_json = json_body(models_after).await;
+        assert!(
+            !ma_json["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "glm-5.2"),
+            "disabled model glm-5.2 must be excluded from /v1/models"
+        );
 
         // 4. Crash-safe deletion journal recovery cleans up pending account on reopen
         state.record_pending_deletion_journal("ghost_acc");

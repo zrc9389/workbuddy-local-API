@@ -140,6 +140,41 @@ pub async fn handle_anthropic_messages(
     handle_inference(state, req, GatewayProtocol::Anthropic).await
 }
 
+/// 标准 OpenAI/Claude 本地模型目录端点（零上游调用、仅回环免密，对齐 Go v3.2.2 `GET /v1/models`）。
+pub async fn handle_list_models(State(state): State<Arc<AppState>>) -> Response {
+    let rt = state.runtime.read();
+    let created = state.started_at.timestamp();
+    let data: Vec<Value> = rt
+        .data
+        .models
+        .iter()
+        .filter(|m| !m.disabled)
+        .map(|m| {
+            let mut item = json!({
+                "id": m.id,
+                "object": "model",
+                "created": created,
+                "owned_by": if m.realm.eq_ignore_ascii_case("Global") {
+                    "workbuddy-global"
+                } else {
+                    "workbuddy"
+                },
+                "name": m.name,
+                "realm": m.realm,
+            });
+            if let Some(ctx_len) = m.context_length_override {
+                item["context_length"] = json!(ctx_len);
+            }
+            item
+        })
+        .collect();
+    Json(json!({
+        "object": "list",
+        "data": data,
+    }))
+    .into_response()
+}
+
 async fn handle_inference(
     state: Arc<AppState>,
     req: Request,

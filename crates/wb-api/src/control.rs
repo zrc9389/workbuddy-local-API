@@ -26,7 +26,9 @@ use wb_storage::Credential;
 
 use crate::{
     auth::{SESSION_COOKIE_NAME, SessionInfo, extract_session_cookie},
-    gateway::{handle_anthropic_messages, handle_chat_completions, handle_responses},
+    gateway::{
+        handle_anthropic_messages, handle_chat_completions, handle_list_models, handle_responses,
+    },
     state::{
         AppState, MODEL_REFRESH_COOLDOWN_SECS, ManagedAccount, ManagedNode, ManagedSubscription,
         NodeHistoryPoint, OAuthLoginSession, cst_date_str, parse_task_kind, task_window_state,
@@ -37,7 +39,8 @@ const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self
 
 pub fn build_main_router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
-        // Inference Gateway (OpenAI Chat / Responses / Anthropic Messages)
+        // Inference Gateway (OpenAI Chat / Responses / Anthropic Messages / Local Models Catalog)
+        .route("/v1/models", get(handle_list_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/responses", post(handle_responses))
         .route("/responses", post(handle_responses))

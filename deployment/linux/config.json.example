@@ -1,0 +1,19 @@
+{
+  "listen": "127.0.0.1:27863",
+  "mobile_listen": "127.0.0.1:27864",
+  "auth_dir": "auths",
+  "state_file": "state.db",
+  "max_body_bytes": 33554432,
+  "max_concurrent": 16,
+  "soft_cooldown": true,
+  "sanitize_fingerprints": true,
+  "record_client_info": false,
+  "queue_timeout_ms": 30000,
+  "logging_enabled": true,
+  "retention_window_hours": 24,
+  "update": {
+    "github_owner": "",
+    "github_repo": "",
+    "channel": "stable"
+  }
+}

@@ -1,0 +1,21 @@
+[Unit]
+Description=WorkBuddy Rust 4.0 Local Gateway & Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/workbuddy-v4
+Environment=MALLOC_ARENA_MAX=2
+Environment=WB_EXIT_ON_RESTART=1
+ExecStart=/opt/workbuddy-v4/bin/wb-app --listen 127.0.0.1:27863 --mobile-listen 127.0.0.1:27864 --data-dir /opt/workbuddy-v4/data --web-dir /opt/workbuddy-v4/web
+Restart=on-failure
+RestartSec=2
+SuccessExitStatus=75
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/workbuddy-v4
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
