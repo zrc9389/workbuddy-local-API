@@ -1983,23 +1983,25 @@ async fn test_all_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             }
         }
         rt.sync_account_pool();
-        let msg = if skipped_readonly > 0 {
-            format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt} · 保留脱敏快照 {skipped_readonly} 个")
-        } else {
-            format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt}（共 {tested}）")
-        };
-        rt.push_log(
-            "节点订阅",
-            msg,
-            if ok_cnt == 0 && timeout_cnt > 0 { "告警" } else { "完成" },
-            if ok_cnt == 0 && timeout_cnt > 0 { "s2" } else { "s0" },
-            "已按并发上限 12 执行 TCP 连通性探测；只读脱敏快照节点（端口 0）已自动跳过以保留原 VPS 延迟。",
-            vec![
-                ("正常".into(), ok_cnt.to_string()),
-                ("超时".into(), timeout_cnt.to_string()),
-                ("保留快照".into(), skipped_readonly.to_string()),
-            ],
-        );
+        if ok_cnt + timeout_cnt > 0 {
+            let msg = if skipped_readonly > 0 {
+                format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt} · 保留脱敏快照 {skipped_readonly} 个")
+            } else {
+                format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt}（共 {tested}）")
+            };
+            rt.push_log(
+                "节点订阅",
+                msg,
+                if ok_cnt == 0 && timeout_cnt > 0 { "告警" } else { "完成" },
+                if ok_cnt == 0 && timeout_cnt > 0 { "s2" } else { "s0" },
+                "已按并发上限 12 执行 TCP 连通性探测；只读脱敏快照节点（端口 0）已自动跳过以保留原 VPS 延迟。",
+                vec![
+                    ("正常".into(), ok_cnt.to_string()),
+                    ("超时".into(), timeout_cnt.to_string()),
+                    ("保留快照".into(), skipped_readonly.to_string()),
+                ],
+            );
+        }
     }
     let rev = state.persist_runtime().unwrap_or(1);
     Json(json!({
@@ -2798,6 +2800,9 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
         seen_ids.insert(m.id.clone());
         let (req, err, toks, lat_s, lat_n, pts) =
             per_model.get(&m.id).copied().unwrap_or((0, 0, 0, 0, 0, 0.0));
+        if req == 0 {
+            continue;
+        }
         let rate = if req > 0 {
             (((req.saturating_sub(err)) as f64 / req as f64) * 1000.0).round() / 10.0
         } else {
@@ -2915,7 +2920,7 @@ async fn probe_model(
     }
     let now = Utc::now();
     let payload = {
-        let mut rt = state.runtime.write();
+        let rt = state.runtime.read();
         let Some(model) = rt.data.models.iter().find(|m| m.id == id).cloned() else {
             return json_err(StatusCode::NOT_FOUND, "模型不存在");
         };
@@ -2972,18 +2977,6 @@ async fn probe_model(
         } else {
             "telemetry_audit"
         };
-        rt.push_log(
-            "网关路由",
-            format!("模型探针校验完成：{}（可用账号 {avail_accs}）", model.name),
-            if avail_accs > 0 { "完成" } else { "告警" },
-            if avail_accs > 0 { "s0" } else { "s2" },
-            "已汇总目录状态、对应域可用账号及本地历史延迟采样。",
-            vec![
-                ("模型".into(), id.clone()),
-                ("可用账号".into(), avail_accs.to_string()),
-                ("平均延迟".into(), format!("{avg_latency} ms")),
-            ],
-        );
         json!({
             "model": id,
             "name": model.name,
@@ -3048,6 +3041,8 @@ async fn update_settings(
         let mut threshold_changed = false;
         let mut hot_max_conc = None;
         let mut hot_disk_bytes = None;
+        let mut changed_labels: Vec<String> = Vec::new();
+        let mut logging_changed = false;
         {
             let s = &mut rt.data.settings;
             if let Some(v) = body.threshold {
@@ -3055,57 +3050,104 @@ async fn update_settings(
                 if (s.threshold - nv).abs() > f64::EPSILON {
                     s.threshold = nv;
                     threshold_changed = true;
+                    changed_labels.push(format!("低额阈值 {nv}"));
                 }
             }
             if let Some(v) = body.refresh_hours {
-                s.refresh_hours = v.max(1);
+                let nv = v.max(1);
+                if s.refresh_hours != nv {
+                    s.refresh_hours = nv;
+                    changed_labels.push(format!("订阅周期 {nv}h"));
+                }
             }
             if let Some(v) = body.max_body_mb {
-                s.max_body_mb = if v <= 0 { 0 } else { (v as u64).clamp(1, 1024) };
-                s.app.max_body_bytes = s.max_body_mb.saturating_mul(1024 * 1024);
+                let nv = if v <= 0 { 0 } else { (v as u64).clamp(1, 1024) };
+                if s.max_body_mb != nv {
+                    s.max_body_mb = nv;
+                    s.app.max_body_bytes = nv.saturating_mul(1024 * 1024);
+                    changed_labels.push(format!("请求体上限 {}", if nv == 0 { "不限".into() } else { format!("{nv}MB") }));
+                }
             }
             if let Some(v) = body.max_concurrent {
-                s.max_concurrent = if v <= 0 { 0 } else { (v as u32).clamp(1, 512) };
-                s.app.max_concurrent = s.max_concurrent;
-                hot_max_conc = Some(s.max_concurrent);
+                let nv = if v <= 0 { 0 } else { (v as u32).clamp(1, 512) };
+                if s.max_concurrent != nv {
+                    s.max_concurrent = nv;
+                    s.app.max_concurrent = nv;
+                    hot_max_conc = Some(nv);
+                    changed_labels.push(format!("最大并发 {}", if nv == 0 { "不限".into() } else { nv.to_string() }));
+                }
             }
             if let Some(v) = body.min_disk_free_gb {
-                s.min_disk_free_gb = v.clamp(0.5, 512.0);
-                hot_disk_bytes = Some((s.min_disk_free_gb * 1024.0 * 1024.0 * 1024.0).round() as u64);
+                let nv = v.clamp(0.5, 512.0);
+                if (s.min_disk_free_gb - nv).abs() > f64::EPSILON {
+                    s.min_disk_free_gb = nv;
+                    hot_disk_bytes = Some((nv * 1024.0 * 1024.0 * 1024.0).round() as u64);
+                    changed_labels.push(format!("磁盘预留 {nv}GB"));
+                }
             }
             if let Some(v) = body.queue_timeout_sec {
-                s.queue_timeout_sec = if v <= 0 { 0 } else { (v as u64).clamp(5, 3600) };
-                s.app.queue_timeout_ms = s.queue_timeout_sec.saturating_mul(1000);
+                let nv = if v <= 0 { 0 } else { (v as u64).clamp(5, 3600) };
+                if s.queue_timeout_sec != nv {
+                    s.queue_timeout_sec = nv;
+                    s.app.queue_timeout_ms = nv.saturating_mul(1000);
+                    changed_labels.push(format!("排队超时 {}", if nv == 0 { "不限".into() } else { format!("{nv}s") }));
+                }
             }
             if let Some(v) = body.default_node_id {
-                s.default_node_id = v;
+                if s.default_node_id != v {
+                    s.default_node_id = v;
+                    changed_labels.push("默认出口".into());
+                }
             }
             if let Some(v) = body.soft_cooldown {
-                s.soft_cooldown = v;
-                s.app.soft_cooldown = v;
+                if s.soft_cooldown != v {
+                    s.soft_cooldown = v;
+                    s.app.soft_cooldown = v;
+                    changed_labels.push(format!("软冷却 {}", if v { "开" } else { "关" }));
+                }
             }
             if let Some(v) = body.sanitize_fingerprints {
-                s.sanitize_fingerprints = v;
-                s.app.sanitize_fingerprints = v;
+                if s.sanitize_fingerprints != v {
+                    s.sanitize_fingerprints = v;
+                    s.app.sanitize_fingerprints = v;
+                    changed_labels.push(format!("指纹脱敏 {}", if v { "开" } else { "关" }));
+                }
             }
             if let Some(v) = body.record_client_info {
-                s.record_client_info = v;
-                s.app.record_client_info = v;
+                if s.record_client_info != v {
+                    s.record_client_info = v;
+                    s.app.record_client_info = v;
+                    changed_labels.push(format!("客户端记录 {}", if v { "开" } else { "关" }));
+                }
             }
             if let Some(v) = body.logging_enabled {
-                s.logging_enabled = v;
-                s.app.logging_enabled = v;
+                if s.logging_enabled != v {
+                    s.logging_enabled = v;
+                    s.app.logging_enabled = v;
+                    logging_changed = true;
+                }
             }
             if let Some(v) = body.listen {
-                s.app.listen = v;
+                if s.app.listen != v {
+                    s.app.listen = v;
+                    changed_labels.push("监听地址".into());
+                }
             }
             if let Some(v) = body.upstream_endpoint {
-                s.app.upstream_endpoint = v;
+                if s.app.upstream_endpoint != v {
+                    s.app.upstream_endpoint = v;
+                    changed_labels.push("上游端点".into());
+                }
             }
             if let Some(v) = body.daily_tasks {
-                s.daily_tasks = v;
+                if s.daily_tasks != v {
+                    s.daily_tasks = v;
+                    changed_labels.push(format!("每日任务 {}", if v { "开启" } else { "暂停" }));
+                }
             }
-            s.revision += 1;
+            if !changed_labels.is_empty() || logging_changed {
+                s.revision += 1;
+            }
         }
         if let Some(v) = body.daily_tasks {
             rt.data.tasks_paused = !v;
@@ -3120,17 +3162,16 @@ async fn update_settings(
             .to_live_config()
             .validate_restart_fields(&prev_live);
         let cloned = rt.data.settings.clone();
-        rt.push_log(
-            "系统维护",
-            "系统设置已更新并热生效",
-            "完成",
-            "s0",
-            "配额阈值、并发上限、磁盘保护阈值及自动调度开关已实时应用。",
-            vec![
-                ("低额阈值".into(), format!("{}", cloned.threshold)),
-                ("最大并发".into(), if cloned.max_concurrent == 0 { "不限".into() } else { cloned.max_concurrent.to_string() }),
-            ],
-        );
+        if !changed_labels.is_empty() {
+            rt.push_log(
+                "系统",
+                format!("已保存设置：{}", changed_labels.join("、")),
+                "完成",
+                "s0",
+                "仅记录实际发生变更的配置项。",
+                vec![("变更项".into(), changed_labels.len().to_string())],
+            );
+        }
         (cloned, restart_fields, hot_max_conc, hot_disk_bytes)
     };
     if let Some(bytes) = hot_disk_bytes {
@@ -3434,25 +3475,22 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let sha_match = !state.binary_sha256.is_empty() && disk_sha == state.binary_sha256;
     let db_rev = state.store.revision().unwrap_or(0);
     let integrity_ok = sha_match && db_rev > 0;
-    {
+    if !integrity_ok {
         let mut rt = state.runtime.write();
         rt.push_log(
-            "系统维护",
-            if integrity_ok {
-                "运行完整性校验通过（SHA-256 与 SQLite WAL 正常）"
-            } else {
-                "运行完整性校验异常，请检查磁盘二进制与存储状态"
-            },
-            if integrity_ok { "完成" } else { "告警" },
-            if integrity_ok { "s0" } else { "s2" },
+            "系统",
+            "运行完整性校验异常，请检查磁盘二进制与存储状态",
+            "告警",
+            "s2",
             "已重算可执行文件 SHA-256 并校验 SQLite WAL 存储版本。",
             vec![
                 ("SHA-256匹配".into(), if sha_match { "一致".into() } else { "不一致".into() }),
                 ("存储版本".into(), db_rev.to_string()),
             ],
         );
+        drop(rt);
+        let _ = state.persist_runtime();
     }
-    let _ = state.persist_runtime();
     Json(json!({
         "current": "v4.0.0",
         "latest": "v4.0.0",

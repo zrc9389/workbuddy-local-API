@@ -781,6 +781,8 @@
       ${footHtml}
     `;
     if (!d.open) d.showModal();
+    document.documentElement.classList.add('drawer-open');
+    document.body.classList.add('drawer-open');
     const sc = d.querySelector('.drawer-scroll');
     if (sc) sc.scrollTop = 0;
     $('drawer-close').onclick = isSub ? popDrawer : closeDrawer;
@@ -816,6 +818,8 @@
         if (tooltip.parentElement !== document.body) document.body.appendChild(tooltip);
         d.close();
         d.classList.remove('closing');
+        document.documentElement.classList.remove('drawer-open');
+        document.body.classList.remove('drawer-open');
       }
     };
     if (reducedMotion()) { done(); return; }
@@ -2085,7 +2089,6 @@
       <div class="page-head">
         <div><h1>任务管理</h1></div>
         <div class="head-actions">
-          <button type="button" class="btn" id="tasks-pause-btn" data-paused="${String(!!state.maintMeta.paused)}" data-action="toggle-tasks-pause">${icon(state.maintMeta.paused ? 'play' : 'pause', 14)}<span>${state.maintMeta.paused ? '已暂停调度' : '自动调度中'}</span></button>
           <div class="hold-group">
             <button type="button" class="hold-btn" data-hold-action="run-all-tasks">
               <svg class="hold-ring" viewBox="0 0 18 18"><circle class="bg" cx="9" cy="9" r="6.5"/><circle class="fg" cx="9" cy="9" r="6.5"/></svg>
@@ -2275,20 +2278,16 @@
       const enterCls = silent ? '' : (gridOnly ? 'morph-item' : 'stagger');
       return `
         <article class="panel spotlight node-card ${enterCls} ${n.st === 'free' ? 'is-free' : ''} ${isTimeout ? 'is-timeout' : ''} ${hiddenCls}" style="--i:${Math.min(i, 24)}" data-node-idx="${n.idx}" tabindex="0">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1">
-              <div class="node-flag">${icon('node', 16)}</div>
-              <div style="min-width:0;flex:1"><h3 style="font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(n.name)}</h3></div>
-            </div>
-            <div class="node-badge-slot">${isTimeout ? pill('超时', 's1') : n.st === 'occupied' ? pill('已分配', 's2') : pill('可分配', 's0')}</div>
+          <div style="display:flex;align-items:center;gap:10px;min-width:0">
+            <div class="node-flag">${icon('node', 16)}</div>
+            <div style="min-width:0;flex:1"><h3 style="font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(n.name)}</h3></div>
           </div>
           <div style="display:grid;gap:6px">
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px"><span class="muted">延迟</span><b class="mono" style="color:${latColor};min-width:56px;text-align:right">${isTimeout ? '超时' : n.ping + ' ms'}</b></div>
             <div class="node-meter-slot">${isTimeout ? '' : `<div class="stacked-meter thin" style="width:100%"><span class="sm-seg" style="width:${latPct}%;background:${latColor}"></span></div>`}</div>
           </div>
           <div class="node-owner-bar">
-            <span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${n.bound ? esc(n.bound.name) : '空闲可用'}</span>
-            <span class="mono" style="font-size:11px;flex:none;color:${n.bound ? 'var(--warn)' : 'var(--accent)'}">${n.bound ? '已分配' : '可分配'}</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${n.bound ? 'var(--ink)' : 'var(--dim)'};font-weight:${n.bound ? '560' : '400'}">${n.bound ? esc(n.bound.name) : '未分配'}</span>
           </div>
         </article>
       `;
@@ -2796,7 +2795,7 @@
             </section>
             <section class="panel set-card stagger" style="--i:1">
               <div class="set-card-head">
-                <div style="display:flex;align-items:center;gap:8px"><h3>安卓端接入地址</h3>${pill(isCustomEp ? '自定义' : '自动侦测', isCustomEp ? 's5' : 's0')}</div>
+                <div><h3>安卓端接入地址</h3></div>
                 ${!s.endpointEditing ? `<div style="display:flex;gap:6px"><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(effEndpoint)}">复制</button><button type="button" class="btn btn-sm" data-action="edit-mobile-endpoint">修改</button></div>` : ''}
               </div>
               ${s.endpointEditing ? `
@@ -5035,11 +5034,19 @@
   $('cmdk-find-ico').innerHTML = icon('find', 16);
   $('toggle-pwd').innerHTML = icon('eye', 16);
 
+  let foldSettleTimer = null;
   $('fold-menu').onclick = () => {
+    document.body.classList.add('is-folding');
     document.body.classList.toggle('fold');
     persistPreferences();
-    syncNavSlider(false);
-    setTimeout(() => { if (state.page === 'overview') syncSvgViewBox(); positionSegments(); positionSubnav(); syncNavSlider(false); }, 300);
+    clearTimeout(foldSettleTimer);
+    foldSettleTimer = setTimeout(() => {
+      syncNavSlider(false);
+      document.body.classList.remove('is-folding');
+      if (state.page === 'overview') syncSvgViewBox();
+      positionSegments();
+      positionSubnav();
+    }, 310);
   };
   $('open-menu').onclick = () => document.body.classList.toggle('menu-open');
   $('veil').onclick = () => document.body.classList.remove('menu-open');
@@ -5444,14 +5451,6 @@
         setTxtDiff('ov-hit-tok', fmtTok(hitTok));
         setTxtDiff('ov-cache-pts', fmt(state.cache.points || 0));
       } else if (state.page === 'tasks') {
-        const pb = $('tasks-pause-btn');
-        if (pb) {
-          const wantPaused = String(!!state.maintMeta.paused);
-          if (pb.dataset.paused !== wantPaused) {
-            pb.dataset.paused = wantPaused;
-            pb.innerHTML = `${icon(state.maintMeta.paused ? 'play' : 'pause', 14)}<span>${state.maintMeta.paused ? '已暂停调度' : '自动调度中'}</span>`;
-          }
-        }
         updateTasksLiveInPlace(true);
       } else if (state.page === 'people' && !isTyping) {
         const t = totals();

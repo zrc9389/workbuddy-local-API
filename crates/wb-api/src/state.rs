@@ -981,8 +981,14 @@ impl ControlRuntime {
     }
 
     pub fn sort_logs(&mut self, now: DateTime<Utc>) {
-        // 移除历史遗留的手动刷新噪音日志，并统一归一化分类标签
-        self.data.logs.retain(|e| e.msg != "本地快照刷新完成 · 0 次上游请求");
+        // 移除历史遗留噪音日志（刷新快照、完整性校验通过、空测速、模型探针），并统一归一化分类标签
+        self.data.logs.retain(|e| {
+            let m = e.msg.as_str();
+            !m.contains("本地快照刷新完成")
+                && !m.contains("运行完整性校验通过")
+                && !m.contains("节点并发测速完成 · 正常 0 / 超时 0")
+                && !m.contains("模型探针校验完成")
+        });
         let mut items: Vec<LogEntry> = self.data.logs.drain(..).collect();
         for e in &mut items {
             let norm = canonical_log_category(if e.category.is_empty() { &e.log_type } else { &e.category });
@@ -1724,7 +1730,14 @@ impl ControlRuntime {
                 "checkin" | "activity" => (7 * 60 + 30, 22 * 60, 0),
                 "travel" => (7 * 60 + 30, 11 * 60 + 20, 8 * 60),
                 "growth" => (90, 23 * 60 + 40, 0),
-                "night" | "blackcat" => (23 * 60 + 15, 24 * 60 + 6 * 60 + 30, 0),
+                // If rebuilding past midnight inside the active night window (00:00–06:59 CST), anchor to previous evening 23:15 so normal accounts stay runnable.
+                "night" | "blackcat" => {
+                    if cst_now_dt(now).hour() < 7 {
+                        (-45, 6 * 60 + 30, 0)
+                    } else {
+                        (23 * 60 + 15, 24 * 60 + 6 * 60 + 30, 0)
+                    }
+                }
                 _ => (8 * 60, 22 * 60, 0),
             };
             let span = (end_min - start_min).max(1);
@@ -1914,7 +1927,13 @@ impl AppState {
                 persisted.settings.max_concurrent as usize,
             )))
         };
-        let log_seq = persisted.logs.len() as u64 + 1;
+        let log_seq = persisted
+            .logs
+            .iter()
+            .filter_map(|l| l.id.strip_prefix("LOG-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(persisted.logs.len() as u64)
+            + 1;
         let now = Utc::now();
         let mut runtime = ControlRuntime {
             data: persisted,
@@ -1939,6 +1958,17 @@ impl AppState {
         runtime.evaluate_task_windows(now);
         runtime.sort_models_by_usage();
         runtime.sort_logs(now);
+        let missing_any_slot = runtime.data.accounts.iter().any(|a| {
+            runtime
+                .data
+                .tasks
+                .iter()
+                .any(|t| !t.schedule_slots.iter().any(|s| s.uid == a.uid))
+        });
+        if missing_any_slot {
+            runtime.rebuild_schedule_slots(now);
+            runtime.evaluate_task_windows(now);
+        }
         // Normalize legacy stored account names (strip area codes including bare 852/86 prefixes).
         for acc in &mut runtime.data.accounts {
             let clean = normalize_account_name(&acc.name);
