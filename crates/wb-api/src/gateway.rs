@@ -70,7 +70,7 @@ impl Drop for SpoolFileGuard {
 struct ActiveStreamGuard {
     state: Arc<AppState>,
     uid: Option<String>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     _egress_permit: Option<wb_egress::EgressGuardPermit>,
 }
 
@@ -118,11 +118,11 @@ async fn handle_inference(
     protocol: GatewayProtocol,
 ) -> Response {
     let started = Instant::now();
-    let (max_body_bytes, queue_timeout_ms) = {
+    let (max_body_bytes, queue_timeout_sec) = {
         let rt = state.runtime.read();
         (
-            (rt.data.settings.max_body_mb.max(1)) * 1024 * 1024,
-            (rt.data.settings.queue_timeout_sec.max(1)) * 1000,
+            rt.data.settings.max_body_mb.saturating_mul(1024 * 1024),
+            rt.data.settings.queue_timeout_sec,
         )
     };
 
@@ -166,28 +166,42 @@ async fn handle_inference(
         Err((code, kind, msg)) => return error_resp(code, kind, &msg),
     };
 
-    // FIFO fair concurrency queue via Tokio Semaphore + timeout.
-    let permit = match tokio::time::timeout(
-        Duration::from_millis(queue_timeout_ms),
-        state.gateway_sem.clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(p)) => p,
-        Ok(Err(_)) => {
-            return error_resp(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "gateway_closed",
-                "推理队列已关闭",
-            );
-        }
-        Err(_) => {
-            return error_resp(
-                StatusCode::TOO_MANY_REQUESTS,
-                "queue_timeout",
-                "推理并发队列等待超时",
-            );
-        }
+    // FIFO fair concurrency queue via hot-swappable Tokio Semaphore (None = unlimited).
+    let sem_opt = state.gateway_sem.read().clone();
+    let permit = match sem_opt {
+        None => None,
+        Some(sem) if queue_timeout_sec == 0 => match sem.acquire_owned().await {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return error_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gateway_closed",
+                    "推理队列已关闭",
+                );
+            }
+        },
+        Some(sem) => match tokio::time::timeout(
+            Duration::from_secs(queue_timeout_sec),
+            sem.acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => Some(p),
+            Ok(Err(_)) => {
+                return error_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gateway_closed",
+                    "推理队列已关闭",
+                );
+            }
+            Err(_) => {
+                return error_resp(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "queue_timeout",
+                    "推理并发队列等待超时",
+                );
+            }
+        },
     };
 
     let is_global_model = ingested.model.contains("claude") || ingested.model.contains("gpt");
@@ -312,13 +326,14 @@ async fn handle_inference(
                 }
             };
             let base = active_acc.upstream_base(override_ep.as_deref());
+            let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
             match state
                 .upstream
                 .chat_completions_stream(
                     &base,
                     &cred.access_token,
                     upstream_body.clone(),
-                    active_acc.proxy_url.as_deref(),
+                    eff_proxy.as_deref(),
                 )
                 .await
             {
@@ -587,7 +602,7 @@ async fn ingest_streaming_body(
             )
         })?;
         total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-        if total_bytes > max_body_bytes {
+        if max_body_bytes > 0 && total_bytes > max_body_bytes {
             if let Some(p) = spill_path.take() {
                 let _ = std::fs::remove_file(p);
             }
@@ -818,15 +833,14 @@ fn record_gateway_failure(
 ) {
     let mut rt = state.runtime.write();
     rt.data.requests_24h += 1;
+    let soft_cd = rt.data.settings.soft_cooldown;
     let cst_hour = ((now + chrono::Duration::hours(8)).hour() as usize) % 24;
     if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
         acc.failed += 1;
         if let Some(b) = acc.hourly_24h.get_mut(cst_hour) {
             b.failed += 1;
         }
-        if status == Some(403) {
-            acc.status = "cooldown".into();
-        } else if status == Some(429) {
+        if soft_cd && (status == Some(403) || status == Some(429)) {
             acc.status = "cooldown".into();
         }
     }

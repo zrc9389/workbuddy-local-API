@@ -89,6 +89,7 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         // Models
         .route("/panel/api/models", get(get_models))
         .route("/panel/api/models/refresh", post(refresh_models))
+        .route("/panel/api/models/{id}/probe", post(probe_model))
         .route("/panel/api/model_probes", get(get_model_probes))
         // Credits / Usage / Logs
         .route("/panel/api/credits", get(get_credits))
@@ -786,6 +787,13 @@ async fn update_account(
             return conflict;
         }
         let mut reenabled = false;
+        let prev_status = rt.data.accounts[idx].status.clone();
+        if body.disabled.is_some() && (prev_status == "locked" || prev_status == "banned") {
+            return json_err(
+                StatusCode::CONFLICT,
+                "该账号处于令牌隔离或封禁状态，无法直接切换，请重新授权登录恢复",
+            );
+        }
         {
             let acc = &mut rt.data.accounts[idx];
             if let Some(name) = body.name {
@@ -923,14 +931,28 @@ async fn bind_account(
             }
             let acc_name = rt.data.accounts[acc_idx].name.clone();
             let node_name = rt.data.nodes[node_idx].name.clone();
+            let node_lat = rt.data.nodes[node_idx].latency_ms;
+            let node_uri = rt.data.nodes[node_idx].uri.clone();
             rt.data.nodes[node_idx].account_uid = Some(uid.clone());
-            rt.data.nodes[node_idx].account_name = Some(acc_name);
+            rt.data.nodes[node_idx].account_name = Some(acc_name.clone());
             rt.data.nodes[node_idx].status = "occupied".into();
             rt.data.nodes[node_idx].revision += 1;
 
             rt.data.accounts[acc_idx].node_id = Some(nid.clone());
-            rt.data.accounts[acc_idx].node_name = node_name;
+            rt.data.accounts[acc_idx].node_name = node_name.clone();
+            rt.data.accounts[acc_idx].latency_ms = node_lat;
+            if crate::state::ControlRuntime::is_usable_proxy_uri(&node_uri) {
+                rt.data.accounts[acc_idx].proxy_url = Some(node_uri);
+            }
             rt.data.accounts[acc_idx].revision += 1;
+            rt.push_log(
+                "节点订阅",
+                format!("账号 {acc_name} 已绑定出口节点 {node_name}"),
+                "完成",
+                "s0",
+                "1:1 独占绑定已同步至内存路由表与 SQLite WAL。",
+                vec![("账号".into(), uid.clone()), ("节点".into(), nid.clone())],
+            );
             (rt.data.accounts[acc_idx].clone(), Some(nid.clone()))
         } else {
             for n in &mut rt.data.nodes {
@@ -940,9 +962,20 @@ async fn bind_account(
                     n.status = "idle".into();
                 }
             }
+            let acc_name = rt.data.accounts[acc_idx].name.clone();
             rt.data.accounts[acc_idx].node_id = None;
             rt.data.accounts[acc_idx].node_name = "默认出口".into();
+            rt.data.accounts[acc_idx].latency_ms = None;
+            rt.data.accounts[acc_idx].proxy_url = None;
             rt.data.accounts[acc_idx].revision += 1;
+            rt.push_log(
+                "节点订阅",
+                format!("账号 {acc_name} 已解除出口节点绑定"),
+                "完成",
+                "s0",
+                "已释放独占节点占用并切回默认出口策略。",
+                vec![("账号".into(), uid.clone())],
+            );
             (rt.data.accounts[acc_idx].clone(), None)
         }
     };
@@ -1136,6 +1169,8 @@ async fn import_accounts(
 #[derive(Deserialize)]
 struct OAuthStartReq {
     realm: Option<String>,
+    node_id: Option<String>,
+    name: Option<String>,
 }
 
 async fn oauth_start(
@@ -1146,28 +1181,74 @@ async fn oauth_start(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
+    if state
+        .no_auto_upstream
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return json_err(
+            StatusCode::CONFLICT,
+            "当前实例处于 --no-auto-upstream 安全隔离模式，禁止向上游发起实机 OAuth 登录",
+        );
+    }
     let realm = match body.realm.as_deref() {
-        Some("cn_personal") | Some("CN") => AccountRealm::CnPersonal,
-        _ => AccountRealm::Global,
+        Some("global") | Some("GLOBAL") => AccountRealm::Global,
+        _ => AccountRealm::CnPersonal,
     };
-    let id = format!("oauth_{}", Uuid::new_v4().simple());
-    let url = format!("https://oauth.workbuddy.local/authorize?session={id}");
+    let realm_str = if realm == AccountRealm::Global {
+        "global"
+    } else {
+        "cn"
+    };
+    let proxy_opt = {
+        let rt = state.runtime.read();
+        body.node_id
+            .as_deref()
+            .and_then(|nid| rt.resolve_node_proxy(nid))
+            .or_else(|| {
+                rt.data
+                    .settings
+                    .default_node_id
+                    .as_deref()
+                    .and_then(|nid| rt.resolve_node_proxy(nid))
+            })
+    };
+    let Some(proxy) = proxy_opt else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "请先选择有效的代理出口节点（严禁 VPS 直连上游发起 OAuth 登录）",
+        );
+    };
+    state
+        .panel_upstream_calls
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = match state.upstream.oauth_start(realm_str, &proxy).await {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("发起 OAuth 登录失败: {e}")),
+    };
+    let id = started.state.clone();
     let sess = OAuthLoginSession {
         id: id.clone(),
+        state_token: started.state,
         realm,
-        url: url.clone(),
+        url: started.auth_url.clone(),
         status: "pending".into(),
         created_at: Utc::now(),
         completed_uid: None,
+        node_id: body.node_id.filter(|s| !s.is_empty()),
+        proxy_url: Some(proxy),
+        custom_name: body.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
     };
-    state
-        .runtime
-        .write()
-        .oauth_sessions
-        .insert(id.clone(), sess);
+    {
+        let mut rt = state.runtime.write();
+        let now = Utc::now();
+        rt.oauth_sessions
+            .retain(|_, v| (now - v.created_at).num_seconds() < 900);
+        rt.oauth_sessions.insert(id.clone(), sess);
+    }
     Json(json!({
         "id": id,
-        "url": url,
+        "state": id,
+        "url": started.auth_url,
         "status": "pending",
         "realm": realm
     }))
@@ -1176,7 +1257,8 @@ async fn oauth_start(
 
 #[derive(Deserialize)]
 struct OAuthPollQuery {
-    id: String,
+    id: Option<String>,
+    state: Option<String>,
 }
 
 async fn oauth_poll(
@@ -1187,17 +1269,180 @@ async fn oauth_poll(
     if let Err(e) = require_session(&state, &headers) {
         return e;
     }
-    let rt = state.runtime.read();
-    match rt.oauth_sessions.get(&q.id) {
-        Some(s) => Json(json!({
-            "id": s.id,
-            "status": s.status,
-            "uid": s.completed_uid,
-            "realm": s.realm,
-        }))
-        .into_response(),
-        None => json_err(StatusCode::NOT_FOUND, "OAuth 会话不存在或已过期"),
+    let key = q.id.or(q.state).unwrap_or_default();
+    if key.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "缺少 OAuth 会话标识");
     }
+    let sess = {
+        let rt = state.runtime.read();
+        rt.oauth_sessions.get(&key).cloned()
+    };
+    let Some(sess) = sess else {
+        return json_err(StatusCode::NOT_FOUND, "OAuth 会话不存在或已过期");
+    };
+    if sess.status == "done" {
+        return Json(json!({
+            "id": sess.id,
+            "done": true,
+            "status": "done",
+            "uid": sess.completed_uid,
+            "realm": sess.realm,
+        }))
+        .into_response();
+    }
+    let Some(proxy) = sess.proxy_url.clone() else {
+        return json_err(StatusCode::BAD_REQUEST, "OAuth 会话缺少代理出口配置");
+    };
+    let realm_str = if sess.realm == AccountRealm::Global {
+        "global"
+    } else {
+        "cn"
+    };
+    let tok_opt = match state
+        .upstream
+        .oauth_poll_token(realm_str, &sess.state_token, &proxy)
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("OAuth 轮询失败: {e}")),
+    };
+    let Some(tok) = tok_opt else {
+        return Json(json!({
+            "id": sess.id,
+            "done": false,
+            "status": "pending",
+            "uid": serde_json::Value::Null,
+            "realm": sess.realm,
+        }))
+        .into_response();
+    };
+    let acct = match state
+        .upstream
+        .oauth_fetch_account(realm_str, &sess.state_token, &tok.access_token, &proxy)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("获取账号信息失败: {e}")),
+    };
+    if validate_uid(&acct.uid).is_err() {
+        return json_err(StatusCode::BAD_GATEWAY, "上游返回非法 UID，已拒绝落盘");
+    }
+    let expires_at = if tok.expires_in > 0 {
+        Some(Utc::now().timestamp() + tok.expires_in)
+    } else {
+        None
+    };
+    let cred = Credential {
+        uid: acct.uid.clone(),
+        access_token: tok.access_token,
+        refresh_token: if tok.refresh_token.is_empty() {
+            None
+        } else {
+            Some(tok.refresh_token)
+        },
+        expires_at,
+    };
+    if let Err(e) = state.creds.save(&cred) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("凭证落盘失败: {e}"));
+    }
+    let display_name = sess
+        .custom_name
+        .clone()
+        .or_else(|| {
+            if acct.nickname.is_empty() {
+                None
+            } else {
+                Some(crate::state::normalize_account_name(&acct.nickname))
+            }
+        })
+        .unwrap_or_else(|| acct.uid.clone());
+    let bind_node_id = sess.node_id.clone();
+    {
+        let mut rt = state.runtime.write();
+        rt.data.deleted_blacklist.remove(&acct.uid);
+        if let Some(existing) = rt.data.accounts.iter_mut().find(|a| a.uid == acct.uid) {
+            existing.disabled = false;
+            existing.status = "healthy".into();
+            existing.domain = if tok.domain.is_empty() {
+                existing.domain.clone()
+            } else {
+                Some(tok.domain.clone())
+            };
+            existing.proxy_url = Some(proxy.clone());
+            if !display_name.is_empty() {
+                existing.name = display_name.clone();
+            }
+            existing.revision += 1;
+        } else {
+            let mut acc = ManagedAccount::new(
+                acct.uid.clone(),
+                display_name.clone(),
+                sess.realm,
+                "healthy",
+            );
+            acc.domain = if tok.domain.is_empty() {
+                None
+            } else {
+                Some(tok.domain.clone())
+            };
+            acc.enterprise_id = if acct.enterprise_id.is_empty() {
+                None
+            } else {
+                Some(acct.enterprise_id.clone())
+            };
+            acc.proxy_url = Some(proxy.clone());
+            rt.data.accounts.push(acc);
+        }
+        if let Some(ref nid) = bind_node_id {
+            if let Some(node_idx) = rt.data.nodes.iter().position(|n| n.id == *nid) {
+                let nname = rt.data.nodes[node_idx].name.clone();
+                let nlat = rt.data.nodes[node_idx].latency_ms;
+                for n in &mut rt.data.nodes {
+                    if n.account_uid.as_deref() == Some(acct.uid.as_str()) {
+                        n.account_uid = None;
+                        n.account_name = None;
+                        n.status = "idle".into();
+                    }
+                }
+                rt.data.nodes[node_idx].account_uid = Some(acct.uid.clone());
+                rt.data.nodes[node_idx].account_name = Some(display_name.clone());
+                rt.data.nodes[node_idx].status = "occupied".into();
+                if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == acct.uid) {
+                    a.node_id = Some(nid.clone());
+                    a.node_name = nname;
+                    a.latency_ms = nlat;
+                }
+            }
+        }
+        if let Some(s) = rt.oauth_sessions.get_mut(&key) {
+            s.status = "done".into();
+            s.completed_uid = Some(acct.uid.clone());
+        }
+        rt.sync_account_pool();
+        rt.rebuild_schedule_slots(Utc::now());
+        rt.evaluate_task_windows(Utc::now());
+        rt.push_log(
+            "账号状态",
+            format!("OAuth 授权登录成功：{display_name}"),
+            "完成",
+            "s0",
+            "新凭证已原子落盘并热加入账号池与任务排程。",
+            vec![("账号".into(), acct.uid.clone())],
+        );
+    }
+    if let Some(nid) = bind_node_id {
+        let _ = state.egress.bind_route(&format!("acct:{}", acct.uid), nid);
+    }
+    let _ = state.persist_runtime();
+    Json(json!({
+        "id": key,
+        "done": true,
+        "status": "done",
+        "uid": acct.uid,
+        "name": display_name,
+        "realm": sess.realm,
+    }))
+    .into_response()
 }
 
 async fn get_egress(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1278,21 +1523,39 @@ async fn add_subscription(
         return e;
     }
     let sub_id = format!("sub-{}", Uuid::new_v4().simple());
-    let name = body.name.unwrap_or_else(|| "自定义订阅".into());
-    let url = body.url.unwrap_or_default();
-    let mut parsed_nodes: Vec<NodeSpec> = Vec::new();
-    if let Some(raw) = body.content.as_deref() {
-        if let Ok(parsed) = parse_subscription(&sub_id, raw) {
-            parsed_nodes = parsed.nodes;
+    let name = body.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "自定义订阅".into());
+    let url = body.url.unwrap_or_default().trim().to_string();
+    let content_str = if let Some(raw) = body.content.filter(|s| !s.trim().is_empty()) {
+        raw
+    } else if !url.is_empty() {
+        if state
+            .no_auto_upstream
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return json_err(
+                StatusCode::CONFLICT,
+                "当前实例处于 --no-auto-upstream 安全隔离模式，禁止直连远程订阅 URL（可粘贴订阅内容导入）",
+            );
         }
-    }
+        match state.upstream.fetch_subscription_body(&url).await {
+            Ok(txt) => txt,
+            Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("拉取远程订阅失败: {e}")),
+        }
+    } else {
+        return json_err(StatusCode::BAD_REQUEST, "请提供订阅 URL 或粘贴订阅节点内容");
+    };
+
+    let parsed_nodes: Vec<NodeSpec> = match parse_subscription(&sub_id, &content_str) {
+        Ok(parsed) => parsed.nodes,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("订阅内容解析失败: {e}")),
+    };
     if !parsed_nodes.is_empty() {
-        let _ = state.egress.upsert_nodes(parsed_nodes.clone()).await;
+        let _ = state.egress.upsert_nodes_force(parsed_nodes.clone(), true).await;
     }
 
     let sub = ManagedSubscription {
         id: sub_id.clone(),
-        name,
+        name: name.clone(),
         url,
         node_count: parsed_nodes.len(),
         updated_at: Utc::now(),
@@ -1310,7 +1573,7 @@ async fn add_subscription(
                     .to_ascii_lowercase();
                 rt.data.nodes.push(ManagedNode {
                     id: ns.id,
-                    name: ns.name,
+                    name: ns.name.clone(),
                     uri: ns.endpoint,
                     protocol,
                     region: "订阅".into(),
@@ -1326,6 +1589,14 @@ async fn add_subscription(
             }
         }
         rt.data.subscriptions.push(sub.clone());
+        rt.push_log(
+            "节点订阅",
+            format!("新增订阅 {name} · 导入 {} 个节点", sub.node_count),
+            "完成",
+            "s0",
+            "订阅及解析节点已持久化至 SQLite WAL 并同步至内嵌代理引擎。",
+            vec![("订阅".into(), sub_id)],
+        );
     }
     let _ = state.persist_runtime();
     Json(serde_json::to_value(sub).unwrap_or_default()).into_response()
@@ -1381,12 +1652,51 @@ async fn delete_subscription(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
-    {
+    let (removed_name, removed_idle, detached_bound) = {
         let mut rt = state.runtime.write();
+        let name = rt
+            .data
+            .subscriptions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| id.clone());
+        let before = rt.data.nodes.len();
+        let mut detached = 0usize;
+        rt.data.nodes.retain_mut(|n| {
+            if n.subscription_id.as_deref() == Some(id.as_str()) {
+                if n.account_uid.is_some() {
+                    n.subscription_id = None;
+                    detached += 1;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+        let removed_idle = before.saturating_sub(rt.data.nodes.len());
         rt.data.subscriptions.retain(|s| s.id != id);
-    }
+        rt.push_log(
+            "节点订阅",
+            format!("已删除订阅 {name}（移除 {removed_idle} 个空闲节点，保留 {detached} 个已绑定节点）"),
+            "完成",
+            "s0",
+            "已绑定账号的节点已解除订阅归属以保障账号出口不断流。",
+            vec![("订阅".into(), id)],
+        );
+        (name, removed_idle, detached)
+    };
     let rev = state.persist_runtime().unwrap_or(1);
-    Json(json!({ "revision": rev, "deleted": true })).into_response()
+    Json(json!({
+        "revision": rev,
+        "deleted": true,
+        "name": removed_name,
+        "removed_nodes": removed_idle,
+        "detached_bound_nodes": detached_bound
+    }))
+    .into_response()
 }
 
 async fn refresh_subscription(
@@ -1397,8 +1707,69 @@ async fn refresh_subscription(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
+    let sub_url = {
+        let rt = state.runtime.read();
+        let Some(sub) = rt.data.subscriptions.iter().find(|s| s.id == id) else {
+            return json_err(StatusCode::NOT_FOUND, "订阅不存在");
+        };
+        sub.url.clone()
+    };
+    let mut fetched_nodes: Option<Vec<NodeSpec>> = None;
+    if sub_url.starts_with("http://") || sub_url.starts_with("https://") {
+        if state
+            .no_auto_upstream
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return json_err(
+                StatusCode::CONFLICT,
+                "当前实例处于 --no-auto-upstream 安全隔离模式，禁止直连拉取远程订阅",
+            );
+        }
+        match state.upstream.fetch_subscription_body(&sub_url).await {
+            Ok(txt) => match parse_subscription(&id, &txt) {
+                Ok(parsed) => {
+                    let _ = state.egress.upsert_nodes_force(parsed.nodes.clone(), true).await;
+                    fetched_nodes = Some(parsed.nodes);
+                }
+                Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("订阅解析失败: {e}")),
+            },
+            Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("拉取订阅失败: {e}")),
+        }
+    }
     let updated = {
         let mut rt = state.runtime.write();
+        if let Some(specs) = fetched_nodes {
+            for ns in specs {
+                if let Some(existing) = rt.data.nodes.iter_mut().find(|n| n.id == ns.id) {
+                    existing.name = ns.name;
+                    existing.uri = ns.endpoint;
+                    existing.subscription_id = Some(id.clone());
+                    existing.revision += 1;
+                } else {
+                    let protocol = ns
+                        .endpoint
+                        .split("://")
+                        .next()
+                        .unwrap_or("direct")
+                        .to_ascii_lowercase();
+                    rt.data.nodes.push(ManagedNode {
+                        id: ns.id,
+                        name: ns.name,
+                        uri: ns.endpoint,
+                        protocol,
+                        region: "订阅".into(),
+                        status: "idle".into(),
+                        latency_ms: None,
+                        account_uid: None,
+                        account_name: None,
+                        subscription_id: Some(id.clone()),
+                        revision: 1,
+                        node_history: Vec::new(),
+                        sampled_at: None,
+                    });
+                }
+            }
+        }
         let count = rt
             .data
             .nodes
@@ -1413,11 +1784,11 @@ async fn refresh_subscription(
         sub.revision += 1;
         let cloned = sub.clone();
         rt.push_log(
-            "网关",
+            "节点订阅",
             format!("订阅 {} 已刷新 · {} 个节点", cloned.name, count),
             "完成",
             "s0",
-            "节点计数与订阅时间戳已同步至本地存储。",
+            "节点清单与订阅时间戳已同步至本地 SQLite WAL。",
             vec![("订阅".into(), id)],
         );
         cloned
@@ -1687,14 +2058,20 @@ async fn run_maintenance(
             }
         }
     }
-    let allow_live = body.live.unwrap_or(false)
-        || !state
-            .no_auto_upstream
-            .load(std::sync::atomic::Ordering::Relaxed);
+    let no_auto = state
+        .no_auto_upstream
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if no_auto && !state.local_gateway_echo && !body.live.unwrap_or(false) {
+        return json_err(
+            StatusCode::CONFLICT,
+            "当前实例处于 --no-auto-upstream 安全隔离模式，已拦截实机上游任务执行（防止与生产 VPS 冲突）",
+        );
+    }
+    let allow_live = body.live.unwrap_or(false) || !no_auto;
 
     let only_failed = body.only_failed.unwrap_or(false);
     let incremental = body.incremental.unwrap_or(true) && !only_failed;
-    let (accounts_snapshot, target_keys, slot_states_by_task, override_ep) = {
+    let (accounts_snapshot, target_keys, slot_states_by_task, override_ep, proxy_by_uid) = {
         let rt = state.runtime.read();
         let exclude: Vec<String> = body.exclude.clone().unwrap_or_default();
         let keys: Vec<String> = if let Some(ref t) = body.task {
@@ -1713,11 +2090,18 @@ async fn run_maintenance(
                 slot_map.insert((t.key.clone(), s.uid.clone()), s.state.clone());
             }
         }
+        let proxy_map: HashMap<String, Option<String>> = rt
+            .data
+            .accounts
+            .iter()
+            .map(|a| (a.uid.clone(), rt.resolve_account_proxy(a)))
+            .collect();
         (
             rt.data.accounts.clone(),
             keys,
             slot_map,
             rt.data.settings.app.upstream_endpoint.clone(),
+            proxy_map,
         )
     };
 
@@ -1739,20 +2123,42 @@ async fn run_maintenance(
     };
 
     let mut live_outcomes: HashMap<(String, String), TaskExecutionOutcome> = HashMap::new();
+    let mut skip_reasons: HashMap<(String, String), &'static str> = HashMap::new();
     let mut live_executed = 0usize;
     if allow_live && !state.local_gateway_echo {
         for key in &target_keys {
             let Some(kind) = parse_task_kind(key) else { continue };
-            if kind == TaskKind::Token || kind == TaskKind::Blackcat {
+            if kind == TaskKind::Token {
                 continue;
             }
             for acc in &accounts_snapshot {
-                // 停用、令牌隔离、封号账号按原机制严格不额外执行
                 if !should_run_acc(key, acc) {
                     continue;
                 }
-                let Ok(Some(cred)) = state.creds.load(&acc.uid) else { continue };
+                if acc.realm != AccountRealm::CnPersonal || acc.enterprise_id.is_some() {
+                    skip_reasons.insert((key.clone(), acc.uid.clone()), "国际版/企业账号跳过个人成长任务");
+                    continue;
+                }
+                let Ok(Some(cred)) = state.creds.load(&acc.uid) else {
+                    live_outcomes.insert(
+                        (key.clone(), acc.uid.clone()),
+                        TaskExecutionOutcome {
+                            succeeded: false,
+                            verified: false,
+                            ..TaskExecutionOutcome::default()
+                        },
+                    );
+                    continue;
+                };
                 if cred.access_token.is_empty() {
+                    live_outcomes.insert(
+                        (key.clone(), acc.uid.clone()),
+                        TaskExecutionOutcome {
+                            succeeded: false,
+                            verified: false,
+                            ..TaskExecutionOutcome::default()
+                        },
+                    );
                     continue;
                 }
                 // Only invoke live upstream if explicit live=true OR account has a real domain/override
@@ -1760,29 +2166,36 @@ async fn run_maintenance(
                     continue;
                 }
                 let base = acc.upstream_base(override_ep.as_deref());
+                let proxy = proxy_by_uid.get(&acc.uid).and_then(|x| x.as_deref());
                 let res = match kind {
                     TaskKind::Checkin => {
                         state
                             .upstream
-                            .run_daily_checkin(&base, &cred.access_token, acc.proxy_url.as_deref())
+                            .run_daily_checkin(&base, &cred.access_token, proxy)
                             .await
                     }
                     TaskKind::Activity => {
                         state
                             .upstream
-                            .run_activity_report(&base, &cred.access_token, acc.proxy_url.as_deref())
+                            .run_activity_report(&base, &cred.access_token, proxy)
                             .await
                     }
                     TaskKind::Travel => {
                         state
                             .upstream
-                            .run_travel_check(&base, &cred.access_token, acc.proxy_url.as_deref())
+                            .run_travel_check(&base, &cred.access_token, proxy)
                             .await
                     }
                     TaskKind::Growth => {
                         state
                             .upstream
-                            .run_growth_check(&base, &cred.access_token, acc.proxy_url.as_deref())
+                            .run_growth_check(&base, &cred.access_token, proxy)
+                            .await
+                    }
+                    TaskKind::Blackcat => {
+                        state
+                            .upstream
+                            .run_night_chat(&base, &cred.access_token, proxy)
                             .await
                     }
                     _ => continue,
@@ -1821,6 +2234,10 @@ async fn run_maintenance(
                     if !should_run_acc(key, acc) {
                         continue;
                     }
+                    if skip_reasons.contains_key(&(key.clone(), acc.uid.clone())) {
+                        outcome_map.insert(acc.uid.clone(), "skipped");
+                        continue;
+                    }
                     let outcome = live_outcomes
                         .remove(&(key.clone(), acc.uid.clone()))
                         .unwrap_or(TaskExecutionOutcome {
@@ -1857,12 +2274,18 @@ async fn run_maintenance(
                     }
                     if let Some(&st) = outcome_map.get(&slot.uid) {
                         slot.state = st.into();
+                        if st == "waiting_claim" && task.key == "travel" && slot.second_at.is_none() {
+                            slot.second_at = Some(now + chrono::Duration::hours(8));
+                        }
+                        if let Some(reason) = skip_reasons.get(&(key.clone(), slot.uid.clone())) {
+                            slot.reason = (*reason).into();
+                        }
                     }
                 }
                 task.duration = if live_executed > 0 {
                     "实机完成".into()
                 } else {
-                    "12 ms".into()
+                    "本地校验".into()
                 };
             }
         }
@@ -1904,11 +2327,21 @@ async fn pause_maintenance(State(state): State<Arc<AppState>>, headers: HeaderMa
         let mut rt = state.runtime.write();
         rt.data.tasks_paused = !rt.data.tasks_paused;
         let p = rt.data.tasks_paused;
+        rt.data.settings.daily_tasks = !p;
+        rt.data.settings.revision += 1;
         rt.evaluate_task_windows(Utc::now());
+        rt.push_log(
+            "任务执行",
+            if p { "已暂停自动每日任务调度" } else { "已恢复自动每日任务调度" },
+            "完成",
+            if p { "s2" } else { "s0" },
+            "任务页调度开关已与系统设置自动每日任务开关双向同步。",
+            vec![("自动调度".into(), if p { "已暂停".into() } else { "已开启".into() })],
+        );
         p
     };
     let rev = state.persist_runtime().unwrap_or(1);
-    Json(json!({ "revision": rev, "paused": paused })).into_response()
+    Json(json!({ "revision": rev, "paused": paused, "dailyTasks": !paused })).into_response()
 }
 
 async fn get_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2371,6 +2804,103 @@ async fn get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     Json(serde_json::to_value(&rt.data.settings).unwrap_or_default()).into_response()
 }
 
+async fn probe_model(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let now = Utc::now();
+    let payload = {
+        let mut rt = state.runtime.write();
+        let Some(model) = rt.data.models.iter().find(|m| m.id == id).cloned() else {
+            return json_err(StatusCode::NOT_FOUND, "模型不存在");
+        };
+        let target_global = model.realm.eq_ignore_ascii_case("GLOBAL");
+        let avail_accs = rt
+            .data
+            .accounts
+            .iter()
+            .filter(|a| {
+                !a.disabled
+                    && (a.status == "healthy" || a.force_enabled)
+                    && (if target_global {
+                        a.realm == AccountRealm::Global
+                    } else {
+                        a.realm != AccountRealm::Global
+                    })
+            })
+            .count();
+        let mut req_sum = 0u64;
+        let mut err_sum = 0u64;
+        let mut lat_sum = 0u64;
+        let mut lat_cnt = 0u64;
+        for b in &rt.data.usage_buckets {
+            if b.model == id {
+                req_sum += b.requests;
+                err_sum += b.errors;
+                lat_sum += b.latency_sum_ms;
+                lat_cnt += b.latency_count;
+            }
+        }
+        let avg_latency = if lat_cnt > 0 {
+            lat_sum / lat_cnt
+        } else if !model.trend.is_empty() {
+            model.trend.iter().sum::<u64>() / model.trend.len() as u64
+        } else {
+            model.ttft
+        };
+        let success_rate = if req_sum > 0 {
+            (((req_sum.saturating_sub(err_sum)) as f64 / req_sum as f64) * 1000.0).round() / 10.0
+        } else {
+            100.0
+        };
+        let probes: Vec<Value> = model
+            .trend
+            .iter()
+            .enumerate()
+            .map(|(i, ms)| json!({ "sample": i + 1, "latency_ms": ms, "status": "ok" }))
+            .collect();
+        let mode = if state
+            .no_auto_upstream
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            "local_health_check"
+        } else {
+            "telemetry_audit"
+        };
+        rt.push_log(
+            "网关路由",
+            format!("模型探针校验完成：{}（可用账号 {avail_accs}）", model.name),
+            if avail_accs > 0 { "完成" } else { "告警" },
+            if avail_accs > 0 { "s0" } else { "s2" },
+            "已汇总目录状态、对应域可用账号及本地历史延迟采样。",
+            vec![
+                ("模型".into(), id.clone()),
+                ("可用账号".into(), avail_accs.to_string()),
+                ("平均延迟".into(), format!("{avg_latency} ms")),
+            ],
+        );
+        json!({
+            "model": id,
+            "name": model.name,
+            "realm": model.realm,
+            "available_accounts": avail_accs,
+            "ttft_ms": model.ttft,
+            "avg_latency_ms": avg_latency,
+            "success_rate": success_rate,
+            "request_count": req_sum.max(model.request_count),
+            "probes": probes,
+            "mode": mode,
+            "checked_at": now
+        })
+    };
+    let _ = state.persist_runtime();
+    Json(payload).into_response()
+}
+
 #[derive(Deserialize)]
 struct UpdateSettingsReq {
     expected_revision: Option<u64>,
@@ -2380,13 +2910,13 @@ struct UpdateSettingsReq {
     #[serde(rename = "dailyTasks")]
     daily_tasks: Option<bool>,
     #[serde(rename = "maxBodyMb")]
-    max_body_mb: Option<u64>,
+    max_body_mb: Option<i64>,
     #[serde(rename = "maxConcurrent")]
-    max_concurrent: Option<u32>,
+    max_concurrent: Option<i64>,
     #[serde(rename = "minDiskFreeGb")]
-    min_disk_free_gb: Option<u64>,
+    min_disk_free_gb: Option<f64>,
     #[serde(rename = "queueTimeoutSec")]
-    queue_timeout_sec: Option<u64>,
+    queue_timeout_sec: Option<i64>,
     default_node_id: Option<Option<String>>,
     soft_cooldown: Option<bool>,
     sanitize_fingerprints: Option<bool>,
@@ -2404,7 +2934,7 @@ async fn update_settings(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
-    let (updated, restart_fields) = {
+    let (updated, restart_fields, hot_max_conc, hot_disk_bytes) = {
         let mut rt = state.runtime.write();
         let prev_live = rt.data.settings.to_live_config();
         if let Err(conflict) = check_revision(
@@ -2414,63 +2944,104 @@ async fn update_settings(
         ) {
             return conflict;
         }
-        let s = &mut rt.data.settings;
-        if let Some(v) = body.threshold {
-            s.threshold = v;
-        }
-        if let Some(v) = body.refresh_hours {
-            s.refresh_hours = v.max(1);
+        let mut threshold_changed = false;
+        let mut hot_max_conc = None;
+        let mut hot_disk_bytes = None;
+        {
+            let s = &mut rt.data.settings;
+            if let Some(v) = body.threshold {
+                let nv = v.max(0.0);
+                if (s.threshold - nv).abs() > f64::EPSILON {
+                    s.threshold = nv;
+                    threshold_changed = true;
+                }
+            }
+            if let Some(v) = body.refresh_hours {
+                s.refresh_hours = v.max(1);
+            }
+            if let Some(v) = body.max_body_mb {
+                s.max_body_mb = if v <= 0 { 0 } else { (v as u64).clamp(1, 1024) };
+                s.app.max_body_bytes = s.max_body_mb.saturating_mul(1024 * 1024);
+            }
+            if let Some(v) = body.max_concurrent {
+                s.max_concurrent = if v <= 0 { 0 } else { (v as u32).clamp(1, 512) };
+                s.app.max_concurrent = s.max_concurrent;
+                hot_max_conc = Some(s.max_concurrent);
+            }
+            if let Some(v) = body.min_disk_free_gb {
+                s.min_disk_free_gb = v.clamp(0.5, 512.0);
+                hot_disk_bytes = Some((s.min_disk_free_gb * 1024.0 * 1024.0 * 1024.0).round() as u64);
+            }
+            if let Some(v) = body.queue_timeout_sec {
+                s.queue_timeout_sec = if v <= 0 { 0 } else { (v as u64).clamp(5, 3600) };
+                s.app.queue_timeout_ms = s.queue_timeout_sec.saturating_mul(1000);
+            }
+            if let Some(v) = body.default_node_id {
+                s.default_node_id = v;
+            }
+            if let Some(v) = body.soft_cooldown {
+                s.soft_cooldown = v;
+                s.app.soft_cooldown = v;
+            }
+            if let Some(v) = body.sanitize_fingerprints {
+                s.sanitize_fingerprints = v;
+                s.app.sanitize_fingerprints = v;
+            }
+            if let Some(v) = body.record_client_info {
+                s.record_client_info = v;
+                s.app.record_client_info = v;
+            }
+            if let Some(v) = body.logging_enabled {
+                s.logging_enabled = v;
+                s.app.logging_enabled = v;
+            }
+            if let Some(v) = body.listen {
+                s.app.listen = v;
+            }
+            if let Some(v) = body.upstream_endpoint {
+                s.app.upstream_endpoint = v;
+            }
+            if let Some(v) = body.daily_tasks {
+                s.daily_tasks = v;
+            }
+            s.revision += 1;
         }
         if let Some(v) = body.daily_tasks {
-            s.daily_tasks = v;
             rt.data.tasks_paused = !v;
             rt.evaluate_task_windows(Utc::now());
         }
-        let s = &mut rt.data.settings;
-        if let Some(v) = body.max_body_mb {
-            s.max_body_mb = v.clamp(1, 256);
-            s.app.max_body_bytes = s.max_body_mb * 1024 * 1024;
+        if threshold_changed {
+            rt.reevaluate_low_quota();
         }
-        if let Some(v) = body.max_concurrent {
-            s.max_concurrent = v.clamp(1, 128);
-            s.app.max_concurrent = s.max_concurrent;
-        }
-        if let Some(v) = body.min_disk_free_gb {
-            s.min_disk_free_gb = v.clamp(1, 512);
-        }
-        if let Some(v) = body.queue_timeout_sec {
-            s.queue_timeout_sec = v.clamp(5, 600);
-            s.app.queue_timeout_ms = s.queue_timeout_sec * 1000;
-        }
-        if let Some(v) = body.default_node_id {
-            s.default_node_id = v;
-        }
-        if let Some(v) = body.soft_cooldown {
-            s.soft_cooldown = v;
-            s.app.soft_cooldown = v;
-        }
-        if let Some(v) = body.sanitize_fingerprints {
-            s.sanitize_fingerprints = v;
-            s.app.sanitize_fingerprints = v;
-        }
-        if let Some(v) = body.record_client_info {
-            s.record_client_info = v;
-            s.app.record_client_info = v;
-        }
-        if let Some(v) = body.logging_enabled {
-            s.logging_enabled = v;
-            s.app.logging_enabled = v;
-        }
-        if let Some(v) = body.listen {
-            s.app.listen = v;
-        }
-        if let Some(v) = body.upstream_endpoint {
-            s.app.upstream_endpoint = v;
-        }
-        s.revision += 1;
-        let restart_fields = s.to_live_config().validate_restart_fields(&prev_live);
-        (s.clone(), restart_fields)
+        let restart_fields = rt
+            .data
+            .settings
+            .to_live_config()
+            .validate_restart_fields(&prev_live);
+        let cloned = rt.data.settings.clone();
+        rt.push_log(
+            "系统维护",
+            "系统设置已更新并热生效",
+            "完成",
+            "s0",
+            "配额阈值、并发上限、磁盘保护阈值及自动调度开关已实时应用。",
+            vec![
+                ("低额阈值".into(), format!("{}", cloned.threshold)),
+                ("最大并发".into(), if cloned.max_concurrent == 0 { "不限".into() } else { cloned.max_concurrent.to_string() }),
+            ],
+        );
+        (cloned, restart_fields, hot_max_conc, hot_disk_bytes)
     };
+    if let Some(bytes) = hot_disk_bytes {
+        state.sysmon.set_min_disk_free_bytes(bytes);
+    }
+    if let Some(mc) = hot_max_conc {
+        *state.gateway_sem.write() = if mc == 0 {
+            None
+        } else {
+            Some(Arc::new(tokio::sync::Semaphore::new(mc as usize)))
+        };
+    }
     let _ = state.persist_runtime();
     let mut val = serde_json::to_value(updated).unwrap_or_default();
     if let Some(obj) = val.as_object_mut() {
@@ -2749,11 +3320,46 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     if let Err(e) = require_session(&state, &headers) {
         return e;
     }
+    use sha2::{Digest, Sha256};
+    use wb_storage::Repository;
+    let disk_sha = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| {
+            let digest = Sha256::digest(&bytes);
+            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        })
+        .unwrap_or_default();
+    let sha_match = !state.binary_sha256.is_empty() && disk_sha == state.binary_sha256;
+    let db_rev = state.store.revision().unwrap_or(0);
+    let integrity_ok = sha_match && db_rev > 0;
+    {
+        let mut rt = state.runtime.write();
+        rt.push_log(
+            "系统维护",
+            if integrity_ok {
+                "运行完整性校验通过（SHA-256 与 SQLite WAL 正常）"
+            } else {
+                "运行完整性校验异常，请检查磁盘二进制与存储状态"
+            },
+            if integrity_ok { "完成" } else { "告警" },
+            if integrity_ok { "s0" } else { "s2" },
+            "已重算可执行文件 SHA-256 并校验 SQLite WAL 存储版本。",
+            vec![
+                ("SHA-256匹配".into(), if sha_match { "一致".into() } else { "不一致".into() }),
+                ("存储版本".into(), db_rev.to_string()),
+            ],
+        );
+    }
+    let _ = state.persist_runtime();
     Json(json!({
         "current": "v4.0.0",
         "latest": "v4.0.0",
         "update_available": false,
         "self_update_supported": false,
+        "integrity_ok": integrity_ok,
+        "sha256_match": sha_match,
+        "db_revision": db_rev,
         "checked_at": Utc::now()
     }))
     .into_response()

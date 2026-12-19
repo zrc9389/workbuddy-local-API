@@ -4,6 +4,7 @@
   let csrfToken = '';
   let settingsRevision = 1;
   let pairingRevision = 1;
+  let preferencesRevision = 1;
   let isLive = false;
 
   async function api(path, { method = 'GET', body, expectedRevision, timeoutMs = 15000 } = {}) {
@@ -70,6 +71,9 @@
     get pairingRevision() {
       return pairingRevision;
     },
+    get preferencesRevision() {
+      return preferencesRevision;
+    },
     async getSession() {
       try {
         const s = await api('/auth/session', { timeoutMs: 6000 });
@@ -100,7 +104,7 @@
       });
     },
     async syncAll() {
-      const [overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7] =
+      const [overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7, preferences] =
         await Promise.all([
           api('/panel/api/overview'),
           api('/panel/api/egress'),
@@ -113,10 +117,12 @@
           api('/panel/api/version'),
           api('/panel/api/routing/recent'),
           api('/panel/api/credits/history?range=7D'),
+          api('/panel/api/preferences').catch(() => ({ revision: 1, preferences: {} })),
         ]);
       if (settings && settings.revision != null) settingsRevision = settings.revision;
       if (pairing && pairing.revision != null) pairingRevision = pairing.revision;
-      return { overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7 };
+      if (preferences && preferences.revision != null) preferencesRevision = preferences.revision;
+      return { overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7, preferences };
     },
     async refreshSnapshot() {
       return api('/panel/api/refresh', { method: 'POST', body: {} });
@@ -151,8 +157,12 @@
     async refreshAccountCredits(uid) {
       return api(`/panel/api/accounts/${encodeURIComponent(uid)}/refresh`, { method: 'POST', body: {} });
     },
-    async startOAuth(realm = 'cn_personal') {
-      return api('/panel/api/login/start', { method: 'POST', body: { realm } });
+    async startOAuth(payload = 'cn_personal') {
+      const body = typeof payload === 'string' ? { realm: payload } : payload;
+      return api('/panel/api/login/start', { method: 'POST', body });
+    },
+    async pollOAuth(id) {
+      return api(`/panel/api/login/poll?id=${encodeURIComponent(id)}`);
     },
     async testNode(id) {
       return api(`/panel/api/egress/nodes/${encodeURIComponent(id)}/test`, { method: 'POST', body: {} });
@@ -164,11 +174,47 @@
         expectedRevision: rev,
       });
     },
+    async addSubscription(payload) {
+      return api('/panel/api/egress/subscriptions', { method: 'POST', body: payload });
+    },
+    async updateSubscription(id, patch, rev) {
+      return api(`/panel/api/egress/subscriptions/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: patch,
+        expectedRevision: rev,
+      });
+    },
+    async deleteSubscription(id) {
+      return api(`/panel/api/egress/subscriptions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        body: {},
+      });
+    },
     async refreshSubscription(id) {
       return api(`/panel/api/egress/subscriptions/${encodeURIComponent(id)}/refresh`, { method: 'POST', body: {} });
     },
+    async togglePauseMaintenance() {
+      return api('/panel/api/maintenance/pause', { method: 'POST', body: {} });
+    },
+    async getPreferences() {
+      const res = await api('/panel/api/preferences');
+      if (res && res.revision != null) preferencesRevision = res.revision;
+      return res;
+    },
+    async savePreferences(prefs) {
+      const res = await api('/panel/api/preferences', {
+        method: 'POST',
+        body: { ...(prefs || {}) },
+        expectedRevision: preferencesRevision,
+      });
+      if (res && res.revision != null) preferencesRevision = res.revision;
+      return res;
+    },
     async getModelProbes(modelId) {
       return api(`/panel/api/model_probes?model=${encodeURIComponent(modelId)}`);
+    },
+    async probeModel(modelId) {
+      return api(`/panel/api/models/${encodeURIComponent(modelId)}/probe`, { method: 'POST', body: {} });
     },
     async getCreditHistory(range = '7D') {
       return api(`/panel/api/credits/history?range=${encodeURIComponent(range)}`);

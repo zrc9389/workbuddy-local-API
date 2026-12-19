@@ -353,7 +353,7 @@ mod integration_tests {
             runtime: base.runtime.clone(),
             routing_tx: base.routing_tx.clone(),
             mobile_revoke_tx: base.mobile_revoke_tx.clone(),
-            gateway_sem: base.gateway_sem.clone(),
+            gateway_sem: parking_lot::RwLock::new(base.gateway_sem.read().clone()),
             auth_sem: base.auth_sem.clone(),
             upstream: base.upstream.clone(),
             no_auto_upstream: base.no_auto_upstream.clone(),
@@ -582,6 +582,275 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_hot_reload_locked_guard_pause_sync_prefs_subs_probe_integrity() {
+        let (dir, state) = test_state();
+        let app = build_main_router(state.clone());
+
+        // Login
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"admin-password-123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = json_body(resp).await["csrf_token"].as_str().unwrap().to_string();
+
+        // Import healthy account + locked account + node + model
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"accounts": [
+                            {"uid": "acc_ok_1", "name": "正常号", "realm": "cn_personal", "access_token": "tok_1", "credits": 150.0},
+                            {"uid": "acc_lock_1", "name": "隔离号", "realm": "cn_personal", "access_token": "tok_2", "credits": 500.0}
+                        ]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        {
+            let mut rt = state.runtime.write();
+            if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == "acc_lock_1") {
+                a.status = "locked".into();
+            }
+            rt.data.models.push(state::ManagedModel {
+                id: "m-probe-1".into(),
+                name: "Probe Model".into(),
+                realm: "CN".into(),
+                tier: "Auto".into(),
+                ctx: "128K".into(),
+                out: "16K".into(),
+                ttft: 120,
+                color: "#3fb97a".into(),
+                trend: vec![100, 120],
+                synced: "12:00".into(),
+                request_count: 5,
+            });
+        }
+
+        // 1. Locked account toggle MUST be rejected with 409
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/panel/api/meta/accounts/acc_lock_1")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"disabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // 2. Settings hot reload: unlimited (0), float minDiskFreeGb (1.5), threshold -> low_quota
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/panel/api/settings")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "maxBodyMb": 0,
+                            "maxConcurrent": 0,
+                            "queueTimeoutSec": 0,
+                            "minDiskFreeGb": 1.5,
+                            "threshold": 200.0
+                        }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sj = json_body(resp).await;
+        assert_eq!(sj["maxBodyMb"], 0);
+        assert_eq!(sj["maxConcurrent"], 0);
+        assert_eq!(sj["queueTimeoutSec"], 0);
+        assert_eq!(sj["minDiskFreeGb"], 1.5);
+        assert!(state.gateway_sem.read().is_none(), "maxConcurrent=0 must remove semaphore limit");
+        assert_eq!(
+            state.runtime.read().data.accounts.iter().find(|a| a.uid == "acc_ok_1").unwrap().status,
+            "low_quota",
+            "threshold change must immediately reevaluate low_quota"
+        );
+
+        // 3. pause_maintenance syncs settings.dailyTasks bidirectionally
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/maintenance/pause")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pj = json_body(resp).await;
+        assert_eq!(pj["paused"], true);
+        assert_eq!(pj["dailyTasks"], false);
+        assert_eq!(state.runtime.read().data.settings.daily_tasks, false);
+
+        // 4. Preferences persistence
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/preferences")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"hideTimeoutNodes": true, "rtProtocol": "Claude"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/panel/api/preferences")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let pref_j = json_body(resp).await;
+        assert_eq!(pref_j["preferences"]["hideTimeoutNodes"], true);
+        assert_eq!(pref_j["preferences"]["rtProtocol"], "Claude");
+
+        // 5. Subscription add (content) + delete removes idle nodes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/egress/subscriptions")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"name": "测试订阅", "content": "http://proxy.example.com:18080"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sub_j = json_body(resp).await;
+        let sub_id = sub_j["id"].as_str().unwrap().to_string();
+        assert_eq!(sub_j["node_count"], 1);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/panel/api/egress/subscriptions/{sub_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let del_sub = json_body(resp).await;
+        assert_eq!(del_sub["removed_nodes"], 1);
+
+        // 6. Model probe endpoint returns structured telemetry
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/models/m-probe-1/probe")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let probe_j = json_body(resp).await;
+        assert_eq!(probe_j["model"], "m-probe-1");
+        assert_eq!(probe_j["avg_latency_ms"], 110);
+
+        // 7. Version check runs real SHA-256 + DB revision verification
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/panel/api/version/check")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let vc = json_body(resp).await;
+        assert_eq!(vc["sha256_match"], true);
+        assert!(vc["db_revision"].as_u64().unwrap() > 0);
+
+        // 8. --no-auto-upstream strictly rejects run_maintenance with 409 (no fake success)
+        state.no_auto_upstream.store(true, std::sync::atomic::Ordering::Relaxed);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/maintenance/run")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"task":"checkin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

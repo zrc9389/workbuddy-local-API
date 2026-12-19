@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc,
@@ -280,6 +280,8 @@ pub struct ManagedAccount {
     #[serde(default)]
     pub hourly_24h: Vec<HourlyBucket>,
     #[serde(default)]
+    pub daily_credits: BTreeMap<String, f64>,
+    #[serde(default)]
     pub hist7: Vec<f64>,
     #[serde(default)]
     pub hist30: Vec<f64>,
@@ -322,6 +324,7 @@ impl ManagedAccount {
                     failed: 0,
                 })
                 .collect(),
+            daily_credits: BTreeMap::new(),
             hist7: Vec::new(),
             hist30: Vec::new(),
             packages: Vec::new(),
@@ -583,7 +586,7 @@ pub struct SettingsRecord {
     #[serde(rename = "maxConcurrent")]
     pub max_concurrent: u32,
     #[serde(rename = "minDiskFreeGb")]
-    pub min_disk_free_gb: u64,
+    pub min_disk_free_gb: f64,
     #[serde(rename = "queueTimeoutSec")]
     pub queue_timeout_sec: u64,
     pub default_node_id: Option<String>,
@@ -603,7 +606,7 @@ impl SettingsRecord {
             daily_tasks: true,
             max_body_mb: (app.max_body_bytes / (1024 * 1024)).max(1),
             max_concurrent: app.max_concurrent.max(1),
-            min_disk_free_gb: 1,
+            min_disk_free_gb: 1.0,
             queue_timeout_sec: (app.queue_timeout_ms / 1000).max(1),
             default_node_id: None,
             soft_cooldown: app.soft_cooldown,
@@ -633,11 +636,19 @@ pub struct PairingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthLoginSession {
     pub id: String,
+    #[serde(default)]
+    pub state_token: String,
     pub realm: AccountRealm,
     pub url: String,
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub completed_uid: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub custom_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -802,6 +813,10 @@ impl ControlRuntime {
         extra: Vec<(String, String)>,
     ) {
         let now = Utc::now();
+        let tone_str = tone;
+        if !self.data.settings.logging_enabled && tone_str != "s1" {
+            return;
+        }
         self.log_seq += 1;
         let norm_cat = canonical_log_category(category);
         let (norm_status, level) = canonical_log_meta(tone);
@@ -1291,13 +1306,69 @@ impl ControlRuntime {
             .retain(|uid, _| active_uids.contains(uid));
     }
 
+    pub fn is_usable_proxy_uri(uri: &str) -> bool {
+        let trimmed = uri.trim();
+        let Ok(u) = url::Url::parse(trimmed) else {
+            return false;
+        };
+        matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h")
+            && u.host_str().is_some_and(|h| !h.is_empty())
+            && u.port_or_known_default().is_some_and(|p| p > 0)
+            && !trimmed.ends_with(":0")
+            && !trimmed.contains(":0#")
+    }
+
+    pub fn resolve_node_proxy(&self, node_id: &str) -> Option<String> {
+        self.data
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .map(|n| n.uri.clone())
+            .filter(|u| Self::is_usable_proxy_uri(u))
+    }
+
+    pub fn resolve_account_proxy(&self, acc: &ManagedAccount) -> Option<String> {
+        if let Some(nid) = acc.node_id.as_deref() {
+            if let Some(u) = self.resolve_node_proxy(nid) {
+                return Some(u);
+            }
+        }
+        if let Some(def_nid) = self.data.settings.default_node_id.as_deref() {
+            if let Some(u) = self.resolve_node_proxy(def_nid) {
+                return Some(u);
+            }
+        }
+        acc.proxy_url
+            .clone()
+            .filter(|u| Self::is_usable_proxy_uri(u))
+    }
+
+    pub fn reevaluate_low_quota(&mut self) {
+        let threshold = self.data.settings.threshold;
+        for acc in &mut self.data.accounts {
+            if acc.disabled || acc.status == "locked" || acc.status == "banned" || acc.status == "cooldown" {
+                continue;
+            }
+            let low = threshold > 0.0
+                && acc.credits_known
+                && acc.credits.is_some_and(|c| c < threshold);
+            if low && !acc.force_enabled {
+                acc.status = "low_quota".into();
+            } else if acc.status == "low_quota" {
+                acc.status = "healthy".into();
+            }
+        }
+        self.sync_account_pool();
+        self.evaluate_task_windows(Utc::now());
+    }
+
     pub fn record_credit_snapshot(&mut self, now: DateTime<Utc>) {
         if self.data.accounts.is_empty() {
             return;
         }
         let day = cst_date(now).format("%Y-%m-%d").to_string();
         let total: f64 = self.data.accounts.iter().filter_map(|a| a.credits).sum();
-        self.data.credit_snapshots.insert(day, total);
+        self.data.credit_snapshots.insert(day.clone(), total);
         // Keep at most 60 daily snapshots.
         if self.data.credit_snapshots.len() > 60 {
             let mut keys: Vec<String> = self.data.credit_snapshots.keys().cloned().collect();
@@ -1305,6 +1376,23 @@ impl ControlRuntime {
             while keys.len() > 60 {
                 let oldest = keys.remove(0);
                 self.data.credit_snapshots.remove(&oldest);
+            }
+        }
+        for acc in &mut self.data.accounts {
+            if let Some(c) = acc.credits {
+                acc.daily_credits.insert(day.clone(), (c * 10.0).round() / 10.0);
+                while acc.daily_credits.len() > 60 {
+                    if let Some(first_key) = acc.daily_credits.keys().next().cloned() {
+                        acc.daily_credits.remove(&first_key);
+                    } else {
+                        break;
+                    }
+                }
+                let vals: Vec<f64> = acc.daily_credits.values().copied().collect();
+                let start30 = vals.len().saturating_sub(30);
+                let start7 = vals.len().saturating_sub(7);
+                acc.hist30 = vals[start30..].to_vec();
+                acc.hist7 = vals[start7..].to_vec();
             }
         }
     }
@@ -1452,7 +1540,7 @@ pub struct AppState {
     pub runtime: Arc<RwLock<ControlRuntime>>,
     pub routing_tx: broadcast::Sender<RoutingEvent>,
     pub mobile_revoke_tx: broadcast::Sender<String>,
-    pub gateway_sem: Arc<Semaphore>,
+    pub gateway_sem: RwLock<Option<Arc<Semaphore>>>,
     pub auth_sem: Arc<Semaphore>,
     pub upstream: LiveUpstreamClient,
     pub no_auto_upstream: Arc<AtomicBool>,
@@ -1514,6 +1602,10 @@ impl AppState {
             }
             None => PersistedRuntime::default_with_config(config.clone(), mobile_port),
         };
+        let min_disk_bytes =
+            (persisted.settings.min_disk_free_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0).round() as u64;
+        sysmon.set_min_disk_free_bytes(min_disk_bytes);
+        persisted.tasks_paused = !persisted.settings.daily_tasks;
         let db_rev = store.revision().unwrap_or(1).max(1);
         if persisted.revision < db_rev {
             persisted.revision = db_rev;
@@ -1521,7 +1613,13 @@ impl AppState {
         if persisted.hourly_requests_24h.len() != 24 {
             persisted.hourly_requests_24h = vec![0; 24];
         }
-        let max_concurrent = persisted.settings.max_concurrent.max(1) as usize;
+        let max_concurrent_opt = if persisted.settings.max_concurrent == 0 {
+            None
+        } else {
+            Some(Arc::new(Semaphore::new(
+                persisted.settings.max_concurrent as usize,
+            )))
+        };
         let log_seq = persisted.logs.len() as u64 + 1;
         let now = Utc::now();
         let mut runtime = ControlRuntime {
@@ -1589,7 +1687,7 @@ impl AppState {
             runtime: Arc::new(RwLock::new(runtime)),
             routing_tx,
             mobile_revoke_tx,
-            gateway_sem: Arc::new(Semaphore::new(max_concurrent)),
+            gateway_sem: RwLock::new(max_concurrent_opt),
             auth_sem: Arc::new(Semaphore::new(4)),
             upstream: LiveUpstreamClient::new(),
             no_auto_upstream: Arc::new(AtomicBool::new(false)),
@@ -1628,6 +1726,37 @@ impl AppState {
 
     pub fn panel_upstream_call_count(&self) -> u64 {
         self.panel_upstream_calls.load(Ordering::Relaxed)
+    }
+
+    pub async fn sync_egress_from_runtime(&self) {
+        use wb_egress::{EgressDialer, NodeSpec};
+        let (specs, bindings): (Vec<NodeSpec>, Vec<(String, String)>) = {
+            let rt = self.runtime.read();
+            let specs = rt
+                .data
+                .nodes
+                .iter()
+                .map(|n| NodeSpec {
+                    id: n.id.clone(),
+                    name: n.name.clone(),
+                    endpoint: n.uri.clone(),
+                    official: false,
+                })
+                .collect();
+            let bindings = rt
+                .data
+                .accounts
+                .iter()
+                .filter_map(|a| a.node_id.as_ref().map(|nid| (format!("acct:{}", a.uid), nid.clone())))
+                .collect();
+            (specs, bindings)
+        };
+        if !specs.is_empty() {
+            let _ = self.egress.upsert_nodes_force(specs, true).await;
+        }
+        for (rk, nid) in bindings {
+            let _ = self.egress.bind_route(&rk, nid);
+        }
     }
 }
 

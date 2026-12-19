@@ -86,6 +86,9 @@
     selVer: 'v4.0.0',
     accAddTab: 'oauth',
     oauthLink: '',
+    oauthSessionId: '',
+    oauthStatus: '',
+    oauthRealm: 'cn_personal',
     uploadedFileName: '',
     uploadedFileObj: null,
     nodeQuery: '',
@@ -95,7 +98,7 @@
     ptsHeroRange: '7D',
     ptsDrawerRange: '7D',
     creditHistory: { '7D': [], '30D': [] },
-    maintMeta: { server_cst_date: '', night_window_active: false, today_credits_gained: 0 },
+    maintMeta: { server_cst_date: '', night_window_active: false, today_credits_gained: 0, paused: false },
     versionInfo: null,
     cache: { input_tokens: 0, cached_tokens: 0, points: 0 },
     taskFilter: 'all',
@@ -120,9 +123,40 @@
     rtActiveCount: 0,
     rtQps: 0,
     rtFeed: [],
+    rtModelIds: [],
+    rtAccUids: [],
     startedAt: Date.now(),
     host: { cpu: [], mem: [], memTotal: 0, up: [], down: [] }
   };
+
+  let oauthPollTimer = null;
+  const stopOAuthPolling = () => {
+    if (oauthPollTimer) {
+      clearInterval(oauthPollTimer);
+      oauthPollTimer = null;
+    }
+  };
+  let prefSaveTimer = null;
+  const persistPreferences = () => {
+    if (!window.WB_BRIDGE?.isLive) return;
+    clearTimeout(prefSaveTimer);
+    prefSaveTimer = setTimeout(() => {
+      window.WB_BRIDGE.savePreferences({
+        hideTimeoutNodes: !!state.hideTimeoutNodes,
+        rtProtocol: state.rtProtocol,
+        accSort: state.accSort,
+        accDir: state.accDir,
+        ovVolRange: state.ovVolRange,
+        usageRange: state.usageRange,
+        ptsHeroRange: state.ptsHeroRange,
+        ptsDrawerRange: state.ptsDrawerRange,
+        sidebarFold: document.body.classList.contains('fold')
+      }).catch(() => {});
+    }, 300);
+  };
+  const SUB_DETAILS = [];
+  let lastAccSig = '';
+  const computeAccSig = () => state.accounts.map(a => `${a.uid}:${a.s}:${a.credit}:${a.ok}:${a.bad}:${a.ping}:${a.nodeId}`).join('|');
 
   const fmtMem = mb => (mb < 100 ? `${Number(mb).toFixed(2)} MB` : `${Math.round(mb).toLocaleString('en-US')} MB`);
   const fmtRate = kbps => {
@@ -179,14 +213,29 @@
         state.maintMeta = {
           server_cst_date: snap.maintenance.server_cst_date || '',
           night_window_active: !!snap.maintenance.night_window_active,
-          today_credits_gained: Number(snap.maintenance.today_credits_gained || 0)
+          today_credits_gained: Number(snap.maintenance.today_credits_gained || 0),
+          paused: !!snap.maintenance.paused
         };
+      }
+      if (snap.preferences?.preferences && typeof snap.preferences.preferences === 'object') {
+        const pf = snap.preferences.preferences;
+        if (typeof pf.hideTimeoutNodes === 'boolean') state.hideTimeoutNodes = pf.hideTimeoutNodes;
+        if (pf.rtProtocol === 'OpenAI' || pf.rtProtocol === 'Claude') state.rtProtocol = pf.rtProtocol;
+        if (pf.accSort === 'id' || pf.accSort === 'credit') state.accSort = pf.accSort;
+        if (pf.accDir === 1 || pf.accDir === -1) state.accDir = pf.accDir;
+        if (pf.ovVolRange === '6H' || pf.ovVolRange === '24H') state.ovVolRange = pf.ovVolRange;
+        if (pf.usageRange === '6H' || pf.usageRange === '24H') state.usageRange = pf.usageRange;
+        if (pf.ptsHeroRange === '7D' || pf.ptsHeroRange === '30D') state.ptsHeroRange = pf.ptsHeroRange;
+        if (pf.ptsDrawerRange === '7D' || pf.ptsDrawerRange === '30D') state.ptsDrawerRange = pf.ptsDrawerRange;
+        if (typeof pf.sidebarFold === 'boolean') document.body.classList.toggle('fold', pf.sidebarFold);
       }
 
       if (Array.isArray(eg.subscriptions)) {
+        SUB_DETAILS.length = 0;
         SUB_LINKS.length = 0;
         SUB_LINKS.push({ id: 'all', name: '全部订阅' });
         eg.subscriptions.forEach(s => {
+          SUB_DETAILS.push(s);
           SUB_LINKS.push({ id: s.id, name: `${s.name} (${s.node_count ?? 0})` });
         });
         if (state.nodeSub !== 'all' && !SUB_LINKS.some(x => x.id === state.nodeSub)) {
@@ -349,7 +398,7 @@
         }
       }
 
-      if (st.threshold != null) {
+      if (st.threshold != null && !state.settingsDirty) {
         state.settings.threshold = st.threshold;
         state.settings.refreshHours = st.refreshHours ?? state.settings.refreshHours;
         state.settings.dailyTasks = st.dailyTasks ?? state.settings.dailyTasks;
@@ -358,6 +407,7 @@
         state.settings.minDiskFreeGb = st.minDiskFreeGb ?? state.settings.minDiskFreeGb;
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
       }
+      lastAccSig = computeAccSig();
 
       if (pr.spki) {
         state.settings.spki = pr.spki;
@@ -407,8 +457,8 @@
         state.host.down = [Number(tel.net_down_kbps || 0)];
       }
 
-      if ($('side-conn-label')) $('side-conn-label').textContent = `Rust 4.0 · ${tel.rss_mb != null ? Number(tel.rss_mb).toFixed(1) + ' MB' : '在线'}`;
-      if ($('side-ver-label') && state.versionInfo?.version) $('side-ver-label').textContent = `${state.versionInfo.version} · Rust`;
+      if ($('side-conn-label')) $('side-conn-label').textContent = tel.rss_mb != null ? `${Number(tel.rss_mb).toFixed(1)} MB` : '在线';
+      if ($('side-ver-label') && state.versionInfo?.version) $('side-ver-label').textContent = state.versionInfo.version;
       drawMenu(false);
       if (rerender) navTo(state.page);
       return true;
@@ -691,6 +741,7 @@
     renderDrawerView(drawerStack[drawerStack.length - 1], 'pop-in');
   }
   function closeDrawer() {
+    stopOAuthPolling();
     const d = $('drawer');
     drawerStack.length = 0;
     if (!d.open || d.classList.contains('closing')) return;
@@ -937,9 +988,100 @@
   /* ========================================================================
      4. REAL-TIME SSE ROUTING TOPOLOGY (IDLE GATEWAY ONLY / LIVE EXPAND)
      ======================================================================== */
+  const MAX_RT_COL_ITEMS = 8;
   const rtEngine = { rafId: null, es: null, beams: [], resizeObs: null, flashTimers: new Map() };
-  const routingAccounts = () => state.accounts.filter(a => a.s !== 4).slice(0, 6);
+  const routingAccounts = () => state.accounts.filter(a => a.s !== 4);
   const hasLiveRouting = () => state.rtActiveCount > 0 || state.rtFeed.length > 0;
+
+  function makeRtModelNodeHtml(m) {
+    return `
+      <div class="rt-node clickable" id="rt-m-${m.id}" data-rt-model-key="${esc(m.id)}" data-model="${esc(m.id)}" tabindex="0">
+        <span class="port port-l" id="port-m-in-${m.id}"></span>
+        <div class="rt-model-top">
+          <div class="rt-model-name"><i class="rt-model-dot" style="background:${m.color}"></i><b>${esc(m.name)}</b></div>
+          <span class="tier-tag">${m.ttft ? m.ttft + 'ms' : m.tier}</span>
+        </div>
+        <span class="port port-r" id="port-m-out-${m.id}"></span>
+      </div>
+    `;
+  }
+
+  function makeRtAccNodeHtml(a) {
+    return `
+      <div class="rt-node rt-acc clickable" id="rt-a-${a.i}" data-rt-acc-key="${esc(a.uid)}" data-acc-detail="${a.i}" tabindex="0">
+        <span class="port port-l" id="port-a-in-${a.i}"></span>
+        <div class="rt-acc-left">
+          <i class="rt-acc-dot s${a.s}"></i>
+          <div class="rt-acc-copy"><b>${esc(a.name)}</b></div>
+        </div>
+        <div class="rt-acc-right">
+          <span class="rt-acc-ping" style="color:${latencyColor(a.ping)}">${a.ping === null ? '超时' : a.ping + ' ms'}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function rotateRoutingColumnItem(listEl, keyAttr, itemKey, html, accentColor = '#6b9bd2') {
+    if (!listEl || !itemKey) return;
+    const selector = `[${keyAttr}="${itemKey.replace(/"/g, '\\"')}"]:not([data-eroding="1"])`;
+    if (listEl.querySelector(selector)) return;
+    const prevItems = [...listEl.querySelectorAll('.rt-node:not([data-eroding="1"])')];
+    const firstTops = new Map(prevItems.map(el => [el, el.getBoundingClientRect().top]));
+
+    const wrap = document.createElement('div');
+    wrap.innerHTML = html.trim();
+    const newEl = wrap.firstElementChild;
+    if (!newEl) return;
+
+    if (!reducedMotion()) {
+      newEl.style.transform = 'translate3d(0, -100%, 0)';
+      newEl.style.opacity = '0.15';
+    }
+    listEl.prepend(newEl);
+
+    if (!reducedMotion()) {
+      prevItems.forEach(el => {
+        const dy = firstTops.get(el) - el.getBoundingClientRect().top;
+        if (Math.abs(dy) > 0.5) {
+          el.style.transition = 'none';
+          el.style.transform = `translate3d(0, ${dy}px, 0)`;
+        }
+      });
+      void listEl.offsetHeight;
+      requestAnimationFrame(() => {
+        newEl.style.transition = 'transform 0.38s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease';
+        newEl.style.transform = 'translate3d(0, 0, 0)';
+        newEl.style.opacity = '1';
+        prevItems.forEach(el => {
+          el.style.transition = 'transform 0.38s cubic-bezier(0.22, 1, 0.36, 1)';
+          el.style.transform = 'translate3d(0, 0, 0)';
+          setTimeout(() => { el.style.transition = ''; el.style.transform = ''; }, 420);
+        });
+        setTimeout(() => { newEl.style.transition = ''; newEl.style.transform = ''; newEl.style.opacity = ''; }, 420);
+      });
+    }
+
+    const activeItems = [...listEl.querySelectorAll('.rt-node:not([data-eroding="1"])')];
+    if (activeItems.length > MAX_RT_COL_ITEMS) {
+      activeItems.slice(MAX_RT_COL_ITEMS).forEach(oldEl => {
+        oldEl.dataset.eroding = '1';
+        if (reducedMotion() || typeof disintegrateElement !== 'function') {
+          oldEl.remove();
+          syncSvgViewBox();
+        } else {
+          disintegrateElement(oldEl, {
+            mode: 'row',
+            direction: 'down-right',
+            accent: accentColor,
+            erodeDur: 320,
+            particleLife: 460,
+            onEroded: () => { oldEl.remove(); syncSvgViewBox(); }
+          });
+        }
+      });
+    }
+    requestAnimationFrame(syncSvgViewBox);
+  }
 
   function syncRoutingIdleState() {
     const idle = !hasLiveRouting();
@@ -953,8 +1095,30 @@
   function renderRoutingTopology() {
     const stage = $('rt-stage');
     if (!stage) return;
-    const rModels = MODELS.slice(0, 3);
-    const rAccs = routingAccounts();
+    const allModels = MODELS;
+    const allAccs = routingAccounts();
+    const rModels = [];
+    state.rtModelIds.forEach(id => {
+      const m = allModels.find(x => x.id === id);
+      if (m && rModels.length < MAX_RT_COL_ITEMS) rModels.push(m);
+    });
+    for (const m of allModels) {
+      if (rModels.length >= MAX_RT_COL_ITEMS) break;
+      if (!rModels.some(x => x.id === m.id)) rModels.push(m);
+    }
+    state.rtModelIds = rModels.map(m => m.id);
+
+    const rAccs = [];
+    state.rtAccUids.forEach(uid => {
+      const a = allAccs.find(x => x.uid === uid);
+      if (a && rAccs.length < MAX_RT_COL_ITEMS) rAccs.push(a);
+    });
+    for (const a of allAccs) {
+      if (rAccs.length >= MAX_RT_COL_ITEMS) break;
+      if (!rAccs.some(x => x.uid === a.uid)) rAccs.push(a);
+    }
+    state.rtAccUids = rAccs.map(a => a.uid);
+
     const epBase = location.origin;
     const urls = { OpenAI: `${epBase}/v1`, Claude: `${epBase}/v1/messages` };
     if (state.rtProtocol !== 'OpenAI' && state.rtProtocol !== 'Claude') state.rtProtocol = 'OpenAI';
@@ -982,32 +1146,12 @@
 
       <div class="rt-col rt-col-models">
         <div class="rt-col-label"><span>02 模型分发</span></div>
-        ${rModels.map(m => `
-          <div class="rt-node clickable" id="rt-m-${m.id}" data-model="${m.id}" tabindex="0">
-            <span class="port port-l" id="port-m-in-${m.id}"></span>
-            <div class="rt-model-top">
-              <div class="rt-model-name"><i class="rt-model-dot" style="background:${m.color}"></i><b>${esc(m.name)}</b></div>
-              <span class="tier-tag">${m.ttft ? m.ttft + 'ms' : m.tier}</span>
-            </div>
-            <span class="port port-r" id="port-m-out-${m.id}"></span>
-          </div>
-        `).join('')}
+        <div class="rt-col-list" id="rt-models-list">${rModels.map(makeRtModelNodeHtml).join('')}</div>
       </div>
 
       <div class="rt-col rt-col-accounts">
         <div class="rt-col-label"><span>03 账号池</span></div>
-        ${rAccs.map(a => `
-          <div class="rt-node rt-acc clickable" id="rt-a-${a.i}" data-acc-detail="${a.i}" tabindex="0">
-            <span class="port port-l" id="port-a-in-${a.i}"></span>
-            <div class="rt-acc-left">
-              <i class="rt-acc-dot s${a.s}"></i>
-              <div class="rt-acc-copy"><b>${esc(a.name)}</b></div>
-            </div>
-            <div class="rt-acc-right">
-              <span class="rt-acc-ping" style="color:${latencyColor(a.ping)}">${a.ping === null ? '超时' : a.ping + ' ms'}</span>
-            </div>
-          </div>
-        `).join('')}
+        <div class="rt-col-list" id="rt-accounts-list">${rAccs.map(makeRtAccNodeHtml).join('')}</div>
       </div>
     `;
 
@@ -1222,11 +1366,23 @@
     pushRoutingFeedRowAnimated(row);
 
     const pool = routingAccounts();
-    const targetAcc = pool.find(a => a.uid === ev.uid) || pool[0];
-    const targetModel = MODELS.slice(0, 3).find(m => m.id === ev.model || m.name === ev.model) || MODELS[0];
+    const targetAcc = pool.find(a => a.uid === ev.uid) || state.accounts.find(a => a.uid === ev.uid) || pool[0];
+    const targetModel = MODELS.find(m => m.id === ev.model || m.name === ev.model) || MODELS[0];
     if (!targetAcc || !targetModel) return;
 
     const isFail = Number(ev.status || 200) >= 400;
+    const accColor = isFail ? '#d65a62' : ev.failover_from ? '#e09145' : '#3fb97a';
+    if (!state.rtModelIds.includes(targetModel.id)) {
+      state.rtModelIds.unshift(targetModel.id);
+      if (state.rtModelIds.length > MAX_RT_COL_ITEMS) state.rtModelIds.length = MAX_RT_COL_ITEMS;
+      rotateRoutingColumnItem($('rt-models-list'), 'data-rt-model-key', targetModel.id, makeRtModelNodeHtml(targetModel), targetModel.color || '#6b9bd2');
+    }
+    if (!state.rtAccUids.includes(targetAcc.uid)) {
+      state.rtAccUids.unshift(targetAcc.uid);
+      if (state.rtAccUids.length > MAX_RT_COL_ITEMS) state.rtAccUids.length = MAX_RT_COL_ITEMS;
+      rotateRoutingColumnItem($('rt-accounts-list'), 'data-rt-acc-key', targetAcc.uid, makeRtAccNodeHtml(targetAcc), accColor);
+    }
+
     flashNode('rt-gw', 'st-call', 620);
     fireBeam('port-gw-out', `port-m-in-${targetModel.id}`, '#6b9bd2', 320, false);
 
@@ -1327,16 +1483,16 @@
 
       <div class="kpi-grid">
         <article class="panel spotlight tilt-card kpi-card stagger" style="--i:0">
-          <div class="kpi-top"><span class="kpi-label">可用账号</span><span class="trend-chip up">${availPct}% 在线</span></div>
-          <div class="kpi-val"><span data-count-to="${t.available}">${t.available}</span><small>/ ${state.accounts.length}</small></div>
+          <div class="kpi-top"><span class="kpi-label">可用账号</span><span class="trend-chip up" id="ov-avail-pct">${availPct}% 在线</span></div>
+          <div class="kpi-val"><span id="ov-avail-num" data-count-to="${t.available}">${t.available}</span><small id="ov-avail-tot">/ ${state.accounts.length}</small></div>
         </article>
         <article class="panel spotlight tilt-card kpi-card stagger" style="--i:1">
           <div class="kpi-top"><span class="kpi-label">处理请求 24h</span>${sparkSvg(reqSpark, '#6b9bd2')}</div>
-          <div class="kpi-val"><span data-count-to="${t.req}">${fmt(t.req)}</span></div>
+          <div class="kpi-val"><span id="ov-req-num" data-count-to="${t.req}">${fmt(t.req)}</span></div>
         </article>
         <article class="panel spotlight tilt-card kpi-card stagger" style="--i:2">
-          <div class="kpi-top"><span class="kpi-label">成功率 24h</span>${pill(`${fmt(t.ok)}/${fmt(t.req)}`, rateTone)}</div>
-          <div class="kpi-val"><span data-count-to="${t.rate.toFixed(1)}" data-count-dec="1">${t.rate.toFixed(1)}</span><small>%</small></div>
+          <div class="kpi-top"><span class="kpi-label">成功率 24h</span><span id="ov-rate-pill">${pill(`${fmt(t.ok)}/${fmt(t.req)}`, rateTone)}</span></div>
+          <div class="kpi-val"><span id="ov-rate-num" data-count-to="${t.rate.toFixed(1)}" data-count-dec="1">${t.rate.toFixed(1)}</span><small>%</small></div>
         </article>
         <article class="panel spotlight tilt-card kpi-card stagger" style="--i:3">
           <div class="kpi-top"><span class="kpi-label">运行时间</span>${pill('正常', 's0')}</div>
@@ -1369,11 +1525,11 @@
             <button class="btn btn-sm" data-nav="pie">积分构成 ${icon('chev', 13)}</button>
           </div>
           <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:14px">
-            <b class="mono" style="font-size:28px" data-count-to="${t.credit}">${fmt(t.credit)}</b>
-            <span class="trend-chip up">今日 +${fmt(t.bonus)}</span>
+            <b class="mono" id="ov-credit-num" style="font-size:28px" data-count-to="${t.credit}">${fmt(t.credit)}</b>
+            <span class="trend-chip up" id="ov-bonus-chip">今日 +${fmt(t.bonus)}</span>
           </div>
-          <div class="kv-inline"><span>已确认 / 估算</span><b>${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}</b></div>
-          <div class="kv-inline"><span>待校准账号</span><b class="muted">${t.unknown}</b></div>
+          <div class="kv-inline"><span>已确认 / 估算</span><b id="ov-src-pair">${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}</b></div>
+          <div class="kv-inline"><span>待校准账号</span><b class="muted" id="ov-unknown-num">${t.unknown}</b></div>
         </article>
         <article class="panel spotlight chart-card stagger" style="--i:6">
           <div class="card-head"><h3>缓存命中</h3>${pill('Token 复用', 's5')}</div>
@@ -1381,14 +1537,14 @@
             <div class="cache-ring">
               <svg viewBox="0 0 92 92">
                 <circle cx="46" cy="46" r="36" fill="none" stroke="rgba(255,255,255,0.07)" stroke-width="8"/>
-                <circle cx="46" cy="46" r="36" fill="none" stroke="var(--sky)" stroke-width="8" stroke-linecap="round" stroke-dasharray="${ringCirc.toFixed(1)}" stroke-dashoffset="${ringOff.toFixed(1)}"/>
+                <circle id="ov-cache-arc" cx="46" cy="46" r="36" fill="none" stroke="var(--sky)" stroke-width="8" stroke-linecap="round" stroke-dasharray="${ringCirc.toFixed(1)}" stroke-dashoffset="${ringOff.toFixed(1)}"/>
               </svg>
-              <div class="cache-ring-val">${cacheRate}%</div>
+              <div class="cache-ring-val" id="ov-cache-rate">${cacheRate}%</div>
             </div>
             <div style="flex:1">
-              <div class="kv-inline"><span>今日消耗</span><b>${fmtTok(inpTok)}</b></div>
-              <div class="kv-inline"><span>缓存命中</span><b style="color:var(--sky)">${fmtTok(hitTok)}</b></div>
-              <div class="kv-inline"><span>消耗积分</span><b class="green">${fmt(state.cache.points || 0)}</b></div>
+              <div class="kv-inline"><span>今日消耗</span><b id="ov-inp-tok">${fmtTok(inpTok)}</b></div>
+              <div class="kv-inline"><span>缓存命中</span><b id="ov-hit-tok" style="color:var(--sky)">${fmtTok(hitTok)}</b></div>
+              <div class="kv-inline"><span>消耗积分</span><b id="ov-cache-pts" class="green">${fmt(state.cache.points || 0)}</b></div>
             </div>
           </div>
         </article>
@@ -1692,6 +1848,7 @@
       <div class="page-head">
         <div><h1>任务管理</h1></div>
         <div class="head-actions">
+          <button type="button" class="btn" id="tasks-pause-btn" data-action="toggle-tasks-pause">${icon(state.maintMeta.paused ? 'play' : 'pause', 14)}<span>${state.maintMeta.paused ? '已暂停调度' : '自动调度中'}</span></button>
           <div class="hold-group">
             <button type="button" class="hold-btn" data-hold-action="run-all-tasks">
               <svg class="hold-ring" viewBox="0 0 18 18"><circle class="bg" cx="9" cy="9" r="6.5"/><circle class="fg" cx="9" cy="9" r="6.5"/></svg>
@@ -1817,7 +1974,7 @@
           </div>
           <div class="acc-foot">
             <button class="btn btn-sm" data-acc-detail="${a.i}">详情</button>
-            <button type="button" role="switch" aria-checked="${a.s !== 4}" class="switch-ui" data-acc-toggle="${a.i}" aria-label="启用 ${esc(a.name)}"><i></i></button>
+            <button type="button" role="switch" aria-checked="${a.s !== 4 && a.s !== 1}" class="switch-ui" data-acc-toggle="${a.i}" aria-label="启用 ${esc(a.name)}"><i></i></button>
           </div>
         </article>
       `;
@@ -1924,6 +2081,7 @@
               <span>长按扫描节点</span>
             </button>
           </div>
+          <button class="btn" data-action="open-sub-manage">${icon('link', 14)}管理订阅</button>
           <button class="btn-primary" data-action="open-node-import">导入节点</button>
           <button class="btn btn-refresh" data-action="refresh-exit">${icon('reset', 14)}<span>刷新</span></button>
         </div>
@@ -2313,7 +2471,7 @@
           <div class="limit-tile-grid">
             ${tiles.map((c, idx) => {
               const raw = Number(s[c.key]);
-              const isInf = !c.noInf && (raw < 0 || raw >= c.max);
+              const isInf = !c.noInf && (raw <= 0 || raw >= c.max);
               const sliderVal = c.noInf ? Math.max(c.min, Math.min(c.max, isNaN(raw) ? c.min : raw)) : (isInf ? c.max : raw);
               const pct = (((sliderVal - c.min) / Math.max(0.001, c.max - c.min)) * 100).toFixed(1);
               return `
@@ -2352,7 +2510,7 @@
                 <span>长按恢复默认</span>
               </button>
             </div>
-            <button type="button" class="btn-primary" data-action="save-all-settings">保存设置</button>
+            <button type="button" class="btn-primary" id="save-settings-btn" data-action="save-all-settings">${state.settingsDirty ? '保存设置 · 未保存' : '保存设置'}</button>
           </div>
         </div>
       `;
@@ -2805,11 +2963,11 @@
         <div class="heatmap" aria-label="24小时状态方块">${hm}</div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>关联出口与积分</span></div>
+        <div class="d-card-head"><span>关联出口与积分</span>${a.nodeId ? `<button type="button" class="btn btn-sm" data-acc-swap="${a.i}">更换</button>` : ''}</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-          <div class="d-stat d-jump" ${nodeIdx >= 0 ? `data-node-idx="${nodeIdx}"` : ''}>
+          <div class="d-stat d-jump" ${nodeIdx >= 0 ? `data-node-idx="${nodeIdx}"` : `data-acc-swap="${a.i}"`}>
             <span>绑定出口节点</span>
-            <b class="sky">${esc(a.node || '未绑定')} →</b>
+            <b class="sky">${esc(a.node || '未绑定（点击绑定）')} →</b>
           </div>
           <div class="d-stat d-jump" data-pkg-acc="${a.i}">
             <span>生效积分包 (${packs.length})</span>
@@ -2821,7 +2979,10 @@
         <div class="d-card-head"><span>状态信息</span><span class="mono muted">${esc(a.source)}</span></div>
         <div class="kv-row"><span>账号 UID</span><b class="mono">${esc(a.uid)}</b></div>
         <div class="kv-row"><span>最近活跃</span><b>${esc(a.time || '—')}</b></div>
-        ${a.history ? `<div class="kv-row"><span>备注</span><b>${esc(a.history)}</b></div>` : ''}
+        <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
+          <div class="input-wrap" style="flex:1"><input id="acc-notes-input" type="text" value="${esc(a.history || '')}" placeholder="添加账号备注"></div>
+          <button type="button" class="btn btn-sm" data-action="save-acc-notes" data-acc-id="${a.i}">保存备注</button>
+        </div>
       </div>
     `, {
       avatar: icon('people', 16),
@@ -2838,8 +2999,8 @@
 
   function renderAccAddBody() {
     const tab = state.accAddTab || 'oauth';
-    const freeNodes = ALL_NODES.filter(([n, p]) => p !== null && !state.accounts.some(a => a.node === n));
-    const nodeOpts = (freeNodes.length ? freeNodes : ALL_NODES).map(([n, p]) => `<option value="${esc(n)}">${esc(n)}${p === null ? ' (超时)' : ' · ' + p + 'ms'}</option>`).join('');
+    const freeNodes = ALL_NODES.filter(([_n, p, _u, id]) => p !== null && !state.accounts.some(a => a.nodeId === id));
+    const nodeOpts = (freeNodes.length ? freeNodes : ALL_NODES).map(([n, p, _u, id]) => `<option value="${esc(id || '')}">${esc(n)}${p === null ? ' (超时)' : ' · ' + p + 'ms'}</option>`).join('');
     const tabsHtml = `
       <div class="seg" style="margin-bottom:14px">
         <button type="button" class="${tab === 'oauth' ? 'on' : ''}" data-acc-add-tab="oauth">授权登录</button>
@@ -2850,12 +3011,13 @@
       return `${tabsHtml}
         <div class="d-card" style="display:grid;gap:14px">
           <div class="d-card-head" style="margin-bottom:0"><span>OAuth 授权登录</span></div>
+          <label class="field"><div class="field-label"><span>账号域</span></div><select id="oauth-acc-realm" class="d-select"><option value="cn_personal" ${state.oauthRealm !== 'global' ? 'selected' : ''}>CN 国内版</option><option value="global" ${state.oauthRealm === 'global' ? 'selected' : ''}>GLOBAL 国际版</option></select></label>
           <label class="field"><div class="field-label"><span>账号备注名</span></div><div class="input-wrap"><input id="oauth-acc-name" type="text" placeholder="输入账号备注名"></div></label>
           <label class="field"><div class="field-label"><span>绑定出口节点</span></div><select id="oauth-acc-node" class="d-select">${nodeOpts}</select></label>
           <button type="button" class="btn-primary" data-action="gen-oauth-link">${icon('link', 14)}获取授权登录链接</button>
           ${state.oauthLink ? `
             <div class="d-notice" style="margin:0;display:grid;gap:8px">
-              <div style="display:flex;justify-content:space-between;align-items:center"><b style="color:var(--accent);font-size:12px">授权链接已生成</b><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(state.oauthLink)}">复制链接</button></div>
+              <div style="display:flex;justify-content:space-between;align-items:center"><b style="color:var(--accent);font-size:12px">授权链接已生成${state.oauthStatus ? ' · ' + esc(state.oauthStatus) : ''}</b><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(state.oauthLink)}">复制链接</button></div>
               <a href="${esc(state.oauthLink)}" target="_blank" rel="noopener" class="mono" style="font-size:11.5px;color:var(--sky);word-break:break-all;text-decoration:underline">${esc(state.oauthLink)}</a>
             </div>
           ` : ''}
@@ -2916,6 +3078,7 @@
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>可选空闲节点（按延迟升序）</span><span class="count-chip">${candidates.length} 可用</span></div>
+        ${a.nodeId ? `<button type="button" class="d-option" data-action="unbind-account-node" data-acc-id="${idx}"><span style="display:flex;align-items:center;gap:9px">${icon('close', 14)}<b>解除绑定（切回默认出口）</b></span><span class="muted" style="font-size:12px">解绑</span></button>` : ''}
         ${candidates.map((n, k) => `
           <button type="button" class="d-option" data-apply-node="${idx}:${n.j}">
             <span style="display:flex;align-items:center;gap:9px">${icon('node', 15)}<span><b>${esc(n.name)}</b>${k === 0 ? ' <span class="vtag feat">推荐最低延迟</span>' : ''}</span></span>
@@ -3121,6 +3284,7 @@
         <div class="kv-row"><span>近 24h 消耗积分</span><b class="mono green">${u ? fmt(u.points) + ' 积分' : '—'}</b></div>
         <div class="kv-row"><span>近 24h 请求数</span><b class="mono">${u ? fmt(u.req) + ' 次' : fmt(m.request_count) + ' 次'}</b></div>
       </div>
+      <div class="d-card" id="model-probe-card" style="display:none"></div>
     `, {
       avatar: esc((m.name || 'M')[0]),
       pill: pill(m.realm, 's5'),
@@ -3161,6 +3325,7 @@
         })
       : ['最新'];
     const protoText = String(protocol || 'PROXY').toUpperCase();
+    const accOptions = state.accounts.map(a => `<option value="${esc(a.uid)}" ${bound && bound.uid === a.uid ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
     openDrawer(name, `
       <div class="drawer-stats">
         <div class="d-stat"><span>状态</span><b>${ping === null ? '超时' : bound ? '已占用' : '空闲'}</b></div>
@@ -3169,7 +3334,7 @@
         <div class="d-stat"><span>采样次数</span><b>${hist.length}</b></div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>延迟采样记录</span></div>
+        <div class="d-card-head"><span>延迟采样记录</span><button type="button" class="btn btn-sm" data-action="test-node" data-node-idx="${idx}">${icon('reset', 13)}测速</button></div>
         ${hist.length >= 2
           ? interactiveLineChart({ values: hist, labels: lbls, color: latencyColor(ping), unit: ' ms', w: 460, h: 142 })
           : '<div class="muted" style="padding:26px 0;text-align:center;font-size:12px">暂无多点历史采样</div>'}
@@ -3180,10 +3345,47 @@
           <span>绑定账号</span>
           <b class="${bound ? 'green' : 'muted'}">${bound ? esc(bound.name) : '未绑定（空闲可用）'}</b>
         </div>
+        <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
+          <select id="node-bind-acc" class="d-select" style="flex:1">${accOptions}</select>
+          <button type="button" class="btn btn-sm" data-action="bind-node-to-acc" data-node-id="${esc(nodeId || '')}">绑定</button>
+          ${bound ? `<button type="button" class="btn btn-sm btn-danger" data-action="unbind-node-acc" data-acc-uid="${esc(bound.uid)}">解绑</button>` : ''}
+        </div>
       </div>
     `, {
       avatar: icon('node', 16),
       pill: ping === null ? pill('超时', 's1') : bound ? pill('已占用', 's2') : pill('空闲', 's0')
+    });
+  }
+
+  function openSubscriptionDrawer(replace = false) {
+    const subsHtml = SUB_DETAILS.map(s => `
+      <div class="kv-row" style="gap:10px;align-items:center">
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:8px"><b style="font-size:13px">${esc(s.name)}</b><span class="count-chip">${s.node_count ?? 0} 节点</span></div>
+          <div class="mono muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.url || '本地内容导入')}</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0">
+          <button type="button" class="btn btn-sm" data-action="refresh-sub" data-sub-id="${esc(s.id)}">刷新</button>
+          <button type="button" class="btn btn-sm btn-danger" data-action="delete-sub" data-sub-id="${esc(s.id)}">删除</button>
+        </div>
+      </div>
+    `).join('') || '<div class="d-notice">当前暂无订阅源</div>';
+    openDrawer('管理节点订阅', `
+      <div class="d-card" style="display:grid;gap:10px">
+        <div class="d-card-head" style="margin-bottom:0"><span>已配置订阅 (${SUB_DETAILS.length})</span></div>
+        ${subsHtml}
+      </div>
+      <div class="d-card" style="display:grid;gap:12px">
+        <div class="d-card-head" style="margin-bottom:0"><span>新增订阅</span></div>
+        <label class="field"><div class="field-label"><span>订阅名称</span></div><div class="input-wrap"><input id="sub-add-name" type="text" placeholder="例如：香港备用线路"></div></label>
+        <label class="field"><div class="field-label"><span>订阅 URL（可选）</span></div><div class="input-wrap"><input id="sub-add-url" type="url" placeholder="https://example.com/sub"></div></label>
+        <label class="field"><div class="field-label"><span>或直接粘贴节点列表（URI/YAML/Base64）</span></div><textarea id="sub-add-content" class="d-textarea" style="min-height:84px" placeholder="http://proxy.example.com:8080 或 Clash YAML (proxies: ...)"></textarea></label>
+        <button type="button" class="btn-primary btn-sm" data-action="submit-add-sub">添加订阅</button>
+      </div>
+    `, {
+      avatar: icon('link', 16),
+      pill: pill(`${SUB_DETAILS.length} 订阅`, 's5'),
+      replace
     });
   }
 
@@ -3321,7 +3523,11 @@
   document.addEventListener('pointerout', e => { if (e.target.closest('[data-tip]')) hideTip(); });
 
   document.addEventListener('input', e => {
-    if (e.target.matches('[data-set-input]')) state.settingsDirty = true;
+    if (e.target.matches('[data-set-input]')) {
+      state.settingsDirty = true;
+      const sb = $('save-settings-btn');
+      if (sb) sb.textContent = '保存设置 · 未保存';
+    }
   });
 
   document.addEventListener('click', e => {
@@ -3366,6 +3572,7 @@
       const next = ovVol.dataset.ovVol;
       if (state.ovVolRange === next) return;
       state.ovVolRange = next;
+      persistPreferences();
       const seg = $('ov-vol-seg'), tb = $('ov-vol-tbody');
       if (seg && tb) {
         seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.ovVol === next));
@@ -3390,7 +3597,7 @@
       return;
     }
     const rtProto = e.target.closest('[data-rt-proto]');
-    if (rtProto) { state.rtProtocol = rtProto.dataset.rtProto; renderRoutingTopology(); sonner(`已切换接入协议：${state.rtProtocol}`); return; }
+    if (rtProto) { state.rtProtocol = rtProto.dataset.rtProto; persistPreferences(); renderRoutingTopology(); sonner(`已切换接入协议：${state.rtProtocol}`); return; }
     if (e.target.closest('[data-copy-ep]')) {
       const txt = $('rt-ep-text')?.textContent || `${location.origin}/v1`;
       navigator.clipboard?.writeText(txt).then(() => sonner('已复制接口地址')).catch(() => sonner(txt));
@@ -3407,6 +3614,10 @@
     if (accToggle) {
       const i = +accToggle.dataset.accToggle, a = getAcc(i);
       if (!a || !window.WB_BRIDGE?.isLive || !a.uid) return;
+      if (a.s === 1) {
+        sonner('该账号处于令牌隔离或封禁状态，无法直接切换，请重新授权登录恢复', 'error');
+        return;
+      }
       const nextDisabled = a.s !== 4;
       window.WB_BRIDGE.updateAccount(a.uid, { disabled: nextDisabled }, a.revision).then(async res => {
         if (res && res.revision) a.revision = res.revision;
@@ -3449,6 +3660,7 @@
       const next = phr.dataset.ptsHrange;
       if (state.ptsHeroRange === next) return;
       state.ptsHeroRange = next;
+      persistPreferences();
       const updatePtsChart = () => {
         const box = $('pts-hero-chart-box'), seg = $('pts-hero-seg'), dEl = $('pts-hero-delta');
         if (!box || !seg) { renderPoints(); return; }
@@ -3485,6 +3697,7 @@
       const idx = +idxRaw;
       if (state.ptsDrawerRange === rng) return;
       state.ptsDrawerRange = rng;
+      persistPreferences();
       const a = getAcc(idx);
       const box = $('pts-drawer-chart-box');
       const seg = $('pts-drawer-seg');
@@ -3566,7 +3779,7 @@
     const tk = e.target.closest('[data-task-idx]');
     if (tk) { openTaskDrawer(+tk.dataset.taskIdx); return; }
     const ur = e.target.closest('[data-usage-range]');
-    if (ur) { if (state.usageRange === ur.dataset.usageRange) return; state.usageRange = ur.dataset.usageRange; renderUsage(true); return; }
+    if (ur) { if (state.usageRange === ur.dataset.usageRange) return; state.usageRange = ur.dataset.usageRange; persistPreferences(); renderUsage(true); return; }
     const lf = e.target.closest('[data-log-filter]');
     if (lf) { if (state.logFilter === lf.dataset.logFilter) return; state.logFilter = lf.dataset.logFilter; renderLogs(true); return; }
     const lr = e.target.closest('[data-log-idx]');
@@ -3659,10 +3872,117 @@
       else if (act === 'probe-model') {
         const mid = actEl.dataset.modelId;
         if (!mid || !window.WB_BRIDGE?.isLive) return;
-        window.WB_BRIDGE.getModelProbes(mid).then(res => {
-          const list = Array.isArray(res?.probes) ? res.probes : [];
-          sonner(list.length ? `${mid} · ${list.length} 条探针记录` : `${mid} 暂无最近探针样本`);
-        }).catch(err => sonner(err.message || '探针查询失败', 'error'));
+        actEl.disabled = true;
+        window.WB_BRIDGE.probeModel(mid).then(res => {
+          const card = $('model-probe-card');
+          if (card) {
+            card.style.display = '';
+            card.innerHTML = `
+              <div class="d-card-head"><span>健康探针结果</span>${pill(res.available_accounts > 0 ? '可用' : '无可用账号', res.available_accounts > 0 ? 's0' : 's2')}</div>
+              <div class="kv-row"><span>对应域可用账号</span><b class="mono">${res.available_accounts ?? 0} 个</b></div>
+              <div class="kv-row"><span>历史平均延迟</span><b class="mono">${res.avg_latency_ms ? res.avg_latency_ms + ' ms' : '—'}</b></div>
+              <div class="kv-row"><span>历史成功率</span><b class="mono green">${Number(res.success_rate ?? 100).toFixed(1)}%</b></div>
+              <div class="kv-row"><span>探测模式</span><b class="mono">${esc(res.mode || 'local_health_check')}</b></div>
+            `;
+          }
+          sonner(`${mid} 探针校验完成 · 可用账号 ${res.available_accounts ?? 0} 个`);
+        }).catch(err => sonner(err.message || '探针校验失败', 'error')).finally(() => { actEl.disabled = false; });
+      }
+      else if (act === 'toggle-tasks-pause') {
+        if (!window.WB_BRIDGE?.isLive) return;
+        window.WB_BRIDGE.togglePauseMaintenance().then(res => {
+          const paused = !!res.paused;
+          state.maintMeta.paused = paused;
+          state.settings.dailyTasks = !paused;
+          const btn = $('tasks-pause-btn');
+          if (btn) btn.innerHTML = `${icon(paused ? 'play' : 'pause', 14)}<span>${paused ? '已暂停调度' : '自动调度中'}</span>`;
+          hydrateFromRust({ rerender: false }).then(() => { if (state.page === 'tasks') updateTasksLiveInPlace(); });
+          sonner(paused ? '已暂停自动每日任务调度' : '已恢复自动每日任务调度');
+        }).catch(err => sonner(err.message || '切换调度状态失败', 'error'));
+      }
+      else if (act === 'save-acc-notes') {
+        const acc = getAcc(+actEl.dataset.accId);
+        const notes = ($('acc-notes-input')?.value || '').trim();
+        if (!acc || !acc.uid || !window.WB_BRIDGE?.isLive) return;
+        window.WB_BRIDGE.updateAccount(acc.uid, { notes }, acc.revision).then(res => {
+          acc.history = notes;
+          if (res && res.revision) acc.revision = res.revision;
+          sonner(`已保存「${acc.name}」备注`);
+        }).catch(err => sonner(err.message || '保存备注失败', 'error'));
+      }
+      else if (act === 'unbind-account-node') {
+        const acc = getAcc(+actEl.dataset.accId);
+        if (!acc || !acc.uid || !window.WB_BRIDGE?.isLive) return;
+        window.WB_BRIDGE.bindAccount(acc.uid, null, false, acc.revision).then(() => {
+          burstSparks(e.clientX, e.clientY);
+          closeDrawer();
+          hydrateFromRust();
+          sonner(`${acc.name} 已解除节点绑定`);
+        }).catch(err => sonner(err.message || '解绑失败', 'error'));
+      }
+      else if (act === 'bind-node-to-acc') {
+        const nid = actEl.dataset.nodeId;
+        const uid = $('node-bind-acc')?.value || '';
+        const acc = state.accounts.find(x => x.uid === uid);
+        if (!nid || !acc || !window.WB_BRIDGE?.isLive) return;
+        window.WB_BRIDGE.bindAccount(uid, nid, true, acc.revision).then(() => {
+          burstSparks(e.clientX, e.clientY);
+          hydrateFromRust().then(() => {
+            const nextIdx = ALL_NODES.findIndex(x => x[3] === nid);
+            if ($('drawer').open && nextIdx >= 0) openNodeDrawer(nextIdx);
+          });
+          sonner(`已绑定账号「${acc.name}」`);
+        }).catch(err => sonner(err.message || '节点绑定失败', 'error'));
+      }
+      else if (act === 'unbind-node-acc') {
+        const uid = actEl.dataset.accUid;
+        const acc = state.accounts.find(x => x.uid === uid);
+        if (!acc || !window.WB_BRIDGE?.isLive) return;
+        window.WB_BRIDGE.bindAccount(uid, null, false, acc.revision).then(() => {
+          burstSparks(e.clientX, e.clientY);
+          hydrateFromRust().then(() => { if ($('drawer').open) closeDrawer(); });
+          sonner(`已解除「${acc.name}」绑定`);
+        }).catch(err => sonner(err.message || '解绑失败', 'error'));
+      }
+      else if (act === 'open-sub-manage') { openSubscriptionDrawer(false); }
+      else if (act === 'submit-add-sub') {
+        const name = ($('sub-add-name')?.value || '').trim();
+        const url = ($('sub-add-url')?.value || '').trim();
+        const content = ($('sub-add-content')?.value || '').trim();
+        if (!url && !content) { sonner('请填写订阅 URL 或粘贴节点内容', 'error'); return; }
+        if (!window.WB_BRIDGE?.isLive) return;
+        window.WB_BRIDGE.addSubscription({ name: name || undefined, url: url || undefined, content: content || undefined }).then(res => {
+          burstSparks(e.clientX, e.clientY);
+          hydrateFromRust({ rerender: false }).then(() => {
+            renderExit(true);
+            openSubscriptionDrawer(true);
+          });
+          sonner(`订阅「${res.name || name || '自定义'}」已添加 · ${res.node_count ?? 0} 个节点`);
+        }).catch(err => sonner(err.message || '添加订阅失败', 'error'));
+      }
+      else if (act === 'refresh-sub') {
+        const sid = actEl.dataset.subId;
+        if (!sid || !window.WB_BRIDGE?.isLive) return;
+        window.WB_BRIDGE.refreshSubscription(sid).then(res => {
+          burstSparks(e.clientX, e.clientY);
+          hydrateFromRust({ rerender: false }).then(() => {
+            renderExit(true);
+            openSubscriptionDrawer(true);
+          });
+          sonner(`订阅已刷新 · ${res.node_count ?? 0} 个节点`);
+        }).catch(err => sonner(err.message || '刷新订阅失败', 'error'));
+      }
+      else if (act === 'delete-sub') {
+        const sid = actEl.dataset.subId;
+        if (!sid || !window.WB_BRIDGE?.isLive) return;
+        window.WB_BRIDGE.deleteSubscription(sid).then(() => {
+          burstSparks(e.clientX, e.clientY);
+          hydrateFromRust({ rerender: false }).then(() => {
+            renderExit(true);
+            openSubscriptionDrawer(true);
+          });
+          sonner('已删除订阅');
+        }).catch(err => sonner(err.message || '删除订阅失败', 'error'));
       }
       else if (act === 'test-node') {
         const idx = +actEl.dataset.nodeIdx;
@@ -3677,23 +3997,44 @@
       else if (act === 'check-version') {
         if (!window.WB_BRIDGE?.isLive) return;
         window.WB_BRIDGE.checkVersion()
-          .then(() => window.WB_BRIDGE.getVersion())
-          .then(res => {
+          .then(chk => window.WB_BRIDGE.getVersion().then(res => ({ chk, res })))
+          .then(({ chk, res }) => {
             state.versionInfo = res;
             if (state.page === 'version') renderVersion();
-            sonner(`核对完成：${res.version || 'v4.0.0'} 已同步校验`);
+            const ok = chk.integrity_ok !== false;
+            sonner(ok ? `完整性校验通过：SHA-256 一致 · WAL v${chk.db_revision || '—'}` : '完整性校验异常，请检查运行日志', ok ? 'ok' : 'error');
           })
           .catch(err => sonner(err.message || '版本校验失败', 'error'));
       }
-      else if (act === 'acc-sort') { state.accDir = state.accSort === 'credit' ? -state.accDir : -1; state.accSort = 'credit'; renderPeople(true); }
-      else if (act === 'open-acc-add') { state.oauthLink = ''; state.uploadedFileName = ''; openAccountAddDrawer(false); }
+      else if (act === 'acc-sort') { state.accDir = state.accSort === 'credit' ? -state.accDir : -1; state.accSort = 'credit'; persistPreferences(); renderPeople(true); }
+      else if (act === 'open-acc-add') { stopOAuthPolling(); state.oauthLink = ''; state.oauthSessionId = ''; state.oauthStatus = ''; state.uploadedFileName = ''; openAccountAddDrawer(false); }
       else if (act === 'gen-oauth-link') {
         if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
-        window.WB_BRIDGE.startOAuth('cn_personal').then(res => {
+        const realm = $('oauth-acc-realm')?.value || 'cn_personal';
+        const nodeId = $('oauth-acc-node')?.value || '';
+        const name = ($('oauth-acc-name')?.value || '').trim();
+        state.oauthRealm = realm;
+        stopOAuthPolling();
+        window.WB_BRIDGE.startOAuth({ realm, node_id: nodeId || undefined, name: name || undefined }).then(res => {
           state.oauthLink = res.url || '';
+          state.oauthSessionId = res.id || res.state || '';
+          state.oauthStatus = '等待授权中…';
           burstSparks(e.clientX, e.clientY);
           openAccountAddDrawer(true);
-          sonner('已生成 OAuth 授权会话链接');
+          sonner('已生成 OAuth 授权链接，正在后台自动轮询');
+          if (state.oauthSessionId) {
+            oauthPollTimer = setInterval(() => {
+              window.WB_BRIDGE.pollOAuth(state.oauthSessionId).then(p => {
+                if (p && p.done) {
+                  stopOAuthPolling();
+                  state.oauthStatus = '授权成功';
+                  closeDrawer();
+                  hydrateFromRust();
+                  sonner(`OAuth 授权成功：${p.name || p.uid}`);
+                }
+              }).catch(() => {});
+            }, 3000);
+          }
         }).catch(err => sonner(err.message || '生成授权链接失败', 'error'));
       }
       else if (act === 'pick-acc-file') { $('acc-file-input')?.click(); }
@@ -3746,6 +4087,7 @@
       else if (act === 'toggle-hide-timeout') {
         const next = !state.hideTimeoutNodes;
         state.hideTimeoutNodes = next;
+        persistPreferences();
         actEl.setAttribute('aria-checked', String(next));
         const grid = $('node-grid-host');
         if (!grid) { renderExit(true); return; }
@@ -3810,29 +4152,45 @@
         actEl.setAttribute('aria-checked', String(state.settings.dailyTasks));
         const ph = $('daily-status-pill');
         if (ph) ph.innerHTML = pill(state.settings.dailyTasks ? '已开启' : '已暂停', state.settings.dailyTasks ? 's0' : 's4');
+        const sb = $('save-settings-btn');
+        if (sb) sb.textContent = '保存设置 · 未保存';
       }
       else if (act === 'save-all-settings') {
         if ($('s-threshold')) state.settings.threshold = Number($('s-threshold').value);
         if ($('s-refresh')) state.settings.refreshHours = Number($('s-refresh').value);
-        if ($('s-body')) { const v = Number($('s-body').value); state.settings.maxBodyMb = v >= 128 ? -1 : v; }
-        if ($('s-con')) { const v = Number($('s-con').value); state.settings.maxConcurrent = v >= 64 ? -1 : v; }
-        if ($('s-disk')) { const v = Math.max(1, Number($('s-disk').value) || 1); state.settings.minDiskFreeGb = v; }
-        if ($('s-queue')) { const v = Number($('s-queue').value); state.settings.queueTimeoutSec = v >= 120 ? -1 : v; }
-        if ($('s-endpoint')) state.settings.endpoint = $('s-endpoint').value.trim();
-        state.settingsDirty = false;
+        if ($('s-body')) { const v = Number($('s-body').value); state.settings.maxBodyMb = v >= 128 ? 0 : Math.max(1, v); }
+        if ($('s-con')) { const v = Number($('s-con').value); state.settings.maxConcurrent = v >= 64 ? 0 : Math.max(1, v); }
+        if ($('s-disk')) { const v = Math.max(0.5, parseFloat($('s-disk').value) || 1); state.settings.minDiskFreeGb = v; }
+        if ($('s-queue')) { const v = Number($('s-queue').value); state.settings.queueTimeoutSec = v >= 120 ? 0 : Math.max(5, v); }
+        const payload = {
+          threshold: state.settings.threshold,
+          refreshHours: state.settings.refreshHours,
+          dailyTasks: state.settings.dailyTasks,
+          maxBodyMb: state.settings.maxBodyMb,
+          maxConcurrent: state.settings.maxConcurrent,
+          minDiskFreeGb: state.settings.minDiskFreeGb,
+          queueTimeoutSec: state.settings.queueTimeoutSec
+        };
         if (window.WB_BRIDGE?.isLive) {
-          window.WB_BRIDGE.saveSettings({
-            threshold: state.settings.threshold,
-            refreshHours: state.settings.refreshHours,
-            dailyTasks: state.settings.dailyTasks,
-            maxBodyMb: state.settings.maxBodyMb > 0 ? state.settings.maxBodyMb : 128,
-            maxConcurrent: state.settings.maxConcurrent > 0 ? state.settings.maxConcurrent : 64,
-            minDiskFreeGb: state.settings.minDiskFreeGb,
-            queueTimeoutSec: state.settings.queueTimeoutSec > 0 ? state.settings.queueTimeoutSec : 120
-          }).catch(err => sonner(err.message, 'error'));
+          actEl.disabled = true;
+          window.WB_BRIDGE.saveSettings(payload).then(() => {
+            state.settingsDirty = false;
+            const sb = $('save-settings-btn');
+            if (sb) sb.textContent = '保存设置';
+            state.maintMeta.paused = !state.settings.dailyTasks;
+            burstSparks(e.clientX, e.clientY);
+            hydrateFromRust({ rerender: false });
+            sonner('系统设置已持久化至 SQLite WAL 并热生效');
+          }).catch(err => {
+            sonner(err.message || '保存设置失败', 'error');
+          }).finally(() => {
+            actEl.disabled = false;
+          });
+        } else {
+          state.settingsDirty = false;
+          burstSparks(e.clientX, e.clientY);
+          sonner('已更新本地设置');
         }
-        burstSparks(e.clientX, e.clientY);
-        sonner('系统设置已持久化至 SQLite WAL');
       }
       else if (act === 'change-admin-password') {
         const cur = ($('s-cur-pwd')?.value || '').trim();
@@ -3990,6 +4348,9 @@
     if (rng) {
       const id = rng.dataset.limitRange, inp = $(id);
       if (inp) inp.value = rng.value;
+      state.settingsDirty = true;
+      const sb = $('save-settings-btn');
+      if (sb) sb.textContent = '保存设置 · 未保存';
       syncLimitTile(id, rng.value, false);
       return;
     }
@@ -3997,6 +4358,9 @@
     if (lin) {
       const id = lin.dataset.limitInput, r = $(id + '-rng');
       if (r && lin.value !== '') r.value = lin.value;
+      state.settingsDirty = true;
+      const sb = $('save-settings-btn');
+      if (sb) sb.textContent = '保存设置 · 未保存';
       syncLimitTile(id, lin.value, false);
     }
   });
@@ -4144,6 +4508,7 @@
 
   $('fold-menu').onclick = () => {
     document.body.classList.toggle('fold');
+    persistPreferences();
     syncNavSlider(false);
     setTimeout(() => { if (state.page === 'overview') syncSvgViewBox(); positionSegments(); positionSubnav(); syncNavSlider(false); }, 300);
   };
@@ -4387,7 +4752,7 @@
         if (state.host.down.length > 24) state.host.down.shift();
       }
       if (tel.rss_mb != null && $('side-conn-label')) {
-        $('side-conn-label').textContent = `Rust 4.0 · ${Number(tel.rss_mb).toFixed(1)} MB`;
+        $('side-conn-label').textContent = `${Number(tel.rss_mb).toFixed(1)} MB`;
       }
 
       // Overview accounts, cache, usage, routing
@@ -4492,16 +4857,47 @@
 
       // Silent in-place refresh for current page (never interrupts typing/open drawers)
       const isTyping = !!document.activeElement?.matches?.('input, textarea, select');
+      if (snap.maintenance && typeof snap.maintenance.paused === 'boolean') {
+        state.maintMeta.paused = snap.maintenance.paused;
+      }
       drawMenu(false);
       if (state.page === 'overview') {
         renderHostCharts();
+        const t = totals();
+        const availPct = state.accounts.length ? Math.round((t.available / state.accounts.length) * 100) : 0;
+        if ($('ov-avail-pct')) $('ov-avail-pct').textContent = `${availPct}% 在线`;
+        if ($('ov-avail-num')) $('ov-avail-num').textContent = t.available;
+        if ($('ov-avail-tot')) $('ov-avail-tot').textContent = `/ ${state.accounts.length}`;
+        if ($('ov-req-num')) $('ov-req-num').textContent = fmt(t.req);
+        if ($('ov-rate-num')) $('ov-rate-num').textContent = t.rate.toFixed(1);
+        if ($('ov-rate-pill')) $('ov-rate-pill').innerHTML = pill(`${fmt(t.ok)}/${fmt(t.req)}`, t.rate >= 95 ? 's0' : t.rate >= 80 ? 's2' : 's1');
+        if ($('ov-credit-num')) $('ov-credit-num').textContent = fmt(t.credit);
+        if ($('ov-bonus-chip')) $('ov-bonus-chip').textContent = `今日 +${fmt(t.bonus)}`;
+        if ($('ov-src-pair')) $('ov-src-pair').textContent = `${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}`;
+        if ($('ov-unknown-num')) $('ov-unknown-num').textContent = t.unknown;
+        const inpTok = state.cache.input_tokens || 0;
+        const hitTok = state.cache.cached_tokens || 0;
+        const cacheRate = inpTok > 0 ? +((hitTok / inpTok) * 100).toFixed(1) : 0;
+        const ringCirc = 2 * Math.PI * 36;
+        if ($('ov-cache-rate')) $('ov-cache-rate').textContent = `${cacheRate}%`;
+        if ($('ov-cache-arc')) $('ov-cache-arc').setAttribute('stroke-dashoffset', (ringCirc * (1 - Math.min(100, cacheRate) / 100)).toFixed(1));
+        if ($('ov-inp-tok')) $('ov-inp-tok').textContent = fmtTok(inpTok);
+        if ($('ov-hit-tok')) $('ov-hit-tok').textContent = fmtTok(hitTok);
+        if ($('ov-cache-pts')) $('ov-cache-pts').textContent = fmt(state.cache.points || 0);
       } else if (state.page === 'tasks') {
+        const pb = $('tasks-pause-btn');
+        if (pb) pb.innerHTML = `${icon(state.maintMeta.paused ? 'play' : 'pause', 14)}<span>${state.maintMeta.paused ? '已暂停调度' : '自动调度中'}</span>`;
         updateTasksLiveInPlace();
       } else if (state.page === 'people' && !isTyping) {
         const t = totals();
         if ($('people-avail-chip')) $('people-avail-chip').textContent = `${t.available}/${state.accounts.length}`;
         if ($('people-credit-chip')) $('people-credit-chip').textContent = `已知积分 ${fmt(t.credit)}`;
         if ($('people-bonus-chip')) $('people-bonus-chip').textContent = `今日 +${fmt(t.bonus)}`;
+        const nextSig = computeAccSig();
+        if (nextSig !== lastAccSig) {
+          lastAccSig = nextSig;
+          renderPeople(true);
+        }
       } else if (state.page === 'exit' && !isTyping && snap.egress) {
         renderExit(true);
       } else if (state.page === 'box' && !isTyping && snap.models) {

@@ -15,8 +15,8 @@ pub use fingerprint::{
 pub use jsonscan::{JsonFrame, JsonScanner, ScanError, Span, copy_span};
 pub use live_client::{
     CreditPackage as UpstreamCreditPackage, DEFAULT_CN_BASE, DEFAULT_GLOBAL_BASE,
-    LiveClientError, LiveTaskResult, LiveUpstreamClient, TokenResponse, UpstreamModel,
-    UserResource,
+    LiveClientError, LiveTaskResult, LiveUpstreamClient, OAuthAccountResult, OAuthStartResult,
+    OAuthTokenResult, TokenResponse, UpstreamModel, UserResource,
 };
 pub use payload::{
     DeidentificationRule, PayloadPolicy, SessionKey, derive_session_key, normalize_payload,

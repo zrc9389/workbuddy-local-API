@@ -953,7 +953,7 @@ pub fn import_vps_snapshot(
                     s.app.max_concurrent = s.max_concurrent;
                 }
                 if let Some(v) = cfg.pointer("/resources/min_disk_free_gb").and_then(Value::as_u64) {
-                    s.min_disk_free_gb = v.max(1);
+                    s.min_disk_free_gb = v.max(1) as f64;
                 }
                 if let Some(v) = cfg.pointer("/resources/queue_timeout_sec").and_then(Value::as_u64) {
                     s.queue_timeout_sec = v.max(5);

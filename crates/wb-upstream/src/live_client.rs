@@ -106,6 +106,27 @@ pub struct UpstreamModel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OAuthStartResult {
+    pub state: String,
+    pub auth_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OAuthTokenResult {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in: i64,
+    pub domain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OAuthAccountResult {
+    pub uid: String,
+    pub enterprise_id: String,
+    pub nickname: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveTaskResult {
     pub succeeded: bool,
     pub verified: bool,
@@ -629,7 +650,28 @@ impl LiveUpstreamClient {
                 proxy,
             )
             .await?;
-        parse_task_response(status, &raw)
+        let mut res = parse_task_response(status, &raw)?;
+        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+            let st = v
+                .pointer("/data/status")
+                .or_else(|| v.pointer("/data/state"))
+                .or_else(|| v.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let text = v
+                .get("message")
+                .or_else(|| v.get("msg"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(st.as_str(), "traveling" | "in_progress" | "ongoing" | "waiting_claim")
+                || text.contains("旅行中")
+                || text.contains("待回收")
+            {
+                res.verified = false;
+            }
+        }
+        Ok(res)
     }
 
     pub async fn run_growth_check(
@@ -651,6 +693,318 @@ impl LiveUpstreamClient {
             .await?;
         parse_task_response(status, &raw)
     }
+
+    pub async fn run_night_chat(
+        &self,
+        base: &str,
+        token: &str,
+        proxy: Option<&str>,
+    ) -> Result<LiveTaskResult, LiveClientError> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-4o-mini",
+            "stream": false,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))?;
+        let (status, raw) = self
+            .send_json(
+                "POST",
+                base,
+                "/v2/chat/completions",
+                token,
+                &[],
+                Some(body),
+                proxy,
+            )
+            .await?;
+        parse_task_response(status, &raw)
+    }
+
+    async fn send_oauth_json(
+        &self,
+        method: &str,
+        full_url: &str,
+        origin: &str,
+        bearer: &str,
+        body: Option<Vec<u8>>,
+        proxy: &str,
+    ) -> Result<Value, LiveClientError> {
+        if proxy.trim().is_empty() {
+            return Err(LiveClientError::Transport(
+                "login proxy not configured: direct VPS connection to upstream is strictly prohibited".into(),
+            ));
+        }
+        let url = validate_base(full_url)?;
+        let mut io = self.connect(&url, Some(proxy)).await?;
+        let target = match url.query() {
+            Some(q) => format!("{}?{}", url.path(), q),
+            None => url.path().to_string(),
+        };
+        let host_hdr = match url.port() {
+            Some(p) => format!("{}:{p}", url.host_str().unwrap_or("")),
+            None => url.host_str().unwrap_or("").to_string(),
+        };
+        let mut headers = vec![
+            RawHeader::new("Host", host_hdr),
+            RawHeader::new("Content-Type", "application/json"),
+            RawHeader::new("Accept", "application/json, text/plain, */*"),
+            RawHeader::new("X-Requested-With", "XMLHttpRequest"),
+            RawHeader::new("Origin", origin.to_string()),
+            RawHeader::new("Referer", format!("{origin}/")),
+            RawHeader::new("User-Agent", "CLI/2.63.2 CodeBuddy/2.63.2"),
+        ];
+        if !bearer.is_empty() {
+            headers.push(RawHeader::new("Authorization", format!("Bearer {bearer}")));
+        }
+        let body_bytes = body.unwrap_or_default();
+        if !body_bytes.is_empty() {
+            headers.push(RawHeader::new("Content-Length", body_bytes.len().to_string()));
+        }
+        headers.push(RawHeader::new("Connection", "close"));
+        let wire = WireRequest {
+            method: method.to_string(),
+            target,
+            headers,
+            body: Bytes::from(body_bytes),
+        };
+        let serialized = wire
+            .serialize_http1()
+            .map_err(|e| LiveClientError::Transport(format!("serialize h1: {e}")))?;
+        timeout(self.request_timeout, io.write_all(&serialized))
+            .await
+            .map_err(|_| LiveClientError::Transport("oauth write timeout".into()))?
+            .map_err(|e| LiveClientError::Transport(format!("oauth write: {e}")))?;
+        let mut reader = TokioBufReader::new(io);
+        let (status, chunked, content_len) = read_http_head(&mut reader, self.request_timeout).await?;
+        let payload = read_http_body(&mut reader, chunked, content_len, self.request_timeout).await?;
+        if status >= 300 {
+            return Err(LiveClientError::Status {
+                status,
+                body: String::from_utf8_lossy(&payload).chars().take(512).collect(),
+            });
+        }
+        let v: Value = serde_json::from_slice(&payload)?;
+        Ok(v)
+    }
+
+    pub async fn oauth_start(
+        &self,
+        realm: &str,
+        proxy: &str,
+    ) -> Result<OAuthStartResult, LiveClientError> {
+        let (base, origin) = oauth_endpoints(realm);
+        let full = format!("{base}/v2/plugin/auth/state?platform=CLI");
+        let env = self
+            .send_oauth_json("POST", &full, origin, "", Some(b"{}".to_vec()), proxy)
+            .await?;
+        let code = env.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 {
+            let msg = env.get("msg").and_then(Value::as_str).unwrap_or("oauth_start failed");
+            return Err(LiveClientError::Transport(format!("code={code} msg={msg}")));
+        }
+        let data = env.get("data").unwrap_or(&Value::Null);
+        let state = data.get("state").and_then(Value::as_str).unwrap_or("").to_string();
+        let auth_url = data.get("authUrl").and_then(Value::as_str).unwrap_or("").to_string();
+        if state.is_empty() || auth_url.is_empty() {
+            return Err(LiveClientError::Transport("auth state: missing state or authUrl".into()));
+        }
+        Ok(OAuthStartResult { state, auth_url })
+    }
+
+    pub async fn oauth_poll_token(
+        &self,
+        realm: &str,
+        state: &str,
+        proxy: &str,
+    ) -> Result<Option<OAuthTokenResult>, LiveClientError> {
+        let (base, origin) = oauth_endpoints(realm);
+        let encoded = url::form_urlencoded::byte_serialize(state.as_bytes()).collect::<String>();
+        let full = format!("{base}/v2/plugin/auth/token?state={encoded}");
+        let env = self
+            .send_oauth_json("GET", &full, origin, "", None, proxy)
+            .await?;
+        let code = env.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 {
+            return Ok(None);
+        }
+        let data = env.get("data").unwrap_or(&Value::Null);
+        let access_token = data.get("accessToken").and_then(Value::as_str).unwrap_or("").to_string();
+        if access_token.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(OAuthTokenResult {
+            access_token,
+            refresh_token: data.get("refreshToken").and_then(Value::as_str).unwrap_or("").to_string(),
+            expires_in: data.get("expiresIn").and_then(Value::as_i64).unwrap_or(0),
+            domain: data.get("domain").and_then(Value::as_str).unwrap_or("").to_string(),
+        }))
+    }
+
+    pub async fn oauth_fetch_account(
+        &self,
+        realm: &str,
+        state: &str,
+        access_token: &str,
+        proxy: &str,
+    ) -> Result<OAuthAccountResult, LiveClientError> {
+        let (base, origin) = oauth_endpoints(realm);
+        let encoded = url::form_urlencoded::byte_serialize(state.as_bytes()).collect::<String>();
+        let full = format!("{base}/v2/plugin/login/account?state={encoded}");
+        let env = self
+            .send_oauth_json("GET", &full, origin, access_token, None, proxy)
+            .await?;
+        let code = env.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 {
+            let msg = env.get("msg").and_then(Value::as_str).unwrap_or("oauth_account failed");
+            return Err(LiveClientError::Transport(format!("code={code} msg={msg}")));
+        }
+        let data = env.get("data").unwrap_or(&Value::Null);
+        Ok(OAuthAccountResult {
+            uid: data.get("uid").and_then(Value::as_str).unwrap_or("").to_string(),
+            enterprise_id: data.get("enterpriseId").and_then(Value::as_str).unwrap_or("").to_string(),
+            nickname: data.get("nickname").and_then(Value::as_str).unwrap_or("").to_string(),
+        })
+    }
+
+    pub async fn fetch_subscription_body(&self, raw_url: &str) -> Result<String, LiveClientError> {
+        const MAX_SUB_BYTES: usize = 4 * 1024 * 1024;
+        let mut current = validate_public_subscription_url(raw_url)?;
+        for redirect in 0..=3 {
+            let mut io = timeout(Duration::from_secs(20), self.connect(&current, None))
+                .await
+                .map_err(|_| LiveClientError::Transport("subscription connect timeout".into()))??;
+            let target = match current.query() {
+                Some(q) => format!("{}?{}", current.path(), q),
+                None => current.path().to_string(),
+            };
+            let host_hdr = match current.port() {
+                Some(p) => format!("{}:{p}", current.host_str().unwrap_or("")),
+                None => current.host_str().unwrap_or("").to_string(),
+            };
+            let req = format!(
+                "GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WorkBuddy-Rust/4.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            );
+            timeout(Duration::from_secs(10), io.write_all(req.as_bytes()))
+                .await
+                .map_err(|_| LiveClientError::Transport("subscription write timeout".into()))?
+                .map_err(|e| LiveClientError::Transport(format!("subscription write: {e}")))?;
+            let mut reader = TokioBufReader::new(io);
+            let mut status_line = String::new();
+            let n = timeout(Duration::from_secs(10), reader.read_line(&mut status_line))
+                .await
+                .map_err(|_| LiveClientError::Transport("subscription head timeout".into()))?
+                .map_err(|e| LiveClientError::Transport(format!("subscription status: {e}")))?;
+            if n == 0 {
+                return Err(LiveClientError::Transport("empty subscription response".into()));
+            }
+            let status = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .ok_or_else(|| LiveClientError::Transport("bad subscription HTTP status".into()))?;
+            let mut chunked = false;
+            let mut content_len = None;
+            let mut location = None;
+            loop {
+                let mut line = String::new();
+                let r = timeout(Duration::from_secs(10), reader.read_line(&mut line))
+                    .await
+                    .map_err(|_| LiveClientError::Transport("subscription header timeout".into()))?
+                    .map_err(|e| LiveClientError::Transport(format!("subscription header: {e}")))?;
+                if r == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    let vl = v.trim();
+                    if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+                        chunked = true;
+                    } else if kl == "content-length" {
+                        content_len = vl.parse::<usize>().ok();
+                    } else if kl == "location" {
+                        location = Some(vl.to_string());
+                    }
+                }
+            }
+            if (300..400).contains(&status) {
+                if redirect == 3 {
+                    return Err(LiveClientError::Transport("subscription redirect limit".into()));
+                }
+                let loc = location.ok_or_else(|| LiveClientError::Transport("redirect missing Location".into()))?;
+                let next_url = current.join(&loc).map_err(|_| LiveClientError::Url("invalid redirect".into()))?;
+                current = validate_public_subscription_url(next_url.as_str())?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(LiveClientError::Status {
+                    status,
+                    body: format!("subscription server returned HTTP {status}"),
+                });
+            }
+            if content_len.is_some_and(|l| l > MAX_SUB_BYTES) {
+                return Err(LiveClientError::Transport("subscription exceeds 4 MiB".into()));
+            }
+            let payload = read_http_body(&mut reader, chunked, content_len, Duration::from_secs(20)).await?;
+            if payload.is_empty() || payload.len() > MAX_SUB_BYTES {
+                return Err(LiveClientError::Transport("subscription empty or exceeds 4 MiB".into()));
+            }
+            return String::from_utf8(payload)
+                .map_err(|_| LiveClientError::Transport("subscription body is not UTF-8".into()));
+        }
+        Err(LiveClientError::Transport("subscription redirect limit".into()))
+    }
+}
+
+fn oauth_endpoints(realm: &str) -> (&'static str, &'static str) {
+    if realm.eq_ignore_ascii_case("global") {
+        ("https://www.workbuddy.ai", "https://www.workbuddy.ai")
+    } else {
+        ("https://copilot.tencent.com", "https://www.codebuddy.cn")
+    }
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+                || (v4.octets()[0] == 198 && matches!(v4.octets()[1], 18 | 19)))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn validate_public_subscription_url(raw: &str) -> Result<Url, LiveClientError> {
+    let u = Url::parse(raw.trim()).map_err(|_| LiveClientError::Url("invalid subscription URL".into()))?;
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() {
+        return Err(LiveClientError::Url("subscription requires public HTTP/HTTPS URL".into()));
+    }
+    let host = u.host_str().ok_or_else(|| LiveClientError::Url("missing host".into()))?;
+    let hl = host.to_ascii_lowercase();
+    if hl == "localhost" || hl.ends_with(".localhost") || hl.contains('\\') {
+        return Err(LiveClientError::Url("private subscription host rejected".into()));
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(LiveClientError::Url("private subscription IP rejected".into()));
+        }
+    }
+    Ok(u)
 }
 
 fn load_system_roots() -> RootCertStore {

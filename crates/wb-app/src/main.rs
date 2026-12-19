@@ -234,6 +234,7 @@ async fn main() -> ExitCode {
     state
         .no_auto_upstream
         .store(cli.no_auto_upstream, Ordering::Relaxed);
+    state.sync_egress_from_runtime().await;
     if let Some(snapshot) = &cli.import_vps {
         match wb_api::import_vps::import_vps_snapshot(snapshot, &state) {
             Ok(report) => {
@@ -319,21 +320,153 @@ async fn main() -> ExitCode {
             }
             let auto_upstream = !worker_state.no_auto_upstream.load(Ordering::Relaxed);
             if auto_upstream {
-                // 1. Staggered automatic task dispatcher (40s min cross-account gap, strictly skips disabled/isolated/banned)
+                // 0. Automatic Token Keepalive (expiring < 24h; manual trigger stays 403)
+                let token_candidate: Option<(wb_api::state::ManagedAccount, Option<String>, Option<String>, String)> = {
+                    let rt = worker_state.runtime.read();
+                    let override_ep = rt.data.settings.app.upstream_endpoint.clone();
+                    let mut chosen = None;
+                    for acc in &rt.data.accounts {
+                        if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+                            continue;
+                        }
+                        if let Ok(Some(cred)) = worker_state.creds.load(&acc.uid) {
+                            let has_refresh = cred.refresh_token.as_deref().is_some_and(|s| !s.is_empty());
+                            let expiring = cred.expires_at.is_some_and(|exp| exp - now.timestamp() < 24 * 3600);
+                            if has_refresh && expiring {
+                                let proxy = rt.resolve_account_proxy(acc);
+                                chosen = Some((acc.clone(), override_ep.clone(), proxy, cred.refresh_token.unwrap_or_default()));
+                                break;
+                            }
+                        }
+                    }
+                    chosen
+                };
+                if let Some((acc, override_ep, proxy, rt_tok)) = token_candidate {
+                    let base = acc.upstream_base(override_ep.as_deref());
+                    match worker_state.upstream.refresh_token(&base, &rt_tok, proxy.as_deref()).await {
+                        Ok(tr) if !tr.access_token.is_empty() => {
+                            let new_cred = wb_storage::Credential {
+                                uid: acc.uid.clone(),
+                                access_token: tr.access_token,
+                                refresh_token: if tr.refresh_token.is_empty() { Some(rt_tok) } else { Some(tr.refresh_token) },
+                                expires_at: tr.expires_at,
+                            };
+                            let _ = worker_state.creds.save(&new_cred);
+                            let mut rt = worker_state.runtime.write();
+                            if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token") {
+                                if let Some(s) = t.schedule_slots.iter_mut().find(|s| s.uid == acc.uid) {
+                                    s.state = "done".into();
+                                    s.reason = "自动续期成功".into();
+                                }
+                            }
+                            rt.evaluate_task_windows(now);
+                            rt.upsert_daily_task_pinned_log(now);
+                            drop(rt);
+                            let _ = worker_state.persist_runtime();
+                        }
+                        Err(e) => {
+                            let mut rt = worker_state.runtime.write();
+                            if matches!(e, wb_upstream::LiveClientError::Status { status: 401 | 403, .. }) {
+                                if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == acc.uid) {
+                                    a.status = "locked".into();
+                                }
+                            }
+                            if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token") {
+                                if let Some(s) = t.schedule_slots.iter_mut().find(|s| s.uid == acc.uid) {
+                                    s.state = "failed".into();
+                                    s.reason = "自动续期失败".into();
+                                }
+                            }
+                            rt.sync_account_pool();
+                            rt.evaluate_task_windows(now);
+                            drop(rt);
+                            let _ = worker_state.persist_runtime();
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 0.5 Periodic Subscription Auto-Refresh (honoring settings.refreshHours)
+                let due_sub: Option<(String, String, String)> = {
+                    let rt = worker_state.runtime.read();
+                    let interval_secs = (rt.data.settings.refresh_hours.max(1) as i64) * 3600;
+                    rt.data
+                        .subscriptions
+                        .iter()
+                        .find(|s| {
+                            (s.url.starts_with("http://") || s.url.starts_with("https://"))
+                                && (now - s.updated_at).num_seconds() >= interval_secs
+                        })
+                        .map(|s| (s.id.clone(), s.name.clone(), s.url.clone()))
+                };
+                if let Some((sub_id, sub_name, sub_url)) = due_sub {
+                    if let Ok(txt) = worker_state.upstream.fetch_subscription_body(&sub_url).await {
+                        if let Ok(parsed) = wb_egress::parse_subscription(&sub_id, &txt) {
+                            let _ = worker_state.egress.upsert_nodes_force(parsed.nodes.clone(), true).await;
+                            let mut rt = worker_state.runtime.write();
+                            for ns in parsed.nodes {
+                                if let Some(existing) = rt.data.nodes.iter_mut().find(|n| n.id == ns.id) {
+                                    existing.name = ns.name;
+                                    existing.uri = ns.endpoint;
+                                    existing.subscription_id = Some(sub_id.clone());
+                                } else {
+                                    let protocol = ns.endpoint.split("://").next().unwrap_or("direct").to_ascii_lowercase();
+                                    rt.data.nodes.push(wb_api::state::ManagedNode {
+                                        id: ns.id,
+                                        name: ns.name,
+                                        uri: ns.endpoint,
+                                        protocol,
+                                        region: "订阅".into(),
+                                        status: "idle".into(),
+                                        latency_ms: None,
+                                        account_uid: None,
+                                        account_name: None,
+                                        subscription_id: Some(sub_id.clone()),
+                                        revision: 1,
+                                        node_history: Vec::new(),
+                                        sampled_at: None,
+                                    });
+                                }
+                            }
+                            let count = rt.data.nodes.iter().filter(|n| n.subscription_id.as_deref() == Some(sub_id.as_str())).count();
+                            if let Some(sub) = rt.data.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+                                sub.node_count = count;
+                                sub.updated_at = now;
+                                sub.revision += 1;
+                            }
+                            rt.push_log(
+                                "节点订阅",
+                                format!("订阅 {sub_name} 定时刷新完成 · {count} 个节点"),
+                                "完成",
+                                "s0",
+                                "已按设置周期自动拉取并增量同步节点清单。",
+                                vec![("订阅".into(), sub_id)],
+                            );
+                            drop(rt);
+                            let _ = worker_state.persist_runtime();
+                        }
+                    }
+                }
+
+                // 1. Staggered automatic task dispatcher (45s min cross-account gap, strictly skips disabled/isolated/banned/global/enterprise)
                 let gap_ok = last_auto_dispatch_at
                     .map(|t| (now - t).num_seconds() >= 45)
                     .unwrap_or(true);
                 if gap_ok {
-                    let due_slot: Option<(String, String, wb_api::state::ManagedAccount, Option<String>)> = {
+                    let due_slot: Option<(String, String, wb_api::state::ManagedAccount, Option<String>, Option<String>)> = {
                         let mut rt = worker_state.runtime.write();
                         if rt.data.tasks_paused || !rt.data.settings.daily_tasks {
                             None
                         } else {
                             let override_ep = rt.data.settings.app.upstream_endpoint.clone();
                             let accs = rt.data.accounts.clone();
+                            let proxy_map: std::collections::HashMap<String, Option<String>> = accs
+                                .iter()
+                                .map(|a| (a.uid.clone(), rt.resolve_account_proxy(a)))
+                                .collect();
                             let mut picked = None;
                             for t in &mut rt.data.tasks {
-                                if t.key == "token" || t.key == "night" || t.key == "blackcat" {
+                                if t.key == "token" {
                                     continue;
                                 }
                                 let (in_sys, in_rec) = wb_api::state::task_window_state(&t.key, now);
@@ -357,8 +490,14 @@ async fn main() -> ExitCode {
                                             && a.status != "locked"
                                             && a.status != "banned"
                                     }) {
+                                        if acc.realm != wb_domain::account::AccountRealm::CnPersonal || acc.enterprise_id.is_some() {
+                                            s.state = "skipped".into();
+                                            s.reason = "国际版/企业账号跳过个人成长任务".into();
+                                            continue;
+                                        }
                                         s.state = "running".into();
-                                        picked = Some((t.key.clone(), s.uid.clone(), acc.clone(), override_ep.clone()));
+                                        let px = proxy_map.get(&acc.uid).and_then(|x| x.clone());
+                                        picked = Some((t.key.clone(), s.uid.clone(), acc.clone(), override_ep.clone(), px));
                                         break;
                                     }
                                 }
@@ -372,24 +511,28 @@ async fn main() -> ExitCode {
                             picked
                         }
                     };
-                    if let Some((tkey, uid, acc, override_ep)) = due_slot {
+                    if let Some((tkey, uid, acc, override_ep, eff_proxy)) = due_slot {
                         last_auto_dispatch_at = Some(now);
                         if let Some(kind) = wb_api::state::parse_task_kind(&tkey) {
                             let cred = worker_state.creds.load(&uid).ok().flatten();
                             let outcome = if let Some(c) = cred.filter(|c| !c.access_token.is_empty()) {
                                 let base = acc.upstream_base(override_ep.as_deref());
+                                let px = eff_proxy.as_deref();
                                 let res = match kind {
                                     wb_domain::task::TaskKind::Checkin => {
-                                        worker_state.upstream.run_daily_checkin(&base, &c.access_token, acc.proxy_url.as_deref()).await
+                                        worker_state.upstream.run_daily_checkin(&base, &c.access_token, px).await
                                     }
                                     wb_domain::task::TaskKind::Activity => {
-                                        worker_state.upstream.run_activity_report(&base, &c.access_token, acc.proxy_url.as_deref()).await
+                                        worker_state.upstream.run_activity_report(&base, &c.access_token, px).await
                                     }
                                     wb_domain::task::TaskKind::Travel => {
-                                        worker_state.upstream.run_travel_check(&base, &c.access_token, acc.proxy_url.as_deref()).await
+                                        worker_state.upstream.run_travel_check(&base, &c.access_token, px).await
                                     }
                                     wb_domain::task::TaskKind::Growth => {
-                                        worker_state.upstream.run_growth_check(&base, &c.access_token, acc.proxy_url.as_deref()).await
+                                        worker_state.upstream.run_growth_check(&base, &c.access_token, px).await
+                                    }
+                                    wb_domain::task::TaskKind::Blackcat => {
+                                        worker_state.upstream.run_night_chat(&base, &c.access_token, px).await
                                     }
                                     _ => Err(wb_upstream::LiveClientError::Transport("unsupported".into())),
                                 };
@@ -420,6 +563,9 @@ async fn main() -> ExitCode {
                                         slot.state = if !outcome.succeeded {
                                             "failed".into()
                                         } else if kind == wb_domain::task::TaskKind::Travel && !outcome.verified {
+                                            if slot.second_at.is_none() {
+                                                slot.second_at = Some(now + chrono::Duration::hours(8));
+                                            }
                                             "waiting_claim".into()
                                         } else {
                                             "done".into()
