@@ -219,10 +219,10 @@
     async testAllNodes() {
       return api('/panel/api/egress/test', { method: 'POST', body: {} });
     },
-    async runTask(taskKey) {
+    async runTask(taskKey, opts = {}) {
       return api('/panel/api/maintenance/run', {
         method: 'POST',
-        body: { task: taskKey, incremental: true },
+        body: { task: taskKey, incremental: !opts.onlyFailed, only_failed: !!opts.onlyFailed },
       });
     },
     async runAllTasks() {

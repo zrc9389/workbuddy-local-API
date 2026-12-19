@@ -1656,6 +1656,7 @@ async fn get_maintenance(State(state): State<Arc<AppState>>, headers: HeaderMap)
 struct RunMaintenanceReq {
     task: Option<String>,
     incremental: Option<bool>,
+    only_failed: Option<bool>,
     exclude: Option<Vec<String>>,
     live: Option<bool>,
 }
@@ -1691,7 +1692,9 @@ async fn run_maintenance(
             .no_auto_upstream
             .load(std::sync::atomic::Ordering::Relaxed);
 
-    let (accounts_snapshot, target_keys, override_ep) = {
+    let only_failed = body.only_failed.unwrap_or(false);
+    let incremental = body.incremental.unwrap_or(true) && !only_failed;
+    let (accounts_snapshot, target_keys, slot_states_by_task, override_ep) = {
         let rt = state.runtime.read();
         let exclude: Vec<String> = body.exclude.clone().unwrap_or_default();
         let keys: Vec<String> = if let Some(ref t) = body.task {
@@ -1704,11 +1707,35 @@ async fn run_maintenance(
                 .filter(|k| k != "token" && !exclude.iter().any(|e| e.eq_ignore_ascii_case(k)))
                 .collect()
         };
+        let mut slot_map: HashMap<(String, String), String> = HashMap::new();
+        for t in &rt.data.tasks {
+            for s in &t.schedule_slots {
+                slot_map.insert((t.key.clone(), s.uid.clone()), s.state.clone());
+            }
+        }
         (
             rt.data.accounts.clone(),
             keys,
+            slot_map,
             rt.data.settings.app.upstream_endpoint.clone(),
         )
+    };
+
+    let should_run_acc = |key: &str, acc: &ManagedAccount| -> bool {
+        if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+            return false;
+        }
+        let st = slot_states_by_task
+            .get(&(key.to_string(), acc.uid.clone()))
+            .map(|s| s.as_str())
+            .unwrap_or("planned");
+        if only_failed {
+            return st == "failed" || st == "node_timeout";
+        }
+        if incremental && st == "done" {
+            return false;
+        }
+        true
     };
 
     let mut live_outcomes: HashMap<(String, String), TaskExecutionOutcome> = HashMap::new();
@@ -1721,7 +1748,7 @@ async fn run_maintenance(
             }
             for acc in &accounts_snapshot {
                 // 停用、令牌隔离、封号账号按原机制严格不额外执行
-                if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+                if !should_run_acc(key, acc) {
                     continue;
                 }
                 let Ok(Some(cred)) = state.creds.load(&acc.uid) else { continue };
@@ -1783,7 +1810,7 @@ async fn run_maintenance(
     {
         let mut rt = state.runtime.write();
         for key in &target_keys {
-            let mut outcome_map: HashMap<String, bool> = HashMap::new();
+            let mut outcome_map: HashMap<String, &'static str> = HashMap::new();
             let mut executed_ok = 0usize;
             let mut failed_cnt = 0usize;
             if let Some(kind) = parse_task_kind(key) {
@@ -1791,7 +1818,7 @@ async fn run_maintenance(
                     continue;
                 }
                 for acc in &accounts_snapshot {
-                    if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+                    if !should_run_acc(key, acc) {
                         continue;
                     }
                     let outcome = live_outcomes
@@ -1801,13 +1828,17 @@ async fn run_maintenance(
                             verified: true,
                             ..TaskExecutionOutcome::default()
                         });
-                    let ok = outcome.succeeded;
-                    outcome_map.insert(acc.uid.clone(), ok);
-                    if ok {
-                        executed_ok += 1;
-                    } else {
+                    let next_slot_state = if !outcome.succeeded {
                         failed_cnt += 1;
-                    }
+                        "failed"
+                    } else if kind == TaskKind::Travel && !outcome.verified {
+                        // 猫猫旅行首段派出后尚未领奖，保持蓝色“待回收”状态
+                        "waiting_claim"
+                    } else {
+                        executed_ok += 1;
+                        "done"
+                    };
+                    outcome_map.insert(acc.uid.clone(), next_slot_state);
                     let intent = rt.record_task_outcome(kind, &acc.uid, acc.realm, outcome, now);
                     if intent != RefreshIntent::None {
                         enqueued += 1;
@@ -1815,15 +1846,17 @@ async fn run_maintenance(
                 }
             }
             if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == *key) {
-                task.processed = executed_ok;
+                if task.schedule_slots.is_empty() {
+                    task.processed = executed_ok;
+                    task.fail = failed_cnt;
+                }
                 task.total = accounts_snapshot.len();
-                task.fail = failed_cnt;
                 for slot in &mut task.schedule_slots {
                     if slot.state == "disabled" || slot.state == "isolated" || slot.state == "banned" {
                         continue;
                     }
-                    if let Some(&ok) = outcome_map.get(&slot.uid) {
-                        slot.state = if ok { "done".into() } else { "failed".into() };
+                    if let Some(&st) = outcome_map.get(&slot.uid) {
+                        slot.state = st.into();
                     }
                 }
                 task.duration = if live_executed > 0 {
@@ -2390,7 +2423,10 @@ async fn update_settings(
         }
         if let Some(v) = body.daily_tasks {
             s.daily_tasks = v;
+            rt.data.tasks_paused = !v;
+            rt.evaluate_task_windows(Utc::now());
         }
+        let s = &mut rt.data.settings;
         if let Some(v) = body.max_body_mb {
             s.max_body_mb = v.clamp(1, 256);
             s.app.max_body_bytes = s.max_body_mb * 1024 * 1024;

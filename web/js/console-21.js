@@ -146,7 +146,8 @@
 
   const SUB_LINKS = [];
 
-  async function hydrateFromRust() {
+  async function hydrateFromRust(opts = {}) {
+    const rerender = opts.rerender !== false;
     if (!window.WB_BRIDGE) return false;
     try {
       const snap = await window.WB_BRIDGE.syncAll();
@@ -409,7 +410,7 @@
       if ($('side-conn-label')) $('side-conn-label').textContent = `Rust 4.0 · ${tel.rss_mb != null ? Number(tel.rss_mb).toFixed(1) + ' MB' : '在线'}`;
       if ($('side-ver-label') && state.versionInfo?.version) $('side-ver-label').textContent = `${state.versionInfo.version} · Rust`;
       drawMenu(false);
-      navTo(state.page);
+      if (rerender) navTo(state.page);
       return true;
     } catch (err) {
       console.warn('hydrateFromRust failed:', err);
@@ -720,10 +721,14 @@
   let chartCounter = 0;
   const chartRegistry = new Map();
   function computeLinePts(values, w, h, padX, padTop, padBot, yMinZero) {
-    const minVal = yMinZero ? 0 : Math.floor(Math.min(...values) * 0.94);
-    const maxVal = Math.max(minVal + 10, Math.ceil(Math.max(...values) * 1.06));
-    return values.map((v, i) => [
-      +(padX + i * (w - padX * 2) / Math.max(1, values.length - 1)).toFixed(1),
+    const nums = values.map(v => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    });
+    const minVal = yMinZero ? 0 : Math.floor(Math.min(...nums) * 0.94);
+    const maxVal = Math.max(minVal + 10, Math.ceil(Math.max(...nums) * 1.06));
+    return nums.map((v, i) => [
+      +(padX + i * (w - padX * 2) / Math.max(1, nums.length - 1)).toFixed(1),
       +(h - padBot - ((v - minVal) / (maxVal - minVal)) * (h - padTop - padBot)).toFixed(1)
     ]);
   }
@@ -1371,18 +1376,18 @@
           <div class="kv-inline"><span>待校准账号</span><b class="muted">${t.unknown}</b></div>
         </article>
         <article class="panel spotlight chart-card stagger" style="--i:6">
-          <div class="card-head"><h3>缓存命中</h3>${pill('Token 复用', 's3')}</div>
+          <div class="card-head"><h3>缓存命中</h3>${pill('Token 复用', 's5')}</div>
           <div class="cache-wrap">
             <div class="cache-ring">
               <svg viewBox="0 0 92 92">
                 <circle cx="46" cy="46" r="36" fill="none" stroke="rgba(255,255,255,0.07)" stroke-width="8"/>
-                <circle cx="46" cy="46" r="36" fill="none" stroke="var(--exec)" stroke-width="8" stroke-linecap="round" stroke-dasharray="${ringCirc.toFixed(1)}" stroke-dashoffset="${ringOff.toFixed(1)}"/>
+                <circle cx="46" cy="46" r="36" fill="none" stroke="var(--sky)" stroke-width="8" stroke-linecap="round" stroke-dasharray="${ringCirc.toFixed(1)}" stroke-dashoffset="${ringOff.toFixed(1)}"/>
               </svg>
               <div class="cache-ring-val">${cacheRate}%</div>
             </div>
             <div style="flex:1">
               <div class="kv-inline"><span>今日消耗</span><b>${fmtTok(inpTok)}</b></div>
-              <div class="kv-inline"><span>缓存命中</span><b style="color:var(--exec)">${fmtTok(hitTok)}</b></div>
+              <div class="kv-inline"><span>缓存命中</span><b style="color:var(--sky)">${fmtTok(hitTok)}</b></div>
               <div class="kv-inline"><span>消耗积分</span><b class="green">${fmt(state.cache.points || 0)}</b></div>
             </div>
           </div>
@@ -2225,7 +2230,7 @@
     const rowsHtml = shown.map(({ e, idx }, k) => `
       <button type="button" class="log-row ${e.tone} ${e.pinned ? 'is-pinned' : ''} ${listOnly ? 'morph-item' : ''}" style="--i:${Math.min(k, 25)}" data-log-idx="${idx}">
         <time class="mono muted">${esc(e.time)}</time>
-        <span class="log-type">${e.pinned ? '<span class="log-pin-tag">置顶</span>' : ''}${esc(e.type)}</span>
+        ${e.pinned ? '<span class="log-pin-tag">置顶</span>' : `<span class="log-type">${esc(e.type)}</span>`}
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.msg)}</span>
         ${pill(e.status, e.tone)}
       </button>
@@ -3132,10 +3137,29 @@
     const [name, basePing, _uri, nodeId, _subId, _region, protocol, nodeHistory] = entry;
     const bound = state.accounts.find(a => (a.nodeId && nodeId && a.nodeId === nodeId) || a.node === name);
     const ping = bound && bound.ping != null ? bound.ping : basePing;
-    const hist = Array.isArray(nodeHistory) && nodeHistory.length >= 2
+    const rawHist = Array.isArray(nodeHistory)
       ? nodeHistory
-      : (ping !== null ? [ping] : []);
-    const lbls = hist.map((_, k) => k === hist.length - 1 ? '现在' : `#${k + 1}`);
+          .map(h => ({
+            val: Number(typeof h === 'number' ? h : (h?.latency_ms ?? h?.ping ?? NaN)),
+            time: typeof h === 'object' && h?.time ? h.time : null
+          }))
+          .filter(x => Number.isFinite(x.val))
+      : [];
+    const hist = rawHist.length >= 2
+      ? rawHist.map(x => x.val)
+      : (ping !== null && Number.isFinite(Number(ping)) ? [Number(ping)] : []);
+    const lbls = rawHist.length >= 2
+      ? rawHist.map((x, k) => {
+          if (k === rawHist.length - 1) return '最新';
+          if (x.time) {
+            const dt = new Date(x.time);
+            if (!isNaN(dt.getTime())) {
+              return new Date(dt.getTime() + 8 * 3600000).toISOString().slice(11, 16);
+            }
+          }
+          return `#${k + 1}`;
+        })
+      : ['最新'];
     const protoText = String(protocol || 'PROXY').toUpperCase();
     openDrawer(name, `
       <div class="drawer-stats">
@@ -3314,9 +3338,12 @@
     if (retryTask) {
       const idx = +retryTask.dataset.retryTask, t = TASKS[idx];
       if (!t || !window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
-      window.WB_BRIDGE.runTask(t.key).then(res => {
+      window.WB_BRIDGE.runTask(t.key, { onlyFailed: true }).then(res => {
         burstSparks(e.clientX, e.clientY);
-        hydrateFromRust().then(() => { if ($('drawer').open) openTaskDrawer(idx); });
+        hydrateFromRust({ rerender: false }).then(() => {
+          updateTasksLiveInPlace();
+          if ($('drawer').open) openTaskDrawer(idx);
+        });
         sonner(`${t.name} 已提交重试 · 队列 +${res.enqueued_refreshes ?? 0}`);
       }).catch(err => sonner(err.message || '任务重试被拒绝', 'error'));
       return;
@@ -3501,10 +3528,10 @@
       e.stopPropagation();
       const idx = +qRetry.dataset.quickRetry, t = TASKS[idx];
       if (t && window.WB_BRIDGE?.isLive) {
-        window.WB_BRIDGE.runTask(t.key).then(res => {
+        window.WB_BRIDGE.runTask(t.key, { onlyFailed: true }).then(res => {
           burstSparks(e.clientX, e.clientY);
-          hydrateFromRust();
-          sonner(`「${t.name}」已重跑 · 队列 +${res.enqueued_refreshes ?? 0}`);
+          hydrateFromRust({ rerender: false }).then(() => updateTasksLiveInPlace());
+          sonner(`「${t.name}」已重跑失败账号 · 队列 +${res.enqueued_refreshes ?? 0}`);
         }).catch(err => sonner(err.message || '重跑任务被拒绝', 'error'));
       }
       return;
@@ -3578,17 +3605,17 @@
       const act = actEl.dataset.action;
       if (act === 'refresh-ov') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust()).catch(() => {}); }
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderHostCharts()).catch(() => {}); }
         morphActionBtn(actEl, '已刷新本地快照');
       }
       else if (act === 'refresh-tasks') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust()).catch(() => {}); }
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => updateTasksLiveInPlace()).catch(() => {}); }
         morphActionBtn(actEl, '已刷新今日任务计划');
       }
       else if (act === 'refresh-people') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust()).catch(() => {}); }
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderPeople(true)).catch(() => {}); }
         document.querySelectorAll('#view-people .heatmap').forEach(hm => {
           hm.classList.remove('wave'); void hm.offsetWidth; hm.classList.add('wave');
           setTimeout(() => hm.classList.remove('wave'), 900);
@@ -3597,7 +3624,14 @@
       }
       else if (act === 'refresh-exit' || act === 'refresh-points' || act === 'refresh-usage' || act === 'refresh-logs') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust()).catch(() => {}); }
+        if (window.WB_BRIDGE?.isLive) {
+          window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => {
+            if (act === 'refresh-exit') renderExit(true);
+            else if (act === 'refresh-points') renderPoints(true);
+            else if (act === 'refresh-usage') renderUsage(true);
+            else if (act === 'refresh-logs') renderLogs(true);
+          }).catch(() => {});
+        }
         morphActionBtn(actEl, '已同步实时数据');
       }
       else if (act === 'refresh-account-credits') {
@@ -3972,6 +4006,13 @@
   let holdActiveBtn = null;
   let holdStartedAt = 0;
 
+  function restoreHoldBtn(btn) {
+    if (!btn) return;
+    btn.classList.remove('holding', 'is-busy', 'done', 'hold-cancel');
+    const lbl = btn.querySelector('span');
+    if (lbl && btn.dataset.origLabel) lbl.textContent = btn.dataset.origLabel;
+  }
+
   function markHoldDone(act, viewId) {
     const btn = document.querySelector(`[data-hold-action="${act}"]`);
     if (btn) {
@@ -3980,20 +4021,16 @@
         if (!btn.dataset.origLabel) btn.dataset.origLabel = lbl.textContent;
         lbl.textContent = '已执行';
       }
-      btn.classList.remove('holding', 'hold-cancel');
+      btn.classList.remove('holding', 'is-busy', 'hold-cancel');
       btn.classList.add('done');
-      setTimeout(() => {
-        btn.classList.remove('done');
-        const curLbl = btn.querySelector('span');
-        if (curLbl && btn.dataset.origLabel) curLbl.textContent = btn.dataset.origLabel;
-      }, 1400);
+      setTimeout(() => restoreHoldBtn(btn), 1400);
     }
     if (viewId && $(viewId)) triggerComponentRefreshFx($(viewId));
   }
 
   document.addEventListener('pointerdown', e => {
     const hb = e.target.closest('[data-hold-action]');
-    if (!hb || hb.classList.contains('done')) return;
+    if (!hb || hb.classList.contains('done') || hb.classList.contains('is-busy')) return;
     const lbl = hb.querySelector('span');
     if (lbl && !hb.dataset.origLabel) hb.dataset.origLabel = lbl.textContent;
     if (lbl) lbl.textContent = '保持按住…';
@@ -4005,28 +4042,47 @@
     holdTimer = setTimeout(() => {
       holdActiveBtn = null;
       hb.classList.remove('holding');
+      hb.classList.add('is-busy');
+      if (lbl) lbl.textContent = '处理中…';
       const rect = hb.getBoundingClientRect();
       burstSparks(rect.left + rect.width / 2, rect.top + rect.height / 2);
       const act = hb.dataset.holdAction;
       if (act === 'run-all-tasks') {
-        if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+        if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
         window.WB_BRIDGE.runAllTasks().then(res => {
-          markHoldDone(act, 'view-tasks');
-          hydrateFromRust();
+          hydrateFromRust({ rerender: false }).then(() => {
+            updateTasksLiveInPlace();
+            markHoldDone(act, 'view-tasks');
+          });
           sonner(`已触发全量维护巡检 · 队列 +${res.enqueued_refreshes ?? 0}`);
-        }).catch(err => sonner(err.message || '全量巡检触发失败', 'error'));
+        }).catch(err => {
+          restoreHoldBtn(hb);
+          sonner(err.message || '全量巡检触发失败', 'error');
+        });
       } else if (act === 'scan-nodes') {
-        if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+        if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
         window.WB_BRIDGE.testAllNodes().then(res => {
-          hydrateFromRust().then(() => markHoldDone(act, 'view-exit'));
+          hydrateFromRust({ rerender: false }).then(() => {
+            renderExit(true);
+            markHoldDone(act, 'view-exit');
+          });
           sonner(`探测完成 · ${res.tested ?? ALL_NODES.length} 个节点`);
-        }).catch(err => sonner(err.message || '节点延迟扫描失败', 'error'));
+        }).catch(err => {
+          restoreHoldBtn(hb);
+          sonner(err.message || '节点延迟扫描失败', 'error');
+        });
       } else if (act === 'pull-models') {
-        if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+        if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
         window.WB_BRIDGE.refreshModels().then(res => {
-          hydrateFromRust().then(() => markHoldDone(act, 'view-box'));
+          hydrateFromRust({ rerender: false }).then(() => {
+            renderModels(true);
+            markHoldDone(act, 'view-box');
+          });
           sonner(`模型目录已同步 · ${MODELS.length} 个模型${res.fetched_live ? ` (拉取 ${res.fetched_live})` : ''}`);
-        }).catch(err => sonner(err.message || '模型目录刷新受限', 'error'));
+        }).catch(err => {
+          restoreHoldBtn(hb);
+          sonner(err.message || '模型目录刷新受限', 'error');
+        });
       } else if (act === 'reset-basic') {
         state.settings.threshold = 100; state.settings.refreshHours = 12; state.settings.dailyTasks = true;
         state.settings.maxBodyMb = 16; state.settings.maxConcurrent = 4; state.settings.minDiskFreeGb = 1; state.settings.queueTimeoutSec = 60;

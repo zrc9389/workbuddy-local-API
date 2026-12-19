@@ -15,7 +15,6 @@ use wb_api::{
     AdminAuth, AppState, MobilePeerAddr, MobileTlsListener, build_main_router, build_mobile_router,
 };
 use wb_domain::config::AppConfig;
-use wb_egress::EgressDialer;
 use wb_storage::{SqliteWalStore, migrate_from_v322};
 
 const RESTART_EXIT_CODE: u8 = 75;
@@ -299,10 +298,11 @@ async fn main() -> ExitCode {
         }
     });
 
-    // Background 5-second post-task RefreshQueue worker (commit-only-on-OK) + CST day rollover + scheduled window guard
+    // Background 5-second post-task RefreshQueue worker (commit-only-on-OK) + CST day rollover + staggered auto-task scheduler
     let worker_state = state.clone();
     let refresh_worker_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        let mut last_auto_dispatch_at: Option<chrono::DateTime<Utc>> = None;
         ticker.tick().await;
         loop {
             ticker.tick().await;
@@ -319,6 +319,123 @@ async fn main() -> ExitCode {
             }
             let auto_upstream = !worker_state.no_auto_upstream.load(Ordering::Relaxed);
             if auto_upstream {
+                // 1. Staggered automatic task dispatcher (40s min cross-account gap, strictly skips disabled/isolated/banned)
+                let gap_ok = last_auto_dispatch_at
+                    .map(|t| (now - t).num_seconds() >= 45)
+                    .unwrap_or(true);
+                if gap_ok {
+                    let due_slot: Option<(String, String, wb_api::state::ManagedAccount, Option<String>)> = {
+                        let mut rt = worker_state.runtime.write();
+                        if rt.data.tasks_paused || !rt.data.settings.daily_tasks {
+                            None
+                        } else {
+                            let override_ep = rt.data.settings.app.upstream_endpoint.clone();
+                            let accs = rt.data.accounts.clone();
+                            let mut picked = None;
+                            for t in &mut rt.data.tasks {
+                                if t.key == "token" || t.key == "night" || t.key == "blackcat" {
+                                    continue;
+                                }
+                                let (in_sys, in_rec) = wb_api::state::task_window_state(&t.key, now);
+                                if !(in_sys || (t.key == "travel" && in_rec)) {
+                                    continue;
+                                }
+                                for s in &mut t.schedule_slots {
+                                    let is_due = match s.state.as_str() {
+                                        "planned" | "pending" => in_sys && s.scheduled_at <= now,
+                                        "waiting_claim" if t.key == "travel" => {
+                                            in_rec && s.second_at.unwrap_or(s.scheduled_at) <= now
+                                        }
+                                        _ => false,
+                                    };
+                                    if !is_due {
+                                        continue;
+                                    }
+                                    if let Some(acc) = accs.iter().find(|a| {
+                                        a.uid == s.uid
+                                            && !a.disabled
+                                            && a.status != "locked"
+                                            && a.status != "banned"
+                                    }) {
+                                        s.state = "running".into();
+                                        picked = Some((t.key.clone(), s.uid.clone(), acc.clone(), override_ep.clone()));
+                                        break;
+                                    }
+                                }
+                                if picked.is_some() {
+                                    break;
+                                }
+                            }
+                            if picked.is_some() {
+                                rt.evaluate_task_windows(now);
+                            }
+                            picked
+                        }
+                    };
+                    if let Some((tkey, uid, acc, override_ep)) = due_slot {
+                        last_auto_dispatch_at = Some(now);
+                        if let Some(kind) = wb_api::state::parse_task_kind(&tkey) {
+                            let cred = worker_state.creds.load(&uid).ok().flatten();
+                            let outcome = if let Some(c) = cred.filter(|c| !c.access_token.is_empty()) {
+                                let base = acc.upstream_base(override_ep.as_deref());
+                                let res = match kind {
+                                    wb_domain::task::TaskKind::Checkin => {
+                                        worker_state.upstream.run_daily_checkin(&base, &c.access_token, acc.proxy_url.as_deref()).await
+                                    }
+                                    wb_domain::task::TaskKind::Activity => {
+                                        worker_state.upstream.run_activity_report(&base, &c.access_token, acc.proxy_url.as_deref()).await
+                                    }
+                                    wb_domain::task::TaskKind::Travel => {
+                                        worker_state.upstream.run_travel_check(&base, &c.access_token, acc.proxy_url.as_deref()).await
+                                    }
+                                    wb_domain::task::TaskKind::Growth => {
+                                        worker_state.upstream.run_growth_check(&base, &c.access_token, acc.proxy_url.as_deref()).await
+                                    }
+                                    _ => Err(wb_upstream::LiveClientError::Transport("unsupported".into())),
+                                };
+                                match res {
+                                    Ok(r) => wb_domain::task::TaskExecutionOutcome {
+                                        succeeded: r.succeeded,
+                                        verified: r.verified,
+                                        credits_delta: r.credits_delta,
+                                        ..wb_domain::task::TaskExecutionOutcome::default()
+                                    },
+                                    Err(_) => wb_domain::task::TaskExecutionOutcome {
+                                        succeeded: false,
+                                        verified: false,
+                                        ..wb_domain::task::TaskExecutionOutcome::default()
+                                    },
+                                }
+                            } else {
+                                wb_domain::task::TaskExecutionOutcome {
+                                    succeeded: false,
+                                    verified: false,
+                                    ..wb_domain::task::TaskExecutionOutcome::default()
+                                }
+                            };
+                            {
+                                let mut rt = worker_state.runtime.write();
+                                if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == tkey) {
+                                    if let Some(slot) = task.schedule_slots.iter_mut().find(|s| s.uid == uid) {
+                                        slot.state = if !outcome.succeeded {
+                                            "failed".into()
+                                        } else if kind == wb_domain::task::TaskKind::Travel && !outcome.verified {
+                                            "waiting_claim".into()
+                                        } else {
+                                            "done".into()
+                                        };
+                                    }
+                                }
+                                rt.record_task_outcome(kind, &uid, acc.realm, outcome, now);
+                                rt.evaluate_task_windows(now);
+                                rt.upsert_daily_task_pinned_log(now);
+                            }
+                            let _ = worker_state.persist_runtime();
+                        }
+                    }
+                }
+
+                // 2. Post-task RefreshQueue worker (commit-only-on-OK)
                 let due_tickets = {
                     let mut rt = worker_state.runtime.write();
                     rt.refresh_queue.take_due(now)

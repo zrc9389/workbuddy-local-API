@@ -1106,7 +1106,9 @@ impl ControlRuntime {
                 pending > 0
             };
             let sys_lit = running_slots > 0 || (in_sys && has_planned_work);
-            let rec_lit = is_travel && in_rec && (waiting_claim_slots > 0 || running_slots > 0);
+            let rec_lit = is_travel
+                && in_rec
+                && (waiting_claim_slots > 0 || planned_pending_slots > 0 || running_slots > 0);
 
             let (disp, zh) = if running_slots > 0 {
                 ("running", "系统执行中")
@@ -1114,6 +1116,10 @@ impl ControlRuntime {
                 ("disabled", "停用")
             } else if total > 0 && cooldown_slots == total {
                 ("cooldown", "冷却")
+            } else if is_travel && in_rec && rec_lit {
+                ("waiting_claim", "待回收")
+            } else if sys_lit {
+                ("scheduled_running", "执行中")
             } else if total > 0 && eff_fail > 0 {
                 ("error", "报错")
             } else if total > 0 && terminal >= total && waiting_claim_slots == 0 {
@@ -1124,12 +1130,8 @@ impl ControlRuntime {
                 }
             } else if total > 0 && eff_skip == total {
                 ("skipped", "跳过")
-            } else if is_travel && in_rec && waiting_claim_slots > 0 {
-                ("waiting_claim", "待回收")
             } else if (t.key == "night" || t.key == "blackcat") && !in_sys {
                 ("dormant", "休眠")
-            } else if sys_lit {
-                ("scheduled_running", "执行中")
             } else if due_pending_slots > 0 && has_planned_work {
                 ("pending_run", "待执行")
             } else if is_travel && waiting_claim_slots > 0 {
@@ -1929,6 +1931,14 @@ mod state_tests {
         assert!(!travel_mid.sys_lit);
         assert!(!travel_mid.rec_lit);
 
+        // Travel during 16:30 CST recovery window with planned account (even before first dispatch) -> rec_lit true, blue s5
+        rt.evaluate_task_windows(now_rec);
+        let travel_rp = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
+        assert!(travel_rp.rec_lit);
+        assert!(travel_rp.is_active);
+        assert_eq!(travel_rp.tone, "s5");
+        assert_eq!(travel_rp.state, "待回收");
+
         // Travel waiting_claim during 16:30 CST recovery window -> rec_lit true, blue s5
         {
             let tr = rt.data.tasks.iter_mut().find(|t| t.key == "travel").unwrap();
@@ -1942,6 +1952,21 @@ mod state_tests {
         let travel_r = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
         assert!(travel_r.rec_lit);
         assert_eq!(travel_r.waiting_claim, 1);
+
+        // Travel all done at 16:30 CST -> rec_lit false, sys_lit false
+        {
+            let tr = rt.data.tasks.iter_mut().find(|t| t.key == "travel").unwrap();
+            for s in &mut tr.schedule_slots {
+                if s.uid == "u_ok" {
+                    s.state = "done".into();
+                }
+            }
+        }
+        rt.evaluate_task_windows(now_rec);
+        let travel_done = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
+        assert!(!travel_done.rec_lit);
+        assert!(!travel_done.sys_lit);
+        assert!(!travel_done.is_active);
 
         // Non-travel task must never expose waiting_claim
         {
