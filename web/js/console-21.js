@@ -199,12 +199,6 @@
   }
 
   const fmtMem = mb => (mb < 100 ? `${Number(mb).toFixed(2)} MB` : `${Math.round(mb).toLocaleString('en-US')} MB`);
-  const fmtHostMemPair = (usedMb, totalMb) => {
-    if (usedMb == null || !Number.isFinite(Number(usedMb))) return '—';
-    const used = fmtMem(Number(usedMb));
-    const tot = Number(totalMb || 0);
-    return tot > 0 ? `${used} / ${(tot / 1024).toFixed(1)} GB` : used;
-  };
   const fmtRate = kbps => {
     const v = Number(kbps || 0);
     return v >= 1024 ? `${(v / 1024).toFixed(2)} MB/s` : `${v.toFixed(1)} KB/s`;
@@ -493,10 +487,9 @@
         state.host.memTotal = Number(ov.host.mem_total || tel.host_mem_total_mb || 2048);
         state.host.up = (ov.host.up || []).slice(-24);
         state.host.down = (ov.host.down || []).slice(-24);
-      } else if (tel.host_mem_used_mb != null || tel.rss_mb != null) {
-        const memVal = Number(tel.host_mem_used_mb ?? tel.rss_mb ?? 0);
+      } else if (tel.rss_mb != null) {
+        const memVal = Number(tel.rss_mb || 0);
         const cpuVal = Number(tel.host_cpu_percent ?? tel.cpu_percent ?? 0);
-        state.host.memTotal = Number(tel.host_mem_total_mb || 2048);
         state.host.mem = [memVal];
         state.host.cpu = [cpuVal];
         state.host.up = [Number(tel.net_up_kbps || 0)];
@@ -983,53 +976,63 @@
     });
   }
 
-  function dualAreaSvg(seriesList, w = 520, h = 136, yMax = 100, opts = {}) {
+  function niceCeiling(peak, floor, steps) {
+    const p = Math.max(0, Number(peak) || 0);
+    if (p <= floor * 0.85) return floor;
+    for (const s of steps) {
+      if (p <= s * 0.88) return s;
+    }
+    return Math.ceil((p * 1.25) / 10) * 10;
+  }
+
+  function smoothBezierPath(pts) {
+    if (!pts.length) return '';
+    if (pts.length === 1) return `M ${pts[0][0]} ${pts[0][1]}`;
+    if (pts.length === 2) return `M ${pts[0][0]} ${pts[0][1]} L ${pts[1][0]} ${pts[1][1]}`;
+    let d = `M ${pts[0][0]} ${pts[0][1]}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[Math.max(0, i - 1)];
+      const p1 = pts[i];
+      const p2 = pts[i + 1];
+      const p3 = pts[Math.min(pts.length - 1, i + 2)];
+      const minY = Math.min(p1[1], p2[1]);
+      const maxY = Math.max(p1[1], p2[1]);
+      const cp1x = +(p1[0] + (p2[0] - p0[0]) / 6).toFixed(1);
+      const cp1y = +Math.max(minY, Math.min(maxY, p1[1] + (p2[1] - p0[1]) / 6)).toFixed(1);
+      const cp2x = +(p2[0] - (p3[0] - p1[0]) / 6).toFixed(1);
+      const cp2y = +Math.max(minY, Math.min(maxY, p2[1] - (p3[1] - p1[1]) / 6)).toFixed(1);
+      d += ` C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${p2[0]} ${p2[1]}`;
+    }
+    return d;
+  }
+
+  function dualAreaSvg(seriesList, w = 520, h = 142, yMax = 100, opts = {}) {
     const valid = seriesList.filter(s => Array.isArray(s.values) && s.values.length > 0);
     if (!valid.length) return '<div class="muted" style="padding:36px 0;text-align:center;font-size:12px">暂无遥测采样</div>';
-    const plotTop = 10, plotBot = h - 8, plotH = plotBot - plotTop;
-    const anchorThird = !!opts.anchorMeanAtOneThird;
-    const grid = anchorThird
-      ? [
-          `<line x1="0" y1="${(plotBot - (1 / 3) * plotH).toFixed(1)}" x2="${w}" y2="${(plotBot - (1 / 3) * plotH).toFixed(1)}" stroke="rgba(255,255,255,0.13)" stroke-dasharray="4 4"/>`,
-          `<line x1="0" y1="${(plotBot - (2 / 3) * plotH).toFixed(1)}" x2="${w}" y2="${(plotBot - (2 / 3) * plotH).toFixed(1)}" stroke="rgba(255,255,255,0.05)" stroke-dasharray="3 4"/>`
-        ].join('')
-      : [0.2, 0.5, 0.8].map(f => `<line x1="0" y1="${(h - 10 - f * (h - 20)).toFixed(1)}" x2="${w}" y2="${(h - 10 - f * (h - 20)).toFixed(1)}" stroke="rgba(255,255,255,0.05)" stroke-dasharray="3 4"/>`).join('');
-    const mapYThird = (v, avg, peak) => {
-      const val = Math.max(0, Number(v) || 0);
-      if (avg <= 0) return plotBot;
-      let norm;
-      if (peak <= avg * 3) {
-        norm = val / (avg * 3);
-      } else if (val <= avg) {
-        norm = (val / avg) * (1 / 3);
-      } else {
-        norm = (1 / 3) + (2 / 3) * ((val - avg) / Math.max(0.0001, peak * 1.12 - avg));
-      }
-      norm = Math.max(0, Math.min(1, norm));
-      return +(plotBot - norm * plotH).toFixed(1);
-    };
+    const plotTop = 14, plotBot = h - 8, plotH = plotBot - plotTop;
+    const grid = [0.25, 0.5, 0.75].map(f => {
+      const y = (plotBot - f * plotH).toFixed(1);
+      return `<line x1="0" y1="${y}" x2="${w}" y2="${y}" stroke="rgba(255,255,255,0.055)" stroke-dasharray="${f === 0.5 ? '4 4' : '2 5'}"/>`;
+    }).join('') + `<line x1="0" y1="${plotBot}" x2="${w}" y2="${plotBot}" stroke="rgba(255,255,255,0.09)"/>`;
     let defs = '<defs>', paths = '';
     const gidBase = opts.idPrefix || 'dg';
     valid.forEach((s, i) => {
       const gid = `${gidBase}_${i}`;
-      defs += `<linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${s.color}" stop-opacity="0.22"/><stop offset="100%" stop-color="${s.color}" stop-opacity="0"/></linearGradient>`;
-      const avg = opts.sharedAvg != null
-        ? opts.sharedAvg
-        : (s.values.reduce((acc, x) => acc + Math.max(0, Number(x) || 0), 0) / Math.max(1, s.values.length));
-      const peak = opts.sharedPeak != null
-        ? opts.sharedPeak
-        : Math.max(...s.values.map(x => Math.max(0, Number(x) || 0)), 0);
-      const maxV = Math.max(1, s.max || yMax);
+      defs += `<linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${s.color}" stop-opacity="0.18"/><stop offset="75%" stop-color="${s.color}" stop-opacity="0.03"/><stop offset="100%" stop-color="${s.color}" stop-opacity="0"/></linearGradient>`;
+      const maxV = Math.max(1, Number(s.max || yMax));
       const pts = s.values.map((v, idx) => [
-        +(idx * w / Math.max(1, s.values.length - 1)).toFixed(1),
-        anchorThird
-          ? mapYThird(v, avg, peak)
-          : +(plotBot - (Math.min(maxV, Math.max(0, Number(v) || 0)) / maxV) * plotH).toFixed(1)
+        s.values.length === 1 ? w : +(idx * w / Math.max(1, s.values.length - 1)).toFixed(1),
+        +(plotBot - (Math.min(maxV, Math.max(0, Number(v) || 0)) / maxV) * plotH).toFixed(1)
       ]);
-      const line = pts.map((p, idx) => (idx ? 'L' : 'M') + p[0] + ' ' + p[1]).join(' ');
-      paths += `<path d="${line} L ${pts.at(-1)[0]} ${plotBot} L ${pts[0][0]} ${plotBot} Z" fill="url(#${gid})"/><path d="${line}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linecap="round"/><circle cx="${pts.at(-1)[0]}" cy="${pts.at(-1)[1]}" r="3" fill="${s.color}"/>`;
+      const line = smoothBezierPath(pts);
+      const last = pts.at(-1);
+      paths += `<path d="${line} L ${last[0]} ${plotBot} L ${pts[0][0]} ${plotBot} Z" fill="url(#${gid})"/>`;
+      paths += `<path d="${line}" fill="none" stroke="${s.color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`;
+      paths += `<circle cx="${last[0]}" cy="${last[1]}" r="5.5" fill="${s.color}" fill-opacity="0.18"/>`;
+      paths += `<circle cx="${last[0]}" cy="${last[1]}" r="2.6" fill="${s.color}"/>`;
     });
-    return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${defs}</defs>${grid}${paths}</svg>`;
+    const scaleTag = opts.scaleLabel ? `<span class="svg-scale-tag">${esc(opts.scaleLabel)}</span>` : '';
+    return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${defs}</defs>${grid}${paths}</svg>${scaleTag}`;
   }
 
   /* ========================================================================
@@ -1603,7 +1606,7 @@
             <h3>系统资源</h3>
             <div class="chart-legend">
               <span><i style="background:var(--accent)"></i>CPU <b id="h-cpu">${state.host.cpu.length ? state.host.cpu.at(-1) + '%' : '—'}</b></span>
-              <span><i style="background:var(--sky)"></i>内存 <b id="h-mem">${state.host.mem.length ? fmtHostMemPair(state.host.mem.at(-1), state.host.memTotal) : '—'}</b></span>
+              <span><i style="background:var(--sky)"></i>内存 <b id="h-mem">${state.host.mem.length ? fmtMem(state.host.mem.at(-1)) : '—'}</b></span>
             </div>
           </div>
           <div class="svg-box" id="chart-sys"></div>
@@ -1659,23 +1662,33 @@
     const nextHostSig = computeHostSig();
     if (!force && nextHostSig === lastHostSig && $('chart-sys')?.querySelector('svg')) return;
     lastHostSig = nextHostSig;
+    const cpuPeak = state.host.cpu.length ? Math.max(...state.host.cpu.map(v => Math.max(0, Number(v) || 0)), 0) : 0;
+    const memPeak = state.host.mem.length ? Math.max(...state.host.mem.map(v => Math.max(0, Number(v) || 0)), 0) : 0;
+    const cpuMax = Math.max(100, Math.ceil(cpuPeak * 1.15));
+    const memMax = niceCeiling(memPeak, 64, [64, 128, 256, 512, 1024, 2048]);
     const netAll = [...state.host.up, ...state.host.down].map(v => Math.max(0, Number(v) || 0));
-    const netAvg = netAll.length ? netAll.reduce((a, b) => a + b, 0) / netAll.length : 0;
     const netPeak = netAll.length ? Math.max(...netAll, 0) : 0;
+    const netMax = niceCeiling(netPeak, 128, [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]);
     if ($('chart-sys')) {
       $('chart-sys').innerHTML = dualAreaSvg(
-        [{ values: state.host.cpu, color: '#3fb97a' }, { values: state.host.mem, color: '#6b9bd2' }],
-        520, 136, 100, { anchorMeanAtOneThird: true, idPrefix: 'dg_sys' }
+        [
+          { values: state.host.cpu, color: '#3fb97a', max: cpuMax },
+          { values: state.host.mem, color: '#6b9bd2', max: memMax }
+        ],
+        520, 142, 100, { idPrefix: 'dg_sys', scaleLabel: `顶 ${memMax} MB` }
       );
     }
     if ($('chart-net')) {
       $('chart-net').innerHTML = dualAreaSvg(
-        [{ values: state.host.up, color: '#3fb97a' }, { values: state.host.down, color: '#b4b4bc' }],
-        520, 136, 10, { anchorMeanAtOneThird: true, sharedAvg: netAvg, sharedPeak: netPeak, idPrefix: 'dg_net' }
+        [
+          { values: state.host.up, color: '#3fb97a', max: netMax },
+          { values: state.host.down, color: '#b4b4bc', max: netMax }
+        ],
+        520, 142, netMax, { idPrefix: 'dg_net', scaleLabel: `顶 ${fmtRate(netMax)}` }
       );
     }
     if ($('h-cpu')) $('h-cpu').textContent = state.host.cpu.length ? state.host.cpu.at(-1) + '%' : '—';
-    if ($('h-mem')) $('h-mem').textContent = state.host.mem.length ? fmtHostMemPair(state.host.mem.at(-1), state.host.memTotal) : '—';
+    if ($('h-mem')) $('h-mem').textContent = state.host.mem.length ? fmtMem(state.host.mem.at(-1)) : '—';
     if ($('h-up')) $('h-up').textContent = state.host.up.length ? fmtRate(state.host.up.at(-1)) : '—';
     if ($('h-down')) $('h-down').textContent = state.host.down.length ? fmtRate(state.host.down.at(-1)) : '—';
   }
@@ -2581,6 +2594,7 @@
       root.innerHTML = `
         <div class="page-head" style="margin-bottom:10px">
           <div><h1>系统设置</h1></div>
+          <div class="head-actions" id="settings-head-actions"></div>
         </div>
         <div class="settings-subnav" role="tablist">
           <button type="button" class="subnav-btn" data-set-tab="basic">常规设置</button>
@@ -2591,6 +2605,12 @@
       `;
     }
     if (state.settingsTab !== 'basic' && state.settingsTab !== 'mobile') state.settingsTab = 'basic';
+    const headActs = $('settings-head-actions');
+    if (headActs) {
+      headActs.innerHTML = state.settingsTab === 'basic'
+        ? `<button type="button" class="btn-primary" id="save-settings-btn" data-action="save-all-settings">${state.settingsDirty ? '保存设置 · 未保存' : '保存设置'}</button>`
+        : '';
+    }
     root.querySelectorAll('.subnav-btn').forEach(b => b.classList.toggle('on', b.dataset.setTab === state.settingsTab));
     let content = '';
     if (state.settingsTab === 'basic') {
@@ -2660,7 +2680,6 @@
                 <span>长按恢复默认</span>
               </button>
             </div>
-            <button type="button" class="btn-primary" id="save-settings-btn" data-action="save-all-settings">${state.settingsDirty ? '保存设置 · 未保存' : '保存设置'}</button>
           </div>
         </div>
       `;
@@ -4914,13 +4933,12 @@
         state.host.memTotal = Number(ov.host.mem_total || tel.host_mem_total_mb || state.host.memTotal || 2048);
         state.host.up = (ov.host.up || []).slice(-24);
         state.host.down = (ov.host.down || []).slice(-24);
-      } else if (tel.host_mem_used_mb != null || tel.rss_mb != null) {
+      } else if (tel.rss_mb != null) {
         const cpuVal = Number(tel.host_cpu_percent ?? tel.cpu_percent ?? 0);
-        const memVal = Number(tel.host_mem_used_mb ?? tel.rss_mb ?? 0);
-        if (tel.host_mem_total_mb) state.host.memTotal = Number(tel.host_mem_total_mb);
+        const memVal = Number(tel.rss_mb || 0);
         state.host.cpu.push(+cpuVal.toFixed(1));
         if (state.host.cpu.length > 24) state.host.cpu.shift();
-        state.host.mem.push(+memVal.toFixed(1));
+        state.host.mem.push(+memVal.toFixed(2));
         if (state.host.mem.length > 24) state.host.mem.shift();
         state.host.up.push(+Number(tel.net_up_kbps || 0).toFixed(1));
         if (state.host.up.length > 24) state.host.up.shift();

@@ -1727,7 +1727,7 @@ impl AppState {
         runtime.host_history.mem_total_mb = snap.host_mem_total_mb;
         runtime.host_history.push(
             snap.host_cpu_percent,
-            snap.host_mem_used_mb,
+            snap.memory_rss_mb,
             snap.net_up_kbps,
             snap.net_down_kbps,
         );

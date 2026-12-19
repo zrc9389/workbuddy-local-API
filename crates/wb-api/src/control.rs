@@ -441,7 +441,7 @@ fn build_overview_json(state: &AppState) -> Value {
     if rt.host_history.cpu.len() < 2 {
         rt.host_history.push(
             snap.host_cpu_percent,
-            snap.host_mem_used_mb,
+            snap.memory_rss_mb,
             snap.net_up_kbps,
             snap.net_down_kbps,
         );

@@ -593,8 +593,9 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .chart-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .chart-legend i { width: 8px; height: 8px; border-radius: 50%; }
 .chart-legend b { color: var(--ink); font-family: var(--mono); }
-.svg-box { position: relative; height: 136px; width: 100%; }
+.svg-box { position: relative; height: 142px; width: 100%; }
 .svg-box svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.svg-scale-tag { position: absolute; right: 2px; top: 0; font: 500 10px var(--mono); color: var(--dim); pointer-events: none; letter-spacing: 0.02em; }
 .chart-axis { display: flex; justify-content: space-between; margin-top: 8px; font: 11px var(--mono); color: var(--dim); }
 
 .cache-wrap { display: flex; align-items: center; gap: 24px; }
@@ -902,7 +903,7 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .set-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .set-card-head h3 { font-size: 15px; font-weight: 650; }
 .set-card-head p { font-size: 12px; color: var(--muted); margin-top: 3px; }
-.set-foot-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px 18px; border-radius: var(--r-lg); background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border); }
+.set-foot-bar { display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; padding: 14px 18px; border-radius: var(--r-lg); background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border); }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 20px; }
 .d-textarea { width: 100%; min-height: 112px; padding: 10px 12px; border-radius: var(--r-md); background: var(--bg); border: 1px solid var(--border); color: var(--ink); font: 12px/1.55 var(--mono); resize: vertical; outline: none; transition: border-color 0.16s; }
 .d-textarea:focus { border-color: var(--border-strong); }
