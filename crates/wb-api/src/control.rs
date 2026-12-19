@@ -3489,6 +3489,31 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let sha_match = !state.binary_sha256.is_empty() && disk_sha == state.binary_sha256;
     let db_rev = state.store.revision().unwrap_or(0);
     let integrity_ok = sha_match && db_rev > 0;
+    let staged_differs = std::env::var("WB_UPDATE_BIN_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| {
+            let digest = Sha256::digest(&bytes);
+            let staged_sha = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            !staged_sha.is_empty() && staged_sha != state.binary_sha256
+        })
+        .unwrap_or(false);
+    let env_update_flag = std::env::var("WB_UPDATE_AVAILABLE")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let update_available = staged_differs || env_update_flag;
+    let latest_version = if update_available {
+        std::env::var("WB_UPDATE_VERSION")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "v4.0.1".to_string())
+    } else {
+        "v4.0.0".to_string()
+    };
     if !integrity_ok {
         let mut rt = state.runtime.write();
         rt.push_log(
@@ -3507,8 +3532,8 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     }
     Json(json!({
         "current": "v4.0.0",
-        "latest": "v4.0.0",
-        "update_available": false,
+        "latest": latest_version,
+        "update_available": update_available,
         "self_update_supported": true,
         "integrity_ok": integrity_ok,
         "sha256_match": sha_match,

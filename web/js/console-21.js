@@ -101,7 +101,8 @@
     creditHistory: { '7D': [], '30D': [] },
     maintMeta: { server_cst_date: '', night_window_active: false, today_credits_gained: 0, paused: false },
     versionInfo: null,
-    verUpdateState: null,
+    verCheckPhase: 'idle',
+    verLatestTag: '',
     verUpdatePct: 0,
     verUpdateMsg: '',
     cache: { input_tokens: 0, cached_tokens: 0, points: 0 },
@@ -3025,6 +3026,63 @@
     `;
   }
 
+  function renderVersionActionBarHtml() {
+    const vi = state.versionInfo || {};
+    const ver = vi.version || 'v4.0.0';
+    const phase = state.verCheckPhase || 'idle';
+    if (phase === 'updating' || phase === 'done' || phase === 'update-err') {
+      const pct = Math.max(0, Math.min(100, Math.round(state.verUpdatePct || 0)));
+      const isDone = phase === 'done';
+      const isErr = phase === 'update-err';
+      const cls = isDone ? ' is-done' : isErr ? ' is-err' : '';
+      const ico = isDone ? icon('check', 13) : isErr ? icon('alert', 13) : '<span class="spin-ring"></span>';
+      return `<div class="ver-row-progress${cls}" id="ver-row-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+        <div class="ver-row-fill" id="ver-row-fill" style="width:${pct}%"></div>
+        <span class="ver-row-label" id="ver-row-label">${ico}<span>${esc(state.verUpdateMsg || '正在更新…')}</span></span>
+        <span class="ver-row-pct" id="ver-row-pct">${pct}%</span>
+      </div>`;
+    }
+    let primaryBtn = `<button type="button" class="btn-primary ver-btn-check" id="ver-primary-btn" data-action="check-version">${icon('reset', 13)}检查更新</button>`;
+    if (phase === 'checking') {
+      primaryBtn = `<button type="button" class="btn ver-btn-check is-checking" id="ver-primary-btn" disabled><span class="spin-ring"></span>正在检查…</button>`;
+    } else if (phase === 'latest') {
+      primaryBtn = `<button type="button" class="btn ver-btn-check is-latest" id="ver-primary-btn" data-action="check-version">${icon('check', 13)}已是最新 · ${esc(ver)}</button>`;
+    } else if (phase === 'err') {
+      primaryBtn = `<button type="button" class="btn ver-btn-check is-err" id="ver-primary-btn" data-action="check-version">${icon('alert', 13)}检查失败 · 重试</button>`;
+    } else if (phase === 'available') {
+      const tag = state.verLatestTag || '';
+      primaryBtn = `<button type="button" class="btn-primary ver-btn-check ver-btn-upgrade" id="ver-primary-btn" data-action="apply-version-update">${icon('download', 13)}更新并重启${tag ? ` · ${esc(tag)}` : ''}</button>`;
+    }
+    return `<div class="ver-action-group">${primaryBtn}<button type="button" class="btn" data-nav="logs">查看运行日志</button></div>`;
+  }
+
+  function syncVersionActionBar() {
+    const bar = $('ver-action-bar');
+    if (!bar) return;
+    const phase = state.verCheckPhase || 'idle';
+    const isProg = phase === 'updating' || phase === 'done' || phase === 'update-err';
+    const existingProg = $('ver-row-progress');
+    if (isProg && existingProg) {
+      const pct = Math.max(0, Math.min(100, Math.round(state.verUpdatePct || 0)));
+      const isDone = phase === 'done';
+      const isErr = phase === 'update-err';
+      existingProg.classList.toggle('is-done', isDone);
+      existingProg.classList.toggle('is-err', isErr);
+      existingProg.setAttribute('aria-valuenow', String(pct));
+      const fill = $('ver-row-fill');
+      const label = $('ver-row-label');
+      const pctEl = $('ver-row-pct');
+      if (fill) fill.style.width = `${pct}%`;
+      if (label) {
+        const ico = isDone ? icon('check', 13) : isErr ? icon('alert', 13) : '<span class="spin-ring"></span>';
+        label.innerHTML = `${ico}<span>${esc(state.verUpdateMsg || '正在更新…')}</span>`;
+      }
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      return;
+    }
+    bar.innerHTML = renderVersionActionBarHtml();
+  }
+
   function renderVersion() {
     const vi = state.versionInfo || {};
     const ver = vi.version || 'v4.0.0';
@@ -3050,10 +3108,10 @@
 
             <div class="kv-list" style="margin-top:16px">
               <div class="kv-row"><span>运行核心</span><b>${esc(vi.runtime_core || 'Rust / Tokio')}</b></div>
-              <div class="kv-row"><span>代理引擎</span><b>${esc(vi.proxy_engine || `InProcessEgress · ${ALL_NODES.length} 节点`)}</b></div>
+              <div class="kv-row"><span>代理引擎</span><b>${esc(vi.proxy_engine || `BuiltInRustProxyCore · ${ALL_NODES.length} 节点`)}</b></div>
               <div class="kv-row"><span>目标平台</span><b>${esc(vi.target_platform || 'Linux')}</b></div>
               <div class="kv-row"><span>配置架构</span><b>${esc(vi.config_schema || 'v4.0-strict')}</b></div>
-              <div class="kv-row"><span>最近核对</span><b>${esc(vi.last_checked || '刚刚')}</b></div>
+              <div class="kv-row"><span>最近核对</span><b id="ver-last-checked">${esc(vi.last_checked || '刚刚')}</b></div>
               <div class="kv-row">
                 <span>SHA-256</span>
                 <span style="display:inline-flex;align-items:center;gap:8px">
@@ -3064,15 +3122,7 @@
             </div>
           </div>
 
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-top:14px;border-top:1px solid var(--border)">
-            <div style="display:flex;gap:10px;flex-wrap:wrap">
-              <button class="btn-primary" data-action="check-version">${icon('reset', 13)}检查更新</button>
-              <button class="btn" id="ver-apply-btn" data-action="apply-version-update">更新并重启</button>
-              <button class="btn" data-nav="logs">查看运行日志</button>
-            </div>
-            <span class="ver-inline-status${state.verUpdateState === 'ok' ? ' is-ok' : state.verUpdateState === 'err' ? ' is-err' : ''}" id="ver-inline-status">${esc(state.verUpdateMsg || '')}</span>
-          </div>
-          <div class="ver-card-hairline${state.verUpdateState === 'running' || (state.verUpdateState === 'ok' && state.verUpdatePct > 0) ? ' active' : state.verUpdateState === 'err' ? ' is-err' : ''}" id="ver-card-hairline"><i id="ver-hairline-fill" style="width:${state.verUpdatePct || 0}%"></i></div>
+          <div class="ver-action-bar" id="ver-action-bar">${renderVersionActionBarHtml()}</div>
         </section>
 
         <section class="panel stagger" style="--i:1;padding:22px;display:flex;flex-direction:column">
@@ -4570,77 +4620,109 @@
       }
       else if (act === 'check-version' || act === 'apply-version-update') {
         if (!window.WB_BRIDGE?.isLive) return;
-        const setVerProg = (pct, msg, mode = 'running') => {
+        const setRowProgress = (pct, msg, phase = 'updating') => {
           clearTimeout(state.verTimer);
-          state.verUpdateState = mode;
+          state.verCheckPhase = phase;
           state.verUpdatePct = pct;
           state.verUpdateMsg = msg;
-          const bar = $('ver-card-hairline'), fill = $('ver-hairline-fill'), st = $('ver-inline-status');
-          if (bar) {
-            bar.classList.toggle('active', mode === 'running' || (mode === 'ok' && pct > 0));
-            bar.classList.toggle('is-err', mode === 'err');
-          }
-          if (fill) fill.style.width = `${pct}%`;
-          if (st) {
-            st.classList.toggle('is-ok', mode === 'ok');
-            st.classList.toggle('is-err', mode === 'err');
-            st.textContent = msg;
-          }
-          if (mode === 'ok') {
-            state.verTimer = setTimeout(() => {
-              state.verUpdateState = null;
-              state.verUpdatePct = 0;
-              const b = $('ver-card-hairline'), f = $('ver-hairline-fill');
-              if (b) b.classList.remove('active', 'is-err');
-              if (f) f.style.width = '0%';
-            }, 900);
-          }
+          syncVersionActionBar();
         };
         if (act === 'check-version') {
-          setVerProg(28, '正在校验二进制 SHA-256…', 'running');
+          if (state.verCheckPhase === 'checking' || state.verCheckPhase === 'updating') return;
+          clearTimeout(state.verTimer);
+          state.verCheckPhase = 'checking';
+          syncVersionActionBar();
+          const t0 = Date.now();
           window.WB_BRIDGE.checkVersion()
-            .then(chk => {
-              setVerProg(76, '正在同步版本元数据…', 'running');
-              return window.WB_BRIDGE.getVersion().then(res => ({ chk, res }));
-            })
+            .then(chk => window.WB_BRIDGE.getVersion().then(res => ({ chk, res })))
             .then(({ chk, res }) => {
               state.versionInfo = res;
-              const ok = chk.integrity_ok !== false;
-              setVerProg(100, ok ? '已是最新版本' : '完整性校验异常', ok ? 'ok' : 'err');
-              if (state.page === 'version') renderVersion();
-              sonner(ok ? `完整性校验通过：SHA-256 一致 · WAL v${chk.db_revision || '—'}` : '完整性校验异常，请检查运行日志', ok ? 'ok' : 'error');
+              const waitMs = Math.max(0, 420 - (Date.now() - t0));
+              state.verTimer = setTimeout(() => {
+                const lc = $('ver-last-checked');
+                if (lc && res?.last_checked) lc.textContent = res.last_checked;
+                const ok = chk.integrity_ok !== false;
+                const hasUpdate = Boolean(chk && chk.update_available);
+                if (!ok) {
+                  state.verCheckPhase = 'err';
+                  syncVersionActionBar();
+                  sonner('完整性校验异常，请检查运行日志', 'error');
+                  state.verTimer = setTimeout(() => {
+                    if (state.verCheckPhase === 'err') { state.verCheckPhase = 'idle'; syncVersionActionBar(); }
+                  }, 2800);
+                  return;
+                }
+                if (hasUpdate) {
+                  state.verLatestTag = chk.latest || '';
+                  state.verCheckPhase = 'available';
+                  syncVersionActionBar();
+                  sonner(`发现可用更新 ${chk.latest || ''}，点击即可更新并重启`, 'ok');
+                } else {
+                  state.verLatestTag = '';
+                  state.verCheckPhase = 'latest';
+                  syncVersionActionBar();
+                  sonner(`已是最新版本 · SHA-256 一致 · WAL v${chk.db_revision || '—'}`, 'ok');
+                  state.verTimer = setTimeout(() => {
+                    if (state.verCheckPhase === 'latest') { state.verCheckPhase = 'idle'; syncVersionActionBar(); }
+                  }, 2400);
+                }
+              }, waitMs);
             })
             .catch(err => {
-              setVerProg(100, '校验失败', 'err');
-              sonner(err.message || '版本校验失败', 'error');
+              const waitMs = Math.max(0, 320 - (Date.now() - t0));
+              state.verTimer = setTimeout(() => {
+                state.verCheckPhase = 'err';
+                syncVersionActionBar();
+                sonner(err.message || '版本检查失败', 'error');
+                state.verTimer = setTimeout(() => {
+                  if (state.verCheckPhase === 'err') { state.verCheckPhase = 'idle'; syncVersionActionBar(); }
+                }, 2600);
+              }, waitMs);
             });
         } else {
-          setVerProg(22, '正在校验更新包…', 'running');
-          setTimeout(() => { if (state.verUpdateState === 'running') setVerProg(58, '正在优雅重启…', 'running'); }, 260);
+          if (state.verCheckPhase !== 'available') return;
+          setRowProgress(12, '正在校验更新包…', 'updating');
+          requestAnimationFrame(() => {
+            if (state.verCheckPhase === 'updating') setRowProgress(26, '正在校验更新包…', 'updating');
+          });
+          setTimeout(() => {
+            if (state.verCheckPhase === 'updating') setRowProgress(54, '正在应用更新并优雅重启…', 'updating');
+          }, 280);
           window.WB_BRIDGE.applyVersionUpdate()
             .then(res => {
-              setVerProg(84, res.message || '等待重连…', 'running');
-              sonner(res.message || '正在优雅重启服务');
+              setRowProgress(78, res.message || '等待服务重连…', 'updating');
               let tries = 0;
               const waitBack = setInterval(async () => {
                 tries++;
+                if (state.verCheckPhase === 'updating') {
+                  const pct = Math.min(95, 78 + tries * 3);
+                  setRowProgress(pct, '正在等待服务重启恢复…', 'updating');
+                }
                 try {
                   const r = await fetch('/healthz', { cache: 'no-store' });
                   if (r.ok && tries >= 2) {
                     clearInterval(waitBack);
-                    setVerProg(100, '服务已恢复，正在刷新…', 'ok');
+                    setRowProgress(100, '服务已恢复，正在刷新…', 'done');
                     setTimeout(() => location.reload(), 650);
                   }
                 } catch {}
                 if (tries >= 20) {
                   clearInterval(waitBack);
-                  setVerProg(100, '重连超时，请手动刷新', 'err');
+                  setRowProgress(100, '重连超时，请手动刷新', 'update-err');
+                  state.verTimer = setTimeout(() => {
+                    state.verCheckPhase = 'available';
+                    syncVersionActionBar();
+                  }, 3200);
                 }
-              }, 1200);
+              }, 1100);
             })
             .catch(err => {
-              setVerProg(100, '更新失败', 'err');
+              setRowProgress(100, err.message || '更新或重启失败', 'update-err');
               sonner(err.message || '更新或重启失败', 'error');
+              state.verTimer = setTimeout(() => {
+                state.verCheckPhase = 'available';
+                syncVersionActionBar();
+              }, 2600);
             });
         }
       }

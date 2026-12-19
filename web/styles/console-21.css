@@ -1050,27 +1050,81 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .ver-tab.on, .ver-tab-btn.on { color: var(--primary-ink); background: var(--primary-bg); border-color: var(--primary-bg); }
 .ver-detail-box { min-height: 240px; max-height: 288px; overflow-y: auto; scrollbar-width: none; -ms-overflow-style: none; padding: 16px; border-radius: var(--r-md); background: var(--bg); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
 .ver-detail-box::-webkit-scrollbar { display: none; }
-/* 版本检查/更新内联状态与底边细线进度（无突兀外挂进度条） */
+/* 版本检查/更新操作行与整行变形进度条 */
 .ver-main-card { position: relative; overflow: hidden; }
-.ver-inline-status {
-  display: inline-flex; align-items: center; gap: 6px;
-  font-size: 11.5px; color: var(--muted); white-space: nowrap;
-  transition: color 0.2s ease, opacity 0.24s ease;
+.ver-action-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  min-height: 32px; padding-top: 14px; border-top: 1px solid var(--border);
 }
-.ver-inline-status.is-ok { color: var(--accent); }
-.ver-inline-status.is-err { color: var(--err); }
-.ver-card-hairline {
-  position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
-  pointer-events: none; background: transparent; overflow: hidden;
+.ver-action-group {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 32px;
 }
-.ver-card-hairline > i {
-  display: block; height: 100%; width: 0%;
-  background: linear-gradient(90deg, transparent, var(--accent) 40%, var(--sky));
-  transition: width 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.32s ease;
-  opacity: 0;
+.ver-btn-check { min-width: 112px; }
+.ver-btn-check.is-checking {
+  pointer-events: none; background: var(--surface-2);
+  border-color: var(--border-strong); color: var(--ink);
 }
-.ver-card-hairline.active > i { opacity: 1; }
-.ver-card-hairline.is-err > i { background: var(--err); opacity: 1; }
+.ver-btn-check.is-latest {
+  background: var(--accent-dim); border-color: rgba(63, 185, 122, 0.44); color: var(--accent);
+  animation: verBtnSwap 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ver-btn-check.is-err {
+  background: rgba(214, 90, 98, 0.10); border-color: rgba(214, 90, 98, 0.44); color: var(--err);
+  animation: verBtnSwap 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ver-btn-upgrade {
+  background: var(--accent); border-color: var(--accent); color: #08120c; font-weight: 650;
+  animation: verBtnSwap 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ver-btn-upgrade:hover:not(:disabled) {
+  background: #52cc8d; border-color: #52cc8d; color: #06100a;
+}
+@keyframes verBtnSwap {
+  0% { transform: scale(0.95); }
+  62% { transform: scale(1.025); }
+  100% { transform: scale(1); }
+}
+.ver-row-progress {
+  position: relative; width: 100%; height: 32px; border-radius: var(--r-md);
+  background: var(--bg); border: 1px solid var(--border-strong);
+  overflow: hidden; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 12px; gap: 12px;
+  animation: verRowMorph 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ver-row-progress.is-done { border-color: rgba(63, 185, 122, 0.48); }
+.ver-row-progress.is-err { border-color: rgba(214, 90, 98, 0.52); }
+.ver-row-fill {
+  position: absolute; inset: 0 auto 0 0; width: 0%;
+  background: linear-gradient(90deg, rgba(63, 185, 122, 0.20), rgba(63, 185, 122, 0.40));
+  border-right: 1.5px solid rgba(63, 185, 122, 0.85);
+  transition: width 0.34s cubic-bezier(0.22, 1, 0.36, 1), background 0.2s ease;
+  pointer-events: none;
+}
+.ver-row-progress.is-done .ver-row-fill {
+  background: linear-gradient(90deg, rgba(63, 185, 122, 0.28), rgba(63, 185, 122, 0.50));
+  border-right-color: transparent;
+}
+.ver-row-progress.is-err .ver-row-fill {
+  background: linear-gradient(90deg, rgba(214, 90, 98, 0.22), rgba(214, 90, 98, 0.38));
+  border-right-color: var(--err);
+}
+.ver-row-label, .ver-row-pct {
+  position: relative; z-index: 1; line-height: 1;
+}
+.ver-row-label {
+  display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 550;
+  color: var(--ink); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ver-row-pct {
+  font-family: var(--mono); font-size: 11.5px; font-weight: 600;
+  color: var(--ink-2); flex: none; font-variant-numeric: tabular-nums;
+}
+.ver-row-progress.is-done .ver-row-pct { color: var(--accent); }
+.ver-row-progress.is-err .ver-row-pct { color: var(--err); }
+@keyframes verRowMorph {
+  0% { transform: scaleX(0.97); }
+  100% { transform: scaleX(1); }
+}
 .pair-ep-display {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   min-height: 54px; padding: 12px 14px; border-radius: var(--r-md);
