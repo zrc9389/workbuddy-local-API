@@ -2705,6 +2705,14 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
     let mut per_model_hours: HashMap<String, [u64; 24]> = HashMap::new();
     let mut total_tokens_all = 0u64;
 
+    let now_cst = Utc::now() + chrono::Duration::hours(8);
+    let now_h = (now_cst.format("%H").to_string().parse::<usize>().unwrap_or(0)) % 24;
+    let today_prefix = format!("h:{}", now_cst.format("%Y-%m-%d"));
+    let six_hour_set: std::collections::HashSet<usize> =
+        (0..6).map(|off| (now_h + 24 - off) % 24).collect();
+    let is_6h = range == "6H";
+    let mut today_tokens_only = 0u64;
+
     if !data.usage_buckets.is_empty() {
         for b in &data.usage_buckets {
             let ok = b.requests.saturating_sub(b.errors);
@@ -2719,15 +2727,21 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
                 }
             }
             total_tokens_all = total_tokens_all.saturating_add(b.total_tokens);
-            let entry = per_model.entry(b.model.clone()).or_default();
-            entry.0 += b.requests;
-            entry.1 += b.errors;
-            entry.2 += b.total_tokens;
-            entry.3 += b.latency_sum_ms;
-            entry.4 += b.latency_count;
-            entry.5 += b.credits_cost;
+            if b.slot.starts_with(&today_prefix) {
+                today_tokens_only = today_tokens_only.saturating_add(b.total_tokens);
+            }
             if let Some(h) = h_idx {
                 per_model_hours.entry(b.model.clone()).or_insert([0u64; 24])[h] += b.requests;
+            }
+            let in_selected_range = !is_6h || h_idx.is_some_and(|h| six_hour_set.contains(&h));
+            if in_selected_range {
+                let entry = per_model.entry(b.model.clone()).or_default();
+                entry.0 += b.requests;
+                entry.1 += b.errors;
+                entry.2 += b.total_tokens;
+                entry.3 += b.latency_sum_ms;
+                entry.4 += b.latency_count;
+                entry.5 += b.credits_cost;
             }
         }
     } else if data.hourly_requests_24h.len() == 24 {
@@ -2735,7 +2749,9 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
             hours_ok[h] = v;
         }
     }
-    if total_tokens_all == 0 {
+    if today_tokens_only > 0 {
+        total_tokens_all = today_tokens_only;
+    } else if total_tokens_all == 0 {
         total_tokens_all = data.input_tokens_24h;
     }
 

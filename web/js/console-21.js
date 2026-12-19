@@ -669,6 +669,9 @@
 
   const tooltip = $('tooltip');
   function showTip(e, html) {
+    const dlg = $('drawer');
+    const host = (dlg && dlg.open) ? dlg : document.body;
+    if (tooltip.parentElement !== host) host.appendChild(tooltip);
     tooltip.innerHTML = html;
     tooltip.classList.add('show');
     const pad = 12;
@@ -762,6 +765,7 @@
     const pillHtml = opts.pill || '';
     const subHtml = opts.sub ? `<div class="drawer-sub">${opts.sub}</div>` : '';
     const footHtml = opts.foot ? `<div class="drawer-foot">${opts.foot}</div>` : '';
+    if (tooltip.parentElement !== document.body) document.body.appendChild(tooltip);
     d.innerHTML = `
       <div class="drawer-head">
         <div class="drawer-head-left">
@@ -806,7 +810,14 @@
     drawerStack.length = 0;
     if (!d.open || d.classList.contains('closing')) return;
     const token = ++drawerToken;
-    const done = () => { if (token === drawerToken) { d.close(); d.classList.remove('closing'); } };
+    const done = () => {
+      if (token === drawerToken) {
+        hideTip();
+        if (tooltip.parentElement !== document.body) document.body.appendChild(tooltip);
+        d.close();
+        d.classList.remove('closing');
+      }
+    };
     if (reducedMotion()) { done(); return; }
     d.classList.add('closing');
     setTimeout(done, 180);
@@ -836,8 +847,20 @@
       const n = Number(v);
       return Number.isFinite(n) ? n : 0;
     });
-    const minVal = yMinZero ? 0 : Math.floor(Math.min(...nums) * 0.94);
-    const maxVal = Math.max(minVal + 10, Math.ceil(Math.max(...nums) * 1.06));
+    const rawMin = Math.min(...nums);
+    const rawMax = Math.max(...nums);
+    const avg = nums.reduce((s, v) => s + v, 0) / Math.max(1, nums.length);
+    const span = rawMax - rawMin;
+    let minVal, maxVal;
+    if (yMinZero) {
+      minVal = 0;
+      maxVal = Math.max(10, Math.ceil(rawMax * 1.2));
+    } else {
+      const calmSpan = Math.max(span * 1.8, Math.abs(avg) * 0.28, 20);
+      const mid = (rawMin + rawMax) / 2;
+      minVal = Math.max(0, Math.floor(mid - calmSpan / 2));
+      maxVal = Math.max(minVal + 10, Math.ceil(mid + calmSpan / 2));
+    }
     return nums.map((v, i) => [
       +(padX + i * (w - padX * 2) / Math.max(1, nums.length - 1)).toFixed(1),
       +(h - padBot - ((v - minVal) / (maxVal - minVal)) * (h - padTop - padBot)).toFixed(1)
@@ -3408,7 +3431,7 @@
         <div id="pts-drawer-chart-box" class="pts-drawer-chart-wrap">${hasHist
           ? interactiveLineChart({ values: vals, labels: lbls, color: lineColor, unit: ' 积分', dashedTail: a.credit === null, w: 460, h: 170 })
           : '<div class="muted" style="text-align:center;font-size:12px">暂无</div>'}</div>
-        <div class="chart-axis" id="pts-d-axis">${hasHist ? `<span>${lbls[0]}</span><span>${lbls[Math.floor(lbls.length / 2)]}</span><span>${lbls.at(-1)}</span>` : ''}</div>
+        <div class="chart-axis" id="pts-d-axis">${hasHist ? (is30 ? '<span>30天</span><span>20天</span><span>14天</span><span>7天</span><span>3天</span><span>1天</span>' : `<span>${lbls[0]}</span><span>${lbls[Math.floor(lbls.length / 2)]}</span><span>${lbls.at(-1)}</span>`) : ''}</div>
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>积分包到期明细</span></div>
@@ -4065,7 +4088,9 @@
       }
       if ($('pts-d-peak')) $('pts-d-peak').textContent = hasHist || a.credit !== null ? fmt(peakVal) : '—';
       if ($('pts-d-axis')) {
-        $('pts-d-axis').innerHTML = hasHist ? `<span>${lbls[0]}</span><span>${lbls[Math.floor(lbls.length / 2)]}</span><span>${lbls.at(-1)}</span>` : '';
+        $('pts-d-axis').innerHTML = hasHist
+          ? (is30 ? '<span>30天</span><span>20天</span><span>14天</span><span>7天</span><span>3天</span><span>1天</span>' : `<span>${lbls[0]}</span><span>${lbls[Math.floor(lbls.length / 2)]}</span><span>${lbls.at(-1)}</span>`)
+          : '';
       }
       morphInteractiveLineChart(box, {
         values: hasHist ? rawVals : [],
@@ -4889,7 +4914,7 @@
       btn.classList.add('done');
       setTimeout(() => restoreHoldBtn(btn), 1500);
     }
-    if (viewId && $(viewId) && act !== 'scan-nodes' && act !== 'pull-models' && act !== 'reset-basic') {
+    if (viewId && $(viewId) && act !== 'pull-models' && act !== 'reset-basic') {
       triggerComponentRefreshFx($(viewId));
     }
   }

@@ -1018,16 +1018,26 @@ impl ControlRuntime {
             ));
         }
         let today_bonus: f64 = self.data.accounts.iter().map(|a| a.today_bonus).sum();
-        let tone = if fail_cnt > 0 {
-            "s1"
+        let all_paused = !self.data.tasks.is_empty()
+            && self
+                .data
+                .tasks
+                .iter()
+                .filter(|t| t.key != "token")
+                .all(|t| t.state == "已暂停");
+        let (tone, status_override) = if fail_cnt > 0 {
+            ("s1", None)
         } else if self.data.tasks.iter().any(|t| t.is_active) {
-            "s3"
+            ("s3", None)
+        } else if all_paused && ok_cnt + skip_cnt == 0 {
+            ("s4", Some("已暂停"))
         } else if all_terminal && ok_cnt + skip_cnt > 0 {
-            "s0"
+            ("s0", None)
         } else {
-            "s5"
+            ("s5", None)
         };
-        let (status, level) = canonical_log_meta(tone);
+        let (meta_status, level) = canonical_log_meta(tone);
+        let status = status_override.unwrap_or(meta_status);
         let msg = if today_bonus > 0.0 {
             format!(
                 "每日汇总（{day}）· 成 {ok_cnt} / 跳 {skip_cnt} / 败 {fail_cnt}{} · +{} 分",
@@ -1067,7 +1077,7 @@ impl ControlRuntime {
         self.upsert_log(entry, now);
     }
 
-    /// 仅当置顶每日汇总不存在或内容发生变化时刷新，确保时间与计数实时准确。
+    /// 仅当置顶每日汇总不存在或内容/状态/详情发生变化时刷新，确保时间与状态实时准确。
     pub fn refresh_daily_pinned_if_stale(&mut self, now: DateTime<Utc>) {
         let day = cst_date_str(now);
         let id = format!("auto-daily-{day}");
@@ -1076,6 +1086,8 @@ impl ControlRuntime {
         let mut skip_cnt = 0usize;
         let mut fail_cnt = 0usize;
         let mut wait_cnt = 0usize;
+        let mut all_terminal = true;
+        let mut step_lines = Vec::new();
         for t in &self.data.tasks {
             if t.key == "token" {
                 continue;
@@ -1086,13 +1098,53 @@ impl ControlRuntime {
             if t.key == "travel" {
                 wait_cnt += t.waiting_claim;
             }
+            if t.pending_accounts > 0 && t.display_state != "dormant" {
+                all_terminal = false;
+            }
+            step_lines.push(format!(
+                "{}（{}）· 成 {}/{} · 跳 {} · 败 {}{}",
+                t.name,
+                t.state,
+                t.processed,
+                t.total,
+                t.skip,
+                t.fail,
+                if t.key == "travel" && t.waiting_claim > 0 {
+                    format!(" · 待回收 {}", t.waiting_claim)
+                } else {
+                    String::new()
+                }
+            ));
         }
+        let all_paused = !self.data.tasks.is_empty()
+            && self
+                .data
+                .tasks
+                .iter()
+                .filter(|t| t.key != "token")
+                .all(|t| t.state == "已暂停");
+        let (expected_tone, expected_status_override) = if fail_cnt > 0 {
+            ("s1", None)
+        } else if self.data.tasks.iter().any(|t| t.is_active) {
+            ("s3", None)
+        } else if all_paused && ok_cnt + skip_cnt == 0 {
+            ("s4", Some("已暂停"))
+        } else if all_terminal && ok_cnt + skip_cnt > 0 {
+            ("s0", None)
+        } else {
+            ("s5", None)
+        };
+        let expected_status = expected_status_override.unwrap_or_else(|| canonical_log_meta(expected_tone).0);
+        let expected_detail = step_lines.join("\n");
         let expected_bonus = format!("+{}", today_bonus.round() as i64);
         let stale = match self.data.logs.iter().find(|l| l.id == id && l.pinned) {
             None => true,
             Some(l) => {
                 let get_ex = |k: &str| l.extra.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
-                get_ex("完成") != Some(ok_cnt.to_string().as_str())
+                l.tone != expected_tone
+                    || l.status != expected_status
+                    || l.detail != expected_detail
+                    || get_ex("完成") != Some(ok_cnt.to_string().as_str())
                     || get_ex("跳过") != Some(skip_cnt.to_string().as_str())
                     || get_ex("失败") != Some(fail_cnt.to_string().as_str())
                     || get_ex("待回收") != Some(wait_cnt.to_string().as_str())

@@ -456,13 +456,13 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
   gap: 1px; background: var(--border); border: 1px solid var(--border);
   border-radius: var(--r-card); overflow: hidden; margin-bottom: 16px;
 }
-.kpi-card, .pts-sum-card, .health-box, .env-card, .comp-item { position: relative; }
-.kpi-card::before, .pts-sum-card::before, .health-box::before, .env-card::before, .comp-item::before {
+.kpi-card, .chart-card, .pts-sum-card, .health-box, .env-card, .comp-item { position: relative; }
+.kpi-card::before, .chart-card::before, .pts-sum-card::before, .health-box::before, .env-card::before, .comp-item::before {
   content: ''; position: absolute; left: 0; right: 0; top: 0; height: 1.5px; z-index: 2;
   background: var(--primary-bg); transform: scaleX(0); transform-origin: left;
   opacity: 0.78; transition: transform 0.3s var(--spring); pointer-events: none;
 }
-.kpi-card:hover::before, .pts-sum-card:hover::before, .health-box:hover::before, .env-card:hover::before, .comp-item:hover::before { transform: scaleX(1); }
+.kpi-card:hover::before, .chart-card:hover::before, .pts-sum-card:hover::before, .health-box:hover::before, .env-card:hover::before, .comp-item:hover::before { transform: scaleX(1); }
 .kpi-card { padding: 18px 20px 16px; border: 0; border-radius: 0; background: var(--surface); transition: background 0.18s ease; }
 .kpi-card:hover { background: var(--surface-2); }
 .kpi-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
