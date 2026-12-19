@@ -418,6 +418,9 @@
             sysWin: t.sysWin || '07:30–22:30',
             wl: t.wl ?? 31.25,
             ww: t.ww ?? 62.5,
+            owl2: t.owl2 ?? null,
+            wl2: t.wl2 ?? null,
+            ww2: t.ww2 ?? null,
             recWin: t.recWin,
             recWl: t.recWl,
             recWw: t.recWw,
@@ -2060,8 +2063,8 @@
           isPlaceholder: true
         };
 
-    // 第二行：仅在官方执行窗内才点亮当前账号方框（执行中绿框、等待白框）；非官方执行窗一律不大框/单框亮起
-    const allowRowGlow = !!t.in_off_window;
+    // 第二行：仅当处于官方窗且系统/回收执行窗已点亮（或正在运行）时，才点亮单账号方框；未到执行窗一律不出现白色边框
+    const allowRowGlow = !!(t.in_off_window && (t.sys_lit || t.rec_lit || running.length > 0));
     const upcoming = [...running, ...waiting, ...planned];
     const row2AndRest = upcoming.map((r, idx) => {
       if (idx === 0 && allowRowGlow) {
@@ -2242,6 +2245,11 @@
         const fillCls = `timeline-fill ${taskTimelineFillCls(t)}`;
         if (fill.className !== fillCls) fill.className = fillCls;
       }
+      const fill2 = unit.querySelector('.timeline-fill.is-wrap');
+      if (fill2) {
+        const fillCls2 = `timeline-fill is-wrap ${taskTimelineFillCls(t)}`;
+        if (fill2.className !== fillCls2) fill2.className = fillCls2;
+      }
       const qRunBtn = unit.querySelector('[data-quick-run]');
       if (qRunBtn) {
         qRunBtn.disabled = !t.in_off_window;
@@ -2259,7 +2267,8 @@
       }
       const dot = unit.querySelector('.task-pulse-dot');
       if (dot) {
-        const dotCls = `task-pulse-dot${t.rec_lit && !t.sys_lit ? ' is-rec' : t.is_active ? '' : ' idle'}`;
+        const litActive = !!(t.in_off_window && (t.sys_lit || t.rec_lit));
+        const dotCls = `task-pulse-dot${(t.in_off_window && t.rec_lit && !t.sys_lit) ? ' is-rec' : litActive ? '' : ' idle'}`;
         if (dot.className !== dotCls) dot.className = dotCls;
       }
       const accTxt = unit.querySelector('.task-live-acc');
@@ -2371,7 +2380,9 @@
                   <div class="timeline-track" style="--wl:${t.wl}%;--ww:${t.ww}%;${t.recWin ? `--rwl:${t.recWl}%;--rww:${t.recWw}%;` : ''}--now:${nowPct}%">
                     <span class="timeline-off-mark" style="left:${t.owl}%" data-tip="官方窗起点 ${t.offWin.split('–')[0]}"></span>
                     <span class="timeline-off-mark" style="left:${offEnd}%" data-tip="官方窗终点 ${t.offWin.split('–')[1] || ''}"></span>
+                    ${t.owl2 != null ? `<span class="timeline-off-mark" style="left:${t.owl2}%" data-tip="官方窗起点 ${t.offWin.split('–')[0]}"></span>` : ''}
                     <span class="timeline-fill ${fillCls}" data-tip="系统执行窗 ${t.sysWin}"></span>
+                    ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap ${fillCls}" style="left:${t.wl2}%;width:${t.ww2}%" data-tip="系统执行窗 ${t.sysWin}"></span>` : ''}
                     ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}" data-tip="二段回收窗 ${t.recWin}"></span>` : ''}
                     <span class="timeline-now" data-tip="当前 CST"></span>
                   </div>
@@ -2380,7 +2391,7 @@
 
                 <div class="task-live-strip">
                   <div class="task-live-left">
-                    <span class="task-pulse-dot${t.rec_lit && !t.sys_lit ? ' is-rec' : t.is_active ? '' : ' idle'}"></span>
+                    <span class="task-pulse-dot${(t.in_off_window && t.rec_lit && !t.sys_lit) ? ' is-rec' : (t.in_off_window && (t.sys_lit || t.rec_lit)) ? '' : ' idle'}"></span>
                     <span class="task-live-acc">${liveDesc} · <b>${esc(nowAcc?.name || '—')}</b></span>
                   </div>
                   <div class="task-quick-actions">
@@ -3747,7 +3758,9 @@
         <div class="timeline-track" style="--wl:${t.wl}%;--ww:${t.ww}%;${t.recWin ? `--rwl:${t.recWl}%;--rww:${t.recWw}%;` : ''}--now:${nowPct}%;margin-top:6px">
           <span class="timeline-off-mark" style="left:${offStart}%"></span>
           <span class="timeline-off-mark" style="left:${offEnd}%"></span>
+          ${t.owl2 != null ? `<span class="timeline-off-mark" style="left:${t.owl2}%"></span>` : ''}
           <span class="timeline-fill ${fillCls}"></span>
+          ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap ${fillCls}" style="left:${t.wl2}%;width:${t.ww2}%"></span>` : ''}
           ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}"></span>` : ''}
           <span class="timeline-now"></span>
         </div>
@@ -4202,7 +4215,9 @@
           updateTasksLiveInPlace();
           if ($('drawer').open) openTaskDrawer(idx);
         });
-        sonner(`${t.name} 已提交重试 · 队列 +${res.enqueued_refreshes ?? 0}`);
+        const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
+        const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
+        sonner(`${t.name} 重试完成 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
       }).catch(err => sonner(err.message || '任务重试被拒绝', 'error'));
       return;
     }
@@ -4215,7 +4230,9 @@
       window.WB_BRIDGE.runTask(t.key).then(res => {
         burstSparks(e.clientX, e.clientY);
         hydrateFromRust().then(() => { if ($('drawer').open) openTaskDrawer(idx); });
-        sonner(`${t.name} 已执行 · 队列 +${res.enqueued_refreshes ?? 0}`);
+        const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
+        const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
+        sonner(`${t.name} 执行完成 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
       }).catch(err => sonner(err.message || '任务执行被拒绝', 'error'));
       return;
     }
@@ -4432,7 +4449,9 @@
         window.WB_BRIDGE.runTask(t.key, { onlyFailed: true }).then(res => {
           burstSparks(e.clientX, e.clientY);
           hydrateFromRust({ rerender: false }).then(() => updateTasksLiveInPlace());
-          sonner(`「${t.name}」已重跑失败账号 · 队列 +${res.enqueued_refreshes ?? 0}`);
+          const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
+          const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
+          sonner(`「${t.name}」重试 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
         }).catch(err => sonner(err.message || '重跑任务被拒绝', 'error'));
       }
       return;
@@ -4446,7 +4465,9 @@
         window.WB_BRIDGE.runTask(t.key).then(res => {
           burstSparks(e.clientX, e.clientY);
           hydrateFromRust();
-          sonner(`「${t.name}」已触发 · 队列 +${res.enqueued_refreshes ?? 0}`);
+          const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
+          const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
+          sonner(`「${t.name}」执行 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
         }).catch(err => sonner(err.message || '执行任务被拒绝', 'error'));
       }
       return;
@@ -5274,7 +5295,9 @@
             updateTasksLiveInPlace();
             markHoldDone(act, 'view-tasks');
           });
-          sonner(`已触发全量维护巡检 · 队列 +${res.enqueued_refreshes ?? 0}`);
+          const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
+          const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
+          sonner(`全量维护完成 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
         }).catch(err => {
           restoreHoldBtn(hb);
           sonner(err.message || '全量巡检触发失败', 'error');
@@ -5694,6 +5717,7 @@
             key: t.key, name: t.name, meaning: t.meaning || '',
             offWin: t.offWin || '00:00–24:00', owl: t.owl ?? 0, oww: t.oww ?? 100,
             sysWin: t.sysWin || '07:30–22:30', wl: t.wl ?? 31.25, ww: t.ww ?? 62.5,
+            owl2: t.owl2 ?? null, wl2: t.wl2 ?? null, ww2: t.ww2 ?? null,
             recWin: t.recWin, recWl: t.recWl, recWw: t.recWw,
             processed: t.processed ?? done.length, total: t.total ?? state.accounts.length,
             skip: t.skip ?? skipped.length, fail: t.fail ?? (failed.length + isolated.length),

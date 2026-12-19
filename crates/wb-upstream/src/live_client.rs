@@ -1978,22 +1978,76 @@ pub fn parse_sse_or_json_events(bytes: &[u8]) -> Result<Vec<CanonicalEvent>, Liv
     Ok(out)
 }
 
+fn is_already_done_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.contains("已签到")
+        || text.contains("已完成")
+        || text.contains("重复签到")
+        || text.contains("已领取")
+        || text.contains("今日已")
+        || lower.contains("already")
+}
+
 fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveClientError> {
     let text = String::from_utf8_lossy(raw).to_string();
-    if !(200..300).contains(&status) {
-        return Err(LiveClientError::Status {
-            status,
-            body: text.chars().take(512).collect(),
-        });
-    }
-    let v: Value = serde_json::from_slice(raw).unwrap_or_else(|_| serde_json::json!({}));
-    let msg = v
-        .get("message")
-        .or_else(|| v.get("msg"))
-        .and_then(Value::as_str)
-        .unwrap_or("ok")
+    let v_opt: Option<Value> = serde_json::from_slice(raw).ok();
+    let msg = v_opt
+        .as_ref()
+        .and_then(|v| {
+            v.get("message")
+                .or_else(|| v.get("msg"))
+                .or_else(|| v.pointer("/error/message"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
         .to_string();
-    let already_done = msg.contains("已完成") || msg.contains("已签到") || msg.contains("already");
+
+    if !(200..300).contains(&status) {
+        // 对齐 Go v3.2.2 IsAlreadyCheckin：重复签到等幂等拒绝视为今日已完成而非报错
+        if status != 401 && status != 403 && (is_already_done_marker(&msg) || is_already_done_marker(&text)) {
+            return Ok(LiveTaskResult {
+                succeeded: true,
+                verified: true,
+                already_done: true,
+                credits_delta: 0,
+                message: if msg.is_empty() { "今日已完成".into() } else { msg },
+                raw_status: status,
+            });
+        }
+        let body = if !msg.is_empty() {
+            msg
+        } else {
+            text.chars().take(512).collect()
+        };
+        return Err(LiveClientError::Status { status, body });
+    }
+
+    let v = v_opt.unwrap_or_else(|| serde_json::json!({}));
+    let biz_code = v.get("code").and_then(Value::as_i64);
+    let already_done = is_already_done_marker(&msg);
+    if let Some(code) = biz_code {
+        if code != 0 {
+            if already_done {
+                return Ok(LiveTaskResult {
+                    succeeded: true,
+                    verified: true,
+                    already_done: true,
+                    credits_delta: 0,
+                    message: if msg.is_empty() { "今日已完成".into() } else { msg },
+                    raw_status: status,
+                });
+            }
+            let detail = if msg.is_empty() {
+                format!("业务错误 code={code}")
+            } else {
+                format!("code={code}: {msg}")
+            };
+            return Err(LiveClientError::Status {
+                status,
+                body: detail,
+            });
+        }
+    }
     let credits_delta = v
         .pointer("/data/credits_delta")
         .or_else(|| v.pointer("/data/reward"))
@@ -2005,7 +2059,7 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
         verified: true,
         already_done,
         credits_delta,
-        message: msg,
+        message: if msg.is_empty() { "ok".into() } else { msg },
         raw_status: status,
     })
 }

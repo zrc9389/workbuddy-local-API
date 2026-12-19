@@ -554,6 +554,12 @@ pub struct ManagedTask {
     pub sys_win: String,
     pub wl: f64,
     pub ww: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owl2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wl2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ww2: Option<f64>,
     #[serde(rename = "recWin", skip_serializing_if = "Option::is_none")]
     pub rec_win: Option<String>,
     #[serde(rename = "recWl", skip_serializing_if = "Option::is_none")]
@@ -1303,9 +1309,12 @@ impl ControlRuntime {
                     t.off_win = "22:00–次日 07:00".into();
                     t.owl = 0.0;
                     t.oww = 29.2;
+                    t.owl2 = Some(91.7);
                     t.sys_win = "23:15–次日 06:30".into();
                     t.wl = 0.0;
                     t.ww = 27.1;
+                    t.wl2 = Some(96.9);
+                    t.ww2 = Some(3.1);
                     t.rec_win = None;
                     t.rec_wl = None;
                     t.rec_ww = None;
@@ -1359,6 +1368,10 @@ impl ControlRuntime {
                         s.state = "planned".into();
                         s.reason.clear();
                     }
+                }
+                if is_travel && s.second_at.is_none() {
+                    let rec_at = s.scheduled_at + chrono::Duration::hours(8);
+                    s.second_at = Some(rec_at);
                 }
                 match s.state.as_str() {
                     "running" => running_slots += 1,
@@ -2522,6 +2535,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             sys_win: "09:00–23:00".into(),
             wl: 37.5,
             ww: 58.3,
+            owl2: None,
+            wl2: None,
+            ww2: None,
             rec_win: None,
             rec_wl: None,
             rec_ww: None,
@@ -2558,6 +2574,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             sys_win: "07:30–22:30".into(),
             wl: 31.25,
             ww: 62.5,
+            owl2: None,
+            wl2: None,
+            ww2: None,
             rec_win: None,
             rec_wl: None,
             rec_ww: None,
@@ -2594,6 +2613,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             sys_win: "07:30–22:30".into(),
             wl: 31.25,
             ww: 62.5,
+            owl2: None,
+            wl2: None,
+            ww2: None,
             rec_win: None,
             rec_wl: None,
             rec_ww: None,
@@ -2630,6 +2652,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             sys_win: "07:30–11:30".into(),
             wl: 31.25,
             ww: 16.7,
+            owl2: None,
+            wl2: None,
+            ww2: None,
             rec_win: Some("15:30–22:30".into()),
             rec_wl: Some(64.6),
             rec_ww: Some(29.2),
@@ -2666,6 +2691,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             sys_win: "01:30–23:59".into(),
             wl: 6.25,
             ww: 93.68,
+            owl2: None,
+            wl2: None,
+            ww2: None,
             rec_win: None,
             rec_wl: None,
             rec_ww: None,
@@ -2702,6 +2730,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             sys_win: "23:15–次日 06:30".into(),
             wl: 0.0,
             ww: 27.1,
+            owl2: Some(91.7),
+            wl2: Some(96.9),
+            ww2: Some(3.1),
             rec_win: None,
             rec_wl: None,
             rec_ww: None,

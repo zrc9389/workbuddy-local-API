@@ -663,7 +663,7 @@ async fn async_main() -> ExitCode {
                                     }
                                     _ => Err(wb_upstream::LiveClientError::Transport("unsupported".into())),
                                 };
-                                match res {
+                                let (outcome, err_reason) = match res {
                                     Ok(r) => {
                                         let travel = if kind == wb_domain::task::TaskKind::Travel {
                                             Some(if r.verified {
@@ -676,27 +676,56 @@ async fn async_main() -> ExitCode {
                                         } else {
                                             None
                                         };
-                                        wb_domain::task::TaskExecutionOutcome {
-                                            succeeded: r.succeeded,
-                                            verified: r.verified,
-                                            credits_delta: r.credits_delta,
-                                            travel,
-                                            ..wb_domain::task::TaskExecutionOutcome::default()
-                                        }
+                                        let rsn = if r.already_done {
+                                            Some("今日已完成".to_string())
+                                        } else {
+                                            None
+                                        };
+                                        (
+                                            wb_domain::task::TaskExecutionOutcome {
+                                                succeeded: r.succeeded,
+                                                verified: r.verified,
+                                                credits_delta: r.credits_delta,
+                                                travel,
+                                                ..wb_domain::task::TaskExecutionOutcome::default()
+                                            },
+                                            rsn,
+                                        )
                                     }
-                                    Err(_) => wb_domain::task::TaskExecutionOutcome {
+                                    Err(e) => {
+                                        let rsn = match &e {
+                                            wb_upstream::LiveClientError::Status { status: 401, .. } => "鉴权失效 (401)".to_string(),
+                                            wb_upstream::LiveClientError::Status { status: 403, .. } => "上游拒绝 (403)".to_string(),
+                                            wb_upstream::LiveClientError::Status { status, body } => {
+                                                let s: String = body.replace(['\r', '\n'], " ").chars().take(48).collect();
+                                                if s.is_empty() || s.starts_with('<') { format!("HTTP {status}") } else { format!("HTTP {status}: {s}") }
+                                            }
+                                            wb_upstream::LiveClientError::Transport(m) if m.to_ascii_lowercase().contains("timeout") => "代理连接超时".to_string(),
+                                            other => other.to_string().chars().take(48).collect(),
+                                        };
+                                        tracing::warn!(task = %tkey, uid = %uid, reason = %rsn, "auto task execution failed");
+                                        (
+                                            wb_domain::task::TaskExecutionOutcome {
+                                                succeeded: false,
+                                                verified: false,
+                                                ..wb_domain::task::TaskExecutionOutcome::default()
+                                            },
+                                            Some(rsn),
+                                        )
+                                    }
+                                };
+                                (outcome, err_reason)
+                            } else {
+                                (
+                                    wb_domain::task::TaskExecutionOutcome {
                                         succeeded: false,
                                         verified: false,
                                         ..wb_domain::task::TaskExecutionOutcome::default()
                                     },
-                                }
-                            } else {
-                                wb_domain::task::TaskExecutionOutcome {
-                                    succeeded: false,
-                                    verified: false,
-                                    ..wb_domain::task::TaskExecutionOutcome::default()
-                                }
+                                    Some("缺少有效凭证".to_string()),
+                                )
                             };
+                            let (outcome, err_reason) = outcome;
                             {
                                 let mut rt = worker_state.runtime.write();
                                 if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == tkey) {
@@ -704,7 +733,9 @@ async fn async_main() -> ExitCode {
                                         slot.state = if !outcome.succeeded {
                                             if !slot.retry_done {
                                                 slot.retry_at = Some(now + chrono::Duration::minutes(15));
-                                                slot.reason = "执行失败，15 分钟后自动重试一次".into();
+                                                slot.reason = format!("{}，15 分钟后重试", err_reason.as_deref().unwrap_or("执行失败"));
+                                            } else if let Some(r) = err_reason.as_deref() {
+                                                slot.reason = r.to_string();
                                             }
                                             "failed".into()
                                         } else if kind == wb_domain::task::TaskKind::Travel && !outcome.verified {

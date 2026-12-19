@@ -2327,6 +2327,7 @@ async fn run_maintenance(
 
     let mut live_outcomes: HashMap<(String, String), TaskExecutionOutcome> = HashMap::new();
     let mut skip_reasons: HashMap<(String, String), &'static str> = HashMap::new();
+    let mut slot_reasons: HashMap<(String, String), String> = HashMap::new();
     let mut live_executed = 0usize;
     if allow_live && !state.local_gateway_echo {
         for key in &target_keys {
@@ -2414,6 +2415,14 @@ async fn run_maintenance(
                 live_executed += 1;
                 let outcome = match res {
                     Ok(r) => {
+                        if r.already_done {
+                            slot_reasons.insert((key.clone(), acc.uid.clone()), "今日已完成".into());
+                        } else if !r.message.is_empty() && r.message != "ok" {
+                            slot_reasons.insert(
+                                (key.clone(), acc.uid.clone()),
+                                r.message.chars().take(64).collect(),
+                            );
+                        }
                         let travel = if kind == TaskKind::Travel {
                             Some(if r.verified {
                                 wb_domain::task::TravelOutcome::Claimed
@@ -2433,11 +2442,16 @@ async fn run_maintenance(
                             ..TaskExecutionOutcome::default()
                         }
                     }
-                    Err(_) => TaskExecutionOutcome {
-                        succeeded: false,
-                        verified: false,
-                        ..TaskExecutionOutcome::default()
-                    },
+                    Err(e) => {
+                        let concise = summarize_task_error(&e);
+                        tracing::warn!(task = %key, uid = %acc.uid, reason = %concise, "manual task execution failed");
+                        slot_reasons.insert((key.clone(), acc.uid.clone()), concise);
+                        TaskExecutionOutcome {
+                            succeeded: false,
+                            verified: false,
+                            ..TaskExecutionOutcome::default()
+                        }
+                    }
                 };
                 live_outcomes.insert((key.clone(), acc.uid.clone()), outcome);
             }
@@ -2445,6 +2459,9 @@ async fn run_maintenance(
     }
 
     let mut enqueued = 0usize;
+    let mut total_done = 0usize;
+    let mut total_failed = 0usize;
+    let mut sample_errors: Vec<String> = Vec::new();
     {
         let mut rt = state.runtime.write();
         for key in &target_keys {
@@ -2472,6 +2489,11 @@ async fn run_maintenance(
                         });
                     let next_slot_state = if !outcome.succeeded {
                         failed_cnt += 1;
+                        if sample_errors.len() < 3 {
+                            if let Some(rsn) = slot_reasons.get(&(key.clone(), acc.uid.clone())) {
+                                sample_errors.push(format!("{}: {}", acc.name, rsn));
+                            }
+                        }
                         "failed"
                     } else if kind == TaskKind::Travel && !outcome.verified {
                         // 猫猫旅行首段派出后尚未领奖，保持蓝色“待回收”状态
@@ -2487,6 +2509,8 @@ async fn run_maintenance(
                     }
                 }
             }
+            total_done += executed_ok;
+            total_failed += failed_cnt;
             if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == *key) {
                 if task.schedule_slots.is_empty() {
                     task.processed = executed_ok;
@@ -2504,6 +2528,10 @@ async fn run_maintenance(
                         }
                         if let Some(reason) = skip_reasons.get(&(key.clone(), slot.uid.clone())) {
                             slot.reason = (*reason).into();
+                        } else if let Some(reason) = slot_reasons.get(&(key.clone(), slot.uid.clone())) {
+                            slot.reason = reason.clone();
+                        } else if st == "done" {
+                            slot.reason.clear();
                         }
                     }
                 }
@@ -2516,20 +2544,30 @@ async fn run_maintenance(
         }
         rt.evaluate_task_windows(now);
         rt.upsert_daily_task_pinned_log(now);
+        let (log_status, log_tone) = if total_failed > 0 && total_done == 0 {
+            ("异常", "s1")
+        } else if total_failed > 0 {
+            ("告警", "s2")
+        } else {
+            ("完成", "s0")
+        };
+        let detail = if sample_errors.is_empty() {
+            "所有任务统一经过 RefreshIntent::decide，刷新成功后再提交当日完成标记。".into()
+        } else {
+            format!("失败样本：{}", sample_errors.join("；"))
+        };
         rt.push_log(
             "任务",
             format!(
-                "手动维护已触发（增量={}，实机上游={}），统一后置刷新队列新增 {} 张工单",
-                body.incremental.unwrap_or(true),
-                live_executed,
-                enqueued
+                "手动执行完成（成 {total_done} / 败 {total_failed}），后置刷新 +{enqueued}"
             ),
-            "完成",
-            "s0",
-            "所有任务统一经过 RefreshIntent::decide，刷新成功后再提交当日完成标记。",
+            log_status,
+            log_tone,
+            detail,
             vec![
+                ("成功".into(), total_done.to_string()),
+                ("失败".into(), total_failed.to_string()),
                 ("入队刷新".into(), enqueued.to_string()),
-                ("实机执行".into(), live_executed.to_string()),
             ],
         );
     }
@@ -2539,9 +2577,47 @@ async fn run_maintenance(
         "task": body.task,
         "incremental": body.incremental.unwrap_or(true),
         "live_executed": live_executed,
+        "done_count": total_done,
+        "failed_count": total_failed,
+        "errors": sample_errors,
         "enqueued_refreshes": enqueued
     }))
     .into_response()
+}
+
+fn summarize_task_error(err: &wb_upstream::LiveClientError) -> String {
+    match err {
+        wb_upstream::LiveClientError::Status { status, body } => match *status {
+            401 => "鉴权失效 (401)".into(),
+            403 => "上游拒绝 (403)".into(),
+            404 => "接口不存在 (404)".into(),
+            429 => "频率受限 (429)".into(),
+            _ => {
+                let clean: String = body
+                    .replace(['\r', '\n'], " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let short: String = clean.chars().take(60).collect();
+                if short.is_empty() || short.starts_with('<') {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {short}")
+                }
+            }
+        },
+        wb_upstream::LiveClientError::Transport(m) => {
+            let low = m.to_ascii_lowercase();
+            if low.contains("timeout") {
+                "代理连接超时".into()
+            } else if low.contains("proxy") {
+                "代理节点不可达".into()
+            } else {
+                format!("网络错误: {}", m.chars().take(48).collect::<String>())
+            }
+        }
+        other => other.to_string().chars().take(60).collect(),
+    }
 }
 
 /// 无界面兼容接口：切换全局自动任务暂停态，与 `settings.daily_tasks` 双向同步。
