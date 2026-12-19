@@ -341,29 +341,40 @@ async fn async_main() -> ExitCode {
     let refresh_worker_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         let mut last_auto_dispatch_at: Option<chrono::DateTime<Utc>> = None;
+        let mut token_retry_after: std::collections::HashMap<String, chrono::DateTime<Utc>> =
+            std::collections::HashMap::new();
+        let mut token_fail_counts: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        let mut sub_retry_after: std::collections::HashMap<String, chrono::DateTime<Utc>> =
+            std::collections::HashMap::new();
         ticker.tick().await;
         loop {
             ticker.tick().await;
             let now = Utc::now();
-            {
+            // CST 零点统一滚动每日计划（重置 today_bonus、保留 CarryBlackcat/CarryToken、应用停机恢复容量预算）
+            let rolled = {
                 let mut rt = worker_state.runtime.write();
-                let cur_day = wb_domain::cst_date(now);
-                if cur_day != rt.last_cst_day {
-                    rt.last_cst_day = cur_day;
-                    rt.rebuild_schedule_slots(now);
-                    rt.upsert_daily_task_pinned_log(now);
+                let did_roll = rt.rollover_daily_plan_if_needed(now);
+                if !did_roll {
+                    rt.evaluate_task_windows(now);
                 }
-                rt.evaluate_task_windows(now);
+                did_roll
+            };
+            if rolled {
+                let _ = worker_state.persist_runtime();
             }
             let auto_upstream = !worker_state.no_auto_upstream.load(Ordering::Relaxed);
             if auto_upstream {
-                // 0. Automatic Token Keepalive (expiring < 24h; manual trigger stays 403)
+                // 0. Automatic Token Keepalive (expiring < 24h; manual trigger stays 403; exponential backoff prevents 5s hammering & starvation)
                 let token_candidate: Option<(wb_api::state::ManagedAccount, Option<String>, Option<String>, String)> = {
                     let rt = worker_state.runtime.read();
                     let override_ep = rt.data.settings.app.upstream_endpoint.clone();
                     let mut chosen = None;
                     for acc in &rt.data.accounts {
                         if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+                            continue;
+                        }
+                        if token_retry_after.get(&acc.uid).is_some_and(|until| *until > now) {
                             continue;
                         }
                         if let Ok(Some(cred)) = worker_state.creds.load(&acc.uid) {
@@ -394,6 +405,8 @@ async fn async_main() -> ExitCode {
                         .await
                     {
                         Ok(tr) if !tr.access_token.is_empty() => {
+                            token_retry_after.remove(&acc.uid);
+                            token_fail_counts.remove(&acc.uid);
                             let existing_dp = worker_state
                                 .creds
                                 .load(&acc.uid)
@@ -421,9 +434,25 @@ async fn async_main() -> ExitCode {
                             drop(rt);
                             let _ = worker_state.persist_runtime();
                         }
+                        Ok(_) => {
+                            let fails = token_fail_counts.entry(acc.uid.clone()).or_insert(0);
+                            *fails = fails.saturating_add(1);
+                            let backoff_mins = match *fails { 1 => 5, 2 => 15, 3 => 30, _ => 60 };
+                            token_retry_after.insert(acc.uid.clone(), now + chrono::Duration::minutes(backoff_mins));
+                        }
                         Err(e) => {
+                            let permanent = matches!(e, wb_upstream::LiveClientError::Status { status: 401 | 403, .. });
+                            if !permanent {
+                                let fails = token_fail_counts.entry(acc.uid.clone()).or_insert(0);
+                                *fails = fails.saturating_add(1);
+                                let backoff_mins = match *fails { 1 => 5, 2 => 15, 3 => 30, _ => 60 };
+                                token_retry_after.insert(acc.uid.clone(), now + chrono::Duration::minutes(backoff_mins));
+                            } else {
+                                token_retry_after.remove(&acc.uid);
+                                token_fail_counts.remove(&acc.uid);
+                            }
                             let mut rt = worker_state.runtime.write();
-                            if matches!(e, wb_upstream::LiveClientError::Status { status: 401 | 403, .. }) {
+                            if permanent {
                                 if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == acc.uid) {
                                     a.status = "locked".into();
                                 }
@@ -431,7 +460,7 @@ async fn async_main() -> ExitCode {
                             if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token") {
                                 if let Some(s) = t.schedule_slots.iter_mut().find(|s| s.uid == acc.uid) {
                                     s.state = "failed".into();
-                                    s.reason = "自动续期失败".into();
+                                    s.reason = if permanent { "自动续期鉴权失效，已隔离" } else { "自动续期失败，已退避重试" }.into();
                                 }
                             }
                             rt.sync_account_pool();
@@ -439,11 +468,10 @@ async fn async_main() -> ExitCode {
                             drop(rt);
                             let _ = worker_state.persist_runtime();
                         }
-                        _ => {}
                     }
                 }
 
-                // 0.5 Periodic Subscription Auto-Refresh (honoring settings.refreshHours)
+                // 0.5 Periodic Subscription Auto-Refresh (honoring settings.refreshHours, with 15m failure backoff)
                 let due_sub: Option<(String, String, String)> = {
                     let rt = worker_state.runtime.read();
                     let interval_secs = (rt.data.settings.refresh_hours.max(1) as i64) * 3600;
@@ -453,65 +481,66 @@ async fn async_main() -> ExitCode {
                         .find(|s| {
                             (s.url.starts_with("http://") || s.url.starts_with("https://"))
                                 && (now - s.updated_at).num_seconds() >= interval_secs
+                                && sub_retry_after.get(&s.id).is_none_or(|until| *until <= now)
                         })
                         .map(|s| (s.id.clone(), s.name.clone(), s.url.clone()))
                 };
                 if let Some((sub_id, sub_name, sub_url)) = due_sub {
-                    if let Ok(txt) = worker_state.upstream.fetch_subscription_body(&sub_url).await {
-                        if let Ok(parsed) = wb_egress::parse_subscription(&sub_id, &txt) {
-                            let _ = worker_state.egress.upsert_nodes_force(parsed.nodes.clone(), true).await;
-                            let mut rt = worker_state.runtime.write();
-                            for ns in parsed.nodes {
-                                if let Some(existing) = rt.data.nodes.iter_mut().find(|n| n.id == ns.id) {
-                                    existing.name = ns.name;
-                                    existing.uri = ns.endpoint;
-                                    existing.subscription_id = Some(sub_id.clone());
-                                } else {
-                                    let protocol = ns.endpoint.split("://").next().unwrap_or("direct").to_ascii_lowercase();
-                                    rt.data.nodes.push(wb_api::state::ManagedNode {
-                                        id: ns.id,
-                                        name: ns.name,
-                                        uri: ns.endpoint,
-                                        protocol,
-                                        region: "订阅".into(),
-                                        status: "idle".into(),
-                                        latency_ms: None,
-                                        account_uid: None,
-                                        account_name: None,
-                                        subscription_id: Some(sub_id.clone()),
-                                        revision: 1,
-                                        node_history: Vec::new(),
-                                        sampled_at: None,
-                                    });
+                    match worker_state.upstream.fetch_subscription_body(&sub_url).await {
+                        Ok(txt) => match wb_egress::parse_subscription(&sub_id, &txt) {
+                            Ok(parsed) => {
+                                sub_retry_after.remove(&sub_id);
+                                let _ = worker_state.egress.upsert_nodes_force(parsed.nodes.clone(), true).await;
+                                let mut rt = worker_state.runtime.write();
+                                for ns in parsed.nodes {
+                                    if let Some(existing) = rt.data.nodes.iter_mut().find(|n| n.id == ns.id) {
+                                        existing.name = ns.name;
+                                        existing.uri = ns.endpoint;
+                                        existing.subscription_id = Some(sub_id.clone());
+                                    } else {
+                                        let protocol = ns.endpoint.split("://").next().unwrap_or("direct").to_ascii_lowercase();
+                                        rt.data.nodes.push(wb_api::state::ManagedNode {
+                                            id: ns.id,
+                                            name: ns.name,
+                                            uri: ns.endpoint,
+                                            protocol,
+                                            region: "订阅".into(),
+                                            status: "idle".into(),
+                                            latency_ms: None,
+                                            account_uid: None,
+                                            account_name: None,
+                                            subscription_id: Some(sub_id.clone()),
+                                            revision: 1,
+                                            node_history: Vec::new(),
+                                            sampled_at: None,
+                                        });
+                                    }
                                 }
+                                let count = rt.data.nodes.iter().filter(|n| n.subscription_id.as_deref() == Some(sub_id.as_str())).count();
+                                if let Some(sub) = rt.data.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+                                    sub.node_count = count;
+                                    sub.updated_at = now;
+                                    sub.revision += 1;
+                                }
+                                rt.push_log(
+                                    "节点订阅",
+                                    format!("订阅 {sub_name} 定时刷新完成 · {count} 个节点"),
+                                    "完成",
+                                    "s0",
+                                    "已按设置周期自动拉取并增量同步节点清单。",
+                                    vec![("订阅".into(), sub_id)],
+                                );
+                                drop(rt);
+                                let _ = worker_state.persist_runtime();
                             }
-                            let count = rt.data.nodes.iter().filter(|n| n.subscription_id.as_deref() == Some(sub_id.as_str())).count();
-                            if let Some(sub) = rt.data.subscriptions.iter_mut().find(|s| s.id == sub_id) {
-                                sub.node_count = count;
-                                sub.updated_at = now;
-                                sub.revision += 1;
+                            Err(_) => {
+                                sub_retry_after.insert(sub_id, now + chrono::Duration::minutes(15));
                             }
-                            rt.push_log(
-                                "节点订阅",
-                                format!("订阅 {sub_name} 定时刷新完成 · {count} 个节点"),
-                                "完成",
-                                "s0",
-                                "已按设置周期自动拉取并增量同步节点清单。",
-                                vec![("订阅".into(), sub_id)],
-                            );
-                            drop(rt);
-                            let _ = worker_state.persist_runtime();
+                        },
+                        Err(_) => {
+                            sub_retry_after.insert(sub_id, now + chrono::Duration::minutes(15));
                         }
                     }
-                }
-
-                // 0.5 CST 零点自动滚动每日计划（保留 CarryBlackcat / CarryToken + 停机容量预算）
-                let rolled = {
-                    let mut rt = worker_state.runtime.write();
-                    rt.rollover_daily_plan_if_needed(now)
-                };
-                if rolled {
-                    let _ = worker_state.persist_runtime();
                 }
 
                 // 1. Staggered automatic task dispatcher (45s min cross-account gap, strictly skips disabled/isolated/banned/global/enterprise)

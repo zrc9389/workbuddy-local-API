@@ -1342,6 +1342,9 @@ impl SseStreamEncoder {
                     .to_string(),
                 )),
                 CanonicalEvent::Finish { reason } => {
+                    if self.finished {
+                        return out;
+                    }
                     self.finished = true;
                     let fr = match reason {
                         FinishReason::ToolCalls => "tool_calls",
@@ -1588,6 +1591,10 @@ fn prepare_upstream_body(
                     obj.insert("messages".into(), Value::Array(stitched));
                 }
             }
+        }
+        // workbuddy.cn 上游仅接受 stream=true（stream=false 返回 HTTP 400 code 11101）；网关对非流式客户端自动聚合 SSE
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("stream".into(), Value::Bool(true));
         }
         // 多模型家族（Kimi/GLM/MiniMax/MiMo/Step/Space-Bunny）历史思考字段镜像：reasoning_content -> reasoning
         wb_upstream::mirror_upstream_reasoning(&mut v);

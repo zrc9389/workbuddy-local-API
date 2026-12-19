@@ -245,6 +245,17 @@ impl LiveUpstreamClient {
                 Box::pin(s)
             }
             None => {
+                let is_loopback = host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+                let allow_direct = is_loopback
+                    || std::env::var("WB_ALLOW_DIRECT_UPSTREAM").ok().as_deref() == Some("1");
+                if !allow_direct {
+                    return Err(LiveClientError::Transport(
+                        "拒绝在未绑定有效代理节点时直连上游公网 (Fail-Closed)".into(),
+                    ));
+                }
                 let tcp = timeout(self.connect_timeout, TcpStream::connect((host, port)))
                     .await
                     .map_err(|_| LiveClientError::Transport("TCP connect timeout".into()))?
@@ -1776,14 +1787,22 @@ fn decode_sse_json_value(v: &Value) -> Vec<CanonicalEvent> {
             credit: u.get("credits").and_then(Value::as_f64),
         });
     }
-    if let Some(fr) = v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+    if let Some(fr) = v
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let reason = match fr {
-            "tool_calls" => FinishReason::ToolCalls,
-            "length" => FinishReason::Length,
-            "content_filter" => FinishReason::ContentFilter,
-            _ => FinishReason::Stop,
+            "tool_calls" => Some(FinishReason::ToolCalls),
+            "length" => Some(FinishReason::Length),
+            "content_filter" => Some(FinishReason::ContentFilter),
+            "stop" => Some(FinishReason::Stop),
+            _ => None,
         };
-        out.push(CanonicalEvent::Finish { reason });
+        if let Some(reason) = reason {
+            out.push(CanonicalEvent::Finish { reason });
+        }
     }
     out
 }
@@ -1935,14 +1954,22 @@ pub fn parse_sse_or_json_events(bytes: &[u8]) -> Result<Vec<CanonicalEvent>, Liv
                 credit: u.get("credits").and_then(Value::as_f64),
             });
         }
-        if let Some(fr) = v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+        if let Some(fr) = v
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let reason = match fr {
-                "tool_calls" => FinishReason::ToolCalls,
-                "length" => FinishReason::Length,
-                "content_filter" => FinishReason::ContentFilter,
-                _ => FinishReason::Stop,
+                "tool_calls" => Some(FinishReason::ToolCalls),
+                "length" => Some(FinishReason::Length),
+                "content_filter" => Some(FinishReason::ContentFilter),
+                "stop" => Some(FinishReason::Stop),
+                _ => None,
             };
-            out.push(CanonicalEvent::Finish { reason });
+            if let Some(reason) = reason {
+                out.push(CanonicalEvent::Finish { reason });
+            }
         }
     }
     if !out.iter().any(|e| matches!(e, CanonicalEvent::Finish { .. })) {
@@ -2515,5 +2542,41 @@ mod tests {
             .unwrap();
         assert_eq!(res.credits, 321.5);
         proxy_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_client_fails_closed_without_proxy_for_public_host() {
+        let client = LiveUpstreamClient::new();
+        let err = client
+            .fetch_user_resource_for(
+                "https://www.workbuddy.cn",
+                "tok_none",
+                "uid_none",
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("upstream proxy required")
+                || err.to_string().contains("Fail-Closed"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_finish_reason_does_not_terminate_sse_stream_early() {
+        let chunk = r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}"#;
+        let evs = parse_sse_frame_data(chunk);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], CanonicalEvent::TextDelta { text } if text == "hi"));
+
+        let done_chunk = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+        let evs_done = parse_sse_frame_data(done_chunk);
+        assert!(matches!(
+            evs_done.as_slice(),
+            [CanonicalEvent::Finish { reason: FinishReason::Stop }]
+        ));
     }
 }
