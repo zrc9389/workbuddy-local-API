@@ -598,10 +598,12 @@ async fn refresh_account_credits(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match state
         .upstream
-        .fetch_user_resource(
+        .fetch_user_resource_for(
             &base,
             &cred.access_token,
+            &acc.uid,
             acc.enterprise_id.as_deref(),
+            acc.realm == wb_domain::account::AccountRealm::Global,
             eff_proxy.as_deref(),
         )
         .await
@@ -2241,35 +2243,43 @@ async fn run_maintenance(
                 }
                 let base = acc.upstream_base(override_ep.as_deref());
                 let proxy = proxy_by_uid.get(&acc.uid).and_then(|x| x.as_deref());
+                let is_global = acc.realm == wb_domain::account::AccountRealm::Global;
                 let res = match kind {
                     TaskKind::Checkin => {
                         state
                             .upstream
-                            .run_daily_checkin(&base, &cred.access_token, proxy)
+                            .run_daily_checkin_for(&base, &cred.access_token, &acc.uid, is_global, proxy)
                             .await
                     }
                     TaskKind::Activity => {
                         state
                             .upstream
-                            .run_activity_report(&base, &cred.access_token, proxy)
+                            .run_activity_report_for(
+                                &base,
+                                &cred.access_token,
+                                &acc.uid,
+                                "deepseek-v4-flash",
+                                "DeepSeek V4 Flash",
+                                proxy,
+                            )
                             .await
                     }
                     TaskKind::Travel => {
                         state
                             .upstream
-                            .run_travel_check(&base, &cred.access_token, proxy)
+                            .run_travel_full(&base, &cred.access_token, &acc.uid, proxy)
                             .await
                     }
                     TaskKind::Growth => {
                         state
                             .upstream
-                            .run_growth_check(&base, &cred.access_token, proxy)
+                            .run_growth_full(&base, &cred.access_token, &acc.uid, proxy)
                             .await
                     }
                     TaskKind::Blackcat => {
                         state
                             .upstream
-                            .run_night_chat(&base, &cred.access_token, proxy)
+                            .run_night_chat_for(&base, &cred.access_token, &acc.uid, proxy)
                             .await
                     }
                     _ => continue,

@@ -22,7 +22,8 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use wb_engine::pool::RequestProfile;
 use wb_upstream::{
-    BodySanitizer, CanonicalEvent, FinishReason, GuardedStream, LiveClientError, sse::StreamLimits,
+    CanonicalEvent, FinishReason, GuardedStream, LiveClientError,
+    sanitize_metadata_and_inject_cache_key, sanitize_workbuddy_body, sse::StreamLimits,
 };
 
 use crate::state::{AppState, RoutingEvent, UsageBucketRecord};
@@ -263,6 +264,301 @@ async fn handle_inference(
 
     let req_id = format!("wb_{}", Uuid::new_v4().simple());
     let mut failover_from: Option<String> = None;
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        "X-WorkBuddy-Spool-Spilled",
+        if ingested.spilled_to_disk { "1" } else { "0" }
+            .parse()
+            .unwrap(),
+    );
+    resp_headers.insert(
+        "X-WorkBuddy-Request-Bytes",
+        ingested.total_bytes.to_string().parse().unwrap(),
+    );
+
+    // 生产真实上游 + 流式请求路径：首帧预检后立即真流式透传（绝不缓冲整段响应）
+    if !state.local_gateway_echo && ingested.stream {
+        let Some(first_acc) = selected else {
+            drop(guard);
+            return error_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstream_unavailable",
+                "当前无可用健康账号（生产模式 fail-closed，不返回模拟结果）",
+            );
+        };
+        let (override_ep, sanitize_fp) = {
+            let rt = state.runtime.read();
+            (
+                rt.data.settings.app.upstream_endpoint.clone(),
+                rt.data.settings.sanitize_fingerprints,
+            )
+        };
+        let raw_payload = match load_ingested_payload(&ingested).await {
+            Ok(b) => b,
+            Err(msg) => {
+                drop(guard);
+                return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
+            }
+        };
+
+        let mut active_acc = first_acc;
+        let mut last_err: Option<(Option<u16>, String)> = None;
+        let mut ready_stream: Option<(
+            crate::state::ManagedAccount,
+            CanonicalEvent,
+            std::pin::Pin<Box<dyn futures::Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
+        )> = None;
+
+        for attempt in 0..2 {
+            let cred = match state.creds.load(&active_acc.uid) {
+                Ok(Some(c)) if !c.access_token.is_empty() => c,
+                _ => {
+                    last_err = Some((None, format!("账号 {} 缺少有效访问令牌", active_acc.uid)));
+                    if attempt == 0 {
+                        if let Some(next_acc) =
+                            pick_failover_account(&state, &active_acc.uid, is_global_model, now)
+                        {
+                            failover_from = Some(active_acc.name.clone());
+                            active_acc = next_acc;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            };
+            let upstream_body = prepare_upstream_body(
+                protocol,
+                &raw_payload,
+                sanitize_fp,
+                &active_acc.uid,
+                &req_id,
+            );
+            let base = active_acc.upstream_base(override_ep.as_deref());
+            let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
+            match state
+                .upstream
+                .chat_completions_stream_with_identity(
+                    &base,
+                    &cred.access_token,
+                    &active_acc.uid,
+                    active_acc.enterprise_id.as_deref(),
+                    active_acc.realm == wb_domain::account::AccountRealm::Global,
+                    upstream_body,
+                    eff_proxy.as_deref(),
+                )
+                .await
+            {
+                Ok(mut upstream_stream) => {
+                    // 首帧预检：仅等待第一个事件到达即确定 TTFT 并允许故障切换；不阻塞后续流
+                    match upstream_stream.next().await {
+                        Some(Ok(first_ev)) => {
+                            ready_stream = Some((active_acc.clone(), first_ev, upstream_stream));
+                            break;
+                        }
+                        Some(Err(err)) => {
+                            record_gateway_failure(&state, &active_acc.uid, now, None);
+                            last_err = Some((Some(502), format!("上游流式首帧异常: {err}")));
+                            if attempt == 0 {
+                                if let Some(next_acc) = pick_failover_account(
+                                    &state,
+                                    &active_acc.uid,
+                                    is_global_model,
+                                    now,
+                                ) {
+                                    failover_from = Some(active_acc.name.clone());
+                                    active_acc = next_acc;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        None => {
+                            ready_stream = Some((
+                                active_acc.clone(),
+                                CanonicalEvent::Finish {
+                                    reason: FinishReason::Stop,
+                                },
+                                upstream_stream,
+                            ));
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let status_opt = match &err {
+                        LiveClientError::Status { status, .. } => Some(*status),
+                        _ => None,
+                    };
+                    record_gateway_failure(&state, &active_acc.uid, now, status_opt);
+                    last_err = Some((status_opt, format!("上游推理请求失败: {err}")));
+                    let retryable = matches!(status_opt, None | Some(429) | Some(500..=599));
+                    if attempt == 0 && retryable {
+                        if let Some(next_acc) =
+                            pick_failover_account(&state, &active_acc.uid, is_global_model, now)
+                        {
+                            failover_from = Some(active_acc.name.clone());
+                            active_acc = next_acc;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        let Some((acc, first_ev, mut upstream_stream)) = ready_stream else {
+            let (status_opt, err_msg) =
+                last_err.unwrap_or((Some(502), "上游推理请求失败".into()));
+            let ttft_ms = started.elapsed().as_millis().max(1) as u64;
+            let ev = RoutingEvent {
+                time: Utc::now(),
+                protocol: protocol.display_name().into(),
+                model: ingested.model.clone(),
+                uid: active_acc.uid,
+                account: active_acc.name,
+                node_id: active_acc.node_id,
+                node: active_acc.node_name,
+                ttft_ms,
+                status: status_opt.unwrap_or(502),
+                active: active_count.saturating_sub(1),
+                qps: 0.0,
+                failover_from,
+                live: true,
+            };
+            {
+                let mut rt = state.runtime.write();
+                rt.record_routing_event(ev.clone(), true);
+            }
+            if state.routing_tx.receiver_count() > 0 {
+                let _ = state.routing_tx.send(ev);
+            }
+            drop(guard);
+            let http_code = match status_opt {
+                Some(429) => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            return error_resp(http_code, "upstream_request_failed", &err_msg);
+        };
+
+        // 真首字延迟：收到上游第一帧瞬间落表
+        let ttft_ms = started.elapsed().as_millis().max(1) as u64;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+        let state_bg = state.clone();
+        let model_bg = ingested.model.clone();
+        let total_bytes = ingested.total_bytes;
+
+        tokio::spawn(async move {
+            let mut encoder = SseStreamEncoder::new(protocol, req_id, model_bg.clone());
+            let mut guarded = GuardedStream::new(StreamLimits::default());
+            let mut usage_acc: Option<(u64, u64, u64, f64)> = None;
+
+            async fn emit(
+                frames: Vec<(String, String)>,
+                guarded: &mut GuardedStream,
+                tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+            ) -> bool {
+                for (ev_name, payload) in frames {
+                    let _ = guarded.account(ev_name.len() + payload.len(), 1);
+                    let mut ev = Event::default().data(payload);
+                    if !ev_name.is_empty() {
+                        ev = ev.event(ev_name);
+                    }
+                    if tx.send(Ok(ev)).await.is_err() {
+                        return false;
+                    }
+                }
+                true
+            }
+
+            let mut client_alive = emit(encoder.init_frames(), &mut guarded, &tx).await;
+            if client_alive {
+                if let CanonicalEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    cache_read,
+                    credit,
+                    ..
+                } = &first_ev
+                {
+                    usage_acc = Some((
+                        (*prompt_tokens).max(1),
+                        *completion_tokens,
+                        *cache_read,
+                        credit.unwrap_or(0.0).max(0.0),
+                    ));
+                }
+                client_alive = emit(encoder.encode_event(&first_ev), &mut guarded, &tx).await;
+            }
+
+            while client_alive {
+                match upstream_stream.next().await {
+                    Some(Ok(ev)) => {
+                        if let CanonicalEvent::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                            cache_read,
+                            credit,
+                            ..
+                        } = &ev
+                        {
+                            usage_acc = Some((
+                                (*prompt_tokens).max(1),
+                                *completion_tokens,
+                                *cache_read,
+                                credit.unwrap_or(0.0).max(0.0),
+                            ));
+                        }
+                        client_alive = emit(encoder.encode_event(&ev), &mut guarded, &tx).await;
+                    }
+                    Some(Err(_)) | None => break,
+                }
+            }
+
+            if client_alive {
+                let _ = emit(encoder.finish_frames(), &mut guarded, &tx).await;
+            }
+            let _ = guarded.complete();
+
+            let (prompt_tok, completion_tok, cached_tok, credit_cost) =
+                usage_acc.unwrap_or(((total_bytes / 4).max(16), 24, 0, 0.0));
+            let routing_ev = record_gateway_success(
+                &state_bg,
+                now,
+                protocol,
+                &model_bg,
+                &acc.uid,
+                acc.name,
+                acc.node_id,
+                acc.node_name,
+                ttft_ms,
+                active_count,
+                failover_from,
+                prompt_tok,
+                completion_tok,
+                cached_tok,
+                credit_cost,
+            );
+            if state_bg.routing_tx.receiver_count() > 0 {
+                let _ = state_bg.routing_tx.send(routing_ev);
+            }
+            drop(guard);
+            drop(ingested);
+        });
+
+        let live_stream = stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut resp = Sse::new(live_stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response();
+        resp.headers_mut().insert("X-Accel-Buffering", "no".parse().unwrap());
+        resp.headers_mut()
+            .insert("Cache-Control", "no-cache, no-transform".parse().unwrap());
+        resp.headers_mut().extend(resp_headers);
+        return resp;
+    }
+
     let (uid, account_name, node_id, node_name, events) = if state.local_gateway_echo {
         let (uid, account_name, node_id, node_name) = selected
             .map(|a| (a.uid, a.name, a.node_id, a.node_name))
@@ -299,7 +595,6 @@ async fn handle_inference(
                 return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
             }
         };
-        let upstream_body = prepare_upstream_body(protocol, &raw_payload, sanitize_fp);
 
         let mut active_acc = first_acc.clone();
         let mut final_events: Option<Vec<CanonicalEvent>> = None;
@@ -325,14 +620,24 @@ async fn handle_inference(
                     break;
                 }
             };
+            let upstream_body = prepare_upstream_body(
+                protocol,
+                &raw_payload,
+                sanitize_fp,
+                &active_acc.uid,
+                &req_id,
+            );
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
             match state
                 .upstream
-                .chat_completions_stream(
+                .chat_completions_stream_with_identity(
                     &base,
                     &cred.access_token,
-                    upstream_body.clone(),
+                    &active_acc.uid,
+                    active_acc.enterprise_id.as_deref(),
+                    active_acc.realm == wb_domain::account::AccountRealm::Global,
+                    upstream_body,
                     eff_proxy.as_deref(),
                 )
                 .await
@@ -440,106 +745,29 @@ async fn handle_inference(
 
     let (prompt_tok, completion_tok, cached_tok, credit_cost) = extract_usage_metrics(&events, ingested.total_bytes);
 
-    let routing_ev = {
-        let mut rt = state.runtime.write();
-        let cst_now = now + chrono::Duration::hours(8);
-        let cst_hour = (cst_now.hour() as usize) % 24;
-        let slot_key = format!("h:{}", cst_now.format("%Y-%m-%dT%H"));
-        rt.data.requests_24h += 1;
-        rt.data.success_24h += 1;
-        rt.data.input_tokens_24h += prompt_tok;
-        rt.data.cached_tokens_24h += cached_tok;
-        if rt.data.hourly_requests_24h.len() == 24 {
-            rt.data.hourly_requests_24h[cst_hour] += 1;
-        }
-        if let Some(bucket) = rt
-            .data
-            .usage_buckets
-            .iter_mut()
-            .find(|b| b.slot == slot_key && b.model == ingested.model && b.uid == uid)
-        {
-            bucket.requests += 1;
-            bucket.latency_sum_ms += ttft_ms;
-            bucket.latency_count += 1;
-            bucket.prompt_tokens += prompt_tok;
-            bucket.completion_tokens += completion_tok;
-            bucket.total_tokens += prompt_tok + completion_tok;
-            bucket.credits_cost += credit_cost;
-        } else {
-            rt.data.usage_buckets.push(UsageBucketRecord {
-                slot: slot_key,
-                model: ingested.model.clone(),
-                uid: uid.clone(),
-                requests: 1,
-                errors: 0,
-                latency_sum_ms: ttft_ms,
-                latency_count: 1,
-                prompt_tokens: prompt_tok,
-                completion_tokens: completion_tok,
-                total_tokens: prompt_tok + completion_tok,
-                credits_cost: credit_cost,
-            });
-        }
-        if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
-            acc.ok += 1;
-            acc.last_seen = "刚刚".into();
-            if credit_cost > 0.0 {
-                acc.credit_state
-                    .deduct_packages(credit_cost.round() as i64, now);
-                acc.credit_state.recompute();
-                if let Some(c) = acc.credits.as_mut() {
-                    *c = (*c - credit_cost).max(0.0);
-                    acc.source = "估算".into();
-                }
-            }
-            if let Some(bucket) = acc.hourly_24h.get_mut(cst_hour) {
-                bucket.ok += 1;
-            }
-        }
-        if let Some(acc_rt) = rt.pool.accounts.get_mut(&uid) {
-            // Peak EWMA update (alpha = 0.25)
-            acc_rt.peak_ewma_ms = (acc_rt.peak_ewma_ms * 0.75) + (ttft_ms as f64 * 0.25);
-        }
-        if let Some(model) = rt.data.models.iter_mut().find(|m| m.id == ingested.model) {
-            model.request_count += 1;
-            model.record_ttft(cst_hour, ttft_ms, now);
-        }
-        rt.sort_models_by_usage();
-        let qps = rt.current_qps(now);
-        let ev = RoutingEvent {
-            time: Utc::now(),
-            protocol: protocol.display_name().into(),
-            model: ingested.model.clone(),
-            uid: uid.clone(),
-            account: account_name,
-            node_id,
-            node: node_name,
-            ttft_ms,
-            status: 200,
-            active: active_count,
-            qps,
-            failover_from,
-            live: true,
-        };
-        rt.record_routing_event(ev.clone(), true);
-        ev
-    };
+    let routing_ev = record_gateway_success(
+        &state,
+        now,
+        protocol,
+        &ingested.model,
+        &uid,
+        account_name,
+        node_id,
+        node_name,
+        ttft_ms,
+        active_count,
+        failover_from,
+        prompt_tok,
+        completion_tok,
+        cached_tok,
+        credit_cost,
+    );
 
     if state.routing_tx.receiver_count() > 0 {
         let _ = state.routing_tx.send(routing_ev);
     }
 
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "X-WorkBuddy-Spool-Spilled",
-        if ingested.spilled_to_disk { "1" } else { "0" }
-            .parse()
-            .unwrap(),
-    );
-    headers.insert(
-        "X-WorkBuddy-Request-Bytes",
-        ingested.total_bytes.to_string().parse().unwrap(),
-    );
+    let headers = resp_headers;
 
     if ingested.stream {
         let frames = render_canonical_sse(protocol, &req_id, &ingested.model, &events);
@@ -718,10 +946,403 @@ async fn load_ingested_payload(ingested: &IngestedRequest) -> Result<Vec<u8>, St
     Ok(Vec::new())
 }
 
-fn prepare_upstream_body(protocol: GatewayProtocol, raw: &[u8], sanitize: bool) -> Vec<u8> {
-    let mut bytes = if protocol == GatewayProtocol::Anthropic {
-        if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
-            // Translate Anthropic system + messages into OpenAI Chat Completions wire shape for WorkBuddy /v2/chat/completions
+/// 统一记录网关成功调用指标：24h 计数、用量分桶、积分包预扣减、Peak-EWMA、模型 TTFT 与实时路由事件。
+#[allow(clippy::too_many_arguments)]
+fn record_gateway_success(
+    state: &AppState,
+    now: chrono::DateTime<Utc>,
+    protocol: GatewayProtocol,
+    model_id: &str,
+    uid: &str,
+    account_name: String,
+    node_id: Option<String>,
+    node_name: String,
+    ttft_ms: u64,
+    active_count: usize,
+    failover_from: Option<String>,
+    prompt_tok: u64,
+    completion_tok: u64,
+    cached_tok: u64,
+    credit_cost: f64,
+) -> RoutingEvent {
+    let mut rt = state.runtime.write();
+    let cst_now = now + chrono::Duration::hours(8);
+    let cst_hour = (cst_now.hour() as usize) % 24;
+    let slot_key = format!("h:{}", cst_now.format("%Y-%m-%dT%H"));
+    rt.data.requests_24h += 1;
+    rt.data.success_24h += 1;
+    rt.data.input_tokens_24h += prompt_tok;
+    rt.data.cached_tokens_24h += cached_tok;
+    if rt.data.hourly_requests_24h.len() == 24 {
+        rt.data.hourly_requests_24h[cst_hour] += 1;
+    }
+    if let Some(bucket) = rt
+        .data
+        .usage_buckets
+        .iter_mut()
+        .find(|b| b.slot == slot_key && b.model == model_id && b.uid == uid)
+    {
+        bucket.requests += 1;
+        bucket.latency_sum_ms += ttft_ms;
+        bucket.latency_count += 1;
+        bucket.prompt_tokens += prompt_tok;
+        bucket.completion_tokens += completion_tok;
+        bucket.total_tokens += prompt_tok + completion_tok;
+        bucket.credits_cost += credit_cost;
+    } else {
+        rt.data.usage_buckets.push(UsageBucketRecord {
+            slot: slot_key,
+            model: model_id.to_string(),
+            uid: uid.to_string(),
+            requests: 1,
+            errors: 0,
+            latency_sum_ms: ttft_ms,
+            latency_count: 1,
+            prompt_tokens: prompt_tok,
+            completion_tokens: completion_tok,
+            total_tokens: prompt_tok + completion_tok,
+            credits_cost: credit_cost,
+        });
+    }
+    if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
+        acc.ok += 1;
+        acc.last_seen = "刚刚".into();
+        if credit_cost > 0.0 {
+            acc.credit_state
+                .deduct_packages(credit_cost.round() as i64, now);
+            acc.credit_state.recompute();
+            if let Some(c) = acc.credits.as_mut() {
+                *c = (*c - credit_cost).max(0.0);
+                acc.source = "估算".into();
+            }
+        }
+        if let Some(bucket) = acc.hourly_24h.get_mut(cst_hour) {
+            bucket.ok += 1;
+        }
+    }
+    if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
+        acc_rt.peak_ewma_ms = (acc_rt.peak_ewma_ms * 0.75) + (ttft_ms as f64 * 0.25);
+    }
+    if let Some(model) = rt.data.models.iter_mut().find(|m| m.id == model_id) {
+        model.request_count += 1;
+        model.record_ttft(cst_hour, ttft_ms, now);
+    }
+    rt.sort_models_by_usage();
+    let qps = rt.current_qps(now);
+    let ev = RoutingEvent {
+        time: Utc::now(),
+        protocol: protocol.display_name().into(),
+        model: model_id.to_string(),
+        uid: uid.to_string(),
+        account: account_name,
+        node_id,
+        node: node_name,
+        ttft_ms,
+        status: 200,
+        active: active_count,
+        qps,
+        failover_from,
+        live: true,
+    };
+    rt.record_routing_event(ev.clone(), true);
+    ev
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnthropicBlockKind {
+    Thinking,
+    Text,
+    ToolUse(usize),
+}
+
+/// 增量 SSE 协议编码器：每收到一个上游 CanonicalEvent 立即产出下游 SSE 帧，零全量缓冲。
+struct SseStreamEncoder {
+    protocol: GatewayProtocol,
+    req_id: String,
+    model: String,
+    finished: bool,
+    block_idx: usize,
+    active_block: Option<AnthropicBlockKind>,
+    stop_reason: &'static str,
+    out_tokens: u64,
+}
+
+impl SseStreamEncoder {
+    fn new(protocol: GatewayProtocol, req_id: String, model: String) -> Self {
+        Self {
+            protocol,
+            req_id,
+            model,
+            finished: false,
+            block_idx: 0,
+            active_block: None,
+            stop_reason: "end_turn",
+            out_tokens: 0,
+        }
+    }
+
+    fn init_frames(&self) -> Vec<(String, String)> {
+        match self.protocol {
+            GatewayProtocol::Chat => Vec::new(),
+            GatewayProtocol::Responses => vec![(
+                "response.created".into(),
+                json!({"type": "response.created", "response": {"id": self.req_id, "model": self.model, "status": "in_progress"}}).to_string(),
+            )],
+            GatewayProtocol::Anthropic => vec![(
+                "message_start".into(),
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": self.req_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": self.model,
+                        "content": [],
+                        "stop_reason": null,
+                        "usage": {"input_tokens": 0, "output_tokens": 0}
+                    }
+                })
+                .to_string(),
+            )],
+        }
+    }
+
+    fn close_anthropic_block(&mut self, out: &mut Vec<(String, String)>) {
+        if self.active_block.take().is_some() {
+            out.push((
+                "content_block_stop".into(),
+                json!({"type": "content_block_stop", "index": self.block_idx}).to_string(),
+            ));
+            self.block_idx += 1;
+        }
+    }
+
+    fn encode_event(&mut self, ev: &CanonicalEvent) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        match self.protocol {
+            GatewayProtocol::Chat => match ev {
+                CanonicalEvent::ReasoningDelta { text } => out.push((
+                    String::new(),
+                    json!({
+                        "id": self.req_id,
+                        "object": "chat.completion.chunk",
+                        "model": self.model,
+                        "choices": [{"index": 0, "delta": {"reasoning_content": text}, "finish_reason": null}]
+                    })
+                    .to_string(),
+                )),
+                CanonicalEvent::TextDelta { text } => out.push((
+                    String::new(),
+                    json!({
+                        "id": self.req_id,
+                        "object": "chat.completion.chunk",
+                        "model": self.model,
+                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
+                    })
+                    .to_string(),
+                )),
+                CanonicalEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_delta,
+                } => out.push((
+                    String::new(),
+                    json!({
+                        "id": self.req_id,
+                        "object": "chat.completion.chunk",
+                        "model": self.model,
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": arguments_delta}}]}, "finish_reason": null}]
+                    })
+                    .to_string(),
+                )),
+                CanonicalEvent::Finish { reason } => {
+                    self.finished = true;
+                    let fr = match reason {
+                        FinishReason::ToolCalls => "tool_calls",
+                        FinishReason::Length => "length",
+                        FinishReason::ContentFilter => "content_filter",
+                        FinishReason::Stop => "stop",
+                    };
+                    out.push((
+                        String::new(),
+                        json!({
+                            "id": self.req_id,
+                            "object": "chat.completion.chunk",
+                            "model": self.model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": fr}]
+                        })
+                        .to_string(),
+                    ));
+                    out.push((String::new(), "[DONE]".into()));
+                }
+                _ => {}
+            },
+            GatewayProtocol::Responses => match ev {
+                CanonicalEvent::ReasoningDelta { text } => out.push((
+                    "response.reasoning_summary_text.delta".into(),
+                    json!({"type": "response.reasoning_summary_text.delta", "delta": text})
+                        .to_string(),
+                )),
+                CanonicalEvent::TextDelta { text } => out.push((
+                    "response.output_text.delta".into(),
+                    json!({"type": "response.output_text.delta", "delta": text}).to_string(),
+                )),
+                CanonicalEvent::Finish { .. } => {
+                    self.finished = true;
+                    out.push((
+                        "response.completed".into(),
+                        json!({"type": "response.completed", "response": {"id": self.req_id, "model": self.model, "status": "completed"}}).to_string(),
+                    ));
+                }
+                _ => {}
+            },
+            GatewayProtocol::Anthropic => match ev {
+                CanonicalEvent::ReasoningDelta { text } => {
+                    if self.active_block != Some(AnthropicBlockKind::Thinking) {
+                        self.close_anthropic_block(&mut out);
+                        self.active_block = Some(AnthropicBlockKind::Thinking);
+                        out.push((
+                            "content_block_start".into(),
+                            json!({"type": "content_block_start", "index": self.block_idx, "content_block": {"type": "thinking", "thinking": ""}}).to_string(),
+                        ));
+                    }
+                    out.push((
+                        "content_block_delta".into(),
+                        json!({"type": "content_block_delta", "index": self.block_idx, "delta": {"type": "thinking_delta", "thinking": text}}).to_string(),
+                    ));
+                }
+                CanonicalEvent::TextDelta { text } => {
+                    if self.active_block != Some(AnthropicBlockKind::Text) {
+                        self.close_anthropic_block(&mut out);
+                        self.active_block = Some(AnthropicBlockKind::Text);
+                        out.push((
+                            "content_block_start".into(),
+                            json!({"type": "content_block_start", "index": self.block_idx, "content_block": {"type": "text", "text": ""}}).to_string(),
+                        ));
+                    }
+                    out.push((
+                        "content_block_delta".into(),
+                        json!({"type": "content_block_delta", "index": self.block_idx, "delta": {"type": "text_delta", "text": text}}).to_string(),
+                    ));
+                }
+                CanonicalEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_delta,
+                } => {
+                    self.stop_reason = "tool_use";
+                    let kind = AnthropicBlockKind::ToolUse(*index);
+                    if self.active_block != Some(kind) {
+                        self.close_anthropic_block(&mut out);
+                        self.active_block = Some(kind);
+                        out.push((
+                            "content_block_start".into(),
+                            json!({
+                                "type": "content_block_start",
+                                "index": self.block_idx,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": id.clone().unwrap_or_else(|| format!("toolu_{index}")),
+                                    "name": name.clone().unwrap_or_else(|| "tool".into()),
+                                    "input": {}
+                                }
+                            })
+                            .to_string(),
+                        ));
+                    }
+                    if !arguments_delta.is_empty() {
+                        out.push((
+                            "content_block_delta".into(),
+                            json!({
+                                "type": "content_block_delta",
+                                "index": self.block_idx,
+                                "delta": {"type": "input_json_delta", "partial_json": arguments_delta}
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+                CanonicalEvent::Usage {
+                    completion_tokens, ..
+                } => {
+                    self.out_tokens = *completion_tokens;
+                }
+                CanonicalEvent::Finish { reason } => {
+                    if matches!(reason, FinishReason::ToolCalls) {
+                        self.stop_reason = "tool_use";
+                    } else if matches!(reason, FinishReason::Length) {
+                        self.stop_reason = "max_tokens";
+                    }
+                }
+                _ => {}
+            },
+        }
+        out
+    }
+
+    fn finish_frames(&mut self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        match self.protocol {
+            GatewayProtocol::Chat => {
+                if !self.finished {
+                    self.finished = true;
+                    out.push((
+                        String::new(),
+                        json!({
+                            "id": self.req_id,
+                            "object": "chat.completion.chunk",
+                            "model": self.model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                        })
+                        .to_string(),
+                    ));
+                    out.push((String::new(), "[DONE]".into()));
+                }
+            }
+            GatewayProtocol::Responses => {
+                if !self.finished {
+                    self.finished = true;
+                    out.push((
+                        "response.completed".into(),
+                        json!({"type": "response.completed", "response": {"id": self.req_id, "model": self.model, "status": "completed"}}).to_string(),
+                    ));
+                }
+            }
+            GatewayProtocol::Anthropic => {
+                if !self.finished {
+                    self.finished = true;
+                    self.close_anthropic_block(&mut out);
+                    out.push((
+                        "message_delta".into(),
+                        json!({
+                            "type": "message_delta",
+                            "delta": {"stop_reason": self.stop_reason, "stop_sequence": null},
+                            "usage": {"output_tokens": self.out_tokens}
+                        })
+                        .to_string(),
+                    ));
+                    out.push((
+                        "message_stop".into(),
+                        json!({"type": "message_stop"}).to_string(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn prepare_upstream_body(
+    protocol: GatewayProtocol,
+    raw: &[u8],
+    sanitize: bool,
+    uid: &str,
+    conv_seed: &str,
+) -> Vec<u8> {
+    let mut bytes = if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
+        if protocol == GatewayProtocol::Anthropic {
             if let Some(obj) = v.as_object_mut() {
                 if let Some(sys) = obj.remove("system") {
                     let sys_text = sys
@@ -743,12 +1364,7 @@ fn prepare_upstream_body(protocol: GatewayProtocol, raw: &[u8], sanitize: bool) 
                     }
                 }
             }
-            serde_json::to_vec(&v).unwrap_or_else(|_| raw.to_vec())
-        } else {
-            raw.to_vec()
-        }
-    } else if protocol == GatewayProtocol::Responses {
-        if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
+        } else if protocol == GatewayProtocol::Responses {
             if let Some(obj) = v.as_object_mut() {
                 if obj.get("messages").is_none() {
                     if let Some(input) = obj.remove("input") {
@@ -761,19 +1377,17 @@ fn prepare_upstream_body(protocol: GatewayProtocol, raw: &[u8], sanitize: bool) 
                     }
                 }
             }
-            serde_json::to_vec(&v).unwrap_or_else(|_| raw.to_vec())
-        } else {
-            raw.to_vec()
         }
+        // 剥离客户端 metadata 设备指纹并注入账号隔离的稳定 prompt_cache_key
+        sanitize_metadata_and_inject_cache_key(&mut v, uid, conv_seed);
+        serde_json::to_vec(&v).unwrap_or_else(|_| raw.to_vec())
     } else {
         raw.to_vec()
     };
 
     if sanitize {
-        if let Ok(sanitizer) = BodySanitizer::new(Vec::new(), Vec::new(), bytes.len().max(16 * 1024 * 1024)) {
-            if let Ok(clean) = sanitizer.sanitize(&bytes) {
-                bytes = clean;
-            }
+        if let Ok(clean) = sanitize_workbuddy_body(&bytes, bytes.len().max(16 * 1024 * 1024)) {
+            bytes = clean;
         }
     }
     bytes

@@ -1135,6 +1135,14 @@
     return d;
   }
 
+  /* 将不足 24 点的遥测序列左侧补齐为固定 24 点，保证 SVG 贝塞尔段数恒定、CSS transition: d 全程丝滑 */
+  function padSeriesFixed(values, targetLen = 24) {
+    if (!Array.isArray(values) || !values.length) return [];
+    if (values.length >= targetLen) return values.slice(-targetLen);
+    const pad = Array(targetLen - values.length).fill(values[0]);
+    return pad.concat(values);
+  }
+
   function dualAreaSvg(seriesList, w = 520, h = 142, yMax = 100, opts = {}) {
     const valid = seriesList.filter(s => Array.isArray(s.values) && s.values.length > 0);
     if (!valid.length) return '<div class="muted" style="padding:36px 0;text-align:center;font-size:12px">暂无遥测采样</div>';
@@ -1149,8 +1157,9 @@
       const gid = `${gidBase}_${i}`;
       defs += `<linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${s.color}" stop-opacity="0.18"/><stop offset="75%" stop-color="${s.color}" stop-opacity="0.03"/><stop offset="100%" stop-color="${s.color}" stop-opacity="0"/></linearGradient>`;
       const maxV = Math.max(1, Number(s.max || yMax));
-      const pts = s.values.map((v, idx) => [
-        s.values.length === 1 ? w : +(idx * w / Math.max(1, s.values.length - 1)).toFixed(1),
+      const fixedVals = padSeriesFixed(s.values, 24);
+      const pts = fixedVals.map((v, idx) => [
+        +(idx * w / Math.max(1, fixedVals.length - 1)).toFixed(1),
         +(plotBot - (Math.min(maxV, Math.max(0, Number(v) || 0)) / maxV) * plotH).toFixed(1)
       ]);
       const line = smoothBezierPath(pts);
@@ -1828,8 +1837,9 @@
     const plotTop = 14, plotBot = h - 8, plotH = plotBot - plotTop;
     valid.forEach((s, i) => {
       const maxV = Math.max(1, Number(s.max || yMax));
-      const pts = s.values.map((v, idx) => [
-        s.values.length === 1 ? w : +(idx * w / Math.max(1, s.values.length - 1)).toFixed(1),
+      const fixedVals = padSeriesFixed(s.values, 24);
+      const pts = fixedVals.map((v, idx) => [
+        +(idx * w / Math.max(1, fixedVals.length - 1)).toFixed(1),
         +(plotBot - (Math.min(maxV, Math.max(0, Number(v) || 0)) / maxV) * plotH).toFixed(1)
       ]);
       const line = smoothBezierPath(pts);
@@ -3062,7 +3072,7 @@
             </div>
             <span class="ver-inline-status${state.verUpdateState === 'ok' ? ' is-ok' : state.verUpdateState === 'err' ? ' is-err' : ''}" id="ver-inline-status">${esc(state.verUpdateMsg || '')}</span>
           </div>
-          <div class="ver-card-hairline${state.verUpdateState === 'running' ? ' active' : state.verUpdateState === 'err' ? ' is-err' : ''}" id="ver-card-hairline"><i id="ver-hairline-fill" style="width:${state.verUpdatePct || 0}%"></i></div>
+          <div class="ver-card-hairline${state.verUpdateState === 'running' || (state.verUpdateState === 'ok' && state.verUpdatePct > 0) ? ' active' : state.verUpdateState === 'err' ? ' is-err' : ''}" id="ver-card-hairline"><i id="ver-hairline-fill" style="width:${state.verUpdatePct || 0}%"></i></div>
         </section>
 
         <section class="panel stagger" style="--i:1;padding:22px;display:flex;flex-direction:column">

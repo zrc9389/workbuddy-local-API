@@ -21,7 +21,10 @@ pub use live_client::{
 pub use payload::{
     DeidentificationRule, PayloadPolicy, SessionKey, derive_session_key, normalize_payload,
 };
-pub use sanitize::{BodySanitizer, PromptOverride, ReplacementRule};
+pub use sanitize::{
+    BodySanitizer, PromptOverride, ReplacementRule, sanitize_metadata_and_inject_cache_key,
+    sanitize_workbuddy_body,
+};
 pub use spool::{DispatchSpool, DispatchState, ResponseSpool};
 pub use sse::{
     CanonicalEvent, CanonicalFrame, FinishReason, GuardedStream, SseDecoder, SseNormalizer,

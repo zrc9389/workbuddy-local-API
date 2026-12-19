@@ -266,6 +266,36 @@ async fn async_main() -> ExitCode {
         .no_auto_upstream
         .store(cli.no_auto_upstream, Ordering::Relaxed);
     state.sync_egress_from_runtime().await;
+    // 若存在未脱敏多协议节点（vless/vmess/trojan/ss/hysteria2），按需启动隔离 Mihomo 本地桥接
+    let mut mihomo_bridge: Option<wb_egress::MihomoBridgeProcess> = {
+        let multi_nodes: Vec<(String, String)> = {
+            let rt = state.runtime.read();
+            rt.data
+                .nodes
+                .iter()
+                .filter(|n| wb_api::state::ControlRuntime::is_multi_protocol_node_uri(&n.uri))
+                .map(|n| (n.id.clone(), n.uri.clone()))
+                .collect()
+        };
+        if multi_nodes.is_empty() {
+            None
+        } else if let Some(proc_handle) = wb_egress::spawn_mihomo_bridge(&cli.data_dir, &multi_nodes) {
+            let mapped = proc_handle.node_proxies.clone();
+            info!(
+                binary = %proc_handle.binary.display(),
+                mapped_nodes = mapped.len(),
+                "Mihomo multi-protocol egress bridge started"
+            );
+            state.runtime.write().local_node_proxies = mapped;
+            Some(proc_handle)
+        } else {
+            warn!(
+                multi_protocol_nodes = multi_nodes.len(),
+                "Multi-protocol nodes present but mihomo binary not found (install /usr/local/bin/mihomo or set WB_MIHOMO_BIN / WB_PROXY_GATEWAY_URL)"
+            );
+            None
+        }
+    };
     if let Some(snapshot) = &cli.import_vps {
         match wb_api::import_vps::import_vps_snapshot(snapshot, &state) {
             Ok(report) => {
@@ -379,7 +409,19 @@ async fn async_main() -> ExitCode {
                 };
                 if let Some((acc, override_ep, proxy, rt_tok)) = token_candidate {
                     let base = acc.upstream_base(override_ep.as_deref());
-                    match worker_state.upstream.refresh_token(&base, &rt_tok, proxy.as_deref()).await {
+                    let is_global = acc.realm == wb_domain::account::AccountRealm::Global;
+                    match worker_state
+                        .upstream
+                        .refresh_token_for(
+                            &base,
+                            &rt_tok,
+                            &acc.uid,
+                            acc.enterprise_id.as_deref(),
+                            is_global,
+                            proxy.as_deref(),
+                        )
+                        .await
+                    {
                         Ok(tr) if !tr.access_token.is_empty() => {
                             let new_cred = wb_storage::Credential {
                                 uid: acc.uid.clone(),
@@ -554,21 +596,44 @@ async fn async_main() -> ExitCode {
                             let outcome = if let Some(c) = cred.filter(|c| !c.access_token.is_empty()) {
                                 let base = acc.upstream_base(override_ep.as_deref());
                                 let px = eff_proxy.as_deref();
+                                let is_global = acc.realm == wb_domain::account::AccountRealm::Global;
                                 let res = match kind {
                                     wb_domain::task::TaskKind::Checkin => {
-                                        worker_state.upstream.run_daily_checkin(&base, &c.access_token, px).await
+                                        worker_state
+                                            .upstream
+                                            .run_daily_checkin_for(&base, &c.access_token, &acc.uid, is_global, px)
+                                            .await
                                     }
                                     wb_domain::task::TaskKind::Activity => {
-                                        worker_state.upstream.run_activity_report(&base, &c.access_token, px).await
+                                        worker_state
+                                            .upstream
+                                            .run_activity_report_for(
+                                                &base,
+                                                &c.access_token,
+                                                &acc.uid,
+                                                "deepseek-v4-flash",
+                                                "DeepSeek V4 Flash",
+                                                px,
+                                            )
+                                            .await
                                     }
                                     wb_domain::task::TaskKind::Travel => {
-                                        worker_state.upstream.run_travel_check(&base, &c.access_token, px).await
+                                        worker_state
+                                            .upstream
+                                            .run_travel_full(&base, &c.access_token, &acc.uid, px)
+                                            .await
                                     }
                                     wb_domain::task::TaskKind::Growth => {
-                                        worker_state.upstream.run_growth_check(&base, &c.access_token, px).await
+                                        worker_state
+                                            .upstream
+                                            .run_growth_full(&base, &c.access_token, &acc.uid, px)
+                                            .await
                                     }
                                     wb_domain::task::TaskKind::Blackcat => {
-                                        worker_state.upstream.run_night_chat(&base, &c.access_token, px).await
+                                        worker_state
+                                            .upstream
+                                            .run_night_chat_for(&base, &c.access_token, &acc.uid, px)
+                                            .await
                                     }
                                     _ => Err(wb_upstream::LiveClientError::Transport("unsupported".into())),
                                 };
@@ -658,10 +723,12 @@ async fn async_main() -> ExitCode {
                             let base = acc.upstream_base(override_ep.as_deref());
                             match worker_state
                                 .upstream
-                                .fetch_user_resource(
+                                .fetch_user_resource_for(
                                     &base,
                                     &c.access_token,
+                                    &acc.uid,
                                     acc.enterprise_id.as_deref(),
+                                    acc.realm == wb_domain::account::AccountRealm::Global,
                                     eff_proxy.as_deref(),
                                 )
                                 .await
@@ -799,10 +866,25 @@ async fn async_main() -> ExitCode {
     if let Some(h) = mobile_handle {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
     }
+    if let Some(mut bridge) = mihomo_bridge.take() {
+        bridge.shutdown();
+    }
     let _ = state.persist_runtime();
     info!("WorkBuddy Rust 4.0 graceful shutdown complete");
 
     if state.restart_requested.load(Ordering::Relaxed) {
+        // 无 systemd 托管时默认使用 Unix exec 原地替换进程镜像，保证“更新并重启”真实恢复在线；
+        // 若由 systemd 托管（WB_EXIT_ON_RESTART=1），则返回退出码 75 交由守护进程拉起。
+        #[cfg(unix)]
+        if std::env::var("WB_EXIT_ON_RESTART").ok().as_deref() != Some("1") {
+            use std::os::unix::process::CommandExt;
+            if let Ok(exe) = std::env::current_exe() {
+                let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                info!(exe = %exe.display(), "re-execing updated wb-app binary in place");
+                let err = std::process::Command::new(&exe).args(&args).exec();
+                error!(error = %err, "in-place re-exec failed, falling back to exit code 75");
+            }
+        }
         ExitCode::from(RESTART_EXIT_CODE)
     } else {
         ExitCode::SUCCESS

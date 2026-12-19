@@ -14,13 +14,14 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use bytes::Bytes;
-use futures::{Stream, stream};
+use futures::{Stream, StreamExt, stream};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader},
@@ -29,6 +30,7 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 use url::Url;
+use uuid::Uuid;
 
 use crate::{
     CanonicalEvent, FinishReason, RawHeader, SseDecoder, WireRequest,
@@ -162,11 +164,13 @@ impl LiveUpstreamClient {
         let roots = load_system_roots();
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = ClientConfig::builder_with_provider(provider)
+        let mut cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("rustls protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
+        // 对齐官方 Node v22.21.1 / Electron 37.10.3 的 ALPN 协议（http/1.1）
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Self {
             tls_config: Arc::new(cfg),
             connect_timeout: Duration::from_secs(15),
@@ -362,40 +366,26 @@ impl LiveUpstreamClient {
         }
     }
 
-    async fn send_json(
+    async fn send_json_with_headers(
         &self,
         method: &str,
         base: &str,
         path: &str,
-        token: &str,
-        extra_headers: &[(&str, &str)],
+        headers: Vec<RawHeader>,
         body: Option<Vec<u8>>,
         proxy: Option<&str>,
     ) -> Result<(u16, Vec<u8>), LiveClientError> {
         let full = format!("{}{}", base.trim_end_matches('/'), path);
         let url = validate_base(&full)?;
+        // Fail-Closed 代理守卫：禁止非回环远端上游裸连 VPS 本机 IP
+        require_proxy_if_remote(&url, proxy)?;
         let mut io = self.connect(&url, proxy).await?;
 
         let target = match url.query() {
             Some(q) => format!("{}?{}", url.path(), q),
             None => url.path().to_string(),
         };
-        let host_hdr = match url.port() {
-            Some(p) => format!("{}:{p}", url.host_str().unwrap_or("")),
-            None => url.host_str().unwrap_or("").to_string(),
-        };
-
-        // 统一构建规范化 HTTP/1.1 头序并去重 extra_headers，防止重复头污染指纹
         let body_bytes = body.unwrap_or_default();
-        let headers = build_upstream_headers(
-            &host_hdr,
-            base.trim_end_matches('/'),
-            "application/json",
-            token,
-            extra_headers,
-            body_bytes.len(),
-        );
-
         let wire = WireRequest {
             method: method.to_string(),
             target,
@@ -412,9 +402,66 @@ impl LiveUpstreamClient {
             .map_err(|e| LiveClientError::Transport(format!("write: {e}")))?;
 
         let mut reader = TokioBufReader::new(io);
-        let (status, chunked, content_len) = read_http_head(&mut reader, self.request_timeout).await?;
+        let (status, chunked, content_len, _is_sse) =
+            read_http_head(&mut reader, self.request_timeout).await?;
         let payload = read_http_body(&mut reader, chunked, content_len, self.request_timeout).await?;
         Ok((status, payload))
+    }
+
+    async fn send_json(
+        &self,
+        method: &str,
+        base: &str,
+        path: &str,
+        token: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+        proxy: Option<&str>,
+    ) -> Result<(u16, Vec<u8>), LiveClientError> {
+        let full = format!("{}{}", base.trim_end_matches('/'), path);
+        let url = validate_base(&full)?;
+        let host_hdr = host_header_for_url(&url);
+        let body_bytes = body.unwrap_or_default();
+        let headers = build_upstream_headers(
+            &host_hdr,
+            base.trim_end_matches('/'),
+            "application/json",
+            token,
+            extra_headers,
+            body_bytes.len(),
+        );
+        self.send_json_with_headers(method, base, path, headers, Some(body_bytes), proxy)
+            .await
+    }
+
+    async fn send_billing_json(
+        &self,
+        method: &str,
+        base: &str,
+        path: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        is_global: bool,
+        body: Option<Vec<u8>>,
+        proxy: Option<&str>,
+    ) -> Result<(u16, Vec<u8>), LiveClientError> {
+        let full = format!("{}{}", base.trim_end_matches('/'), path);
+        let url = validate_base(&full)?;
+        let host_hdr = host_header_for_url(&url);
+        let domain = url.host_str().unwrap_or("www.workbuddy.cn");
+        let body_bytes = body.unwrap_or_default();
+        let headers = build_billing_headers(
+            &host_hdr,
+            domain,
+            token,
+            uid,
+            enterprise_id,
+            is_global,
+            body_bytes.len(),
+        );
+        self.send_json_with_headers(method, base, path, headers, Some(body_bytes), proxy)
+            .await
     }
 
     pub async fn chat_completions_stream(
@@ -427,21 +474,42 @@ impl LiveUpstreamClient {
         Pin<Box<dyn Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
         LiveClientError,
     > {
+        self.chat_completions_stream_with_identity(base, token, "", None, false, body, proxy)
+            .await
+    }
+
+    /// 真实增量流式推理请求：
+    /// 1) 严格执行 Fail-Closed 远端代理校验；
+    /// 2) 使用与原版 Go v3.2.2 (`headers.go` / `header_order.go`) 逐字对齐的 WorkBuddy 5.12.3 / CLI 2.181.0 头序；
+    /// 3) 对 `text/event-stream` 响应直接逐块增量读取并实时产出 `CanonicalEvent`，零全量缓冲。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_completions_stream_with_identity(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        is_global: bool,
+        body: Vec<u8>,
+        proxy: Option<&str>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
+        LiveClientError,
+    > {
         let full = format!("{}/v2/chat/completions", base.trim_end_matches('/'));
         let url = validate_base(&full)?;
+        require_proxy_if_remote(&url, proxy)?;
         let mut io = self.connect(&url, proxy).await?;
 
-        let host_hdr = match url.port() {
-            Some(p) => format!("{}:{p}", url.host_str().unwrap_or("")),
-            None => url.host_str().unwrap_or("").to_string(),
-        };
-        // 与普通 API 请求复用同一套规范头序构建器，保障流式与非流式指纹一致
-        let headers = build_upstream_headers(
+        let host_hdr = host_header_for_url(&url);
+        let domain = url.host_str().unwrap_or("www.workbuddy.cn");
+        let headers = build_chat_headers(
             &host_hdr,
-            base.trim_end_matches('/'),
-            "text/event-stream, application/json",
+            domain,
             token,
-            &[],
+            uid,
+            enterprise_id,
+            is_global,
             body.len(),
         );
 
@@ -460,17 +528,44 @@ impl LiveUpstreamClient {
             .map_err(|e| LiveClientError::Transport(format!("chat write: {e}")))?;
 
         let mut reader = TokioBufReader::new(io);
-        let (status, chunked, content_len) = read_http_head(&mut reader, self.request_timeout).await?;
-        let raw = read_http_body(&mut reader, chunked, content_len, self.request_timeout).await?;
+        let (status, chunked, content_len, is_sse) =
+            read_http_head(&mut reader, self.request_timeout).await?;
         if !(200..300).contains(&status) {
+            let raw = read_http_body(&mut reader, chunked, content_len, self.request_timeout)
+                .await
+                .unwrap_or_default();
             return Err(LiveClientError::Status {
                 status,
                 body: String::from_utf8_lossy(&raw).chars().take(512).collect(),
             });
         }
 
-        let events = parse_sse_or_json_events(&raw)?;
-        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+        if !is_sse {
+            let raw = read_http_body(&mut reader, chunked, content_len, self.request_timeout).await?;
+            // 捕获 200 OK 但业务信封 code != 0 的上游错误，让上层可以换号重试
+            if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                if let Some(code) = v.get("code").and_then(Value::as_i64) {
+                    if code != 0 && v.get("choices").is_none() {
+                        return Err(LiveClientError::Status {
+                            status: 400,
+                            body: String::from_utf8_lossy(&raw).chars().take(512).collect(),
+                        });
+                    }
+                }
+            }
+            let events = parse_sse_or_json_events(&raw)?;
+            return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<CanonicalEvent, LiveClientError>>(32);
+        let read_timeout = self.request_timeout;
+        tokio::spawn(async move {
+            stream_sse_from_socket(reader, chunked, content_len, read_timeout, tx).await;
+        });
+        let live_stream = stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Box::pin(live_stream))
     }
 
     pub async fn refresh_token(
@@ -479,14 +574,40 @@ impl LiveUpstreamClient {
         refresh_token: &str,
         proxy: Option<&str>,
     ) -> Result<TokenResponse, LiveClientError> {
+        self.refresh_token_for(base, refresh_token, "", None, false, proxy)
+            .await
+    }
+
+    /// 按原版 `RefreshHeaders` 携带 `X-Refresh-Token` + `X-Auth-Refresh-Source: plugin` 刷新令牌。
+    pub async fn refresh_token_for(
+        &self,
+        base: &str,
+        refresh_token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        is_global: bool,
+        proxy: Option<&str>,
+    ) -> Result<TokenResponse, LiveClientError> {
+        let full = format!("{}/v2/plugin/auth/token/refresh", base.trim_end_matches('/'));
+        let url = validate_base(&full)?;
+        let host_hdr = host_header_for_url(&url);
+        let domain = url.host_str().unwrap_or("www.workbuddy.cn");
         let body = serde_json::to_vec(&serde_json::json!({ "refreshToken": refresh_token }))?;
+        let headers = build_refresh_headers(
+            &host_hdr,
+            domain,
+            refresh_token,
+            uid,
+            enterprise_id,
+            is_global,
+            body.len(),
+        );
         let (status, raw) = self
-            .send_json(
+            .send_json_with_headers(
                 "POST",
                 base,
                 "/v2/plugin/auth/token/refresh",
-                "",
-                &[],
+                headers,
                 Some(body),
                 proxy,
             )
@@ -509,23 +630,54 @@ impl LiveUpstreamClient {
         enterprise_id: Option<&str>,
         proxy: Option<&str>,
     ) -> Result<UserResource, LiveClientError> {
-        let (method, path, extra, body) = match enterprise_id.filter(|s| !s.is_empty()) {
-            Some(eid) => (
-                "POST",
-                "/v2/billing/meter/get-enterprise-user-usage",
-                vec![("X-Enterprise-Id", eid)],
-                Some(b"{}".to_vec()),
-            ),
-            None => (
-                "GET",
-                "/v2/billing/meter/get-user-resource",
-                Vec::new(),
-                None,
-            ),
+        self.fetch_user_resource_for(base, token, "", enterprise_id, false, proxy)
+            .await
+    }
+
+    /// 拉取真实积分与积分包（支持国际版 `/billing/meter/...` 404 回退 `/v2/billing/meter/...`）。
+    pub async fn fetch_user_resource_for(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        is_global: bool,
+        proxy: Option<&str>,
+    ) -> Result<UserResource, LiveClientError> {
+        let (status, raw) = match enterprise_id.filter(|s| !s.is_empty()) {
+            Some(eid) => {
+                self.send_billing_json(
+                    "POST",
+                    base,
+                    "/v2/billing/meter/get-enterprise-user-usage",
+                    token,
+                    uid,
+                    Some(eid),
+                    is_global,
+                    Some(b"{}".to_vec()),
+                    proxy,
+                )
+                .await?
+            }
+            None => {
+                let paths: &[&str] = if is_global {
+                    &["/billing/meter/get-user-resource", "/v2/billing/meter/get-user-resource"]
+                } else {
+                    &["/v2/billing/meter/get-user-resource"]
+                };
+                let mut last = (404u16, Vec::new());
+                for (idx, p) in paths.iter().enumerate() {
+                    let res = self
+                        .send_billing_json("GET", base, p, token, uid, None, is_global, None, proxy)
+                        .await?;
+                    last = res;
+                    if last.0 != 404 || idx + 1 == paths.len() {
+                        break;
+                    }
+                }
+                last
+            }
         };
-        let (status, raw) = self
-            .send_json(method, base, path, token, &extra, body, proxy)
-            .await?;
         if !(200..300).contains(&status) {
             return Err(LiveClientError::Status {
                 status,
@@ -584,18 +736,43 @@ impl LiveUpstreamClient {
         token: &str,
         proxy: Option<&str>,
     ) -> Result<LiveTaskResult, LiveClientError> {
-        let (status, raw) = self
-            .send_json(
-                "POST",
-                base,
-                "/v2/billing/meter/daily-checkin",
-                token,
-                &[],
-                Some(b"{}".to_vec()),
-                proxy,
-            )
-            .await?;
-        parse_task_response(status, &raw)
+        self.run_daily_checkin_for(base, token, "", false, proxy).await
+    }
+
+    /// 每日签到（对齐 Go `DailyCheckin` + `BillingHeaders`，支持国际版 404 回退）。
+    pub async fn run_daily_checkin_for(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        is_global: bool,
+        proxy: Option<&str>,
+    ) -> Result<LiveTaskResult, LiveClientError> {
+        let paths: &[&str] = if is_global {
+            &["/billing/meter/daily-checkin", "/v2/billing/meter/daily-checkin"]
+        } else {
+            &["/v2/billing/meter/daily-checkin"]
+        };
+        let mut last = (404u16, Vec::new());
+        for (idx, p) in paths.iter().enumerate() {
+            last = self
+                .send_billing_json(
+                    "POST",
+                    base,
+                    p,
+                    token,
+                    uid,
+                    None,
+                    is_global,
+                    Some(b"{}".to_vec()),
+                    proxy,
+                )
+                .await?;
+            if last.0 != 404 || idx + 1 == paths.len() {
+                break;
+            }
+        }
+        parse_task_response(last.0, &last.1)
     }
 
     pub async fn run_activity_report(
@@ -604,19 +781,70 @@ impl LiveUpstreamClient {
         token: &str,
         proxy: Option<&str>,
     ) -> Result<LiveTaskResult, LiveClientError> {
+        self.run_activity_report_for(base, token, "", "deepseek-v4-flash", "DeepSeek V4 Flash", proxy)
+            .await
+    }
+
+    /// 对话活跃上报（1:1 对齐 Go `report.go` 的完整 `chat_request_send` 事件形状，必须带 `userId`）。
+    pub async fn run_activity_report_for(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        model_id: &str,
+        model_name: &str,
+        proxy: Option<&str>,
+    ) -> Result<LiveTaskResult, LiveClientError> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let conv_id = Uuid::new_v4().to_string();
+        let req_id = Uuid::new_v4().to_string();
         let report_body = serde_json::to_vec(&serde_json::json!({
-            "events": [{
-                "event_name": "desktop_heartbeat",
-                "timestamp": chrono::Utc::now().timestamp_millis()
-            }]
+            "eventCode": "chat_request_send",
+            "timestamp": now_ms,
+            "reportDelay": 0,
+            "mode": "craft",
+            "conversationId": conv_id,
+            "requestId": req_id,
+            "inputLength": 12,
+            "requestModelId": model_id,
+            "requestModelName": model_name,
+            "isPlan": false,
+            "isAutoExecuteTerminal": false,
+            "isAutoModify": false,
+            "codebaseEnable": false,
+            "maxToken": 0,
+            "maxSteps": 0,
+            "temperature": 0,
+            "maxRetries": 0,
+            "mentionContexts": [],
+            "knowledgeId": [],
+            "knowledgeName": [],
+            "codebaseId": "",
+            "mentionContextCount": 0,
+            "command": "",
+            "expertId": "",
+            "recommendId": "",
+            "skillId": "",
+            "skillCount": 0,
+            "totalCount": 0,
+            "fileUri": "",
+            "presentAt": now_ms,
+            "traceId": req_id,
+            "rootRequestId": req_id,
+            "parentConversationId": conv_id,
+            "agentName": "cli",
+            "agentType": "main",
+            "userId": uid,
         }))?;
         let (status, raw) = self
-            .send_json(
+            .send_billing_json(
                 "POST",
                 base,
                 "/v2/report",
                 token,
-                &[],
+                uid,
+                None,
+                false,
                 Some(report_body),
                 proxy,
             )
@@ -630,37 +858,112 @@ impl LiveUpstreamClient {
         token: &str,
         proxy: Option<&str>,
     ) -> Result<LiveTaskResult, LiveClientError> {
+        self.run_travel_full(base, token, "", proxy).await
+    }
+
+    /// 猫猫旅行完整状态机（1:1 对齐 Go `travel.go`）：
+    /// 1) GET `/activity/growth/buddy/travel/status`
+    /// 2) `arrived` 且 `record_id > 0` → POST `/activity/growth/buddy/travel/claim` 领奖
+    /// 3) `idle` 且未达每日上限 → POST `/activity/growth/buddy/travel/depart` 派出（location_id 1..4）
+    /// 4) `traveling` → 返回 `verified = false` 进入 `waiting_claim` 等待 8h 后回收
+    pub async fn run_travel_full(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        proxy: Option<&str>,
+    ) -> Result<LiveTaskResult, LiveClientError> {
         let (status, raw) = self
-            .send_json(
+            .send_billing_json(
                 "GET",
                 base,
                 "/activity/growth/buddy/travel/status",
                 token,
-                &[],
+                uid,
+                None,
+                false,
                 None,
                 proxy,
             )
             .await?;
         let mut res = parse_task_response(status, &raw)?;
-        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-            let st = v
-                .pointer("/data/status")
-                .or_else(|| v.pointer("/data/state"))
-                .or_else(|| v.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let text = v
-                .get("message")
-                .or_else(|| v.get("msg"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if matches!(st.as_str(), "traveling" | "in_progress" | "ongoing" | "waiting_claim")
-                || text.contains("旅行中")
-                || text.contains("待回收")
-            {
-                res.verified = false;
+        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+            return Ok(res);
+        };
+        let data = v.get("data").unwrap_or(&v);
+        let st = data
+            .get("state")
+            .or_else(|| data.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let record_id = data.get("record_id").and_then(Value::as_i64).unwrap_or(0);
+        let daily_limit = data
+            .get("daily_limit_reached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if st == "arrived" && record_id > 0 {
+            let claim_body = serde_json::to_vec(&serde_json::json!({ "record_id": record_id }))?;
+            let (cs, craw) = self
+                .send_billing_json(
+                    "POST",
+                    base,
+                    "/activity/growth/buddy/travel/claim",
+                    token,
+                    uid,
+                    None,
+                    false,
+                    Some(claim_body),
+                    proxy,
+                )
+                .await?;
+            let mut claim_res = parse_task_response(cs, &craw)?;
+            if let Ok(cv) = serde_json::from_slice::<Value>(&craw) {
+                let rc = cv
+                    .pointer("/data/reward_credit")
+                    .or_else(|| cv.get("reward_credit"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if rc > 0 {
+                    claim_res.credits_delta = rc;
+                }
             }
+            claim_res.verified = claim_res.succeeded;
+            return Ok(claim_res);
+        }
+
+        if st == "idle" && !daily_limit {
+            let loc_id = (uid.bytes().fold(0u8, u8::wrapping_add) % 4) + 1;
+            let depart_body = serde_json::to_vec(&serde_json::json!({ "location_id": loc_id }))?;
+            let (ds, draw) = self
+                .send_billing_json(
+                    "POST",
+                    base,
+                    "/activity/growth/buddy/travel/depart",
+                    token,
+                    uid,
+                    None,
+                    false,
+                    Some(depart_body),
+                    proxy,
+                )
+                .await?;
+            let mut depart_res = parse_task_response(ds, &draw)?;
+            depart_res.verified = false;
+            return Ok(depart_res);
+        }
+
+        if matches!(st.as_str(), "traveling" | "in_progress" | "ongoing" | "waiting_claim") {
+            res.succeeded = true;
+            res.verified = false;
+            return Ok(res);
+        }
+
+        if daily_limit {
+            res.succeeded = true;
+            res.verified = true;
+            res.already_done = true;
         }
         Ok(res)
     }
@@ -671,18 +974,115 @@ impl LiveUpstreamClient {
         token: &str,
         proxy: Option<&str>,
     ) -> Result<LiveTaskResult, LiveClientError> {
+        self.run_growth_full(base, token, "", proxy).await
+    }
+
+    /// 成长任务完整闭环（1:1 对齐 Go `tasks.go`）：
+    /// 1) GET `/v2/activity/growth/tasks` 拉取列表
+    /// 2) 批量 POST `/v2/activity/growth/tasks/accept` 报名未接取任务
+    /// 3) 对达标未领任务逐个 POST `/activity/growth/tasks/{code}/claim` 领奖并累计积分
+    pub async fn run_growth_full(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        proxy: Option<&str>,
+    ) -> Result<LiveTaskResult, LiveClientError> {
         let (status, raw) = self
-            .send_json(
+            .send_billing_json(
                 "GET",
                 base,
                 "/v2/activity/growth/tasks",
                 token,
-                &[],
+                uid,
+                None,
+                false,
                 None,
                 proxy,
             )
             .await?;
-        parse_task_response(status, &raw)
+        let mut res = parse_task_response(status, &raw)?;
+        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+            return Ok(res);
+        };
+        let tasks = v
+            .pointer("/data/tasks")
+            .or_else(|| v.get("tasks"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut to_accept = Vec::new();
+        let mut to_claim = Vec::new();
+        for t in &tasks {
+            let code = t.get("task_code").and_then(Value::as_str).unwrap_or("");
+            if code.is_empty() {
+                continue;
+            }
+            let accept_st = t.get("accept_status").and_then(Value::as_str).unwrap_or("");
+            let claimed = t.get("claimed").and_then(Value::as_bool).unwrap_or(false)
+                || accept_st.eq_ignore_ascii_case("claimed");
+            let locked = t.get("locked").and_then(Value::as_bool).unwrap_or(false);
+            if locked || claimed {
+                continue;
+            }
+            if accept_st.eq_ignore_ascii_case("not_accepted") {
+                to_accept.push(code.to_string());
+            }
+            let target = t
+                .pointer("/progress/target")
+                .or_else(|| t.get("target"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let current = t
+                .pointer("/progress/current")
+                .or_else(|| t.get("current"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let claimable = t.get("claimable").and_then(Value::as_bool).unwrap_or(false)
+                || (target > 0 && current >= target);
+            if claimable {
+                to_claim.push(code.to_string());
+            }
+        }
+
+        if !to_accept.is_empty() {
+            let accept_body = serde_json::to_vec(&serde_json::json!({ "task_codes": to_accept }))?;
+            let _ = self
+                .send_billing_json(
+                    "POST",
+                    base,
+                    "/v2/activity/growth/tasks/accept",
+                    token,
+                    uid,
+                    None,
+                    false,
+                    Some(accept_body),
+                    proxy,
+                )
+                .await;
+        }
+
+        let mut total_credit = 0i64;
+        for code in to_claim {
+            let path = format!("/activity/growth/tasks/{code}/claim");
+            if let Ok((cs, craw)) = self
+                .send_billing_json("POST", base, &path, token, uid, None, false, None, proxy)
+                .await
+            {
+                if (200..300).contains(&cs) {
+                    if let Ok(cv) = serde_json::from_slice::<Value>(&craw) {
+                        total_credit += cv
+                            .pointer("/data/credit")
+                            .or_else(|| cv.get("credit"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                    }
+                }
+            }
+        }
+        res.credits_delta += total_credit;
+        Ok(res)
     }
 
     pub async fn run_night_chat(
@@ -691,24 +1091,41 @@ impl LiveUpstreamClient {
         token: &str,
         proxy: Option<&str>,
     ) -> Result<LiveTaskResult, LiveClientError> {
+        self.run_night_chat_for(base, token, "", proxy).await
+    }
+
+    /// 夜猫子任务（1:1 对齐 Go `blackcat.go`）：使用 `glm-5.2` 发起流式真对话并读完流，随后上报 `glm-5.2` 活跃事件链。
+    pub async fn run_night_chat_for(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        proxy: Option<&str>,
+    ) -> Result<LiveTaskResult, LiveClientError> {
         let body = serde_json::to_vec(&serde_json::json!({
-            "model": "gpt-4o-mini",
-            "stream": false,
-            "max_tokens": 16,
-            "messages": [{"role": "user", "content": "hi"}]
+            "model": "glm-5.2",
+            "stream": true,
+            "messages": [{"role": "user", "content": "1+1等于几？直接回答。"}]
         }))?;
-        let (status, raw) = self
-            .send_json(
-                "POST",
-                base,
-                "/v2/chat/completions",
-                token,
-                &[],
-                Some(body),
-                proxy,
-            )
+        let mut st = self
+            .chat_completions_stream_with_identity(base, token, uid, None, false, body, proxy)
             .await?;
-        parse_task_response(status, &raw)
+        let mut saw_any = false;
+        while let Some(ev) = st.next().await {
+            ev?;
+            saw_any = true;
+        }
+        let _ = self
+            .run_activity_report_for(base, token, uid, "glm-5.2", "GLM-5.2", proxy)
+            .await;
+        Ok(LiveTaskResult {
+            succeeded: saw_any,
+            verified: saw_any,
+            already_done: false,
+            credits_delta: 0,
+            message: if saw_any { "glm-5.2 夜间对话与活跃上报完成".into() } else { "上游未返回有效流".into() },
+            raw_status: 200,
+        })
     }
 
     async fn send_oauth_json(
@@ -766,7 +1183,8 @@ impl LiveUpstreamClient {
             .map_err(|_| LiveClientError::Transport("oauth write timeout".into()))?
             .map_err(|e| LiveClientError::Transport(format!("oauth write: {e}")))?;
         let mut reader = TokioBufReader::new(io);
-        let (status, chunked, content_len) = read_http_head(&mut reader, self.request_timeout).await?;
+        let (status, chunked, content_len, _is_sse) =
+            read_http_head(&mut reader, self.request_timeout).await?;
         let payload = read_http_body(&mut reader, chunked, content_len, self.request_timeout).await?;
         if status >= 300 {
             return Err(LiveClientError::Status {
@@ -1033,7 +1451,7 @@ fn load_system_roots() -> RootCertStore {
 async fn read_http_head<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     dur: Duration,
-) -> Result<(u16, bool, Option<usize>), LiveClientError> {
+) -> Result<(u16, bool, Option<usize>, bool), LiveClientError> {
     let mut status_line = String::new();
     let n = timeout(dur, reader.read_line(&mut status_line))
         .await
@@ -1050,6 +1468,7 @@ async fn read_http_head<R: AsyncBufReadExt + Unpin>(
 
     let mut chunked = false;
     let mut content_len = None;
+    let mut is_sse = false;
     loop {
         let mut line = String::new();
         let read = timeout(dur, reader.read_line(&mut line))
@@ -1066,10 +1485,209 @@ async fn read_http_head<R: AsyncBufReadExt + Unpin>(
                 chunked = true;
             } else if kl == "content-length" {
                 content_len = vl.parse::<usize>().ok();
+            } else if kl == "content-type" && vl.to_ascii_lowercase().contains("text/event-stream") {
+                is_sse = true;
             }
         }
     }
-    Ok((status, chunked, content_len))
+    Ok((status, chunked, content_len, is_sse))
+}
+
+/// 逐块增量读取 HTTP/1.1 响应流并实时解码 SSE 事件（绝不等待整段响应读完再推送）。
+async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    mut reader: R,
+    chunked: bool,
+    content_len: Option<usize>,
+    dur: Duration,
+    tx: tokio::sync::mpsc::Sender<Result<CanonicalEvent, LiveClientError>>,
+) {
+    let mut decoder = SseDecoder::new();
+    let mut sent_finish = false;
+
+    async fn emit_decoded(
+        events: Vec<crate::sse::SseEvent>,
+        sent_finish: &mut bool,
+        tx: &tokio::sync::mpsc::Sender<Result<CanonicalEvent, LiveClientError>>,
+    ) -> bool {
+        for ev in events {
+            let data = ev.data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            for ce in decode_sse_json_value(&v) {
+                if matches!(ce, CanonicalEvent::Finish { .. }) {
+                    *sent_finish = true;
+                }
+                if tx.send(Ok(ce)).await.is_err() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    if chunked {
+        loop {
+            let mut size_line = String::new();
+            let n = match timeout(dur, reader.read_line(&mut size_line)).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    let _ = tx.send(Err(LiveClientError::Transport(format!("chunk size: {e}")))).await;
+                    return;
+                }
+                Err(_) => {
+                    let _ = tx.send(Err(LiveClientError::Transport("chunk size timeout".into()))).await;
+                    return;
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            let hex = size_line.split(';').next().unwrap_or("").trim();
+            if hex.is_empty() {
+                continue;
+            }
+            let Ok(mut remaining) = usize::from_str_radix(hex, 16) else {
+                let _ = tx
+                    .send(Err(LiveClientError::Transport(format!("invalid chunk len: {hex}"))))
+                    .await;
+                return;
+            };
+            if remaining == 0 {
+                break;
+            }
+            let mut buf = [0u8; 4096];
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                let r = match timeout(dur, reader.read(&mut buf[..want])).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        let _ = tx.send(Err(LiveClientError::Transport(format!("chunk read: {e}")))).await;
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Err(LiveClientError::Transport("chunk read timeout".into()))).await;
+                        return;
+                    }
+                };
+                if r == 0 {
+                    break;
+                }
+                remaining -= r;
+                match decoder.feed(&buf[..r]) {
+                    Ok(evs) => {
+                        if !emit_decoded(evs, &mut sent_finish, &tx).await {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(LiveClientError::Transport(e.to_string()))).await;
+                        return;
+                    }
+                }
+            }
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf).await;
+        }
+    } else {
+        let mut remaining = content_len;
+        let mut buf = [0u8; 4096];
+        loop {
+            let max_read = remaining.map(|r| r.min(buf.len())).unwrap_or(buf.len());
+            if max_read == 0 {
+                break;
+            }
+            let r = match timeout(dur, reader.read(&mut buf[..max_read])).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    let _ = tx.send(Err(LiveClientError::Transport(format!("sse read: {e}")))).await;
+                    return;
+                }
+                Err(_) => {
+                    let _ = tx.send(Err(LiveClientError::Transport("sse read timeout".into()))).await;
+                    return;
+                }
+            };
+            if r == 0 {
+                break;
+            }
+            if let Some(rem) = remaining.as_mut() {
+                *rem = rem.saturating_sub(r);
+            }
+            match decoder.feed(&buf[..r]) {
+                Ok(evs) => {
+                    if !emit_decoded(evs, &mut sent_finish, &tx).await {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(LiveClientError::Transport(e.to_string()))).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    if let Ok(tail) = decoder.finish() {
+        let _ = emit_decoded(tail, &mut sent_finish, &tx).await;
+    }
+    if !sent_finish {
+        let _ = tx.send(Ok(CanonicalEvent::Finish { reason: FinishReason::Stop })).await;
+    }
+}
+
+fn decode_sse_json_value(v: &Value) -> Vec<CanonicalEvent> {
+    let mut out = Vec::new();
+    if let Some(r) = v.pointer("/choices/0/delta/reasoning_content").and_then(Value::as_str) {
+        if !r.is_empty() {
+            out.push(CanonicalEvent::ReasoningDelta { text: r.into() });
+        }
+    }
+    if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+        if !t.is_empty() {
+            out.push(CanonicalEvent::TextDelta { text: t.into() });
+        }
+    }
+    if let Some(tcs) = v.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
+        for tc in tcs {
+            out.push(CanonicalEvent::ToolCallDelta {
+                index: tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+                id: tc.get("id").and_then(Value::as_str).map(str::to_owned),
+                name: tc.pointer("/function/name").and_then(Value::as_str).map(str::to_owned),
+                arguments_delta: tc
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+    }
+    if let Some(u) = v.get("usage") {
+        out.push(CanonicalEvent::Usage {
+            prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+            completion_tokens: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
+            total_tokens: u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+            cache_read: u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_miss: 0,
+            credit: u.get("credits").and_then(Value::as_f64),
+        });
+    }
+    if let Some(fr) = v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+        let reason = match fr {
+            "tool_calls" => FinishReason::ToolCalls,
+            "length" => FinishReason::Length,
+            "content_filter" => FinishReason::ContentFilter,
+            _ => FinishReason::Stop,
+        };
+        out.push(CanonicalEvent::Finish { reason });
+    }
+    out
 }
 
 async fn read_http_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
@@ -1275,8 +1893,228 @@ fn validate_base(base: &str) -> Result<Url, LiveClientError> {
     Ok(u)
 }
 
+fn host_header_for_url(url: &Url) -> String {
+    match url.port() {
+        Some(p) => format!("{}:{p}", url.host_str().unwrap_or("")),
+        None => url.host_str().unwrap_or("").to_string(),
+    }
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    let h = url.host_str().unwrap_or("").trim_matches(['[', ']']);
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+/// Fail-Closed 防直连守卫：所有面向非回环远端上游的业务/推理/任务请求必须经过绑定代理；
+/// 仅当显式设置 `WB_ALLOW_DIRECT_UPSTREAM=1` 或目标为本地回环（测试环境）时才允许直连。
+fn require_proxy_if_remote(url: &Url, proxy: Option<&str>) -> Result<(), LiveClientError> {
+    if is_loopback_host(url) {
+        return Ok(());
+    }
+    if proxy.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return Ok(());
+    }
+    if std::env::var("WB_ALLOW_DIRECT_UPSTREAM").ok().as_deref() == Some("1") {
+        return Ok(());
+    }
+    Err(LiveClientError::Transport(
+        "upstream proxy required: direct VPS connection to remote upstream is strictly prohibited (bind a proxy node or enable mihomo)".into(),
+    ))
+}
+
+fn wb_client_ua(is_global: bool) -> &'static str {
+    if is_global {
+        "WorkBuddy/5.12.3 workbuddy-ai/5.12.3 CLI/2.181.0"
+    } else {
+        "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
+    }
+}
+
+fn wb_client_product(is_global: bool) -> &'static str {
+    if is_global {
+        "workbuddy-ai"
+    } else {
+        "WorkBuddy"
+    }
+}
+
+fn hex_sha256_prefix(seed: &str, bytes_len: usize) -> String {
+    let mut h = Sha256::new();
+    h.update(seed.as_bytes());
+    let dig = h.finalize();
+    dig.iter().take(bytes_len).map(|b| format!("{b:02x}")).collect()
+}
+
+/// 1:1 对齐 Go v3.2.2 `nodeChatHeaderOrder` + `officialHeaderSpelling` 构建推理请求头。
+fn build_chat_headers(
+    host_hdr: &str,
+    domain: &str,
+    token: &str,
+    uid: &str,
+    enterprise_id: Option<&str>,
+    is_global: bool,
+    body_len: usize,
+) -> Vec<RawHeader> {
+    let conv_id = Uuid::new_v4().to_string();
+    let msg_id = Uuid::new_v4().simple().to_string();
+    let req_id = Uuid::new_v4().simple().to_string();
+    let acp_id = Uuid::new_v4().to_string();
+    let trace_id = hex_sha256_prefix(&format!("wb4:trace:{uid}:{conv_id}"), 16);
+    let span_id = hex_sha256_prefix(&format!("wb4:span:{msg_id}"), 8);
+    let parent_span = hex_sha256_prefix(&format!("wb4:pspan:{uid}:{conv_id}"), 8);
+    let priv_data = if is_global || enterprise_id.is_some_and(|s| !s.is_empty()) {
+        "true"
+    } else {
+        "false"
+    };
+
+    let mut headers = vec![
+        RawHeader::new("Accept", "application/json"),
+        RawHeader::new("Content-Type", "application/json"),
+        RawHeader::new("X-Requested-With", "XMLHttpRequest"),
+        RawHeader::new("x-stainless-arch", "x64"),
+        RawHeader::new("x-stainless-lang", "js"),
+        RawHeader::new("x-stainless-os", "Windows"),
+        RawHeader::new("x-stainless-package-version", "6.25.0"),
+        RawHeader::new("x-stainless-retry-count", "0"),
+        RawHeader::new("x-stainless-runtime", "node"),
+        RawHeader::new("x-stainless-runtime-version", "v22.21.1"),
+        RawHeader::new("X-Conversation-ID", conv_id.clone()),
+        RawHeader::new("X-Agent-Purpose", "conversation"),
+        RawHeader::new("X-IDE-Type", "WorkBuddy"),
+        RawHeader::new("X-IDE-Name", "WorkBuddy"),
+        RawHeader::new("X-IDE-Version", "5.12.3"),
+        RawHeader::new("X-Agent-Intent", "craft"),
+        RawHeader::new("X-Agent-Runtime", "local-agent"),
+        RawHeader::new("X-Private-Data", priv_data),
+        RawHeader::new("acp-connection-id", acp_id),
+        RawHeader::new("x-codebuddy-request", "1"),
+        RawHeader::new("X-Request-ID", msg_id.clone()),
+        RawHeader::new("X-Conversation-Message-ID", msg_id),
+        RawHeader::new("X-Conversation-Request-ID", req_id.clone()),
+        RawHeader::new("X-Root-Request-ID", req_id.clone()),
+        RawHeader::new("X-Agent-Type", "main"),
+        RawHeader::new(
+            "baggage",
+            format!("buddyId=,buddyName=,codebuddy.session_id={conv_id},codebuddy.conversation_request_id={req_id}"),
+        ),
+        RawHeader::new("traceparent", format!("00-{trace_id}-{span_id}-01")),
+        RawHeader::new("b3", format!("{trace_id}-{span_id}-1-{parent_span}")),
+        RawHeader::new("X-B3-TraceId", trace_id.clone()),
+        RawHeader::new("X-B3-ParentSpanId", parent_span),
+        RawHeader::new("X-B3-SpanId", span_id),
+        RawHeader::new("X-B3-Sampled", "1"),
+        RawHeader::new("X-Trace-ID", trace_id),
+        RawHeader::new("X-Product", "SaaS"),
+        RawHeader::new("User-Agent", wb_client_ua(is_global)),
+    ];
+    if !token.is_empty() {
+        headers.push(RawHeader::new("Authorization", format!("Bearer {token}")));
+    } else {
+        headers.push(RawHeader::new("X-No-Authorization", "true"));
+    }
+    if !uid.is_empty() {
+        headers.push(RawHeader::new("X-User-Id", uid.to_string()));
+    } else {
+        headers.push(RawHeader::new("X-No-User-Id", "true"));
+    }
+    if !is_global {
+        if let Some(eid) = enterprise_id.filter(|s| !s.is_empty()) {
+            headers.push(RawHeader::new("X-Enterprise-Id", eid.to_string()));
+        }
+    }
+    headers.push(RawHeader::new("X-Client-Version", "5.12.3"));
+    headers.push(RawHeader::new("X-Client-Platform", "windows"));
+    headers.push(RawHeader::new("X-Client-Product", wb_client_product(is_global)));
+    headers.push(RawHeader::new("X-Domain", domain.to_string()));
+    if body_len > 0 {
+        headers.push(RawHeader::new("Content-Length", body_len.to_string()));
+    }
+    headers.push(RawHeader::new("Accept-Encoding", "identity"));
+    headers.push(RawHeader::new("Host", host_hdr.to_string()));
+    headers.push(RawHeader::new("Connection", "close"));
+    headers
+}
+
+/// 1:1 对齐 Go v3.2.2 `BillingHeaders`（billing/growth/checkin/travel/report 通道，UA 为 `axios/1.16.1`）。
+fn build_billing_headers(
+    host_hdr: &str,
+    domain: &str,
+    token: &str,
+    uid: &str,
+    enterprise_id: Option<&str>,
+    is_global: bool,
+    body_len: usize,
+) -> Vec<RawHeader> {
+    let mut headers = vec![
+        RawHeader::new("Accept", "application/json"),
+        RawHeader::new("Accept-Encoding", "identity"),
+        RawHeader::new("X-Request-ID", Uuid::new_v4().simple().to_string()),
+        RawHeader::new("User-Agent", "axios/1.16.1"),
+    ];
+    if !token.is_empty() {
+        headers.push(RawHeader::new("Authorization", format!("Bearer {token}")));
+    }
+    if !uid.is_empty() {
+        headers.push(RawHeader::new("X-User-Id", uid.to_string()));
+    }
+    if let Some(eid) = enterprise_id.filter(|s| !s.is_empty()) {
+        headers.push(RawHeader::new("X-Enterprise-Id", eid.to_string()));
+        headers.push(RawHeader::new("X-Tenant-Id", eid.to_string()));
+    }
+    headers.push(RawHeader::new("X-Domain", domain.to_string()));
+    headers.push(RawHeader::new("X-Client-Version", "5.12.3"));
+    headers.push(RawHeader::new("X-Client-Platform", "windows"));
+    headers.push(RawHeader::new("X-Client-Product", wb_client_product(is_global)));
+    if body_len > 0 {
+        headers.push(RawHeader::new("Content-Type", "application/json"));
+        headers.push(RawHeader::new("Content-Length", body_len.to_string()));
+    }
+    headers.push(RawHeader::new("Host", host_hdr.to_string()));
+    headers.push(RawHeader::new("Connection", "close"));
+    headers
+}
+
+/// 1:1 对齐 Go v3.2.2 `RefreshHeaders`（令牌续期端点专属头）。
+fn build_refresh_headers(
+    host_hdr: &str,
+    domain: &str,
+    refresh_token: &str,
+    uid: &str,
+    enterprise_id: Option<&str>,
+    is_global: bool,
+    body_len: usize,
+) -> Vec<RawHeader> {
+    let mut headers = vec![
+        RawHeader::new("Content-Type", "application/json"),
+        RawHeader::new("Accept", "application/json, text/plain, */*"),
+        RawHeader::new("X-Product", "SaaS"),
+        RawHeader::new("User-Agent", wb_client_ua(is_global)),
+        RawHeader::new("X-Client-Version", "5.12.3"),
+        RawHeader::new("X-Client-Platform", "windows"),
+        RawHeader::new("X-Client-Product", wb_client_product(is_global)),
+        RawHeader::new("X-Refresh-Token", refresh_token.to_string()),
+        RawHeader::new("X-Auth-Refresh-Source", "plugin"),
+        RawHeader::new("X-Request-ID", Uuid::new_v4().simple().to_string()),
+    ];
+    if !uid.is_empty() {
+        headers.push(RawHeader::new("X-User-Id", uid.to_string()));
+    }
+    if let Some(eid) = enterprise_id.filter(|s| !s.is_empty()) {
+        headers.push(RawHeader::new("X-Enterprise-Id", eid.to_string()));
+    }
+    headers.push(RawHeader::new("X-Domain", domain.to_string()));
+    if body_len > 0 {
+        headers.push(RawHeader::new("Content-Length", body_len.to_string()));
+    }
+    headers.push(RawHeader::new("Accept-Encoding", "identity"));
+    headers.push(RawHeader::new("Host", host_hdr.to_string()));
+    headers.push(RawHeader::new("Connection", "close"));
+    headers
+}
+
 /// 统一构建上游 HTTP/1.1 请求头：
-/// 1) 固定基础头顺序与大小写，保持流式与非流式指纹一致；
+/// 1) 固定基础头顺序与大小写，保持模型目录等普通 API 指纹一致；
 /// 2) 对 `extra_headers` 进行大小写无关去重/覆盖，防止重复发送 `User-Agent`/`Accept`/`Authorization`；
 /// 3) 拒绝调用方通过 `extra_headers` 注入或覆盖 `Host`/`Content-Length`/`Transfer-Encoding`/`Connection` 等帧头。
 fn build_upstream_headers(
@@ -1289,8 +2127,12 @@ fn build_upstream_headers(
 ) -> Vec<RawHeader> {
     let mut headers = vec![
         RawHeader::new("Host", host_hdr.to_string()),
-        RawHeader::new("User-Agent", "WorkBuddy/4.0.0"),
+        RawHeader::new("User-Agent", wb_client_ua(false)),
         RawHeader::new("Accept", default_accept.to_string()),
+        RawHeader::new("X-Product", "SaaS"),
+        RawHeader::new("X-Client-Version", "5.12.3"),
+        RawHeader::new("X-Client-Platform", "windows"),
+        RawHeader::new("X-Client-Product", "WorkBuddy"),
         RawHeader::new("Origin", origin.to_string()),
         RawHeader::new("Referer", format!("{origin}/")),
     ];
@@ -1424,5 +2266,95 @@ mod tests {
         assert_eq!(cls.len(), 1);
         assert_eq!(cls[0].value.as_ref(), b"2");
         assert!(hdrs.iter().any(|h| h.name == "X-Custom" && h.value.as_ref() == b"ok"));
+    }
+
+    #[tokio::test]
+    async fn fail_closed_blocks_remote_upstream_without_proxy() {
+        let client = LiveUpstreamClient::new();
+        let err = client
+            .fetch_user_resource("https://www.workbuddy.cn", "tok", None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("upstream proxy required"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_delivers_first_chunk_before_second_chunk_is_sent() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_gate, rx_gate) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            let c1 = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n";
+            let f1 = format!("{:x}\r\n{c1}\r\n", c1.len());
+            sock.write_all(f1.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            // 等待客户端真正收到首帧后才发送第二帧，证明零全量缓冲
+            let _ = rx_gate.await;
+            let c2 = "data: {\"choices\":[{\"delta\":{\"content\":\"second\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let f2 = format!("{:x}\r\n{c2}\r\n0\r\n\r\n", c2.len());
+            sock.write_all(f2.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let client = LiveUpstreamClient::new();
+        let mut st = client
+            .chat_completions_stream_with_identity(
+                &format!("http://{addr}"),
+                "tok_1",
+                "uid_1",
+                None,
+                false,
+                b"{\"model\":\"glm-5.2\",\"stream\":true}".to_vec(),
+                None,
+            )
+            .await
+            .unwrap();
+        let first = st.next().await.unwrap().unwrap();
+        assert!(matches!(first, CanonicalEvent::TextDelta { ref text } if text == "first"));
+        // 首帧已送达后再放行服务端发送第二帧
+        let _ = tx_gate.send(());
+        let second = st.next().await.unwrap().unwrap();
+        assert!(matches!(second, CanonicalEvent::TextDelta { ref text } if text == "second"));
+        let fin = st.next().await.unwrap().unwrap();
+        assert!(matches!(fin, CanonicalEvent::Finish { reason: FinishReason::Stop }));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn chat_headers_match_official_workbuddy_wire_profile() {
+        let hdrs = build_chat_headers(
+            "www.workbuddy.cn",
+            "www.workbuddy.cn",
+            "tok_abc",
+            "u_999",
+            None,
+            false,
+            12,
+        );
+        let wire = WireRequest {
+            method: "POST".into(),
+            target: "/v2/chat/completions".into(),
+            headers: hdrs,
+            body: Bytes::from_static(b"{\"ok\":true }"),
+        }
+        .serialize_http1()
+        .unwrap();
+        let text = std::str::from_utf8(&wire).unwrap();
+        assert!(text.contains("User-Agent: WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0\r\n"));
+        assert!(text.contains("x-stainless-runtime-version: v22.21.1\r\n"));
+        assert!(text.contains("X-IDE-Name: WorkBuddy\r\n"));
+        assert!(text.contains("X-Client-Version: 5.12.3\r\n"));
+        assert!(text.contains("X-User-Id: u_999\r\n"));
+        assert!(text.contains("traceparent: 00-"));
     }
 }

@@ -883,6 +883,8 @@ pub struct ControlRuntime {
     pub last_cst_day: NaiveDate,
     pub active_streams: usize,
     pub log_seq: u64,
+    /// 多协议代理内核（mihomo）为 vless/vmess/trojan/ss/hysteria2 节点映射的本地混合代理地址（`node_id -> http://127.0.0.1:<port>`）
+    pub local_node_proxies: HashMap<String, String>,
 }
 
 impl ControlRuntime {
@@ -1618,13 +1620,39 @@ impl ControlRuntime {
             && !trimmed.contains(":0#")
     }
 
+    pub fn is_multi_protocol_node_uri(uri: &str) -> bool {
+        let trimmed = uri.trim();
+        let Ok(u) = url::Url::parse(trimmed) else {
+            return false;
+        };
+        matches!(
+            u.scheme(),
+            "vless" | "vmess" | "trojan" | "ss" | "ssr" | "hysteria2" | "hy2" | "tuic"
+        ) && !trimmed.ends_with(":0")
+            && !trimmed.contains(":0#")
+    }
+
     pub fn resolve_node_proxy(&self, node_id: &str) -> Option<String> {
-        self.data
-            .nodes
-            .iter()
-            .find(|n| n.id == node_id)
-            .map(|n| n.uri.clone())
-            .filter(|u| Self::is_usable_proxy_uri(u))
+        // 1) 优先命中已由本地 mihomo 代理内核映射的独立槽位监听端口
+        if let Some(mapped) = self.local_node_proxies.get(node_id) {
+            if Self::is_usable_proxy_uri(mapped) {
+                return Some(mapped.clone());
+            }
+        }
+        let node = self.data.nodes.iter().find(|n| n.id == node_id)?;
+        // 2) 原生 HTTP/SOCKS5 节点直接拨号
+        if Self::is_usable_proxy_uri(&node.uri) {
+            return Some(node.uri.clone());
+        }
+        // 3) 多协议节点若未启动托管 mihomo，则回落到外部配置的本地代理网关（如 WB_PROXY_GATEWAY_URL=socks5h://127.0.0.1:7890）
+        if Self::is_multi_protocol_node_uri(&node.uri) {
+            if let Ok(gw) = std::env::var("WB_PROXY_GATEWAY_URL") {
+                if Self::is_usable_proxy_uri(&gw) {
+                    return Some(gw.trim().to_string());
+                }
+            }
+        }
+        None
     }
 
     pub fn resolve_account_proxy(&self, acc: &ManagedAccount) -> Option<String> {
@@ -1949,6 +1977,7 @@ impl AppState {
             last_cst_day: cst_date(now),
             active_streams: 0,
             log_seq,
+            local_node_proxies: HashMap::new(),
         };
         runtime.sync_account_pool();
         runtime.record_credit_snapshot(now);
@@ -2500,6 +2529,7 @@ mod state_tests {
             last_cst_day: cst_date(Utc::now()),
             active_streams: 0,
             log_seq: 1,
+            local_node_proxies: HashMap::new(),
         };
         let now_midday = Utc.with_ymd_and_hms(2026, 12, 19, 5, 0, 0).unwrap(); // 13:00 CST (travel out of sys & rec)
         let now_morning = Utc.with_ymd_and_hms(2026, 12, 19, 1, 30, 0).unwrap(); // 09:30 CST (travel sys)
