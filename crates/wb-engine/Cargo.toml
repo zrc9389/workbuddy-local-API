@@ -1,0 +1,11 @@
+[package]
+name="wb-engine"
+version.workspace=true
+edition.workspace=true
+[lib]
+path="src/lib.rs"
+[dependencies]
+wb-domain={path="../wb-domain"}
+chrono.workspace = true
+rand.workspace = true
+serde.workspace = true

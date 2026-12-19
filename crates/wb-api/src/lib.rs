@@ -1,0 +1,588 @@
+//! HTTP/TLS control plane, OpenAI/Anthropic inference gateway, and Android WBS2 mobile API.
+
+pub mod auth;
+pub mod control;
+pub mod gateway;
+pub mod import_vps;
+pub mod mobile;
+pub mod spake2;
+pub mod state;
+pub mod sysmon;
+
+pub use auth::AdminAuth;
+pub use control::build_main_router;
+pub use mobile::{MobilePeerAddr, MobileTlsListener, MobileTlsManager, build_mobile_router};
+pub use spake2::PairingManager;
+pub use state::AppState;
+pub use sysmon::{SystemMonitor, SystemTelemetry};
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Method, Request, StatusCode, header},
+    };
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+    use wb_domain::config::AppConfig;
+
+    fn test_state() -> (std::path::PathBuf, std::sync::Arc<AppState>) {
+        let dir = std::env::temp_dir().join(format!("wb-api-int-{}", uuid::Uuid::new_v4()));
+        let state = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+        (dir, state)
+    }
+
+    async fn json_body(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test]
+    async fn control_plane_auth_csrf_revision_409_token_403_and_zero_upstream_refresh() {
+        let (dir, state) = test_state();
+        let app = build_main_router(state.clone());
+
+        // 1. Unauthenticated overview returns 401
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/panel/api/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. First-run login sets HttpOnly cookie & CSRF token
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"admin-password-123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let body = json_body(resp).await;
+        let csrf = body["csrf_token"].as_str().unwrap().to_string();
+        assert!(!csrf.is_empty());
+
+        // 3. All read/refresh panel endpoints strictly trigger 0 upstream calls
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/refresh")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["upstream_calls_triggered"], 0);
+
+        for uri in [
+            "/panel/api/overview",
+            "/panel/api/accounts",
+            "/panel/api/egress",
+            "/panel/api/models",
+            "/panel/api/maintenance/status",
+            "/panel/api/logs",
+            "/panel/api/telemetry",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {uri}");
+        }
+        assert_eq!(
+            state
+                .panel_upstream_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "local panel reads and refresh must never trigger upstream network calls"
+        );
+
+        // 4. Manual token task is strictly rejected with 403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/maintenance/run")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"task":"token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. Stale revision on settings returns 409 with latest payload
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/panel/api/settings")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"expected_revision": 999, "threshold": 200}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let conflict = json_body(resp).await;
+        assert_eq!(conflict["error"], "revision_conflict");
+        assert!(conflict["latest"].is_object());
+
+        // 6. Account import -> node import -> exclusive 1:1 bind -> 409 conflict -> 12-stage delete
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "accounts": [
+                                {"uid": "uid_alpha_1", "name": "青柠", "realm": "cn_personal", "access_token": "tok_a", "credits": 5000.0},
+                                {"uid": "uid_beta_2", "name": "白露", "realm": "global", "access_token": "tok_b", "credits": 3200.0}
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let imp = json_body(resp).await;
+        assert_eq!(imp["imported"].as_array().unwrap().len(), 2);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/egress/nodes/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"id": "node-hk-01", "name": "香港 01", "uri": "direct://127.0.0.1:0"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Bind uid_alpha_1 -> node-hk-01 (200)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/meta/accounts/uid_alpha_1/bind")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"node_id": "node-hk-01"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Bind uid_beta_2 -> same node-hk-01 without force (409 conflict!)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/meta/accounts/uid_beta_2/bind")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"node_id": "node-hk-01"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Manual run of activity enqueues refresh ticket for cn_personal only (global doesn't earn CN activity credits)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/maintenance/run")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"task": "activity"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let run_res = json_body(resp).await;
+        assert_eq!(run_res["enqueued_refreshes"], 1);
+
+        // 12-stage account deletion
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/panel/api/accounts/uid_alpha_1")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let del_res = json_body(resp).await;
+        assert_eq!(del_res["deleted"], true);
+        assert_eq!(del_res["stages"].as_array().unwrap().len(), 12);
+
+        // 7. Re-importing tombstoned account without restore_deleted must be skipped; with restore_deleted=true succeeds
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"accounts": [{"uid": "uid_alpha_1", "name": "青柠", "access_token": "tok_new"}]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let reimp = json_body(resp).await;
+        assert_eq!(reimp["imported"].as_array().unwrap().len(), 0);
+        assert_eq!(reimp["skipped"][0]["reason"], "tombstoned_requires_restore");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"accounts": [{"uid": "uid_alpha_1", "name": "青柠恢复", "access_token": "tok_new", "restore_deleted": true}]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let restored = json_body(resp).await;
+        assert_eq!(restored["imported"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn large_request_spills_to_disk_spool_and_renders_anthropic_ir() {
+        let dir = std::env::temp_dir().join(format!("wb-spool-int-{}", uuid::Uuid::new_v4()));
+        let base = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+        let state = std::sync::Arc::new(AppState {
+            data_dir: base.data_dir.clone(),
+            web_dir: base.web_dir.clone(),
+            started_at: base.started_at,
+            store: base.store.clone(),
+            creds: base.creds.clone(),
+            egress: base.egress.clone(),
+            egress_guard: base.egress_guard.clone(),
+            spool: base.spool.clone(),
+            auth: base.auth.clone(),
+            pairing: base.pairing.clone(),
+            sysmon: base.sysmon.clone(),
+            mobile_tls: base.mobile_tls.clone(),
+            runtime: base.runtime.clone(),
+            routing_tx: base.routing_tx.clone(),
+            mobile_revoke_tx: base.mobile_revoke_tx.clone(),
+            gateway_sem: base.gateway_sem.clone(),
+            auth_sem: base.auth_sem.clone(),
+            upstream: base.upstream.clone(),
+            no_auto_upstream: base.no_auto_upstream.clone(),
+            panel_upstream_calls: std::sync::atomic::AtomicU64::new(0),
+            local_gateway_echo: true,
+            binary_sha256: base.binary_sha256.clone(),
+            restart_requested: base.restart_requested.clone(),
+            shutdown_notify: base.shutdown_notify.clone(),
+        });
+        let app = build_main_router(state);
+
+        // 512 KB payload > 256 KB inline threshold must spill to disk spool
+        let padding = "x".repeat(512 * 1024);
+        let payload = format!(
+            r#"{{"model":"claude-sonnet-4-5","tools":[{{"name":"diagnostic_tool"}}],"messages":[{{"role":"user","content":"{padding}"}}]}}"#
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("X-WorkBuddy-Spool-Spilled").unwrap(),
+            "1"
+        );
+        let body = json_body(resp).await;
+        assert_eq!(body["stop_reason"], "tool_use");
+        assert!(
+            body["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "thinking")
+        );
+        assert!(
+            body["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "tool_use")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unified_colors_pinned_daily_log_models_order_force_enable_and_routing_recent() {
+        let (dir, state) = test_state();
+        let app = build_main_router(state.clone());
+
+        // Login
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"admin-password-123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = json_body(resp).await["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Import account with +852 prefix and low balance (<100)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"accounts": [{"uid": "low_1", "name": "+852 91234567", "access_token": "tok_low", "credits": 40.0}]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // force-enable low balance account succeeds
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/meta/accounts/low_1/force-enable")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"force_enabled": true}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let fe_body = json_body(resp).await;
+        assert_eq!(fe_body["force_enabled"], true);
+
+        // Seed models with different usage_buckets counts and verify get_models sorts DESC
+        {
+            let mut rt = state.runtime.write();
+            let now = chrono::Utc::now();
+            rt.data.models = vec![
+                state::ManagedModel {
+                    id: "m-low".into(),
+                    name: "Low".into(),
+                    realm: "CN".into(),
+                    tier: "Auto".into(),
+                    ctx: "128K".into(),
+                    out: "32K".into(),
+                    ttft: 100,
+                    color: "#3fb97a".into(),
+                    trend: vec![100],
+                    synced: "00:00".into(),
+                    request_count: 0,
+                },
+                state::ManagedModel {
+                    id: "m-high".into(),
+                    name: "High".into(),
+                    realm: "CN".into(),
+                    tier: "Auto".into(),
+                    ctx: "128K".into(),
+                    out: "32K".into(),
+                    ttft: 80,
+                    color: "#f59e0b".into(),
+                    trend: vec![80],
+                    synced: "00:00".into(),
+                    request_count: 0,
+                },
+            ];
+            rt.data.usage_buckets = vec![
+                state::UsageBucketRecord {
+                    slot: "h:2026-12-18T10".into(),
+                    model: "m-low".into(),
+                    uid: "low_1".into(),
+                    requests: 3,
+                    errors: 0,
+                    latency_sum_ms: 300,
+                    latency_count: 3,
+                    prompt_tokens: 100,
+                    completion_tokens: 20,
+                    total_tokens: 120,
+                    credits_cost: 1.0,
+                },
+                state::UsageBucketRecord {
+                    slot: "h:2026-12-18T10".into(),
+                    model: "m-high".into(),
+                    uid: "low_1".into(),
+                    requests: 25,
+                    errors: 0,
+                    latency_sum_ms: 2000,
+                    latency_count: 25,
+                    prompt_tokens: 900,
+                    completion_tokens: 100,
+                    total_tokens: 1000,
+                    credits_cost: 5.0,
+                },
+            ];
+            rt.upsert_daily_task_pinned_log(now);
+            rt.evaluate_task_windows(now);
+        }
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/panel/api/models")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let models_json = json_body(resp).await;
+        assert_eq!(models_json["models"][0]["id"], "m-high");
+        assert_eq!(models_json["models"][0]["request_count"], 25);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/panel/api/logs")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let logs_json = json_body(resp).await;
+        assert_eq!(logs_json["logs"][0]["pinned"], true);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/panel/api/routing/recent")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

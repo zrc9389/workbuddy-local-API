@@ -1,0 +1,104 @@
+/* Zero-flicker spring depth entrance & cohesive spatial transitions */
+.view.entering .stagger { animation: springDepthIn 0.42s var(--spring) both; animation-delay: calc(var(--i, 0) * 26ms); }
+@keyframes springDepthIn {
+  0% { opacity: 0; transform: translateY(14px) scale(0.985); filter: blur(4px); }
+  100% { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+.morph-item { animation: morphCardIn 0.38s var(--spring) both; animation-delay: calc(var(--i, 0) * 24ms); }
+@keyframes morphCardIn {
+  0% { opacity: 0; transform: translateY(12px) scale(0.965); filter: blur(4px); }
+  100% { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+.slide-from-right { animation: slideFromRight 0.36s var(--spring) both; }
+.slide-from-left { animation: slideFromLeft 0.36s var(--spring) both; }
+@keyframes slideFromRight {
+  0% { opacity: 0; transform: translateX(22px) scale(0.986); filter: blur(3px); }
+  100% { opacity: 1; transform: translateX(0) scale(1); filter: blur(0); }
+}
+@keyframes slideFromLeft {
+  0% { opacity: 0; transform: translateX(-22px) scale(0.986); filter: blur(3px); }
+  100% { opacity: 1; transform: translateX(0) scale(1); filter: blur(0); }
+}
+.stacked-meter .sm-seg { transition: width 0.56s var(--spring); }
+.ichart-line { stroke-dasharray: 1600; stroke-dashoffset: 0; animation: chartLineDraw 0.68s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ichart-area { animation: chartAreaReveal 0.62s cubic-bezier(0.22, 1, 0.36, 1) both; }
+@keyframes chartLineDraw { from { stroke-dashoffset: 1600; } to { stroke-dashoffset: 0; } }
+@keyframes chartAreaReveal { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+
+/* Component-Specific Refresh Micro-Interactions (Zero generic sheen) */
+.fx-num-roll { display: inline-block; animation: fxNumRoll 0.42s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+@keyframes fxNumRoll {
+  0% { opacity: 0.42; transform: translateY(4px); color: #ffffff; }
+  55% { opacity: 1; transform: translateY(-1px); color: #ffffff; }
+  100% { opacity: 1; transform: translateY(0); }
+}
+.fx-meter-rebound { transform-origin: left center; animation: fxMeterRebound 0.56s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+@keyframes fxMeterRebound {
+  0% { transform: scaleX(0.38); filter: brightness(1.25); }
+  65% { transform: scaleX(1.02); }
+  100% { transform: scaleX(1); filter: brightness(1); }
+}
+.fx-svg-redraw path[fill="none"] {
+  stroke-dasharray: 900; stroke-dashoffset: 900;
+  animation: fxSvgDraw 0.64s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) forwards;
+}
+.fx-svg-redraw circle {
+  transform-box: fill-box; transform-origin: center;
+  animation: fxDotPulse 0.52s cubic-bezier(0.22, 1, 0.36, 1) calc(var(--ri, 0ms) + 220ms) both;
+}
+@keyframes fxSvgDraw { to { stroke-dashoffset: 0; } }
+@keyframes fxDotPulse {
+  0% { transform: scale(0.5); opacity: 0.5; }
+  50% { transform: scale(1.9); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+.fx-bar-spring { transform-origin: bottom center; transform-box: fill-box; animation: fxBarSpring 0.5s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+@keyframes fxBarSpring {
+  0% { transform: scaleY(0.18); opacity: 0.45; }
+  70% { transform: scaleY(1.04); opacity: 1; }
+  100% { transform: scaleY(1); opacity: 1; }
+}
+.fx-node-ping { animation: fxNodePing 0.56s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+@keyframes fxNodePing {
+  0% { border-color: var(--border); transform: scale(1); }
+  38% { border-color: var(--primary-bg); color: var(--ink); transform: scale(1.08); box-shadow: 0 0 0 3px rgba(240, 239, 233, 0.14); }
+  100% { transform: scale(1); box-shadow: none; }
+}
+.fx-timeline-sweep .now-line { animation: fxPlayheadCal 0.58s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.fx-timeline-sweep .win-sys { animation: fxWinCal 0.54s ease var(--ri, 0ms) both; }
+@keyframes fxPlayheadCal {
+  0% { transform: translateX(-8px); opacity: 0.4; }
+  60% { transform: translateX(2px); opacity: 1; }
+  100% { transform: translateX(0); opacity: 1; }
+}
+@keyframes fxWinCal {
+  0%, 100% { filter: brightness(1); }
+  45% { filter: brightness(1.32); }
+}
+.fx-log-slide { animation: fxLogSlide 0.44s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.fx-log-slide time { animation: fxTimeFlash 0.5s ease var(--ri, 0ms) both; }
+@keyframes fxLogSlide {
+  0% { opacity: 0.45; transform: translateX(-6px); }
+  100% { opacity: 1; transform: translateX(0); }
+}
+@keyframes fxTimeFlash {
+  0%, 100% { color: var(--muted); }
+  40% { color: var(--ink); }
+}
+.fx-set-pulse { animation: fxSetPulse 0.48s ease var(--ri, 0ms) both; }
+@keyframes fxSetPulse {
+  0%, 100% { border-color: var(--border); }
+  40% { border-color: var(--border-strong); background: var(--surface-2); }
+}
+
+/* Global Rich Motion Primitives: Ripple, Sparks, Sonar, Tilt */
+.btn, .btn-primary, .btn-icon, .navitem, .d-option { position: relative; overflow: hidden; }
+.ripple-wave { position: absolute; border-radius: 50%; background: rgba(255, 255, 255, 0.18); transform: scale(0); animation: ripplePop 0.52s ease-out forwards; pointer-events: none; }
+.btn-primary .ripple-wave { background: rgba(9, 9, 10, 0.2); }
+@keyframes ripplePop { to { transform: scale(3.4); opacity: 0; } }
+.spark-dot { position: fixed; width: 5px; height: 5px; border-radius: 1px; pointer-events: none; z-index: 999; animation: sparkFly 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+@keyframes sparkFly { to { transform: translate(var(--dx), var(--dy)) scale(0); opacity: 0; } }
+.sonar-ring { position: fixed; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; border: 1.5px solid var(--primary-bg); pointer-events: none; z-index: 998; animation: sonarOut 0.68s ease-out forwards; }
+@keyframes sonarOut { to { transform: scale(4.2); opacity: 0; } }
+.tilt-card { transform-style: preserve-3d; will-change: transform; }
+

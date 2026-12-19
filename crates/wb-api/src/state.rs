@@ -1,0 +1,1965 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use chrono::{DateTime, NaiveDate, Timelike, Utc};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, Semaphore, broadcast};
+use wb_domain::{
+    account::AccountRealm,
+    config::{AppConfig, LiveConfig},
+    credit::{CreditPackage, CreditState},
+    cst_date,
+    task::{RefreshIntent, TaskExecutionOutcome, TaskKind},
+};
+use wb_egress::{EgressGuard, GuardConfig, InProcessEgress};
+use wb_engine::{
+    deletion::DeletionPlan,
+    guards::{RestrictGate, WafIpGate},
+    pool::{
+        AccountPool, AccountRuntime, DisplayStatus as PoolDisplayStatus,
+        RoutingStatus as PoolRoutingStatus,
+    },
+    refresh_queue::RefreshQueue,
+    scheduler::DailyPlan,
+};
+use wb_storage::{CredentialFileStore, Repository, SqliteWalStore};
+use wb_upstream::{
+    DEFAULT_CN_BASE, DEFAULT_GLOBAL_BASE, DispatchSpool, LiveUpstreamClient, UserResource,
+    spool::SpoolQuota,
+};
+
+use crate::{
+    auth::AdminAuth,
+    mobile::MobileTlsManager,
+    spake2::{PairedDevice, PairingManager},
+    sysmon::SystemMonitor,
+};
+
+pub const RUNTIME_KV_KEY: &str = "control/runtime_v4";
+pub const MOBILE_DEVICES_KV_KEY: &str = "mobile/devices_v4";
+pub const MAX_LOGS: usize = 1000;
+pub const MAX_ROUTING_RECENT: usize = 30;
+pub const MODEL_REFRESH_COOLDOWN_SECS: i64 = 120;
+
+/// 规范化账号展示名称：剥离国际区号前缀（如 +852/+86/+81/0086 等），完整保留星号脱敏主体。
+pub fn normalize_account_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let after_plus = if let Some(rest) = trimmed.strip_prefix('+') {
+        let prefixes = [
+            "852", "853", "886", "86", "81", "82", "65", "60", "66", "44", "49", "33", "61", "1",
+        ];
+        let mut stripped = None;
+        for p in prefixes {
+            if let Some(tail) = rest.strip_prefix(p) {
+                let tail_clean = tail.trim_start_matches([' ', '-', '_']);
+                if !tail_clean.is_empty() {
+                    stripped = Some(tail_clean);
+                    break;
+                }
+            }
+        }
+        if let Some(s) = stripped {
+            s
+        } else {
+            // Generic +CC or +CCC followed by delimiter or >=7 remaining digits
+            let digits_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            if (1..=3).contains(&digits_end) && rest[digits_end..].starts_with([' ', '-', '_']) {
+                rest[digits_end..].trim_start_matches([' ', '-', '_'])
+            } else if digits_end >= 9 {
+                // e.g. "+85212345678" without separator: strip 2-3 digit code if 8+ remain
+                if let Some(s3) = ["852", "853", "886", "880"]
+                    .iter()
+                    .find_map(|c| rest.strip_prefix(c))
+                    .filter(|t| t.len() >= 7)
+                {
+                    s3
+                } else if let Some(s2) = ["86", "81", "82", "65", "44"]
+                    .iter()
+                    .find_map(|c| rest.strip_prefix(c))
+                    .filter(|t| t.len() >= 7)
+                {
+                    s2
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            }
+        }
+    } else if let Some(tail) = trimmed
+        .strip_prefix("0086")
+        .or_else(|| trimmed.strip_prefix("00852"))
+        .or_else(|| trimmed.strip_prefix("86-"))
+        .or_else(|| trimmed.strip_prefix("86 "))
+    {
+        let t = tail.trim_start_matches([' ', '-', '_']);
+        if t.len() >= 7 { t } else { trimmed }
+    } else {
+        trimmed
+    };
+    after_plus.trim().to_string()
+}
+
+pub fn cst_now_dt(now: DateTime<Utc>) -> DateTime<Utc> {
+    now + chrono::Duration::hours(8)
+}
+
+pub fn cst_date_str(dt: DateTime<Utc>) -> String {
+    cst_date(dt).format("%Y-%m-%d").to_string()
+}
+
+/// 判断给定时间点 CST 是否在各任务系统执行窗与二段回收窗内（对照 Go 3.2.2 scheduler.TaskWindowAt）。
+/// 返回 (in_sys_window, in_rec_window)。
+pub fn task_window_state(key: &str, now: DateTime<Utc>) -> (bool, bool) {
+    let cst = cst_now_dt(now);
+    let mins = cst.hour() * 60 + cst.minute();
+    match key {
+        "checkin" | "activity" => (mins >= 7 * 60 + 30 && mins <= 22 * 60 + 30, false),
+        "travel" => {
+            let sys = mins >= 7 * 60 + 30 && mins <= 11 * 60 + 30;
+            let rec = mins >= 15 * 60 + 30 && mins <= 22 * 60 + 30;
+            (sys, rec)
+        }
+        "growth" => (mins >= 90 && mins <= 23 * 60 + 59, false),
+        "night" | "blackcat" => (mins >= 23 * 60 || mins < 8 * 60, false),
+        "token" => (false, false),
+        _ => (false, false),
+    }
+}
+
+/// 统一前后端 6 态颜色语义契约：
+/// s0=正常/成功(绿) s1=报错/节点超时/令牌隔离/封号(红) s2=跳过/冷却/待到点执行(橙)
+/// s3=正在执行(白) s4=停用/休眠/无权限(灰) s5=猫猫旅行待回收/低额保护(蓝)
+pub fn canonical_status_tone(display_state: &str) -> &'static str {
+    match display_state {
+        "done" | "ready" | "ok" | "idle" | "healthy" => "s0",
+        "error" | "failed" | "node_timeout" | "isolated" | "banned" | "locked" | "timeout" => "s1",
+        "cooldown" | "import_cooldown" | "skipped" | "warn" | "occupied" | "pending_run" => "s2",
+        "running" | "scheduled_running" => "s3",
+        "waiting_claim" | "traveling" | "low_quota" => "s5",
+        "dormant" | "disabled" | "paused" | "no_permission" | "waiting" => "s4",
+        _ => "s4",
+    }
+}
+
+/// 规范化日志 5 大标准分类，确保筛选栏与详情口径一致。
+pub fn canonical_log_category(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("任务") || lower.contains("task") || lower.contains("排程") {
+        "任务执行"
+    } else if lower.contains("账号") || lower.contains("account") || lower.contains("令牌") {
+        "账号状态"
+    } else if lower.contains("节点") || lower.contains("订阅") || lower.contains("sub") || lower.contains("egress") {
+        "节点订阅"
+    } else if lower.contains("网关") || lower.contains("路由") || lower.contains("模型") || lower.contains("积分") || lower.contains("gateway") || lower.contains("route") {
+        "网关路由"
+    } else {
+        "系统维护"
+    }
+}
+
+/// 规范化日志 tone -> (中文状态, 日志级别)。
+pub fn canonical_log_meta(tone: &str) -> (&'static str, &'static str) {
+    match tone.trim() {
+        "s0" => ("完成", "INFO"),
+        "s1" => ("异常", "ERROR"),
+        "s2" => ("告警", "WARN"),
+        "s3" => ("执行中", "INFO"),
+        "s5" => ("等待中", "INFO"),
+        _ => ("已记录", "INFO"),
+    }
+}
+
+/// 清理日志文本中混入的国际区号（如 +85265041046 -> 65041046）。
+pub fn sanitize_log_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '+' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+            // Check if followed by known country code + at least 6 digits/stars
+            let rest: String = chars[i..].iter().take(18).collect();
+            let stripped = normalize_account_name(&rest);
+            let orig_token_len = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '+' || *c == '-' || *c == '*')
+                .count();
+            if orig_token_len >= 9 && stripped != rest {
+                let token: String = chars[i..i + orig_token_len].iter().collect();
+                out.push_str(&normalize_account_name(&token));
+                i += orig_token_len;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn is_active_pinned(entry: &LogEntry, now: DateTime<Utc>) -> bool {
+    entry.pinned && cst_date(entry.created_at) == cst_date(now)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourlyBucket {
+    pub hour: u8,
+    pub ok: u32,
+    pub failed: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountPackageView {
+    pub id: String,
+    pub name: String,
+    pub remaining: f64,
+    pub total: f64,
+    pub days: i64,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageBucketRecord {
+    pub slot: String,
+    pub model: String,
+    pub uid: String,
+    pub requests: u64,
+    pub errors: u64,
+    pub latency_sum_ms: u64,
+    pub latency_count: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub credits_cost: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedAccount {
+    pub uid: String,
+    pub name: String,
+    pub realm: AccountRealm,
+    pub status: String,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub force_enabled: bool,
+    pub revision: u64,
+    pub node_id: Option<String>,
+    pub node_name: String,
+    pub credits: Option<f64>,
+    #[serde(default)]
+    pub credits_total: f64,
+    #[serde(default)]
+    pub credits_expiring: f64,
+    pub credits_known: bool,
+    pub today_bonus: f64,
+    pub ok: u64,
+    pub failed: u64,
+    pub last_seen: String,
+    pub latency_ms: Option<u64>,
+    pub source: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub enterprise_id: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub hourly_24h: Vec<HourlyBucket>,
+    #[serde(default)]
+    pub hist7: Vec<f64>,
+    #[serde(default)]
+    pub hist30: Vec<f64>,
+    #[serde(default)]
+    pub packages: Vec<AccountPackageView>,
+    #[serde(default)]
+    pub credit_state: CreditState,
+}
+
+impl ManagedAccount {
+    pub fn new(uid: String, name: String, realm: AccountRealm, status: &str) -> Self {
+        Self {
+            uid,
+            name,
+            realm,
+            status: status.to_string(),
+            disabled: status == "disabled",
+            force_enabled: false,
+            revision: 1,
+            node_id: None,
+            node_name: "默认出口".to_string(),
+            credits: None,
+            credits_total: 0.0,
+            credits_expiring: 0.0,
+            credits_known: false,
+            today_bonus: 0.0,
+            ok: 0,
+            failed: 0,
+            last_seen: "刚刚".to_string(),
+            latency_ms: None,
+            source: "待校准".to_string(),
+            proxy_url: None,
+            domain: None,
+            enterprise_id: None,
+            notes: String::new(),
+            hourly_24h: (0..24)
+                .map(|h| HourlyBucket {
+                    hour: h,
+                    ok: 0,
+                    failed: 0,
+                })
+                .collect(),
+            hist7: Vec::new(),
+            hist30: Vec::new(),
+            packages: Vec::new(),
+            credit_state: CreditState::default(),
+        }
+    }
+
+    pub fn upstream_base(&self, override_endpoint: Option<&str>) -> String {
+        if let Some(ep) = override_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+            return ep.trim_end_matches('/').to_string();
+        }
+        if let Some(dom) = self.domain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if dom.starts_with("http://") || dom.starts_with("https://") {
+                return dom.trim_end_matches('/').to_string();
+            }
+            return format!("https://{}", dom.trim_end_matches('/'));
+        }
+        match self.realm {
+            AccountRealm::Global => DEFAULT_GLOBAL_BASE.to_string(),
+            AccountRealm::CnPersonal | AccountRealm::Enterprise => DEFAULT_CN_BASE.to_string(),
+        }
+    }
+
+    pub fn apply_user_resource(&mut self, res: UserResource, now: DateTime<Utc>) {
+        self.credits = Some(res.credits);
+        if res.credits_total > 0.0 {
+            self.credits_total = res.credits_total;
+        }
+        self.credits_known = true;
+        self.source = "已确认".into();
+        self.last_seen = "刚刚".into();
+        self.credit_state.calibrate(res.credits.round() as i64);
+        if !res.credit_packages.is_empty() {
+            self.packages = res
+                .credit_packages
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let exp = p
+                        .expires_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|| now + chrono::Duration::days(p.days.max(1)));
+                    let days = (exp - now).num_days().max(0);
+                    AccountPackageView {
+                        id: format!("pkg-{}-{i}", self.uid),
+                        name: if p.name.is_empty() {
+                            format!("积分包 #{}", i + 1)
+                        } else {
+                            p.name
+                        },
+                        remaining: p.remaining,
+                        total: p.total.max(p.remaining).max(100.0),
+                        days,
+                        expires_at: exp,
+                    }
+                })
+                .collect();
+            self.credits_expiring = self
+                .packages
+                .iter()
+                .filter(|p| p.days <= 7)
+                .map(|p| p.remaining)
+                .sum();
+        }
+    }
+
+    pub fn sync_packages(&mut self, pkgs: Vec<CreditPackage>, now: DateTime<Utc>) {
+        let total_remain: f64 = pkgs.iter().map(|p| p.remaining as f64).sum();
+        self.credits = Some(total_remain);
+        self.credits_known = true;
+        self.source = "已确认".into();
+        self.packages = pkgs
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let days = p
+                    .expires_at
+                    .map(|e| (e - now).num_days().max(0))
+                    .unwrap_or(30);
+                let rem = p.remaining as f64;
+                let tot = (p.remaining + p.used).max(p.remaining).max(100) as f64;
+                AccountPackageView {
+                    id: format!("pkg-{}-{i}", self.uid),
+                    name: format!("积分包 #{}", i + 1),
+                    remaining: rem,
+                    total: tot,
+                    days,
+                    expires_at: p
+                        .expires_at
+                        .unwrap_or_else(|| now + chrono::Duration::days(30)),
+                }
+            })
+            .collect();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeHistoryPoint {
+    pub time: DateTime<Utc>,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedNode {
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    pub protocol: String,
+    pub region: String,
+    pub status: String,
+    pub latency_ms: Option<u64>,
+    pub account_uid: Option<String>,
+    pub account_name: Option<String>,
+    pub subscription_id: Option<String>,
+    pub revision: u64,
+    #[serde(default)]
+    pub node_history: Vec<NodeHistoryPoint>,
+    pub sampled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedSubscription {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub node_count: usize,
+    pub updated_at: DateTime<Utc>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedTaskSlot {
+    pub uid: String,
+    pub name: String,
+    pub task: String,
+    pub time: String,
+    pub state: String,
+    pub scheduled_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedTask {
+    pub key: String,
+    pub name: String,
+    pub meaning: String,
+    #[serde(rename = "offWin")]
+    pub off_win: String,
+    pub owl: f64,
+    pub oww: f64,
+    #[serde(rename = "sysWin")]
+    pub sys_win: String,
+    pub wl: f64,
+    pub ww: f64,
+    #[serde(rename = "recWin", skip_serializing_if = "Option::is_none")]
+    pub rec_win: Option<String>,
+    #[serde(rename = "recWl", skip_serializing_if = "Option::is_none")]
+    pub rec_wl: Option<f64>,
+    #[serde(rename = "recWw", skip_serializing_if = "Option::is_none")]
+    pub rec_ww: Option<f64>,
+    pub processed: usize,
+    pub total: usize,
+    pub skip: usize,
+    pub fail: usize,
+    pub duration: String,
+    pub state: String,
+    pub tone: String,
+    #[serde(default = "default_display_state")]
+    pub display_state: String,
+    #[serde(default)]
+    pub in_window: bool,
+    #[serde(default)]
+    pub in_sys_window: bool,
+    #[serde(default)]
+    pub in_rec_window: bool,
+    #[serde(default)]
+    pub sys_lit: bool,
+    #[serde(default)]
+    pub rec_lit: bool,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub waiting_claim: usize,
+    #[serde(default)]
+    pub isolated: usize,
+    #[serde(default)]
+    pub disabled_count: usize,
+    #[serde(default)]
+    pub planned_at: i64,
+    #[serde(default)]
+    pub pending_accounts: usize,
+    pub prev: String,
+    #[serde(default)]
+    pub schedule_slots: Vec<ManagedTaskSlot>,
+}
+
+fn default_display_state() -> String {
+    "waiting".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedModel {
+    pub id: String,
+    pub name: String,
+    pub realm: String,
+    pub tier: String,
+    pub ctx: String,
+    pub out: String,
+    pub ttft: u64,
+    pub color: String,
+    pub trend: Vec<u64>,
+    pub synced: String,
+    #[serde(default)]
+    pub request_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: String,
+    pub time: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "default_log_level")]
+    pub level: String,
+    #[serde(rename = "type")]
+    pub log_type: String,
+    pub category: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub pinned: bool,
+    pub msg: String,
+    pub message: String,
+    pub status: String,
+    pub tone: String,
+    pub detail: String,
+    #[serde(default)]
+    pub extra: Vec<(String, String)>,
+}
+
+fn default_log_level() -> String {
+    "INFO".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsRecord {
+    pub revision: u64,
+    pub threshold: f64,
+    #[serde(rename = "refreshHours")]
+    pub refresh_hours: u32,
+    #[serde(rename = "dailyTasks")]
+    pub daily_tasks: bool,
+    #[serde(rename = "maxBodyMb")]
+    pub max_body_mb: u64,
+    #[serde(rename = "maxConcurrent")]
+    pub max_concurrent: u32,
+    #[serde(rename = "minDiskFreeGb")]
+    pub min_disk_free_gb: u64,
+    #[serde(rename = "queueTimeoutSec")]
+    pub queue_timeout_sec: u64,
+    pub default_node_id: Option<String>,
+    pub soft_cooldown: bool,
+    pub sanitize_fingerprints: bool,
+    pub record_client_info: bool,
+    pub logging_enabled: bool,
+    pub app: AppConfig,
+}
+
+impl SettingsRecord {
+    pub fn from_app(app: AppConfig, revision: u64) -> Self {
+        Self {
+            revision,
+            threshold: 100.0,
+            refresh_hours: 12,
+            daily_tasks: true,
+            max_body_mb: (app.max_body_bytes / (1024 * 1024)).max(1),
+            max_concurrent: app.max_concurrent.max(1),
+            min_disk_free_gb: 1,
+            queue_timeout_sec: (app.queue_timeout_ms / 1000).max(1),
+            default_node_id: None,
+            soft_cooldown: app.soft_cooldown,
+            sanitize_fingerprints: app.sanitize_fingerprints,
+            record_client_info: app.record_client_info,
+            logging_enabled: app.logging_enabled,
+            app,
+        }
+    }
+
+    pub fn to_live_config(&self) -> LiveConfig {
+        LiveConfig {
+            app: self.app.clone(),
+            revision: self.revision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingConfig {
+    pub revision: u64,
+    pub endpoint: String,
+    pub auto_endpoint: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthLoginSession {
+    pub id: String,
+    pub realm: AccountRealm,
+    pub url: String,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub completed_uid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutingEvent {
+    pub time: DateTime<Utc>,
+    pub protocol: String,
+    pub model: String,
+    pub uid: String,
+    pub account: String,
+    pub node_id: Option<String>,
+    pub node: String,
+    pub ttft_ms: u64,
+    pub status: u16,
+    pub active: usize,
+    pub qps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_from: Option<String>,
+    #[serde(default)]
+    pub live: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostHistory {
+    pub cpu: Vec<f64>,
+    pub mem: Vec<f64>,
+    #[serde(default)]
+    pub mem_total_mb: f64,
+    pub up: Vec<f64>,
+    pub down: Vec<f64>,
+}
+
+impl HostHistory {
+    pub fn push(&mut self, cpu: f64, mem_used_mb: f64, up_kbps: f64, down_kbps: f64) {
+        for (vec, val) in [
+            (&mut self.cpu, cpu),
+            (&mut self.mem, mem_used_mb),
+            (&mut self.up, up_kbps),
+            (&mut self.down, down_kbps),
+        ] {
+            vec.push((val * 10.0).round() / 10.0);
+            if vec.len() > 24 {
+                vec.remove(0);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedRuntime {
+    pub revision: u64,
+    pub accounts: Vec<ManagedAccount>,
+    pub nodes: Vec<ManagedNode>,
+    pub subscriptions: Vec<ManagedSubscription>,
+    pub tasks: Vec<ManagedTask>,
+    pub tasks_paused: bool,
+    pub models: Vec<ManagedModel>,
+    pub models_refreshed_at: Option<DateTime<Utc>>,
+    pub models_refresh_available_at: Option<DateTime<Utc>>,
+    pub logs: VecDeque<LogEntry>,
+    pub settings: SettingsRecord,
+    pub preferences: serde_json::Value,
+    pub preferences_revision: u64,
+    pub pairing_config: PairingConfig,
+    pub deleted_blacklist: HashSet<String>,
+    pub requests_24h: u64,
+    pub success_24h: u64,
+    pub input_tokens_24h: u64,
+    pub cached_tokens_24h: u64,
+    #[serde(default)]
+    pub hourly_requests_24h: Vec<u64>,
+    #[serde(default)]
+    pub usage_buckets: Vec<UsageBucketRecord>,
+    #[serde(default)]
+    pub credit_snapshots: HashMap<String, f64>,
+    #[serde(default)]
+    pub recent_routing_events: VecDeque<RoutingEvent>,
+}
+
+impl PersistedRuntime {
+    pub fn default_with_config(app: AppConfig, mobile_port: u16) -> Self {
+        let now = Utc::now();
+        let auto_endpoint = format!("https://127.0.0.1:{mobile_port}");
+        Self {
+            revision: 1,
+            accounts: Vec::new(),
+            nodes: Vec::new(),
+            subscriptions: Vec::new(),
+            tasks: default_tasks(),
+            tasks_paused: false,
+            models: Vec::new(),
+            models_refreshed_at: None,
+            models_refresh_available_at: None,
+            logs: VecDeque::from([LogEntry {
+                id: "LOG-0001".into(),
+                time: cst_now_dt(now).format("%m-%d %H:%M:%S").to_string(),
+                created_at: now,
+                level: "INFO".into(),
+                log_type: "系统维护".into(),
+                category: "系统维护".into(),
+                kind: "system".into(),
+                pinned: false,
+                msg: "WorkBuddy Rust 4.0 核心已启动 · 内嵌代理与 SQLite WAL 就绪".into(),
+                message: "WorkBuddy Rust 4.0 核心已启动 · 内嵌代理与 SQLite WAL 就绪".into(),
+                status: "完成".into(),
+                tone: "s0".into(),
+                detail: "启动自检通过：零自动上游探测、已清理孤儿临时文件、本地状态已装载。".into(),
+                extra: vec![
+                    ("引擎".into(), "Rust 4.0".into()),
+                    ("上游请求".into(), "0".into()),
+                ],
+            }]),
+            settings: SettingsRecord::from_app(app, 1),
+            preferences: serde_json::json!({
+                "theme": "obsidian",
+                "density": "comfortable",
+                "pollingPaused": false
+            }),
+            preferences_revision: 1,
+            pairing_config: PairingConfig {
+                revision: 1,
+                endpoint: auto_endpoint.clone(),
+                auto_endpoint,
+                enabled: true,
+            },
+            deleted_blacklist: HashSet::new(),
+            requests_24h: 0,
+            success_24h: 0,
+            input_tokens_24h: 0,
+            cached_tokens_24h: 0,
+            hourly_requests_24h: vec![0; 24],
+            usage_buckets: Vec::new(),
+            credit_snapshots: HashMap::new(),
+            recent_routing_events: VecDeque::new(),
+        }
+    }
+}
+
+pub struct ControlRuntime {
+    pub data: PersistedRuntime,
+    pub pool: AccountPool,
+    pub restrict_gate: RestrictGate,
+    pub waf_gate: WafIpGate,
+    pub refresh_queue: RefreshQueue,
+    pub daily_plan: Option<DailyPlan>,
+    pub deletion_plans: HashMap<String, DeletionPlan>,
+    pub oauth_sessions: HashMap<String, OAuthLoginSession>,
+    pub host_history: HostHistory,
+    pub recent_req_timestamps: VecDeque<DateTime<Utc>>,
+    pub last_cst_day: NaiveDate,
+    pub active_streams: usize,
+    pub log_seq: u64,
+}
+
+impl ControlRuntime {
+    pub fn push_log(
+        &mut self,
+        category: &str,
+        msg: impl Into<String>,
+        status: &str,
+        tone: &str,
+        detail: impl Into<String>,
+        extra: Vec<(String, String)>,
+    ) {
+        let now = Utc::now();
+        self.log_seq += 1;
+        let norm_cat = canonical_log_category(category);
+        let (norm_status, level) = canonical_log_meta(tone);
+        let clean_msg = sanitize_log_text(&msg.into());
+        let clean_detail = sanitize_log_text(&detail.into());
+        let final_status = if status.trim().is_empty() {
+            norm_status
+        } else {
+            norm_status
+        };
+        let entry = LogEntry {
+            id: format!("LOG-{:04}", self.log_seq),
+            time: cst_now_dt(now).format("%m-%d %H:%M:%S").to_string(),
+            created_at: now,
+            level: level.into(),
+            log_type: norm_cat.into(),
+            category: norm_cat.into(),
+            kind: "system".into(),
+            pinned: false,
+            msg: clean_msg.clone(),
+            message: clean_msg,
+            status: final_status.into(),
+            tone: tone.into(),
+            detail: clean_detail,
+            extra,
+        };
+        self.upsert_log(entry, now);
+    }
+
+    pub fn upsert_log(&mut self, entry: LogEntry, now: DateTime<Utc>) {
+        self.data.logs.retain(|e| e.id != entry.id);
+        self.data.logs.push_front(entry);
+        self.sort_logs(now);
+        while self.data.logs.len() > MAX_LOGS {
+            if let Some(last) = self.data.logs.back() {
+                if is_active_pinned(last, now) && self.data.logs.len() > 1 {
+                    let keep = self.data.logs.pop_back().unwrap();
+                    self.data.logs.pop_back();
+                    self.data.logs.push_back(keep);
+                    continue;
+                }
+            }
+            self.data.logs.pop_back();
+        }
+    }
+
+    pub fn unpin_older_pinned(&mut self, prefix: &str, keep_id: &str) {
+        for e in &mut self.data.logs {
+            if e.pinned && e.id.starts_with(prefix) && e.id != keep_id {
+                e.pinned = false;
+            }
+        }
+    }
+
+    pub fn sort_logs(&mut self, now: DateTime<Utc>) {
+        let mut items: Vec<LogEntry> = self.data.logs.drain(..).collect();
+        items.sort_by(|a, b| {
+            let pa = is_active_pinned(a, now);
+            let pb = is_active_pinned(b, now);
+            pb.cmp(&pa).then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        self.data.logs = VecDeque::from(items);
+    }
+
+    pub fn upsert_daily_task_pinned_log(&mut self, now: DateTime<Utc>) {
+        let day = cst_date_str(now);
+        let id = format!("auto-daily-{day}");
+        self.unpin_older_pinned("auto-daily-", &id);
+
+        let mut ok_cnt = 0usize;
+        let mut skip_cnt = 0usize;
+        let mut fail_cnt = 0usize;
+        let mut all_terminal = true;
+        let mut step_lines = Vec::new();
+        for t in &self.data.tasks {
+            if t.key == "token" {
+                continue;
+            }
+            ok_cnt += t.processed;
+            skip_cnt += t.skip;
+            fail_cnt += t.fail;
+            if t.pending_accounts > 0 && t.display_state != "dormant" {
+                all_terminal = false;
+            }
+            step_lines.push(format!(
+                "{}({}): 成 {}/{} · 跳 {} · 败 {}",
+                t.name, t.state, t.processed, t.total, t.skip, t.fail
+            ));
+        }
+        let today_bonus: f64 = self.data.accounts.iter().map(|a| a.today_bonus).sum();
+        let tone = if fail_cnt > 0 {
+            "s1"
+        } else if self.data.tasks.iter().any(|t| t.is_active) {
+            "s3"
+        } else if all_terminal && ok_cnt + skip_cnt > 0 {
+            "s0"
+        } else {
+            "s5"
+        };
+        let (status, level) = canonical_log_meta(tone);
+        let msg = if today_bonus > 0.0 {
+            format!(
+                "每日自动执行（{day}）· 成 {ok_cnt} / 跳 {skip_cnt} / 败 {fail_cnt} · 收益 +{}",
+                today_bonus.round() as i64
+            )
+        } else {
+            format!("每日自动执行（{day}）· 成 {ok_cnt} / 跳 {skip_cnt} / 败 {fail_cnt}")
+        };
+        let entry = LogEntry {
+            id,
+            time: cst_now_dt(now).format("%m-%d %H:%M:%S").to_string(),
+            created_at: now,
+            level: level.into(),
+            log_type: "任务执行".into(),
+            category: "任务执行".into(),
+            kind: "task_round".into(),
+            pinned: true,
+            msg: msg.clone(),
+            message: msg,
+            status: status.into(),
+            tone: tone.into(),
+            detail: step_lines.join("；"),
+            extra: vec![
+                ("自然日".into(), day),
+                ("完成".into(), ok_cnt.to_string()),
+                ("跳过".into(), skip_cnt.to_string()),
+                ("失败".into(), fail_cnt.to_string()),
+                ("今日收益".into(), format!("+{}", today_bonus.round() as i64)),
+            ],
+        };
+        self.upsert_log(entry, now);
+    }
+
+    pub fn evaluate_task_windows(&mut self, now: DateTime<Utc>) {
+        let paused = self.data.tasks_paused;
+        let default_total = self.data.accounts.len();
+        let now_ts = now.timestamp();
+        let acc_states: HashMap<String, (bool, String)> = self
+            .data
+            .accounts
+            .iter()
+            .map(|a| (a.uid.clone(), (a.disabled, a.status.clone())))
+            .collect();
+
+        for t in &mut self.data.tasks {
+            // 同步原版 WorkBuddy 3.2.2 标准任务名称
+            t.name = match t.key.as_str() {
+                "token" => "访问令牌续期".into(),
+                "checkin" => "每日定时签到".into(),
+                "activity" => "每日活跃上报".into(),
+                "travel" => "猫猫旅行状态".into(),
+                "growth" => "成长任务".into(),
+                "night" | "blackcat" => "夜猫子对话".into(),
+                _ => t.name.clone(),
+            };
+
+            if t.total == 0 && default_total > 0 {
+                t.total = default_total;
+            }
+            let (in_sys, in_rec) = task_window_state(&t.key, now);
+            t.in_sys_window = in_sys;
+            t.in_rec_window = in_rec;
+            t.in_window = in_sys || in_rec;
+
+            let is_travel = t.key == "travel";
+            let mut running_slots = 0usize;
+            let mut done_slots = 0usize;
+            let mut failed_slots = 0usize;
+            let mut isolated_slots = 0usize;
+            let mut skipped_slots = 0usize;
+            let mut disabled_slots = 0usize;
+            let mut cooldown_slots = 0usize;
+            let mut waiting_claim_slots = 0usize;
+            let mut planned_pending_slots = 0usize;
+            let mut due_pending_slots = 0usize;
+            let mut earliest_planned: i64 = 0;
+
+            for s in &mut t.schedule_slots {
+                // 实时同步账号禁用、令牌隔离、封号状态至任务槽位（隔离/封号不额外执行）
+                if let Some((disabled, status)) = acc_states.get(&s.uid) {
+                    if *disabled {
+                        s.state = "disabled".into();
+                        if s.reason.is_empty() {
+                            s.reason = "账号已停用".into();
+                        }
+                    } else if status == "banned" {
+                        s.state = "banned".into();
+                        if s.reason.is_empty() {
+                            s.reason = "封号".into();
+                        }
+                    } else if status == "locked" {
+                        s.state = "isolated".into();
+                        if s.reason.is_empty() {
+                            s.reason = "令牌隔离".into();
+                        }
+                    }
+                }
+                match s.state.as_str() {
+                    "running" => running_slots += 1,
+                    "done" => done_slots += 1,
+                    "failed" | "node_timeout" => failed_slots += 1,
+                    "isolated" | "banned" => isolated_slots += 1,
+                    "skipped" => skipped_slots += 1,
+                    "disabled" => disabled_slots += 1,
+                    "cooldown" => cooldown_slots += 1,
+                    "waiting_claim" | "traveling" | "waiting" if is_travel => {
+                        s.state = "waiting_claim".into();
+                        waiting_claim_slots += 1;
+                        let ts = s.second_at.unwrap_or(s.scheduled_at).timestamp();
+                        if earliest_planned == 0 || ts < earliest_planned {
+                            earliest_planned = ts;
+                        }
+                    }
+                    _ => {
+                        // 非旅行任务的旧 waiting 一律归位为 planned，绝不展示为待回收
+                        if !is_travel && (s.state == "waiting_claim" || s.state == "traveling" || s.state == "waiting") {
+                            s.state = "planned".into();
+                        }
+                        planned_pending_slots += 1;
+                        let ts = s.scheduled_at.timestamp();
+                        if ts <= now_ts {
+                            due_pending_slots += 1;
+                        }
+                        if earliest_planned == 0 || ts < earliest_planned {
+                            earliest_planned = ts;
+                        }
+                    }
+                }
+            }
+
+            let has_slots = !t.schedule_slots.is_empty();
+            let eff_done = if has_slots { done_slots } else { t.processed };
+            let eff_fail = if has_slots {
+                failed_slots + isolated_slots
+            } else {
+                t.fail
+            };
+            let eff_skip = if has_slots {
+                skipped_slots + cooldown_slots
+            } else {
+                t.skip
+            };
+            t.processed = eff_done;
+            t.fail = eff_fail;
+            t.skip = eff_skip;
+            t.waiting_claim = if is_travel { waiting_claim_slots } else { 0 };
+            t.isolated = isolated_slots;
+            t.disabled_count = disabled_slots;
+            let total = t
+                .total
+                .max(eff_done + eff_fail + eff_skip + disabled_slots + waiting_claim_slots + planned_pending_slots)
+                .max(default_total);
+            t.total = total;
+            let terminal = (eff_done + eff_fail + eff_skip + disabled_slots).min(total);
+            let pending = total
+                .saturating_sub(terminal)
+                .max(planned_pending_slots + waiting_claim_slots);
+            t.pending_accounts = pending;
+            t.planned_at = earliest_planned;
+
+            if paused && t.key != "token" {
+                t.display_state = "paused".into();
+                t.state = "已暂停".into();
+                t.tone = canonical_status_tone("paused").into();
+                t.sys_lit = false;
+                t.rec_lit = false;
+                t.is_active = false;
+                continue;
+            }
+
+            if t.key == "token" {
+                // 访问令牌续期置顶展示；默认无手动执行权限（灰色“无权限”），
+                // 预隔离账号不额外执行，仅在真实运行或本轮执行失败时切换标签
+                if running_slots > 0 {
+                    t.display_state = "running".into();
+                    t.state = "系统执行中".into();
+                    t.tone = canonical_status_tone("running").into();
+                    t.sys_lit = true;
+                    t.rec_lit = false;
+                    t.is_active = true;
+                } else if failed_slots > 0 {
+                    t.display_state = "error".into();
+                    t.state = "报错".into();
+                    t.tone = canonical_status_tone("error").into();
+                    t.sys_lit = false;
+                    t.rec_lit = false;
+                    t.is_active = false;
+                } else {
+                    t.display_state = "no_permission".into();
+                    t.state = "无权限".into();
+                    t.tone = canonical_status_tone("no_permission").into();
+                    t.sys_lit = false;
+                    t.rec_lit = false;
+                    t.is_active = false;
+                }
+                continue;
+            }
+
+            let has_planned_work = if has_slots {
+                planned_pending_slots > 0
+            } else {
+                pending > 0
+            };
+            let sys_lit = running_slots > 0 || (in_sys && has_planned_work);
+            let rec_lit = is_travel && in_rec && (waiting_claim_slots > 0 || running_slots > 0);
+
+            let (disp, zh) = if running_slots > 0 {
+                ("running", "系统执行中")
+            } else if total > 0 && disabled_slots == total {
+                ("disabled", "停用")
+            } else if total > 0 && cooldown_slots == total {
+                ("cooldown", "冷却")
+            } else if total > 0 && eff_fail > 0 {
+                ("error", "报错")
+            } else if total > 0 && terminal >= total && waiting_claim_slots == 0 {
+                if skipped_slots == total {
+                    ("skipped", "跳过")
+                } else {
+                    ("done", "正常")
+                }
+            } else if total > 0 && eff_skip == total {
+                ("skipped", "跳过")
+            } else if is_travel && in_rec && waiting_claim_slots > 0 {
+                ("waiting_claim", "待回收")
+            } else if (t.key == "night" || t.key == "blackcat") && !in_sys {
+                ("dormant", "休眠")
+            } else if sys_lit {
+                ("scheduled_running", "执行中")
+            } else if due_pending_slots > 0 && has_planned_work {
+                ("pending_run", "待执行")
+            } else if is_travel && waiting_claim_slots > 0 {
+                ("waiting_claim", "待回收")
+            } else if pending > 0 {
+                ("waiting", "待执行")
+            } else {
+                ("dormant", "休眠")
+            };
+
+            t.display_state = disp.into();
+            t.state = zh.into();
+            t.tone = canonical_status_tone(disp).into();
+            t.sys_lit = sys_lit;
+            t.rec_lit = rec_lit;
+            t.is_active = sys_lit || rec_lit;
+        }
+
+        // 确保任务顺序严格符合原版：token 置顶，其次 checkin -> activity -> travel -> growth -> night
+        self.data.tasks.sort_by_key(|t| match t.key.as_str() {
+            "token" => 0,
+            "checkin" => 1,
+            "activity" => 2,
+            "travel" => 3,
+            "growth" => 4,
+            "night" | "blackcat" => 5,
+            _ => 9,
+        });
+    }
+
+    pub fn sort_models_by_usage(&mut self) {
+        let mut counts: HashMap<&str, u64> = HashMap::new();
+        for b in &self.data.usage_buckets {
+            *counts.entry(b.model.as_str()).or_insert(0) += b.requests;
+        }
+        for m in &mut self.data.models {
+            if let Some(&c) = counts.get(m.id.as_str()) {
+                m.request_count = c;
+            }
+        }
+        self.data.models.sort_by(|a, b| {
+            b.request_count
+                .cmp(&a.request_count)
+                .then_with(|| (b.ttft > 0).cmp(&(a.ttft > 0)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    pub fn current_qps(&mut self, now: DateTime<Utc>) -> f64 {
+        let cutoff = now - chrono::Duration::seconds(60);
+        while let Some(&front) = self.recent_req_timestamps.front() {
+            if front < cutoff {
+                self.recent_req_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        let qps = self.recent_req_timestamps.len() as f64 / 60.0;
+        (qps * 100.0).round() / 100.0
+    }
+
+    pub fn record_routing_event(&mut self, mut ev: RoutingEvent, count_live: bool) {
+        if count_live {
+            self.recent_req_timestamps.push_back(ev.time);
+            ev.qps = self.current_qps(ev.time);
+        }
+        self.data.recent_routing_events.push_front(ev);
+        while self.data.recent_routing_events.len() > MAX_ROUTING_RECENT {
+            self.data.recent_routing_events.pop_back();
+        }
+    }
+
+    pub fn sync_account_pool(&mut self) {
+        let mut active_uids = HashSet::with_capacity(self.data.accounts.len());
+        let threshold = self.data.settings.threshold;
+        for acc in &mut self.data.accounts {
+            active_uids.insert(acc.uid.clone());
+            let low_balance = threshold > 0.0
+                && acc.credits_known
+                && acc.credits.is_some_and(|c| c < threshold);
+            let routing = if acc.disabled {
+                PoolRoutingStatus::Disabled
+            } else if acc.force_enabled {
+                PoolRoutingStatus::Healthy
+            } else if low_balance {
+                PoolRoutingStatus::Disabled
+            } else {
+                match acc.status.as_str() {
+                    "healthy" | "node_timeout" => PoolRoutingStatus::Healthy,
+                    "cooldown" | "import_cooldown" => PoolRoutingStatus::CoolSoft,
+                    "locked" | "banned" => PoolRoutingStatus::Quarantined,
+                    "disabled" => PoolRoutingStatus::Disabled,
+                    _ => PoolRoutingStatus::Healthy,
+                }
+            };
+            if !acc.disabled && !acc.force_enabled && low_balance && acc.status == "healthy" {
+                acc.status = "low_quota".into();
+            } else if !acc.disabled && !low_balance && acc.status == "low_quota" {
+                acc.status = "healthy".into();
+            }
+            let display = match acc.status.as_str() {
+                "node_timeout" => PoolDisplayStatus::NodeTimeout,
+                "low_quota" => PoolDisplayStatus::LowBalance,
+                "cooldown" | "import_cooldown" => PoolDisplayStatus::Cooling,
+                "disabled" => PoolDisplayStatus::Disabled,
+                _ => {
+                    if low_balance && !acc.force_enabled {
+                        PoolDisplayStatus::LowBalance
+                    } else {
+                        PoolDisplayStatus::Ready
+                    }
+                }
+            };
+            let credits = acc.credits.unwrap_or(0.0).round() as i64;
+            let expiring_soon = acc
+                .packages
+                .iter()
+                .any(|p| p.days <= 3 && p.remaining > 0.0);
+            let mut hourly = [0u8; 24];
+            for b in &acc.hourly_24h {
+                if (b.hour as usize) < 24 {
+                    hourly[b.hour as usize] = b.ok.min(255) as u8;
+                }
+            }
+            let entry = self
+                .pool
+                .accounts
+                .entry(acc.uid.clone())
+                .or_insert_with(|| AccountRuntime {
+                    uid: acc.uid.clone(),
+                    routing,
+                    display,
+                    credits,
+                    credits_known: acc.credits_known,
+                    concurrency: 0,
+                    global_concurrency: 0,
+                    base_weight: 10,
+                    last_used: None,
+                    used_seq: 0,
+                    peak_ewma_ms: acc.latency_ms.unwrap_or(1500) as f64,
+                    free_tier: acc.credits_known && credits == 0,
+                    credits_expiring_soon: expiring_soon,
+                    hourly_24h: hourly,
+                    today_bonus: acc.today_bonus.round() as i64,
+                    soft_streak: 0,
+                });
+            entry.routing = routing;
+            entry.display = display;
+            entry.credits = credits;
+            entry.credits_known = acc.credits_known;
+            entry.credits_expiring_soon = expiring_soon;
+            entry.hourly_24h = hourly;
+            entry.today_bonus = acc.today_bonus.round() as i64;
+        }
+        self.pool
+            .accounts
+            .retain(|uid, _| active_uids.contains(uid));
+    }
+
+    pub fn record_credit_snapshot(&mut self, now: DateTime<Utc>) {
+        if self.data.accounts.is_empty() {
+            return;
+        }
+        let day = cst_date(now).format("%Y-%m-%d").to_string();
+        let total: f64 = self.data.accounts.iter().filter_map(|a| a.credits).sum();
+        self.data.credit_snapshots.insert(day, total);
+        // Keep at most 60 daily snapshots.
+        if self.data.credit_snapshots.len() > 60 {
+            let mut keys: Vec<String> = self.data.credit_snapshots.keys().cloned().collect();
+            keys.sort();
+            while keys.len() > 60 {
+                let oldest = keys.remove(0);
+                self.data.credit_snapshots.remove(&oldest);
+            }
+        }
+    }
+
+    pub fn rebuild_schedule_slots(&mut self, now: DateTime<Utc>) {
+        let uids: Vec<String> = self.data.accounts.iter().map(|a| a.uid.clone()).collect();
+        if uids.is_empty() {
+            for t in &mut self.data.tasks {
+                t.total = 0;
+                t.schedule_slots.clear();
+            }
+            return;
+        }
+        let prev_orders = self
+            .daily_plan
+            .as_ref()
+            .map(|p| p.order.clone())
+            .unwrap_or_default();
+        let mut plan = DailyPlan::default();
+        plan.date = Some(cst_date(now));
+        plan.assign_orders(&uids, &prev_orders);
+
+        let cst_today = cst_date(now);
+        let day_start_utc = (cst_today.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
+
+        for t in &mut self.data.tasks {
+            let mut order_uids: Vec<(u8, String)> = uids
+                .iter()
+                .map(|uid| (plan.order.get(uid).copied().unwrap_or(0), uid.clone()))
+                .collect();
+            order_uids.sort_by_key(|(o, _)| *o);
+
+            let (start_min, end_min, rec_offset_min) = match t.key.as_str() {
+                "token" => (9 * 60i64, 22 * 60, 0i64),
+                "checkin" | "activity" => (7 * 60 + 30, 22 * 60, 0),
+                "travel" => (7 * 60 + 30, 11 * 60 + 20, 8 * 60),
+                "growth" => (90, 23 * 60 + 40, 0),
+                "night" | "blackcat" => (23 * 60 + 15, 24 * 60 + 6 * 60 + 30, 0),
+                _ => (8 * 60, 22 * 60, 0),
+            };
+            let span = (end_min - start_min).max(1);
+            let n = order_uids.len().max(1) as i64;
+            let mut slots = Vec::with_capacity(order_uids.len());
+            for (idx, (_card, uid)) in order_uids.iter().enumerate() {
+                let acc_opt = self.data.accounts.iter().find(|a| a.uid == *uid);
+                let name = acc_opt.map(|a| a.name.clone()).unwrap_or_else(|| uid.clone());
+                let is_disabled = acc_opt.is_some_and(|a| a.disabled);
+                let is_banned = acc_opt.is_some_and(|a| a.status == "banned");
+                let is_locked = acc_opt.is_some_and(|a| a.status == "locked");
+                let (slot_state, slot_reason) = if is_disabled {
+                    ("disabled", "账号已停用")
+                } else if is_banned {
+                    ("banned", "封号")
+                } else if is_locked {
+                    ("isolated", "令牌隔离")
+                } else {
+                    ("planned", "")
+                };
+                let min_off = start_min + ((idx as i64) * span) / n;
+                let planned_at = day_start_utc + chrono::Duration::minutes(min_off);
+                let second_at = if rec_offset_min > 0 {
+                    Some(planned_at + chrono::Duration::minutes(rec_offset_min))
+                } else {
+                    None
+                };
+                let cst_slot = cst_now_dt(planned_at);
+                slots.push(ManagedTaskSlot {
+                    uid: uid.clone(),
+                    name,
+                    task: t.key.clone(),
+                    time: cst_slot.format("%H:%M").to_string(),
+                    state: slot_state.into(),
+                    scheduled_at: planned_at,
+                    second_at,
+                    reason: slot_reason.into(),
+                });
+            }
+            t.total = uids.len();
+            t.processed = 0;
+            t.fail = slots.iter().filter(|s| s.state == "isolated" || s.state == "banned").count();
+            t.skip = 0;
+            t.disabled_count = slots.iter().filter(|s| s.state == "disabled").count();
+            t.isolated = t.fail;
+            t.waiting_claim = 0;
+            t.duration = "—".into();
+            t.schedule_slots = slots;
+        }
+        self.daily_plan = Some(plan);
+    }
+
+    /// Executes the unified post-task refresh decision (fixing Go 3.2.2 bugs #1-#5).
+    pub fn record_task_outcome(
+        &mut self,
+        task: TaskKind,
+        uid: &str,
+        realm: AccountRealm,
+        outcome: TaskExecutionOutcome,
+        now: DateTime<Utc>,
+    ) -> RefreshIntent {
+        let intent = RefreshIntent::decide(task, realm, outcome);
+        if intent != RefreshIntent::None {
+            self.refresh_queue
+                .schedule(uid, intent, now, chrono::Duration::seconds(5));
+        }
+        intent
+    }
+}
+
+pub fn task_key(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Token => "token",
+        TaskKind::Checkin => "checkin",
+        TaskKind::Activity => "activity",
+        TaskKind::Travel => "travel",
+        TaskKind::Growth => "growth",
+        TaskKind::Blackcat => "blackcat",
+    }
+}
+
+pub fn parse_task_kind(key: &str) -> Option<TaskKind> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "token" => Some(TaskKind::Token),
+        "checkin" => Some(TaskKind::Checkin),
+        "activity" => Some(TaskKind::Activity),
+        "travel" => Some(TaskKind::Travel),
+        "growth" => Some(TaskKind::Growth),
+        "night" | "blackcat" => Some(TaskKind::Blackcat),
+        _ => None,
+    }
+}
+
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub web_dir: Option<PathBuf>,
+    pub started_at: DateTime<Utc>,
+    pub store: Arc<SqliteWalStore>,
+    pub creds: Arc<CredentialFileStore>,
+    pub egress: InProcessEgress,
+    pub egress_guard: Arc<EgressGuard>,
+    pub spool: Arc<DispatchSpool>,
+    pub auth: Arc<AdminAuth>,
+    pub pairing: Arc<PairingManager>,
+    pub sysmon: Arc<SystemMonitor>,
+    pub mobile_tls: Arc<MobileTlsManager>,
+    pub runtime: Arc<RwLock<ControlRuntime>>,
+    pub routing_tx: broadcast::Sender<RoutingEvent>,
+    pub mobile_revoke_tx: broadcast::Sender<String>,
+    pub gateway_sem: Arc<Semaphore>,
+    pub auth_sem: Arc<Semaphore>,
+    pub upstream: LiveUpstreamClient,
+    pub no_auto_upstream: Arc<AtomicBool>,
+    pub panel_upstream_calls: AtomicU64,
+    pub local_gateway_echo: bool,
+    pub binary_sha256: String,
+    pub restart_requested: Arc<AtomicBool>,
+    pub shutdown_notify: Arc<Notify>,
+}
+
+impl AppState {
+    pub fn open(
+        data_dir: PathBuf,
+        web_dir: Option<PathBuf>,
+        config: AppConfig,
+        mobile_port: u16,
+    ) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data_dir: {e}"))?;
+        let db_path = if PathBuf::from(&config.state_file).is_absolute() {
+            PathBuf::from(&config.state_file)
+        } else {
+            data_dir.join(&config.state_file)
+        };
+        let store =
+            Arc::new(SqliteWalStore::open(&db_path).map_err(|e| format!("sqlite open: {e}"))?);
+        let creds =
+            Arc::new(CredentialFileStore::new(&data_dir).map_err(|e| format!("creds open: {e}"))?);
+        let egress = InProcessEgress::new();
+        let egress_guard = Arc::new(EgressGuard::new(GuardConfig::default()));
+        let spool_dir = data_dir.join("tmp");
+        let spool = Arc::new(
+            DispatchSpool::open(&spool_dir, SpoolQuota::default())
+                .map_err(|e| format!("spool init: {e}"))?,
+        );
+        let auth = Arc::new(
+            AdminAuth::open(data_dir.join("password.json"))
+                .map_err(|e| format!("auth init: {e}"))?,
+        );
+        let pairing = Arc::new(PairingManager::new());
+        if let Ok(Some(dev_bytes)) = store.get(MOBILE_DEVICES_KV_KEY) {
+            if let Ok(devs) = serde_json::from_slice::<Vec<PairedDevice>>(&dev_bytes) {
+                pairing.load_devices(devs, Utc::now());
+            }
+        }
+        let sysmon = Arc::new(SystemMonitor::new(&data_dir, 1024 * 1024 * 1024));
+        let mobile_tls = Arc::new(
+            MobileTlsManager::open(data_dir.join("mobile-tls"))
+                .map_err(|e| format!("mobile tls init: {e}"))?,
+        );
+
+        let mut persisted = match store
+            .get(RUNTIME_KV_KEY)
+            .map_err(|e| format!("kv read: {e}"))?
+        {
+            Some(bytes) => {
+                serde_json::from_slice::<PersistedRuntime>(&bytes).unwrap_or_else(|_| {
+                    PersistedRuntime::default_with_config(config.clone(), mobile_port)
+                })
+            }
+            None => PersistedRuntime::default_with_config(config.clone(), mobile_port),
+        };
+        let db_rev = store.revision().unwrap_or(1).max(1);
+        if persisted.revision < db_rev {
+            persisted.revision = db_rev;
+        }
+        if persisted.hourly_requests_24h.len() != 24 {
+            persisted.hourly_requests_24h = vec![0; 24];
+        }
+        let max_concurrent = persisted.settings.max_concurrent.max(1) as usize;
+        let log_seq = persisted.logs.len() as u64 + 1;
+        let now = Utc::now();
+        let mut runtime = ControlRuntime {
+            data: persisted,
+            pool: AccountPool::default(),
+            restrict_gate: RestrictGate::new(),
+            waf_gate: WafIpGate::default(),
+            refresh_queue: RefreshQueue::default(),
+            daily_plan: None,
+            deletion_plans: HashMap::new(),
+            oauth_sessions: HashMap::new(),
+            host_history: HostHistory::default(),
+            recent_req_timestamps: VecDeque::new(),
+            last_cst_day: cst_date(now),
+            active_streams: 0,
+            log_seq,
+        };
+        runtime.sync_account_pool();
+        runtime.record_credit_snapshot(now);
+        if runtime.data.tasks.iter().all(|t| t.schedule_slots.is_empty()) {
+            runtime.rebuild_schedule_slots(now);
+        }
+        runtime.evaluate_task_windows(now);
+        runtime.sort_models_by_usage();
+        runtime.sort_logs(now);
+        // Prime host & process CPU/NIC baselines cleanly.
+        sysmon.prime_baselines();
+        let snap = sysmon.sample(now.timestamp());
+        runtime.host_history.mem_total_mb = snap.host_mem_total_mb;
+        runtime.host_history.push(
+            snap.host_cpu_percent,
+            snap.host_mem_used_mb,
+            snap.net_up_kbps,
+            snap.net_down_kbps,
+        );
+
+        let binary_sha256 = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|bytes| {
+                let digest = Sha256::digest(&bytes);
+                digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            })
+            .unwrap_or_default();
+
+        let (routing_tx, _) = broadcast::channel(128);
+        let (mobile_revoke_tx, _) = broadcast::channel(32);
+        let local_gateway_echo = std::env::var("WB_LOCAL_GATEWAY_ECHO")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let state = Arc::new(Self {
+            data_dir,
+            web_dir,
+            started_at: now,
+            store,
+            creds,
+            egress,
+            egress_guard,
+            spool,
+            auth,
+            pairing,
+            sysmon,
+            mobile_tls,
+            runtime: Arc::new(RwLock::new(runtime)),
+            routing_tx,
+            mobile_revoke_tx,
+            gateway_sem: Arc::new(Semaphore::new(max_concurrent)),
+            auth_sem: Arc::new(Semaphore::new(4)),
+            upstream: LiveUpstreamClient::new(),
+            no_auto_upstream: Arc::new(AtomicBool::new(false)),
+            panel_upstream_calls: AtomicU64::new(0),
+            local_gateway_echo,
+            binary_sha256,
+            restart_requested: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
+        });
+        state.persist_runtime()?;
+        Ok(state)
+    }
+
+    pub fn persist_runtime(&self) -> Result<u64, String> {
+        let bytes = {
+            let rt = self.runtime.read();
+            serde_json::to_vec(&rt.data).map_err(|e| format!("serialize runtime: {e}"))?
+        };
+        let rev = self
+            .store
+            .put(RUNTIME_KV_KEY, &bytes)
+            .map_err(|e| format!("sqlite put: {e}"))?;
+        let mut rt = self.runtime.write();
+        rt.data.revision = rev;
+        Ok(rev)
+    }
+
+    pub fn persist_devices(&self) -> Result<(), String> {
+        let devices = self.pairing.export_devices();
+        let bytes = serde_json::to_vec(&devices).map_err(|e| format!("serialize devices: {e}"))?;
+        self.store
+            .put(MOBILE_DEVICES_KV_KEY, &bytes)
+            .map_err(|e| format!("sqlite put devices: {e}"))?;
+        Ok(())
+    }
+
+    pub fn panel_upstream_call_count(&self) -> u64 {
+        self.panel_upstream_calls.load(Ordering::Relaxed)
+    }
+}
+
+fn default_tasks() -> Vec<ManagedTask> {
+    vec![
+        ManagedTask {
+            key: "token".into(),
+            name: "访问令牌续期".into(),
+            meaning: "提前刷新即将过期的上游访问令牌，仅由系统自动执行。".into(),
+            off_win: "08:00–24:00".into(),
+            owl: 33.3,
+            oww: 66.7,
+            sys_win: "09:00–23:00".into(),
+            wl: 37.5,
+            ww: 58.3,
+            rec_win: None,
+            rec_wl: None,
+            rec_ww: None,
+            processed: 0,
+            total: 0,
+            skip: 0,
+            fail: 0,
+            duration: "—".into(),
+            state: "无权限".into(),
+            tone: "s4".into(),
+            display_state: "no_permission".into(),
+            in_window: false,
+            in_sys_window: false,
+            in_rec_window: false,
+            sys_lit: false,
+            rec_lit: false,
+            is_active: false,
+            waiting_claim: 0,
+            isolated: 0,
+            disabled_count: 0,
+            planned_at: 0,
+            pending_accounts: 0,
+            prev: "昨日 0/0".into(),
+            schedule_slots: Vec::new(),
+        },
+        ManagedTask {
+            key: "checkin".into(),
+            name: "每日定时签到".into(),
+            meaning: "按官方签到开放窗口错峰完成账号签到与基础积分领取。".into(),
+            off_win: "00:00–24:00".into(),
+            owl: 0.0,
+            oww: 100.0,
+            sys_win: "07:30–22:30".into(),
+            wl: 31.25,
+            ww: 62.5,
+            rec_win: None,
+            rec_wl: None,
+            rec_ww: None,
+            processed: 0,
+            total: 0,
+            skip: 0,
+            fail: 0,
+            duration: "—".into(),
+            state: "待执行".into(),
+            tone: "s4".into(),
+            display_state: "waiting".into(),
+            in_window: false,
+            in_sys_window: false,
+            in_rec_window: false,
+            sys_lit: false,
+            rec_lit: false,
+            is_active: false,
+            waiting_claim: 0,
+            isolated: 0,
+            disabled_count: 0,
+            planned_at: 0,
+            pending_accounts: 0,
+            prev: "昨日 0/0".into(),
+            schedule_slots: Vec::new(),
+        },
+        ManagedTask {
+            key: "activity".into(),
+            name: "每日活跃上报".into(),
+            meaning: "维持每日活跃心跳并在成功后统一入队校准余额。".into(),
+            off_win: "06:00–23:30".into(),
+            owl: 25.0,
+            oww: 72.9,
+            sys_win: "07:30–22:30".into(),
+            wl: 31.25,
+            ww: 62.5,
+            rec_win: None,
+            rec_wl: None,
+            rec_ww: None,
+            processed: 0,
+            total: 0,
+            skip: 0,
+            fail: 0,
+            duration: "—".into(),
+            state: "待执行".into(),
+            tone: "s4".into(),
+            display_state: "waiting".into(),
+            in_window: false,
+            in_sys_window: false,
+            in_rec_window: false,
+            sys_lit: false,
+            rec_lit: false,
+            is_active: false,
+            waiting_claim: 0,
+            isolated: 0,
+            disabled_count: 0,
+            planned_at: 0,
+            pending_accounts: 0,
+            prev: "昨日 0/0".into(),
+            schedule_slots: Vec::new(),
+        },
+        ManagedTask {
+            key: "travel".into(),
+            name: "猫猫旅行状态".into(),
+            meaning: "一段派出旅行，二段（虚线）在回收窗自动收取奖励积分。".into(),
+            off_win: "06:00–23:30".into(),
+            owl: 25.0,
+            oww: 72.9,
+            sys_win: "07:30–11:30".into(),
+            wl: 31.25,
+            ww: 16.7,
+            rec_win: Some("15:30–22:30".into()),
+            rec_wl: Some(64.6),
+            rec_ww: Some(29.2),
+            processed: 0,
+            total: 0,
+            skip: 0,
+            fail: 0,
+            duration: "—".into(),
+            state: "待执行".into(),
+            tone: "s4".into(),
+            display_state: "waiting".into(),
+            in_window: false,
+            in_sys_window: false,
+            in_rec_window: false,
+            sys_lit: false,
+            rec_lit: false,
+            is_active: false,
+            waiting_claim: 0,
+            isolated: 0,
+            disabled_count: 0,
+            planned_at: 0,
+            pending_accounts: 0,
+            prev: "昨日 0/0".into(),
+            schedule_slots: Vec::new(),
+        },
+        ManagedTask {
+            key: "growth".into(),
+            name: "成长任务".into(),
+            meaning: "自动完成周期性成长里程碑并在完成后触发余额刷新。".into(),
+            off_win: "00:00–24:00".into(),
+            owl: 0.0,
+            oww: 100.0,
+            sys_win: "01:30–23:59".into(),
+            wl: 6.25,
+            ww: 93.75,
+            rec_win: None,
+            rec_wl: None,
+            rec_ww: None,
+            processed: 0,
+            total: 0,
+            skip: 0,
+            fail: 0,
+            duration: "—".into(),
+            state: "待执行".into(),
+            tone: "s4".into(),
+            display_state: "waiting".into(),
+            in_window: false,
+            in_sys_window: false,
+            in_rec_window: false,
+            sys_lit: false,
+            rec_lit: false,
+            is_active: false,
+            waiting_claim: 0,
+            isolated: 0,
+            disabled_count: 0,
+            planned_at: 0,
+            pending_accounts: 0,
+            prev: "昨日 0/0".into(),
+            schedule_slots: Vec::new(),
+        },
+        ManagedTask {
+            key: "night".into(),
+            name: "夜猫子对话".into(),
+            meaning: "在夜间低峰时段执行轻量对话保活，避开白昼高峰。".into(),
+            off_win: "22:00–次日 07:00".into(),
+            owl: 0.0,
+            oww: 29.2,
+            sys_win: "23:00–次日 08:00".into(),
+            wl: 0.0,
+            ww: 33.3,
+            rec_win: None,
+            rec_wl: None,
+            rec_ww: None,
+            processed: 0,
+            total: 0,
+            skip: 0,
+            fail: 0,
+            duration: "—".into(),
+            state: "休眠".into(),
+            tone: "s4".into(),
+            display_state: "dormant".into(),
+            in_window: false,
+            in_sys_window: false,
+            in_rec_window: false,
+            sys_lit: false,
+            rec_lit: false,
+            is_active: false,
+            waiting_claim: 0,
+            isolated: 0,
+            disabled_count: 0,
+            planned_at: 0,
+            pending_accounts: 0,
+            prev: "上周期 0/0".into(),
+            schedule_slots: Vec::new(),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_account_name_strips_area_code_and_preserves_masked_stars() {
+        assert_eq!(normalize_account_name("+85291234567"), "91234567");
+        assert_eq!(normalize_account_name("+86 138****1234"), "138****1234");
+        assert_eq!(normalize_account_name("+86-13912345678"), "13912345678");
+        assert_eq!(normalize_account_name("138****1234"), "138****1234");
+        assert_eq!(normalize_account_name("152****9"), "152****9");
+        assert_eq!(normalize_account_name("008613800138000"), "13800138000");
+    }
+
+    #[test]
+    fn log_normalization_and_task_window_parity() {
+        assert_eq!(canonical_log_category("任务"), "任务执行");
+        assert_eq!(canonical_log_category("account_state"), "账号状态");
+        assert_eq!(canonical_log_category("订阅刷新"), "节点订阅");
+        assert_eq!(canonical_log_category("网关路由"), "网关路由");
+        assert_eq!(canonical_log_category("unknown"), "系统维护");
+
+        assert_eq!(canonical_log_meta("s0"), ("完成", "INFO"));
+        assert_eq!(canonical_log_meta("s1"), ("异常", "ERROR"));
+        assert_eq!(canonical_log_meta("s2"), ("告警", "WARN"));
+        assert_eq!(canonical_log_meta("s3"), ("执行中", "INFO"));
+        assert_eq!(canonical_log_meta("s5"), ("等待中", "INFO"));
+
+        assert_eq!(
+            sanitize_log_text("账号自动隔离停用: +85265041046"),
+            "账号自动隔离停用: 65041046"
+        );
+    }
+
+    #[test]
+    fn task_windows_labels_colors_and_travel_recovery_match_spec() {
+        use chrono::TimeZone;
+        let mut rt = ControlRuntime {
+            data: PersistedRuntime::default_with_config(AppConfig::default(), 27864),
+            pool: AccountPool::default(),
+            restrict_gate: RestrictGate::default(),
+            waf_gate: WafIpGate::default(),
+            refresh_queue: RefreshQueue::default(),
+            daily_plan: None,
+            deletion_plans: HashMap::new(),
+            oauth_sessions: HashMap::new(),
+            host_history: HostHistory::default(),
+            recent_req_timestamps: VecDeque::new(),
+            last_cst_day: cst_date(Utc::now()),
+            active_streams: 0,
+            log_seq: 1,
+        };
+        let now_midday = Utc.with_ymd_and_hms(2026, 12, 19, 5, 0, 0).unwrap(); // 13:00 CST (travel out of sys & rec)
+        let now_morning = Utc.with_ymd_and_hms(2026, 12, 19, 1, 30, 0).unwrap(); // 09:30 CST (travel sys)
+        let now_rec = Utc.with_ymd_and_hms(2026, 12, 19, 8, 30, 0).unwrap(); // 16:30 CST (travel rec)
+
+        let a_ok = ManagedAccount::new("u_ok".into(), "正常".into(), AccountRealm::CnPersonal, "healthy");
+        let a_iso = ManagedAccount::new("u_iso".into(), "隔离".into(), AccountRealm::CnPersonal, "locked");
+        let mut a_dis = ManagedAccount::new("u_dis".into(), "停用".into(), AccountRealm::CnPersonal, "disabled");
+        a_dis.disabled = true;
+        rt.data.accounts = vec![a_ok, a_iso, a_dis];
+        rt.rebuild_schedule_slots(now_morning);
+        rt.evaluate_task_windows(now_morning);
+
+        let token = rt.data.tasks.iter().find(|t| t.key == "token").unwrap();
+        assert_eq!(token.name, "访问令牌续期");
+        assert_eq!(token.state, "无权限");
+        assert_eq!(token.tone, "s4");
+        assert!(!token.sys_lit);
+        assert_eq!(token.isolated, 1);
+        assert_eq!(token.disabled_count, 1);
+        assert_eq!(token.skip, 0);
+
+        // Travel sys window lit at 09:30 CST
+        let travel_m = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
+        assert_eq!(travel_m.name, "猫猫旅行状态");
+        assert!(travel_m.sys_lit);
+        assert!(!travel_m.rec_lit);
+
+        // Travel out of both windows at 13:00 CST -> neither lit
+        rt.evaluate_task_windows(now_midday);
+        let travel_mid = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
+        assert!(!travel_mid.sys_lit);
+        assert!(!travel_mid.rec_lit);
+
+        // Travel waiting_claim during 16:30 CST recovery window -> rec_lit true, blue s5
+        {
+            let tr = rt.data.tasks.iter_mut().find(|t| t.key == "travel").unwrap();
+            for s in &mut tr.schedule_slots {
+                if s.uid == "u_ok" {
+                    s.state = "waiting_claim".into();
+                }
+            }
+        }
+        rt.evaluate_task_windows(now_rec);
+        let travel_r = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
+        assert!(travel_r.rec_lit);
+        assert_eq!(travel_r.waiting_claim, 1);
+
+        // Non-travel task must never expose waiting_claim
+        {
+            let ck = rt.data.tasks.iter_mut().find(|t| t.key == "checkin").unwrap();
+            for s in &mut ck.schedule_slots {
+                if s.uid == "u_ok" {
+                    s.state = "waiting_claim".into();
+                }
+            }
+        }
+        rt.evaluate_task_windows(now_rec);
+        let ck = rt.data.tasks.iter().find(|t| t.key == "checkin").unwrap();
+        assert_eq!(ck.waiting_claim, 0);
+        assert_eq!(canonical_status_tone("running"), "s3");
+        assert_eq!(canonical_status_tone("waiting_claim"), "s5");
+        assert_eq!(canonical_status_tone("skipped"), "s2");
+        assert_eq!(canonical_status_tone("isolated"), "s1");
+        assert_eq!(canonical_status_tone("disabled"), "s4");
+        assert_eq!(canonical_status_tone("no_permission"), "s4");
+    }
+}

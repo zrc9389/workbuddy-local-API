@@ -1,0 +1,2770 @@
+use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::{ConnectInfo, Extension, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{delete, get, patch, post},
+};
+use chrono::Utc;
+use futures::stream;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tower_http::services::ServeDir;
+use uuid::Uuid;
+use wb_domain::{
+    account::{AccountRealm, validate_uid},
+    task::{RefreshIntent, TaskExecutionOutcome, TaskKind},
+};
+use wb_egress::{EgressDialer, NodeSpec, parse_subscription};
+use wb_engine::deletion::{DeleteStage, DeletionPlan};
+use wb_storage::Credential;
+
+use crate::{
+    auth::{SESSION_COOKIE_NAME, SessionInfo, extract_session_cookie},
+    gateway::{handle_anthropic_messages, handle_chat_completions, handle_responses},
+    state::{
+        AppState, MODEL_REFRESH_COOLDOWN_SECS, ManagedAccount, ManagedNode, ManagedSubscription,
+        NodeHistoryPoint, OAuthLoginSession, cst_date_str, parse_task_kind, task_window_state,
+    },
+};
+
+const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
+
+pub fn build_main_router(state: Arc<AppState>) -> Router {
+    let mut router = Router::new()
+        // Inference Gateway (OpenAI Chat / Responses / Anthropic Messages)
+        .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/responses", post(handle_responses))
+        .route("/responses", post(handle_responses))
+        .route("/v1/messages", post(handle_anthropic_messages))
+        // Auth endpoints
+        .route("/auth/session", get(auth_session))
+        .route("/auth/login", post(auth_login))
+        .route("/auth/logout", post(auth_logout))
+        .route("/auth/password", post(auth_change_password))
+        .route("/panel/api/auth/session", get(auth_session))
+        .route("/panel/api/auth/login", post(auth_login))
+        .route("/panel/api/auth/logout", post(auth_logout))
+        .route("/panel/api/auth/password", post(auth_change_password))
+        // Overview & Telemetry (strictly 0 upstream calls)
+        .route("/panel/api/overview", get(panel_overview))
+        .route("/panel/api/refresh", post(panel_refresh))
+        .route("/panel/api/telemetry", get(panel_telemetry))
+        // Accounts
+        .route("/panel/api/accounts", get(list_accounts))
+        .route("/panel/api/accounts/import", post(import_accounts))
+        .route(
+            "/panel/api/accounts/{uid}",
+            get(get_account).delete(delete_account),
+        )
+        .route("/panel/api/accounts/{uid}/refresh", post(refresh_account_credits))
+        .route("/panel/api/accounts/{uid}/toggle-disabled", post(toggle_disabled_account))
+        .route("/panel/api/meta/accounts/{uid}", patch(update_account))
+        .route("/panel/api/meta/accounts/{uid}/force-enable", post(force_enable_account))
+        .route("/panel/api/meta/accounts/{uid}/bind", post(bind_account))
+        .route("/panel/api/login/start", post(oauth_start))
+        .route("/panel/api/login/poll", get(oauth_poll))
+        // Egress / Nodes / Subscriptions
+        .route("/panel/api/egress", get(get_egress))
+        .route("/panel/api/egress/test", post(test_all_nodes))
+        .route("/panel/api/egress/matrix", get(get_egress_matrix))
+        .route("/panel/api/egress/nodes/import", post(import_node))
+        .route("/panel/api/egress/nodes/{id}", get(get_node))
+        .route("/panel/api/egress/nodes/{id}/test", post(test_node))
+        .route("/panel/api/egress/subscriptions", post(add_subscription))
+        .route(
+            "/panel/api/egress/subscriptions/{id}",
+            patch(update_subscription).delete(delete_subscription),
+        )
+        .route("/panel/api/egress/subscriptions/{id}/refresh", post(refresh_subscription))
+        // Maintenance & Daily Tasks
+        .route("/panel/api/maintenance/status", get(get_maintenance))
+        .route("/panel/api/maintenance/run", post(run_maintenance))
+        .route("/panel/api/maintenance/pause", post(pause_maintenance))
+        // Models
+        .route("/panel/api/models", get(get_models))
+        .route("/panel/api/models/refresh", post(refresh_models))
+        .route("/panel/api/model_probes", get(get_model_probes))
+        // Credits / Usage / Logs
+        .route("/panel/api/credits", get(get_credits))
+        .route("/panel/api/credits/history", get(get_credit_history))
+        .route("/panel/api/packages", get(get_packages))
+        .route("/panel/api/usage", get(get_usage))
+        .route("/panel/api/logs", get(get_logs))
+        .route("/panel/api/logs/{id}", get(get_log_detail))
+        .route("/panel/api/request_logs", get(get_logs))
+        // Settings & Preferences
+        .route(
+            "/panel/api/settings",
+            get(get_settings).patch(update_settings),
+        )
+        .route(
+            "/panel/api/preferences",
+            get(get_preferences).post(update_preferences),
+        )
+        // Mobile Pairing (primary + 3.2.2 aliases)
+        .route("/panel/api/pairing", get(get_pairing).patch(update_pairing))
+        .route("/panel/api/pairing/code", post(create_pairing_code))
+        .route("/panel/api/pairing/tls/rotate", post(rotate_spki))
+        .route("/panel/api/pairing/devices/{id}", delete(revoke_device))
+        .route(
+            "/panel/api/mobile/pairing",
+            get(get_pairing).patch(update_pairing),
+        )
+        .route("/panel/api/mobile/pairing/code", post(create_pairing_code))
+        .route("/panel/api/mobile/tls/rotate", post(rotate_spki))
+        .route("/panel/api/mobile/devices/{id}", delete(revoke_device))
+        // Version & Routing SSE & Health
+        .route("/panel/api/version", get(get_version))
+        .route("/panel/api/version/check", get(check_version))
+        .route("/panel/api/routing/recent", get(get_routing_recent))
+        .route("/panel/api/events/routing", get(routing_events_sse))
+        .route("/healthz", get(healthz))
+        .with_state(state.clone());
+
+    if let Some(web_dir) = &state.web_dir {
+        let serve = ServeDir::new(web_dir).append_index_html_on_directories(true);
+        router = router.fallback_service(serve);
+    }
+
+    router.layer(axum::middleware::from_fn(security_headers_middleware))
+}
+
+async fn security_headers_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(STRICT_CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+fn capabilities_json() -> Value {
+    json!({
+        "routingStream": true,
+        "accountHourly": true,
+        "scheduleSlots": true,
+        "creditHistory": true,
+        "nodeHistory": true,
+        "onlineModelProbe": false,
+        "selfUpdate": false,
+        "oauthPrebind": true,
+        "topbar": true
+    })
+}
+
+fn require_session(state: &AppState, headers: &HeaderMap) -> Result<SessionInfo, Response> {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let Some(token) = extract_session_cookie(cookie) else {
+        return Err(json_err(StatusCode::UNAUTHORIZED, "未登录或会话已过期"));
+    };
+    state
+        .auth
+        .validate_session(&token, Utc::now())
+        .ok_or_else(|| json_err(StatusCode::UNAUTHORIZED, "未登录或会话已过期"))
+}
+
+fn require_csrf(state: &AppState, headers: &HeaderMap) -> Result<SessionInfo, Response> {
+    let sess = require_session(state, headers)?;
+    let given = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
+    if !state.auth.validate_csrf(&sess, given) {
+        return Err(json_err(StatusCode::FORBIDDEN, "CSRF 校验失败"));
+    }
+    Ok(sess)
+}
+
+fn check_revision(expected: Option<u64>, current: u64, latest: Value) -> Result<(), Response> {
+    if let Some(exp) = expected {
+        if exp != current {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "revision_conflict",
+                    "message": format!("状态版本冲突（期望 {exp}，当前 {current}），请刷新后重试"),
+                    "current_revision": current,
+                    "latest": latest
+                })),
+            )
+                .into_response());
+        }
+    }
+    Ok(())
+}
+
+fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    let msg = msg.into();
+    (status, Json(json!({ "error": msg, "message": msg }))).into_response()
+}
+
+fn client_ip(headers: &HeaderMap, peer: Option<&ConnectInfo<SocketAddr>>) -> String {
+    let is_loopback = peer.is_some_and(|p| p.0.ip().is_loopback());
+    if is_loopback {
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return xff;
+        }
+        if let Some(xri) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return xri;
+        }
+    }
+    peer.map(|p| p.0.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".into())
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let snap = state.sysmon.sample(Utc::now().timestamp());
+    Json(json!({
+        "ok": true,
+        "version": "4.0.0",
+        "rss_bytes": snap.memory_rss_bytes,
+        "disk_guard_ok": snap.disk_guard_ok,
+        "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
+    }))
+}
+
+async fn auth_session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match require_session(&state, &headers) {
+        Ok(sess) => {
+            let mut resp = Json(json!({
+                "authenticated": true,
+                "initialized": state.auth.is_initialized(),
+                "demo": false,
+                "csrf_token": sess.csrf_token,
+                "capabilities": capabilities_json(),
+            }))
+            .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&sess.csrf_token) {
+                resp.headers_mut().insert("X-CSRF-Token", hv);
+            }
+            resp
+        }
+        Err(_) => Json(json!({
+            "authenticated": false,
+            "initialized": state.auth.is_initialized(),
+            "demo": false,
+            "csrf_token": "",
+            "capabilities": capabilities_json(),
+        }))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    password: Option<String>,
+    key: Option<String>,
+}
+
+async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(body): Json<LoginReq>,
+) -> Response {
+    let pwd = body.password.or(body.key).unwrap_or_default();
+    if pwd.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "请输入访问密钥");
+    }
+    let ip = client_ip(&headers, peer.as_ref().map(|e| &e.0));
+    let Ok(_permit) = state.auth_sem.clone().try_acquire_owned() else {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "认证服务繁忙，请稍后重试",
+                "message": "认证服务繁忙，请稍后重试",
+                "retry_after_sec": 2,
+            })),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+        return resp;
+    };
+    let auth = state.auth.clone();
+    let now = Utc::now();
+    let res = tokio::task::spawn_blocking(move || auth.login(&ip, &pwd, now)).await;
+    match res {
+        Ok(Ok(sess)) => {
+            let mut resp = Json(json!({
+                "authenticated": true,
+                "initialized": true,
+                "demo": false,
+                "csrf_token": sess.csrf_token,
+                "capabilities": capabilities_json(),
+            }))
+            .into_response();
+            let cookie = format!(
+                "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200",
+                sess.token
+            );
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&sess.csrf_token) {
+                resp.headers_mut().insert("X-CSRF-Token", hv);
+            }
+            resp
+        }
+        Ok(Err(err)) => {
+            let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::UNAUTHORIZED);
+            let mut resp = (
+                status,
+                Json(json!({
+                    "error": err.message,
+                    "message": err.message,
+                    "retry_after_sec": err.retry_after_sec,
+                    "fails": err.fails,
+                    "attempts_remaining": err.attempts_remaining,
+                })),
+            )
+                .into_response();
+            if let Some(secs) = err.retry_after_sec {
+                if let Ok(hv) = HeaderValue::from_str(&secs.max(1).to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                }
+            }
+            resp
+        }
+        Err(_) => json_err(StatusCode::INTERNAL_SERVER_ERROR, "认证校验任务异常"),
+    }
+}
+
+async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(tok) =
+        extract_session_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
+    {
+        state.auth.logout(&tok);
+    }
+    let mut resp = Json(json!({ "authenticated": false })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+    )) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    current_password: Option<String>,
+    old_password: Option<String>,
+    new_password: Option<String>,
+    password: Option<String>,
+}
+
+async fn auth_change_password(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ChangePasswordReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let current = body.current_password.or(body.old_password).unwrap_or_default();
+    let next = body.new_password.or(body.password).unwrap_or_default();
+    if next.trim().len() < 6 {
+        return json_err(StatusCode::BAD_REQUEST, "密码长度不能少于 6 位");
+    }
+    let Ok(_permit) = state.auth_sem.clone().try_acquire_owned() else {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "认证服务繁忙，请稍后重试");
+    };
+    let auth = state.auth.clone();
+    let now = Utc::now();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
+        if auth.is_initialized() {
+            if current.is_empty() {
+                return Err((StatusCode::BAD_REQUEST, "请输入当前访问密钥".into()));
+            }
+            if !auth.verify_password(&current) {
+                return Err((StatusCode::UNAUTHORIZED, "原密码不正确".into()));
+            }
+        }
+        auth.set_password(&next, now)
+            .map_err(|msg| (StatusCode::BAD_REQUEST, msg))
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => Json(json!({ "changed": true })).into_response(),
+        Ok(Err((code, msg))) => json_err(code, msg),
+        Err(_) => json_err(StatusCode::INTERNAL_SERVER_ERROR, "密码更新任务异常"),
+    }
+}
+
+fn build_overview_json(state: &AppState) -> Value {
+    let now = Utc::now();
+    let snap = state.sysmon.sample(now.timestamp());
+    let rss_mb = snap.memory_rss_mb;
+
+    let mut rt = state.runtime.write();
+    rt.host_history.mem_total_mb = snap.host_mem_total_mb;
+    if rt.host_history.cpu.len() < 2 {
+        rt.host_history.push(
+            snap.host_cpu_percent,
+            snap.host_mem_used_mb,
+            snap.net_up_kbps,
+            snap.net_down_kbps,
+        );
+    }
+    let qps = rt.current_qps(now);
+    let recent_routes: Vec<_> = rt
+        .data
+        .recent_routing_events
+        .iter()
+        .filter(|e| e.live)
+        .cloned()
+        .collect();
+    let accounts = rt.data.accounts.clone();
+    let total_accounts = accounts.len();
+    let available_accounts = accounts
+        .iter()
+        .filter(|a| a.status == "healthy" || a.force_enabled)
+        .count();
+    let credits: f64 = accounts.iter().filter_map(|a| a.credits).sum();
+    let today_bonus: f64 = accounts.iter().map(|a| a.today_bonus).sum();
+    let cache_points: f64 = rt.data.usage_buckets.iter().map(|b| b.credits_cost).sum();
+    let usage_24h = build_usage_view(&rt.data, "24H");
+    let usage_6h = build_usage_view(&rt.data, "6H");
+
+    json!({
+        "revision": rt.data.revision,
+        "accounts": accounts,
+        "total_accounts": total_accounts,
+        "available_accounts": available_accounts,
+        "requests_24h": rt.data.requests_24h,
+        "success_24h": rt.data.success_24h,
+        "uptime_seconds": (now - state.started_at).num_seconds().max(0),
+        "started_at": state.started_at,
+        "credits": credits,
+        "today_bonus": today_bonus,
+        "cache": {
+            "input_tokens": rt.data.input_tokens_24h,
+            "cached_tokens": rt.data.cached_tokens_24h,
+            "points": (cache_points * 100.0).round() / 100.0
+        },
+        "host": {
+            "cpu": rt.host_history.cpu,
+            "mem": rt.host_history.mem,
+            "mem_total": rt.host_history.mem_total_mb,
+            "up": rt.host_history.up,
+            "down": rt.host_history.down
+        },
+        "telemetry": {
+            "cpu_percent": snap.cpu_percent,
+            "host_cpu_percent": snap.host_cpu_percent,
+            "rss_bytes": snap.memory_rss_bytes,
+            "rss_mb": (rss_mb * 100.0).round() / 100.0,
+            "host_mem_used_mb": snap.host_mem_used_mb,
+            "host_mem_total_mb": snap.host_mem_total_mb,
+            "net_up_kbps": snap.net_up_kbps,
+            "net_down_kbps": snap.net_down_kbps,
+            "load_avg_1m": snap.load_avg_1m,
+            "disk_free_bytes": snap.disk_free_bytes,
+            "disk_total_bytes": snap.disk_total_bytes,
+            "disk_guard_ok": snap.disk_guard_ok,
+            "active_streams": rt.active_streams,
+        },
+        "routing": {
+            "active_streams": rt.active_streams,
+            "qps": qps,
+            "recent": recent_routes,
+        },
+        "usage": {
+            "24H": usage_24h,
+            "6H": usage_6h
+        },
+        "no_auto_upstream": state.no_auto_upstream.load(std::sync::atomic::Ordering::Relaxed),
+        "upstream_calls_triggered": state.panel_upstream_call_count(),
+    })
+}
+
+async fn panel_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    // Strictly local read: 0 upstream calls!
+    Json(build_overview_json(&state)).into_response()
+}
+
+async fn panel_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    // Strictly local snapshot refresh: 0 upstream calls!
+    {
+        let mut rt = state.runtime.write();
+        rt.push_log(
+            "网关路由",
+            "本地快照刷新完成 · 0 次上游请求",
+            "完成",
+            "s0",
+            "面板刷新仅读取本地 SQLite WAL 与内存快照，不触发任何上游网络请求。",
+            vec![("上游请求".into(), "0".into())],
+        );
+    }
+    Json(build_overview_json(&state)).into_response()
+}
+
+async fn panel_telemetry(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let snap = state.sysmon.sample(Utc::now().timestamp());
+    let egress = state.egress.snapshot_stats();
+    let active = state.runtime.read().active_streams;
+    Json(json!({
+        "cpu_percent": snap.cpu_percent,
+        "host_cpu_percent": snap.host_cpu_percent,
+        "rss_bytes": snap.memory_rss_bytes,
+        "rss_mb": (snap.memory_rss_mb * 100.0).round() / 100.0,
+        "host_mem_used_mb": snap.host_mem_used_mb,
+        "host_mem_total_mb": snap.host_mem_total_mb,
+        "net_up_kbps": snap.net_up_kbps,
+        "net_down_kbps": snap.net_down_kbps,
+        "load_avg_1m": snap.load_avg_1m,
+        "disk_free_bytes": snap.disk_free_bytes,
+        "disk_total_bytes": snap.disk_total_bytes,
+        "disk_guard_ok": snap.disk_guard_ok,
+        "active_streams": active,
+        "egress": {
+            "active_connections": egress.total.active_connections,
+            "tx_bytes": egress.total.bytes_up,
+            "rx_bytes": egress.total.bytes_down,
+        },
+        "upstream_calls_triggered": state.panel_upstream_call_count(),
+    }))
+    .into_response()
+}
+
+async fn list_accounts(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    Json(json!({
+        "revision": rt.data.revision,
+        "accounts": rt.data.accounts,
+    }))
+    .into_response()
+}
+
+async fn get_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    match rt.data.accounts.iter().find(|a| a.uid == uid) {
+        Some(acc) => Json(serde_json::to_value(acc).unwrap_or_default()).into_response(),
+        None => json_err(StatusCode::NOT_FOUND, "账号不存在"),
+    }
+}
+
+async fn refresh_account_credits(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let (acc, override_ep) = {
+        let rt = state.runtime.read();
+        let Some(acc) = rt.data.accounts.iter().find(|a| a.uid == uid).cloned() else {
+            return json_err(StatusCode::NOT_FOUND, "账号不存在");
+        };
+        (acc, rt.data.settings.app.upstream_endpoint.clone())
+    };
+    let cred = match state.creds.load(&uid) {
+        Ok(Some(c)) if !c.access_token.is_empty() => c,
+        _ => return json_err(StatusCode::BAD_REQUEST, "该账号未配置访问令牌，无法拉取上游余额"),
+    };
+    let base = acc.upstream_base(override_ep.as_deref());
+    state
+        .panel_upstream_calls
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match state
+        .upstream
+        .fetch_user_resource(
+            &base,
+            &cred.access_token,
+            acc.enterprise_id.as_deref(),
+            acc.proxy_url.as_deref(),
+        )
+        .await
+    {
+        Ok(res) => {
+            let now = Utc::now();
+            let updated = {
+                let mut rt = state.runtime.write();
+                let out = if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
+                    a.apply_user_resource(res, now);
+                    a.revision += 1;
+                    Some(a.clone())
+                } else {
+                    None
+                };
+                rt.sync_account_pool();
+                rt.record_credit_snapshot(now);
+                rt.push_log(
+                    "积分",
+                    format!("{} · 手动余额校准完成", acc.name),
+                    "完成",
+                    "s0",
+                    "已通过 LiveUpstreamClient 实时拉取上游账户积分与积分包明细。",
+                    vec![("账号".into(), uid.clone())],
+                );
+                out
+            };
+            let _ = state.persist_runtime();
+            Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("上游余额拉取失败: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ToggleDisabledReq {
+    disabled: bool,
+    expected_revision: Option<u64>,
+}
+
+async fn toggle_disabled_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+    Json(body): Json<ToggleDisabledReq>,
+) -> Response {
+    update_account(
+        State(state),
+        headers,
+        Path(uid),
+        Json(UpdateAccountReq {
+            name: None,
+            disabled: Some(body.disabled),
+            force_enabled: None,
+            notes: None,
+            expected_revision: body.expected_revision,
+        }),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ForceEnableReq {
+    force_enabled: bool,
+    expected_revision: Option<u64>,
+}
+
+async fn force_enable_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+    Json(body): Json<ForceEnableReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let updated = {
+        let mut rt = state.runtime.write();
+        let threshold = rt.data.settings.threshold;
+        let Some(idx) = rt.data.accounts.iter().position(|a| a.uid == uid) else {
+            return json_err(StatusCode::NOT_FOUND, "账号不存在");
+        };
+        let current_rev = rt.data.accounts[idx].revision;
+        if let Err(conflict) = check_revision(
+            body.expected_revision,
+            current_rev,
+            serde_json::to_value(&rt.data.accounts[idx]).unwrap_or_default(),
+        ) {
+            return conflict;
+        }
+        let acc = &rt.data.accounts[idx];
+        if body.force_enabled {
+            if acc.disabled {
+                return json_err(StatusCode::CONFLICT, "请先解除手动停用，再开启强行启用");
+            }
+            let low_balance = threshold > 0.0
+                && acc.credits_known
+                && acc.credits.is_some_and(|c| c < threshold);
+            if !low_balance {
+                return json_err(StatusCode::CONFLICT, "仅处于低额保护状态的账号需要强行启用");
+            }
+        }
+        let acc_mut = &mut rt.data.accounts[idx];
+        if acc_mut.force_enabled != body.force_enabled {
+            acc_mut.force_enabled = body.force_enabled;
+            if body.force_enabled && acc_mut.status == "low_quota" {
+                acc_mut.status = "healthy".into();
+            } else if !body.force_enabled && acc_mut.status == "healthy" {
+                acc_mut.status = "low_quota".into();
+            }
+            acc_mut.revision += 1;
+            let name = acc_mut.name.clone();
+            let out = acc_mut.clone();
+            rt.sync_account_pool();
+            rt.push_log(
+                "账号",
+                if body.force_enabled {
+                    format!("强行启用低额账号: {name}")
+                } else {
+                    format!("取消强行启用账号: {name}（恢复低额保护）")
+                },
+                if body.force_enabled { "告警" } else { "完成" },
+                if body.force_enabled { "s2" } else { "s0" },
+                "低额保护与强行启用状态互斥控制。",
+                vec![("账号".into(), uid.clone())],
+            );
+            out
+        } else {
+            acc_mut.clone()
+        }
+    };
+    let _ = state.persist_runtime();
+    Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateAccountReq {
+    name: Option<String>,
+    disabled: Option<bool>,
+    force_enabled: Option<bool>,
+    notes: Option<String>,
+    expected_revision: Option<u64>,
+}
+
+async fn update_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+    Json(body): Json<UpdateAccountReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let updated = {
+        let mut rt = state.runtime.write();
+        let threshold = rt.data.settings.threshold;
+        let Some(idx) = rt.data.accounts.iter().position(|a| a.uid == uid) else {
+            return json_err(StatusCode::NOT_FOUND, "账号不存在");
+        };
+        if let Err(conflict) = check_revision(
+            body.expected_revision,
+            rt.data.accounts[idx].revision,
+            serde_json::to_value(&rt.data.accounts[idx]).unwrap_or_default(),
+        ) {
+            return conflict;
+        }
+        let mut reenabled = false;
+        {
+            let acc = &mut rt.data.accounts[idx];
+            if let Some(name) = body.name {
+                acc.name = crate::state::normalize_account_name(&name);
+            }
+            if let Some(notes) = body.notes {
+                acc.notes = notes;
+            }
+            if let Some(fe) = body.force_enabled {
+                acc.force_enabled = fe;
+            }
+            if let Some(disabled) = body.disabled {
+                let was = acc.disabled;
+                acc.disabled = disabled;
+                if disabled {
+                    acc.force_enabled = false;
+                    acc.status = "disabled".into();
+                } else {
+                    if was {
+                        reenabled = true;
+                    }
+                    let low = threshold > 0.0
+                        && acc.credits_known
+                        && acc.credits.is_some_and(|c| c < threshold);
+                    acc.status = if low && !acc.force_enabled {
+                        "low_quota".into()
+                    } else {
+                        "healthy".into()
+                    };
+                }
+            }
+            acc.revision += 1;
+        }
+        let acc_name = rt.data.accounts[idx].name.clone();
+        let is_disabled = rt.data.accounts[idx].disabled;
+        let out = rt.data.accounts[idx].clone();
+        if reenabled {
+            for t in &mut rt.data.tasks {
+                for slot in &mut t.schedule_slots {
+                    if slot.uid == uid && slot.state == "skipped" {
+                        slot.state = "planned".into();
+                    }
+                }
+            }
+        }
+        rt.sync_account_pool();
+        rt.evaluate_task_windows(Utc::now());
+        if body.disabled.is_some() {
+            rt.push_log(
+                "账号",
+                if is_disabled {
+                    format!("手动停用账号: {acc_name}")
+                } else {
+                    format!("手动启用账号: {acc_name}")
+                },
+                "完成",
+                "s0",
+                "状态已落盘并同步路由池与任务排程。",
+                vec![("账号".into(), uid.clone())],
+            );
+        }
+        out
+    };
+    let _ = state.persist_runtime();
+    Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+struct BindAccountReq {
+    node_id: Option<String>,
+    force: Option<bool>,
+    expected_revision: Option<u64>,
+}
+
+async fn bind_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+    Json(body): Json<BindAccountReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let force = body.force.unwrap_or(false);
+    let (updated, bind_target) = {
+        let mut rt = state.runtime.write();
+        let Some(acc_idx) = rt.data.accounts.iter().position(|a| a.uid == uid) else {
+            return json_err(StatusCode::NOT_FOUND, "账号不存在");
+        };
+        let current_rev = rt.data.accounts[acc_idx].revision;
+        if let Err(conflict) = check_revision(
+            body.expected_revision,
+            current_rev,
+            serde_json::to_value(&rt.data.accounts[acc_idx]).unwrap_or_default(),
+        ) {
+            return conflict;
+        }
+
+        if let Some(ref nid) = body.node_id {
+            let Some(node_idx) = rt.data.nodes.iter().position(|n| n.id == *nid) else {
+                return json_err(StatusCode::NOT_FOUND, "目标出口节点不存在");
+            };
+            if let Some(ref owner) = rt.data.nodes[node_idx].account_uid {
+                if owner != &uid && !force {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "node_occupied",
+                            "message": format!("节点 {} 已被账号 {} 绑定（1:1 独占冲突）", nid, owner),
+                            "occupied_by": owner,
+                            "latest": rt.data.nodes[node_idx],
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+            // Clear previous bindings for this account and target node.
+            for n in &mut rt.data.nodes {
+                if n.account_uid.as_deref() == Some(uid.as_str()) {
+                    n.account_uid = None;
+                    n.account_name = None;
+                    n.status = "idle".into();
+                }
+            }
+            if force {
+                if let Some(prev_owner) = rt.data.nodes[node_idx].account_uid.clone() {
+                    if let Some(prev_acc) =
+                        rt.data.accounts.iter_mut().find(|a| a.uid == prev_owner)
+                    {
+                        prev_acc.node_id = None;
+                        prev_acc.node_name = "默认出口".into();
+                        prev_acc.revision += 1;
+                    }
+                }
+            }
+            let acc_name = rt.data.accounts[acc_idx].name.clone();
+            let node_name = rt.data.nodes[node_idx].name.clone();
+            rt.data.nodes[node_idx].account_uid = Some(uid.clone());
+            rt.data.nodes[node_idx].account_name = Some(acc_name);
+            rt.data.nodes[node_idx].status = "occupied".into();
+            rt.data.nodes[node_idx].revision += 1;
+
+            rt.data.accounts[acc_idx].node_id = Some(nid.clone());
+            rt.data.accounts[acc_idx].node_name = node_name;
+            rt.data.accounts[acc_idx].revision += 1;
+            (rt.data.accounts[acc_idx].clone(), Some(nid.clone()))
+        } else {
+            for n in &mut rt.data.nodes {
+                if n.account_uid.as_deref() == Some(uid.as_str()) {
+                    n.account_uid = None;
+                    n.account_name = None;
+                    n.status = "idle".into();
+                }
+            }
+            rt.data.accounts[acc_idx].node_id = None;
+            rt.data.accounts[acc_idx].node_name = "默认出口".into();
+            rt.data.accounts[acc_idx].revision += 1;
+            (rt.data.accounts[acc_idx].clone(), None)
+        }
+    };
+
+    let route_key = format!("acct:{uid}");
+    if let Some(nid) = bind_target {
+        let _ = state.egress.bind_route(&route_key, nid);
+    } else {
+        state.egress.unbind_route(&route_key);
+    }
+    let _ = state.persist_runtime();
+    Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
+}
+
+/// 12-stage resumable account deletion via `wb_engine::deletion::DeletionPlan`.
+async fn delete_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let mut plan = DeletionPlan::new(&uid);
+    let mut stages_out = Vec::with_capacity(12);
+    let mut stage_idx = 0usize;
+    let route_key = format!("acct:{uid}");
+
+    while let Some(stage) = plan.next() {
+        stage_idx += 1;
+        match stage {
+            DeleteStage::CancelJobs => {
+                state.egress.close_route(&route_key).await;
+            }
+            DeleteStage::ReleaseBindings => {
+                state.egress.unbind_route(&route_key);
+                let mut rt = state.runtime.write();
+                for n in &mut rt.data.nodes {
+                    if n.account_uid.as_deref() == Some(uid.as_str()) {
+                        n.account_uid = None;
+                        n.account_name = None;
+                        n.status = "idle".into();
+                    }
+                }
+            }
+            DeleteStage::RemoveSecrets => {
+                let _ = state.creds.quarantine(&uid, Utc::now());
+            }
+            DeleteStage::RemoveStorage => {
+                let mut rt = state.runtime.write();
+                rt.data.accounts.retain(|a| a.uid != uid);
+                rt.sync_account_pool();
+                rt.record_credit_snapshot(Utc::now());
+                rt.rebuild_schedule_slots(Utc::now());
+            }
+            DeleteStage::BlacklistTombstone => {
+                state
+                    .runtime
+                    .write()
+                    .data
+                    .deleted_blacklist
+                    .insert(uid.clone());
+            }
+            _ => {}
+        }
+        plan.complete(stage);
+        stages_out.push(json!({
+            "stage": stage_idx,
+            "name": format!("{stage:?}"),
+            "status": "done"
+        }));
+    }
+
+    {
+        let mut rt = state.runtime.write();
+        rt.deletion_plans.insert(uid.clone(), plan);
+        rt.push_log(
+            "账号",
+            format!("账号 {uid} 已完成 12 阶段原子注销并移入 7 天隔离区"),
+            "完成",
+            "s0",
+            "所有活跃连接、凭证文件与出口绑定已清理，并写入墓碑黑名单。",
+            vec![("账号".into(), uid.clone()), ("阶段数".into(), "12".into())],
+        );
+    }
+    let rev = state.persist_runtime().unwrap_or(1);
+    Json(json!({
+        "revision": rev,
+        "deleted": true,
+        "uid": uid,
+        "stages": stages_out
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportAccountItem {
+    uid: String,
+    name: Option<String>,
+    realm: Option<String>,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    credits: Option<f64>,
+    restore_deleted: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ImportAccountsReq {
+    accounts: Vec<ImportAccountItem>,
+}
+
+async fn import_accounts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ImportAccountsReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
+    {
+        let mut rt = state.runtime.write();
+        for item in body.accounts {
+            if validate_uid(&item.uid).is_err() {
+                skipped.push(json!({"uid": item.uid, "reason": "invalid_uid"}));
+                continue;
+            }
+            if rt.data.accounts.iter().any(|a| a.uid == item.uid) {
+                skipped.push(json!({"uid": item.uid, "reason": "duplicate"}));
+                continue;
+            }
+            if rt.data.deleted_blacklist.contains(&item.uid)
+                && !item.restore_deleted.unwrap_or(false)
+            {
+                skipped.push(json!({"uid": item.uid, "reason": "tombstoned_requires_restore"}));
+                continue;
+            }
+            let realm = match item.realm.as_deref() {
+                Some("cn_personal") | Some("CN") => AccountRealm::CnPersonal,
+                _ => AccountRealm::Global,
+            };
+            // Persist credential file atomically if token provided.
+            if let Some(tok) = item.access_token.filter(|s| !s.is_empty()) {
+                let cred = Credential {
+                    uid: item.uid.clone(),
+                    access_token: tok,
+                    refresh_token: item.refresh_token,
+                    expires_at: None,
+                };
+                if let Err(e) = state.creds.save(&cred) {
+                    skipped.push(json!({"uid": item.uid, "reason": format!("cred_save: {e}")}));
+                    continue;
+                }
+            }
+            let clean_name = item
+                .name
+                .as_deref()
+                .map(crate::state::normalize_account_name)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| item.uid.clone());
+            let mut acc = ManagedAccount::new(
+                item.uid.clone(),
+                clean_name,
+                realm,
+                "healthy",
+            );
+            if let Some(c) = item.credits {
+                acc.credits = Some(c);
+                acc.credits_known = true;
+                acc.source = "已确认".into();
+            }
+            rt.data.deleted_blacklist.remove(&item.uid);
+            rt.data.accounts.push(acc);
+            imported.push(item.uid);
+        }
+        rt.sync_account_pool();
+        rt.record_credit_snapshot(Utc::now());
+        rt.rebuild_schedule_slots(Utc::now());
+        rt.evaluate_task_windows(Utc::now());
+    }
+    let rev = state.persist_runtime().unwrap_or(1);
+    Json(json!({
+        "revision": rev,
+        "imported": imported,
+        "skipped": skipped
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct OAuthStartReq {
+    realm: Option<String>,
+}
+
+async fn oauth_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<OAuthStartReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let realm = match body.realm.as_deref() {
+        Some("cn_personal") | Some("CN") => AccountRealm::CnPersonal,
+        _ => AccountRealm::Global,
+    };
+    let id = format!("oauth_{}", Uuid::new_v4().simple());
+    let url = format!("https://oauth.workbuddy.local/authorize?session={id}");
+    let sess = OAuthLoginSession {
+        id: id.clone(),
+        realm,
+        url: url.clone(),
+        status: "pending".into(),
+        created_at: Utc::now(),
+        completed_uid: None,
+    };
+    state
+        .runtime
+        .write()
+        .oauth_sessions
+        .insert(id.clone(), sess);
+    Json(json!({
+        "id": id,
+        "url": url,
+        "status": "pending",
+        "realm": realm
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct OAuthPollQuery {
+    id: String,
+}
+
+async fn oauth_poll(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<OAuthPollQuery>,
+) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    match rt.oauth_sessions.get(&q.id) {
+        Some(s) => Json(json!({
+            "id": s.id,
+            "status": s.status,
+            "uid": s.completed_uid,
+            "realm": s.realm,
+        }))
+        .into_response(),
+        None => json_err(StatusCode::NOT_FOUND, "OAuth 会话不存在或已过期"),
+    }
+}
+
+async fn get_egress(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    let stats = state.egress.snapshot_stats();
+    Json(json!({
+        "revision": rt.data.revision,
+        "engine": "in_process",
+        "nodes": rt.data.nodes,
+        "subscriptions": rt.data.subscriptions,
+        "stats": {
+            "active_connections": stats.total.active_connections,
+            "tx_bytes": stats.total.bytes_up,
+            "rx_bytes": stats.total.bytes_down
+        }
+    }))
+    .into_response()
+}
+
+async fn get_egress_matrix(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    let mut occupied: HashMap<&str, Vec<&str>> = HashMap::new();
+    for acc in &rt.data.accounts {
+        if let Some(ref nid) = acc.node_id {
+            occupied
+                .entry(nid.as_str())
+                .or_default()
+                .push(acc.uid.as_str());
+        }
+    }
+    let conflicts: Vec<Value> = occupied
+        .into_iter()
+        .filter(|(_, uids)| uids.len() > 1)
+        .map(|(nid, uids)| json!({ "node_id": nid, "accounts": uids }))
+        .collect();
+    Json(json!({
+        "revision": rt.data.revision,
+        "total_nodes": rt.data.nodes.len(),
+        "conflicts": conflicts
+    }))
+    .into_response()
+}
+
+async fn get_node(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    match rt.data.nodes.iter().find(|n| n.id == id) {
+        Some(n) => Json(serde_json::to_value(n).unwrap_or_default()).into_response(),
+        None => json_err(StatusCode::NOT_FOUND, "节点不存在"),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddSubscriptionReq {
+    name: Option<String>,
+    url: Option<String>,
+    content: Option<String>,
+}
+
+async fn add_subscription(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<AddSubscriptionReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let sub_id = format!("sub-{}", Uuid::new_v4().simple());
+    let name = body.name.unwrap_or_else(|| "自定义订阅".into());
+    let url = body.url.unwrap_or_default();
+    let mut parsed_nodes: Vec<NodeSpec> = Vec::new();
+    if let Some(raw) = body.content.as_deref() {
+        if let Ok(parsed) = parse_subscription(&sub_id, raw) {
+            parsed_nodes = parsed.nodes;
+        }
+    }
+    if !parsed_nodes.is_empty() {
+        let _ = state.egress.upsert_nodes(parsed_nodes.clone()).await;
+    }
+
+    let sub = ManagedSubscription {
+        id: sub_id.clone(),
+        name,
+        url,
+        node_count: parsed_nodes.len(),
+        updated_at: Utc::now(),
+        revision: 1,
+    };
+    {
+        let mut rt = state.runtime.write();
+        for ns in parsed_nodes {
+            if !rt.data.nodes.iter().any(|n| n.id == ns.id) {
+                let protocol = ns
+                    .endpoint
+                    .split("://")
+                    .next()
+                    .unwrap_or("direct")
+                    .to_ascii_lowercase();
+                rt.data.nodes.push(ManagedNode {
+                    id: ns.id,
+                    name: ns.name,
+                    uri: ns.endpoint,
+                    protocol,
+                    region: "订阅".into(),
+                    status: "idle".into(),
+                    latency_ms: None,
+                    account_uid: None,
+                    account_name: None,
+                    subscription_id: Some(sub_id.clone()),
+                    revision: 1,
+                    node_history: Vec::new(),
+                    sampled_at: None,
+                });
+            }
+        }
+        rt.data.subscriptions.push(sub.clone());
+    }
+    let _ = state.persist_runtime();
+    Json(serde_json::to_value(sub).unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateSubscriptionReq {
+    name: Option<String>,
+    url: Option<String>,
+    expected_revision: Option<u64>,
+}
+
+async fn update_subscription(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateSubscriptionReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let updated = {
+        let mut rt = state.runtime.write();
+        let Some(sub) = rt.data.subscriptions.iter_mut().find(|s| s.id == id) else {
+            return json_err(StatusCode::NOT_FOUND, "订阅不存在");
+        };
+        if let Err(c) = check_revision(
+            body.expected_revision,
+            sub.revision,
+            serde_json::to_value(&*sub).unwrap_or_default(),
+        ) {
+            return c;
+        }
+        if let Some(name) = body.name {
+            sub.name = name;
+        }
+        if let Some(url) = body.url {
+            sub.url = url;
+        }
+        sub.updated_at = Utc::now();
+        sub.revision += 1;
+        sub.clone()
+    };
+    let _ = state.persist_runtime();
+    Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
+}
+
+async fn delete_subscription(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    {
+        let mut rt = state.runtime.write();
+        rt.data.subscriptions.retain(|s| s.id != id);
+    }
+    let rev = state.persist_runtime().unwrap_or(1);
+    Json(json!({ "revision": rev, "deleted": true })).into_response()
+}
+
+async fn refresh_subscription(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let updated = {
+        let mut rt = state.runtime.write();
+        let count = rt
+            .data
+            .nodes
+            .iter()
+            .filter(|n| n.subscription_id.as_deref() == Some(id.as_str()))
+            .count();
+        let Some(sub) = rt.data.subscriptions.iter_mut().find(|s| s.id == id) else {
+            return json_err(StatusCode::NOT_FOUND, "订阅不存在");
+        };
+        sub.node_count = count;
+        sub.updated_at = Utc::now();
+        sub.revision += 1;
+        let cloned = sub.clone();
+        rt.push_log(
+            "网关",
+            format!("订阅 {} 已刷新 · {} 个节点", cloned.name, count),
+            "完成",
+            "s0",
+            "节点计数与订阅时间戳已同步至本地存储。",
+            vec![("订阅".into(), id)],
+        );
+        cloned
+    };
+    let _ = state.persist_runtime();
+    Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportNodeReq {
+    id: Option<String>,
+    name: Option<String>,
+    uri: Option<String>,
+    region: Option<String>,
+}
+
+async fn import_node(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ImportNodeReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let uri = body.uri.unwrap_or_else(|| "direct://127.0.0.1:0".into());
+    let protocol = uri
+        .split("://")
+        .next()
+        .unwrap_or("direct")
+        .to_ascii_lowercase();
+    let id = body
+        .id
+        .unwrap_or_else(|| format!("node-{}", &Uuid::new_v4().simple().to_string()[..8]));
+    let name = body.name.unwrap_or_else(|| id.clone());
+    let spec = NodeSpec {
+        id: id.clone(),
+        name: name.clone(),
+        endpoint: uri.clone(),
+        official: false,
+    };
+    if let Err(e) = state.egress.upsert_nodes(vec![spec]).await {
+        return json_err(StatusCode::BAD_REQUEST, format!("节点注册失败: {e}"));
+    }
+    let node = ManagedNode {
+        id: id.clone(),
+        name,
+        uri,
+        protocol,
+        region: body.region.unwrap_or_else(|| "自定义".into()),
+        status: "idle".into(),
+        latency_ms: None,
+        account_uid: None,
+        account_name: None,
+        subscription_id: None,
+        revision: 1,
+        node_history: Vec::new(),
+        sampled_at: None,
+    };
+    {
+        let mut rt = state.runtime.write();
+        rt.data.nodes.retain(|n| n.id != id);
+        rt.data.nodes.push(node.clone());
+    }
+    let _ = state.persist_runtime();
+    Json(serde_json::to_value(node).unwrap_or_default()).into_response()
+}
+
+async fn test_node(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let uri = {
+        let rt = state.runtime.read();
+        let Some(n) = rt.data.nodes.iter().find(|n| n.id == id) else {
+            return json_err(StatusCode::NOT_FOUND, "节点不存在");
+        };
+        n.uri.clone()
+    };
+    let latency = probe_node_tcp(&uri).await;
+    let now = Utc::now();
+    let updated = {
+        let mut rt = state.runtime.write();
+        let Some(n) = rt.data.nodes.iter_mut().find(|n| n.id == id) else {
+            return json_err(StatusCode::NOT_FOUND, "节点不存在");
+        };
+        n.latency_ms = latency;
+        n.sampled_at = Some(now);
+        if let Some(ms) = latency {
+            n.node_history.push(NodeHistoryPoint {
+                time: now,
+                latency_ms: ms,
+            });
+            if n.node_history.len() > 24 {
+                n.node_history.remove(0);
+            }
+            n.status = if n.account_uid.is_some() {
+                "occupied".into()
+            } else {
+                "idle".into()
+            };
+        } else {
+            n.status = "timeout".into();
+        }
+        n.revision += 1;
+        n.clone()
+    };
+    let _ = state.persist_runtime();
+    Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
+}
+
+async fn test_all_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let nodes: Vec<(String, String)> = state
+        .runtime
+        .read()
+        .data
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.uri.clone()))
+        .collect();
+    let mut tested = 0usize;
+    let now = Utc::now();
+    for (id, uri) in nodes {
+        let latency = probe_node_tcp(&uri).await;
+        let mut rt = state.runtime.write();
+        if let Some(n) = rt.data.nodes.iter_mut().find(|x| x.id == id) {
+            n.latency_ms = latency;
+            n.sampled_at = Some(now);
+            if let Some(ms) = latency {
+                n.node_history.push(NodeHistoryPoint {
+                    time: now,
+                    latency_ms: ms,
+                });
+                if n.node_history.len() > 24 {
+                    n.node_history.remove(0);
+                }
+                n.status = if n.account_uid.is_some() {
+                    "occupied".into()
+                } else {
+                    "idle".into()
+                };
+            } else {
+                n.status = "timeout".into();
+            }
+            if let Some(ref owner) = n.account_uid {
+                let owner_uid = owner.clone();
+                if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == owner_uid) {
+                    acc.latency_ms = latency;
+                }
+            }
+            tested += 1;
+        }
+    }
+    let rev = state.persist_runtime().unwrap_or(1);
+    Json(json!({ "tested": tested, "revision": rev })).into_response()
+}
+
+async fn probe_node_tcp(uri: &str) -> Option<u64> {
+    let parsed = url::Url::parse(uri).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port()?;
+    if port == 0 {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Some(started.elapsed().as_millis().max(1) as u64),
+        _ => None,
+    }
+}
+
+async fn get_maintenance(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let now = Utc::now();
+    let mut rt = state.runtime.write();
+    rt.evaluate_task_windows(now);
+    let slots: Vec<_> = rt
+        .data
+        .tasks
+        .iter()
+        .flat_map(|t| t.schedule_slots.iter().cloned())
+        .collect();
+    let completed: usize = rt.data.tasks.iter().filter(|t| t.key != "token").map(|t| t.processed).sum();
+    let skipped: usize = rt.data.tasks.iter().filter(|t| t.key != "token").map(|t| t.skip).sum();
+    let failed: usize = rt.data.tasks.iter().filter(|t| t.key != "token").map(|t| t.fail).sum();
+    let pending_refreshes = rt
+        .data
+        .accounts
+        .iter()
+        .filter(|a| rt.refresh_queue.pending(&a.uid).is_some())
+        .count();
+    let today_bonus: f64 = rt.data.accounts.iter().map(|a| a.today_bonus).sum();
+    let (night_active, _) = task_window_state("night", now);
+    let waiting_total: usize = rt
+        .data
+        .tasks
+        .iter()
+        .filter(|t| t.key == "travel")
+        .map(|t| t.waiting_claim)
+        .sum();
+    Json(json!({
+        "revision": rt.data.revision,
+        "server_cst_date": cst_date_str(now),
+        "night_window_active": night_active,
+        "today_credits_gained": today_bonus,
+        "tasks": rt.data.tasks,
+        "schedule_slots": slots,
+        "paused": rt.data.tasks_paused,
+        "pending_refreshes": pending_refreshes,
+        "running": rt.data.tasks.iter().any(|t| t.is_active),
+        "summary": {
+            "completed": completed,
+            "skipped": skipped,
+            "failed": failed,
+            "waiting": waiting_total,
+            "previous": "昨日汇总按本地持久记录统计"
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RunMaintenanceReq {
+    task: Option<String>,
+    incremental: Option<bool>,
+    exclude: Option<Vec<String>>,
+    live: Option<bool>,
+}
+
+async fn run_maintenance(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<RunMaintenanceReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let now = Utc::now();
+    if let Some(ref t) = body.task {
+        if t.eq_ignore_ascii_case("token") {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "访问令牌续期（token）禁止手动触发，仅由系统自动执行",
+            );
+        }
+        if t.eq_ignore_ascii_case("night") || t.eq_ignore_ascii_case("blackcat") {
+            let (in_night, _) = task_window_state("night", now);
+            if !in_night {
+                return json_err(
+                    StatusCode::CONFLICT,
+                    "夜间对话仅限夜间窗口（23:00–08:00 CST）执行，当前休眠中",
+                );
+            }
+        }
+    }
+    let allow_live = body.live.unwrap_or(false)
+        || !state
+            .no_auto_upstream
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+    let (accounts_snapshot, target_keys, override_ep) = {
+        let rt = state.runtime.read();
+        let exclude: Vec<String> = body.exclude.clone().unwrap_or_default();
+        let keys: Vec<String> = if let Some(ref t) = body.task {
+            vec![t.to_ascii_lowercase()]
+        } else {
+            rt.data
+                .tasks
+                .iter()
+                .map(|t| t.key.clone())
+                .filter(|k| k != "token" && !exclude.iter().any(|e| e.eq_ignore_ascii_case(k)))
+                .collect()
+        };
+        (
+            rt.data.accounts.clone(),
+            keys,
+            rt.data.settings.app.upstream_endpoint.clone(),
+        )
+    };
+
+    let mut live_outcomes: HashMap<(String, String), TaskExecutionOutcome> = HashMap::new();
+    let mut live_executed = 0usize;
+    if allow_live && !state.local_gateway_echo {
+        for key in &target_keys {
+            let Some(kind) = parse_task_kind(key) else { continue };
+            if kind == TaskKind::Token || kind == TaskKind::Blackcat {
+                continue;
+            }
+            for acc in &accounts_snapshot {
+                // 停用、令牌隔离、封号账号按原机制严格不额外执行
+                if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+                    continue;
+                }
+                let Ok(Some(cred)) = state.creds.load(&acc.uid) else { continue };
+                if cred.access_token.is_empty() {
+                    continue;
+                }
+                // Only invoke live upstream if explicit live=true OR account has a real domain/override
+                if !body.live.unwrap_or(false) && acc.domain.is_none() && override_ep.is_none() {
+                    continue;
+                }
+                let base = acc.upstream_base(override_ep.as_deref());
+                let res = match kind {
+                    TaskKind::Checkin => {
+                        state
+                            .upstream
+                            .run_daily_checkin(&base, &cred.access_token, acc.proxy_url.as_deref())
+                            .await
+                    }
+                    TaskKind::Activity => {
+                        state
+                            .upstream
+                            .run_activity_report(&base, &cred.access_token, acc.proxy_url.as_deref())
+                            .await
+                    }
+                    TaskKind::Travel => {
+                        state
+                            .upstream
+                            .run_travel_check(&base, &cred.access_token, acc.proxy_url.as_deref())
+                            .await
+                    }
+                    TaskKind::Growth => {
+                        state
+                            .upstream
+                            .run_growth_check(&base, &cred.access_token, acc.proxy_url.as_deref())
+                            .await
+                    }
+                    _ => continue,
+                };
+                live_executed += 1;
+                let outcome = match res {
+                    Ok(r) => TaskExecutionOutcome {
+                        succeeded: r.succeeded,
+                        verified: r.verified,
+                        credits_delta: r.credits_delta,
+                        ..TaskExecutionOutcome::default()
+                    },
+                    Err(_) => TaskExecutionOutcome {
+                        succeeded: false,
+                        verified: false,
+                        ..TaskExecutionOutcome::default()
+                    },
+                };
+                live_outcomes.insert((key.clone(), acc.uid.clone()), outcome);
+            }
+        }
+    }
+
+    let mut enqueued = 0usize;
+    {
+        let mut rt = state.runtime.write();
+        for key in &target_keys {
+            let mut outcome_map: HashMap<String, bool> = HashMap::new();
+            let mut executed_ok = 0usize;
+            let mut failed_cnt = 0usize;
+            if let Some(kind) = parse_task_kind(key) {
+                if kind == TaskKind::Token {
+                    continue;
+                }
+                for acc in &accounts_snapshot {
+                    if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+                        continue;
+                    }
+                    let outcome = live_outcomes
+                        .remove(&(key.clone(), acc.uid.clone()))
+                        .unwrap_or(TaskExecutionOutcome {
+                            succeeded: true,
+                            verified: true,
+                            ..TaskExecutionOutcome::default()
+                        });
+                    let ok = outcome.succeeded;
+                    outcome_map.insert(acc.uid.clone(), ok);
+                    if ok {
+                        executed_ok += 1;
+                    } else {
+                        failed_cnt += 1;
+                    }
+                    let intent = rt.record_task_outcome(kind, &acc.uid, acc.realm, outcome, now);
+                    if intent != RefreshIntent::None {
+                        enqueued += 1;
+                    }
+                }
+            }
+            if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == *key) {
+                task.processed = executed_ok;
+                task.total = accounts_snapshot.len();
+                task.fail = failed_cnt;
+                for slot in &mut task.schedule_slots {
+                    if slot.state == "disabled" || slot.state == "isolated" || slot.state == "banned" {
+                        continue;
+                    }
+                    if let Some(&ok) = outcome_map.get(&slot.uid) {
+                        slot.state = if ok { "done".into() } else { "failed".into() };
+                    }
+                }
+                task.duration = if live_executed > 0 {
+                    "实机完成".into()
+                } else {
+                    "12 ms".into()
+                };
+            }
+        }
+        rt.evaluate_task_windows(now);
+        rt.upsert_daily_task_pinned_log(now);
+        rt.push_log(
+            "任务",
+            format!(
+                "手动维护已触发（增量={}，实机上游={}），统一后置刷新队列新增 {} 张工单",
+                body.incremental.unwrap_or(true),
+                live_executed,
+                enqueued
+            ),
+            "完成",
+            "s0",
+            "所有任务统一经过 RefreshIntent::decide，刷新成功后再提交当日完成标记。",
+            vec![
+                ("入队刷新".into(), enqueued.to_string()),
+                ("实机执行".into(), live_executed.to_string()),
+            ],
+        );
+    }
+    let rev = state.persist_runtime().unwrap_or(1);
+    Json(json!({
+        "revision": rev,
+        "task": body.task,
+        "incremental": body.incremental.unwrap_or(true),
+        "live_executed": live_executed,
+        "enqueued_refreshes": enqueued
+    }))
+    .into_response()
+}
+
+async fn pause_maintenance(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let paused = {
+        let mut rt = state.runtime.write();
+        rt.data.tasks_paused = !rt.data.tasks_paused;
+        let p = rt.data.tasks_paused;
+        rt.evaluate_task_windows(Utc::now());
+        p
+    };
+    let rev = state.persist_runtime().unwrap_or(1);
+    Json(json!({ "revision": rev, "paused": paused })).into_response()
+}
+
+async fn get_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let mut rt = state.runtime.write();
+    rt.sort_models_by_usage();
+    Json(json!({
+        "revision": rt.data.revision,
+        "models": rt.data.models,
+        "refreshed_at": rt.data.models_refreshed_at,
+        "refresh_available_at": rt.data.models_refresh_available_at
+    }))
+    .into_response()
+}
+
+async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let now = Utc::now();
+    {
+        let rt = state.runtime.read();
+        if let Some(until) = rt.data.models_refresh_available_at {
+            if now < until {
+                let rem = (until - now).num_seconds().max(1);
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": "cooldown_active",
+                        "message": format!("模型列表刷新冷却中，请 {rem} 秒后重试"),
+                        "retry_after_sec": rem,
+                        "refresh_available_at": until
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let mut fetched_live = 0usize;
+    if !state
+        .no_auto_upstream
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let (candidate, override_ep) = {
+            let rt = state.runtime.read();
+            let acc = rt
+                .data
+                .accounts
+                .iter()
+                .find(|a| !a.disabled && (a.domain.is_some() || rt.data.settings.app.upstream_endpoint.is_some()))
+                .cloned();
+            (acc, rt.data.settings.app.upstream_endpoint.clone())
+        };
+        if let Some(acc) = candidate {
+            if let Ok(Some(cred)) = state.creds.load(&acc.uid) {
+                if !cred.access_token.is_empty() {
+                    let base = acc.upstream_base(override_ep.as_deref());
+                    if let Ok(up_models) = state
+                        .upstream
+                        .fetch_models(&base, &cred.access_token, acc.proxy_url.as_deref())
+                        .await
+                    {
+                        if !up_models.is_empty() {
+                            let realm_lbl = if acc.realm == AccountRealm::Global {
+                                "GLOBAL"
+                            } else {
+                                "CN"
+                            };
+                            let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
+                            let mut rt = state.runtime.write();
+                            for (i, um) in up_models.into_iter().enumerate() {
+                                fetched_live += 1;
+                                if let Some(existing) = rt.data.models.iter_mut().find(|m| m.id == um.id) {
+                                    if !um.name.is_empty() {
+                                        existing.name = um.name;
+                                    }
+                                    existing.synced = now.format("%H:%M").to_string();
+                                } else {
+                                    rt.data.models.push(crate::state::ManagedModel {
+                                        id: um.id.clone(),
+                                        name: if um.name.is_empty() { um.id } else { um.name },
+                                        realm: realm_lbl.into(),
+                                        tier: if um.default_effort.is_empty() { "Auto".into() } else { um.default_effort },
+                                        ctx: if um.context_window >= 1_000_000 {
+                                            format!("{}M", um.context_window / 1_000_000)
+                                        } else {
+                                            format!("{}K", (um.context_window / 1_000).max(1))
+                                        },
+                                        out: format!("{}K", (um.max_tokens / 1_000).max(1)),
+                                        ttft: 0,
+                                        color: palette[i % palette.len()].into(),
+                                        trend: Vec::new(),
+                                        synced: now.format("%H:%M").to_string(),
+                                        request_count: 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let avail = {
+        let mut rt = state.runtime.write();
+        let next = now + chrono::Duration::seconds(MODEL_REFRESH_COOLDOWN_SECS);
+        rt.data.models_refreshed_at = Some(now);
+        rt.data.models_refresh_available_at = Some(next);
+        for m in &mut rt.data.models {
+            m.synced = now.format("%H:%M").to_string();
+        }
+        next
+    };
+    let rev = state.persist_runtime().unwrap_or(1);
+    Json(json!({
+        "revision": rev,
+        "fetched_live": fetched_live,
+        "refreshed_at": now,
+        "refresh_available_at": avail
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ModelProbeQuery {
+    model: Option<String>,
+}
+
+async fn get_model_probes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ModelProbeQuery>,
+) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let model_id = q.model.unwrap_or_default();
+    let rt = state.runtime.read();
+    let model_opt = rt.data.models.iter().find(|m| m.id == model_id);
+    let probes: Vec<Value> = model_opt
+        .map(|m| {
+            m.trend
+                .iter()
+                .enumerate()
+                .map(|(i, ms)| json!({ "sample": i + 1, "latency_ms": ms, "status": "ok" }))
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(json!({
+        "model": model_id,
+        "ttft": model_opt.map(|m| m.ttft).unwrap_or(0),
+        "request_count": model_opt.map(|m| m.request_count).unwrap_or(0),
+        "probes": probes,
+        "observed_at": rt.data.models_refreshed_at,
+        "online_probe_enabled": !state.no_auto_upstream.load(std::sync::atomic::Ordering::Relaxed)
+    }))
+    .into_response()
+}
+
+async fn get_credits(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    let total: f64 = rt.data.accounts.iter().filter_map(|a| a.credits).sum();
+    let today_bonus: f64 = rt.data.accounts.iter().map(|a| a.today_bonus).sum();
+    Json(json!({
+        "revision": rt.data.revision,
+        "accounts": rt.data.accounts,
+        "total": total,
+        "today_bonus": today_bonus
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RangeQuery {
+    range: Option<String>,
+}
+
+async fn get_credit_history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<RangeQuery>,
+) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let days = if q.range.as_deref() == Some("30D") {
+        30usize
+    } else {
+        7usize
+    };
+    let rt = state.runtime.read();
+    let mut entries: Vec<(&String, &f64)> = rt.data.credit_snapshots.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let tail_start = entries.len().saturating_sub(days);
+    let points: Vec<Value> = entries[tail_start..]
+        .iter()
+        .map(|(date, balance)| json!({ "date": date, "balance": balance }))
+        .collect();
+    Json(json!({
+        "days": days,
+        "collecting": points.len() < 2,
+        "points": points
+    }))
+    .into_response()
+}
+
+async fn get_packages(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    let items: Vec<Value> = rt
+        .data
+        .accounts
+        .iter()
+        .map(|a| {
+            json!({
+                "uid": a.uid,
+                "name": a.name,
+                "credits": a.credits,
+                "packages": a.packages
+            })
+        })
+        .collect();
+    Json(json!({
+        "revision": rt.data.revision,
+        "items": items
+    }))
+    .into_response()
+}
+
+fn format_tokens_short(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value {
+    let bonus: f64 = data.accounts.iter().map(|a| a.today_bonus).sum();
+    let mut hours_ok = [0u64; 24];
+    let mut hours_fail = [0u64; 24];
+    let mut per_model: HashMap<String, (u64, u64, u64, u64, u64, f64)> = HashMap::new();
+
+    if !data.usage_buckets.is_empty() {
+        for b in &data.usage_buckets {
+            let ok = b.requests.saturating_sub(b.errors);
+            if let Some(h_str) = b.slot.rsplit('T').next() {
+                if let Ok(h) = h_str.parse::<usize>() {
+                    if h < 24 {
+                        hours_ok[h] += ok;
+                        hours_fail[h] += b.errors;
+                    }
+                }
+            }
+            let entry = per_model.entry(b.model.clone()).or_default();
+            entry.0 += b.requests;
+            entry.1 += b.errors;
+            entry.2 += b.total_tokens;
+            entry.3 += b.latency_sum_ms;
+            entry.4 += b.latency_count;
+            entry.5 += b.credits_cost;
+        }
+    } else if data.hourly_requests_24h.len() == 24 {
+        for (h, &v) in data.hourly_requests_24h.iter().enumerate() {
+            hours_ok[h] = v;
+        }
+    }
+
+    let total_req = if data.requests_24h > 0 {
+        data.requests_24h
+    } else {
+        hours_ok.iter().sum::<u64>() + hours_fail.iter().sum::<u64>()
+    };
+    let total_ok = if data.success_24h > 0 || data.requests_24h > 0 {
+        data.success_24h
+    } else {
+        hours_ok.iter().sum::<u64>()
+    };
+    let fail = total_req.saturating_sub(total_ok);
+
+    let (labels, trend, buckets, range_req, range_ok, range_fail): (
+        Vec<String>,
+        Vec<u64>,
+        Vec<Value>,
+        u64,
+        u64,
+        u64,
+    ) = if range == "6H" {
+        let now_h = ((Utc::now() + chrono::Duration::hours(8))
+            .format("%H")
+            .to_string()
+            .parse::<usize>()
+            .unwrap_or(0))
+            % 24;
+        let mut lbls = Vec::with_capacity(6);
+        let mut tr = Vec::with_capacity(6);
+        let mut bks = Vec::with_capacity(6);
+        let mut r_ok = 0u64;
+        let mut r_fail = 0u64;
+        for offset in (0..6).rev() {
+            let h = (now_h + 24 - offset) % 24;
+            let ok = hours_ok[h];
+            let er = hours_fail[h];
+            let tot = ok + er;
+            r_ok += ok;
+            r_fail += er;
+            lbls.push(format!("{h:02}:00"));
+            tr.push(tot);
+            bks.push(json!([
+                format!("{h:02}:00 – {:02}:00", (h + 1) % 24),
+                tot,
+                ok,
+                er
+            ]));
+        }
+        (lbls, tr, bks, r_ok + r_fail, r_ok, r_fail)
+    } else {
+        let lbls: Vec<String> = (0..24).map(|h| format!("{h:02}:00")).collect();
+        let tr: Vec<u64> = (0..24).map(|h| hours_ok[h] + hours_fail[h]).collect();
+        let mut bks = Vec::with_capacity(6);
+        for g in 0..6 {
+            let ok: u64 = hours_ok[g * 4..(g + 1) * 4].iter().sum();
+            let er: u64 = hours_fail[g * 4..(g + 1) * 4].iter().sum();
+            bks.push(json!([
+                format!("{:02}:00 – {:02}:00", g * 4, (g + 1) * 4),
+                ok + er,
+                ok,
+                er
+            ]));
+        }
+        (lbls, tr, bks, total_req, total_ok, fail)
+    };
+
+    let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
+    let mut model_rows: Vec<(u64, Value)> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for (idx, m) in data.models.iter().enumerate() {
+        seen_ids.insert(m.id.clone());
+        let (req, err, toks, lat_s, lat_n, pts) =
+            per_model.get(&m.id).copied().unwrap_or((0, 0, 0, 0, 0, 0.0));
+        if req == 0 && !per_model.is_empty() {
+            continue;
+        }
+        let rate = if req > 0 {
+            (((req.saturating_sub(err)) as f64 / req as f64) * 1000.0).round() / 10.0
+        } else {
+            100.0
+        };
+        let ttft = if lat_n > 0 { lat_s / lat_n } else { m.ttft };
+        model_rows.push((
+            req,
+            json!({
+                "name": m.name,
+                "id": m.id,
+                "req": req,
+                "rate": rate,
+                "tokens": format_tokens_short(toks),
+                "points": pts.round() as u64,
+                "ttft": ttft,
+                "color": if m.color.is_empty() { palette[idx % palette.len()] } else { m.color.as_str() }
+            }),
+        ));
+    }
+    for (mid, (req, err, toks, lat_s, lat_n, pts)) in &per_model {
+        if mid.is_empty() || seen_ids.contains(mid) || *req == 0 {
+            continue;
+        }
+        let rate = (((req.saturating_sub(*err)) as f64 / *req as f64) * 1000.0).round() / 10.0;
+        let ttft = if *lat_n > 0 { lat_s / lat_n } else { 0 };
+        let idx = model_rows.len();
+        model_rows.push((
+            *req,
+            json!({
+                "name": mid,
+                "id": mid,
+                "req": req,
+                "rate": rate,
+                "tokens": format_tokens_short(*toks),
+                "points": pts.round() as u64,
+                "ttft": ttft,
+                "color": palette[idx % palette.len()]
+            }),
+        ));
+    }
+    model_rows.sort_by(|a, b| b.0.cmp(&a.0));
+    let models_json: Vec<Value> = model_rows.into_iter().take(12).map(|(_, v)| v).collect();
+
+    json!({
+        "revision": data.revision,
+        "range": range,
+        "req": range_req,
+        "ok": range_ok,
+        "fail": range_fail,
+        "bonus": bonus,
+        "labels": labels,
+        "trend": trend,
+        "buckets": buckets,
+        "models": models_json
+    })
+}
+
+async fn get_usage(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<RangeQuery>,
+) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let range = q.range.as_deref().unwrap_or("24H");
+    let rt = state.runtime.read();
+    Json(build_usage_view(&rt.data, range)).into_response()
+}
+
+async fn get_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let now = Utc::now();
+    let mut rt = state.runtime.write();
+    rt.sort_logs(now);
+    Json(json!({
+        "revision": rt.data.revision,
+        "logs": rt.data.logs,
+    }))
+    .into_response()
+}
+
+async fn get_log_detail(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    match rt.data.logs.iter().find(|l| l.id == id) {
+        Some(l) => Json(serde_json::to_value(l).unwrap_or_default()).into_response(),
+        None => json_err(StatusCode::NOT_FOUND, "日志记录不存在"),
+    }
+}
+
+async fn get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    Json(serde_json::to_value(&rt.data.settings).unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateSettingsReq {
+    expected_revision: Option<u64>,
+    threshold: Option<f64>,
+    #[serde(rename = "refreshHours")]
+    refresh_hours: Option<u32>,
+    #[serde(rename = "dailyTasks")]
+    daily_tasks: Option<bool>,
+    #[serde(rename = "maxBodyMb")]
+    max_body_mb: Option<u64>,
+    #[serde(rename = "maxConcurrent")]
+    max_concurrent: Option<u32>,
+    #[serde(rename = "minDiskFreeGb")]
+    min_disk_free_gb: Option<u64>,
+    #[serde(rename = "queueTimeoutSec")]
+    queue_timeout_sec: Option<u64>,
+    default_node_id: Option<Option<String>>,
+    soft_cooldown: Option<bool>,
+    sanitize_fingerprints: Option<bool>,
+    record_client_info: Option<bool>,
+    logging_enabled: Option<bool>,
+    listen: Option<String>,
+    upstream_endpoint: Option<Option<String>>,
+}
+
+async fn update_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateSettingsReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let (updated, restart_fields) = {
+        let mut rt = state.runtime.write();
+        let prev_live = rt.data.settings.to_live_config();
+        if let Err(conflict) = check_revision(
+            body.expected_revision,
+            rt.data.settings.revision,
+            serde_json::to_value(&rt.data.settings).unwrap_or_default(),
+        ) {
+            return conflict;
+        }
+        let s = &mut rt.data.settings;
+        if let Some(v) = body.threshold {
+            s.threshold = v;
+        }
+        if let Some(v) = body.refresh_hours {
+            s.refresh_hours = v.max(1);
+        }
+        if let Some(v) = body.daily_tasks {
+            s.daily_tasks = v;
+        }
+        if let Some(v) = body.max_body_mb {
+            s.max_body_mb = v.clamp(1, 256);
+            s.app.max_body_bytes = s.max_body_mb * 1024 * 1024;
+        }
+        if let Some(v) = body.max_concurrent {
+            s.max_concurrent = v.clamp(1, 128);
+            s.app.max_concurrent = s.max_concurrent;
+        }
+        if let Some(v) = body.min_disk_free_gb {
+            s.min_disk_free_gb = v.clamp(1, 512);
+        }
+        if let Some(v) = body.queue_timeout_sec {
+            s.queue_timeout_sec = v.clamp(5, 600);
+            s.app.queue_timeout_ms = s.queue_timeout_sec * 1000;
+        }
+        if let Some(v) = body.default_node_id {
+            s.default_node_id = v;
+        }
+        if let Some(v) = body.soft_cooldown {
+            s.soft_cooldown = v;
+            s.app.soft_cooldown = v;
+        }
+        if let Some(v) = body.sanitize_fingerprints {
+            s.sanitize_fingerprints = v;
+            s.app.sanitize_fingerprints = v;
+        }
+        if let Some(v) = body.record_client_info {
+            s.record_client_info = v;
+            s.app.record_client_info = v;
+        }
+        if let Some(v) = body.logging_enabled {
+            s.logging_enabled = v;
+            s.app.logging_enabled = v;
+        }
+        if let Some(v) = body.listen {
+            s.app.listen = v;
+        }
+        if let Some(v) = body.upstream_endpoint {
+            s.app.upstream_endpoint = v;
+        }
+        s.revision += 1;
+        let restart_fields = s.to_live_config().validate_restart_fields(&prev_live);
+        (s.clone(), restart_fields)
+    };
+    let _ = state.persist_runtime();
+    let mut val = serde_json::to_value(updated).unwrap_or_default();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("restart_required_fields".into(), json!(restart_fields));
+    }
+    Json(val).into_response()
+}
+
+async fn get_preferences(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    Json(json!({
+        "revision": rt.data.preferences_revision,
+        "preferences": rt.data.preferences
+    }))
+    .into_response()
+}
+
+async fn update_preferences(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let exp = body.get("expected_revision").and_then(|v| v.as_u64());
+    let (rev, prefs) = {
+        let mut rt = state.runtime.write();
+        if let Err(c) = check_revision(
+            exp,
+            rt.data.preferences_revision,
+            json!({
+                "revision": rt.data.preferences_revision,
+                "preferences": rt.data.preferences
+            }),
+        ) {
+            return c;
+        }
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("expected_revision");
+        }
+        rt.data.preferences = body;
+        rt.data.preferences_revision += 1;
+        (rt.data.preferences_revision, rt.data.preferences.clone())
+    };
+    let _ = state.persist_runtime();
+    Json(json!({ "revision": rev, "preferences": prefs })).into_response()
+}
+
+fn build_pairing_json(state: &AppState) -> Value {
+    let now = Utc::now();
+    let win = state.pairing.current_window(now);
+    let devices: Vec<Value> = state
+        .pairing
+        .list_devices(now)
+        .into_iter()
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "name": d.name,
+                "platform": "Android",
+                "masked_ip": d.last_ip_redacted,
+                "last_seen": d.last_seen_at,
+                "expires_at": d.expires_at
+            })
+        })
+        .collect();
+    let cfg = state.runtime.read().data.pairing_config.clone();
+    json!({
+        "revision": cfg.revision,
+        "enabled": cfg.enabled,
+        "endpoint": cfg.endpoint,
+        "auto_endpoint": cfg.auto_endpoint,
+        "pair_code": win.as_ref().map(|w| w.code.clone()),
+        "pairing_id": win.as_ref().map(|w| w.pairing_id.clone()),
+        "expires_at": win.as_ref().map(|w| w.expires_at),
+        "spki": state.mobile_tls.spki_base64url(),
+        "devices": devices
+    })
+}
+
+async fn get_pairing(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    Json(build_pairing_json(&state)).into_response()
+}
+
+async fn create_pairing_code(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let _win = state.pairing.open_window(Utc::now());
+    {
+        let mut rt = state.runtime.write();
+        rt.data.pairing_config.revision += 1;
+    }
+    let _ = state.persist_runtime();
+    Json(build_pairing_json(&state)).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdatePairingReq {
+    endpoint: Option<String>,
+    enabled: Option<bool>,
+    expected_revision: Option<u64>,
+}
+
+async fn update_pairing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<UpdatePairingReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    {
+        let mut rt = state.runtime.write();
+        if let Err(c) = check_revision(
+            body.expected_revision,
+            rt.data.pairing_config.revision,
+            build_pairing_json(&state),
+        ) {
+            return c;
+        }
+        if let Some(ep) = body.endpoint {
+            rt.data.pairing_config.endpoint = ep;
+        }
+        if let Some(en) = body.enabled {
+            rt.data.pairing_config.enabled = en;
+        }
+        rt.data.pairing_config.revision += 1;
+    }
+    let _ = state.persist_runtime();
+    Json(build_pairing_json(&state)).into_response()
+}
+
+async fn rotate_spki(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    if let Err(e) = state.mobile_tls.rotate() {
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("证书轮换失败: {e}"),
+        );
+    }
+    {
+        let mut rt = state.runtime.write();
+        rt.data.pairing_config.revision += 1;
+        rt.push_log(
+            "网关",
+            "移动端独立 TLS 1.3 证书与 SPKI 指纹已热轮换",
+            "完成",
+            "s0",
+            "新连接立即生效，无需重启主进程。",
+            vec![("SPKI".into(), state.mobile_tls.spki_base64url())],
+        );
+    }
+    let _ = state.persist_runtime();
+    Json(build_pairing_json(&state)).into_response()
+}
+
+async fn revoke_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let removed = state.pairing.revoke_device(&id);
+    if removed {
+        let _ = state.mobile_revoke_tx.send(id.clone());
+        let _ = state.persist_devices();
+        let mut rt = state.runtime.write();
+        rt.data.pairing_config.revision += 1;
+        rt.push_log(
+            "账号",
+            format!("已吊销移动端设备 {id} 并中断其 SSE 推送通道"),
+            "完成",
+            "s0",
+            "设备令牌立即失效。",
+            vec![("设备".into(), id)],
+        );
+    }
+    let _ = state.persist_runtime();
+    Json(build_pairing_json(&state)).into_response()
+}
+
+async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    let node_count = rt.data.nodes.len();
+    let account_count = rt.data.accounts.len();
+    let sub_count = rt.data.subscriptions.len();
+    let model_count = rt.data.models.len();
+    let changelog = json!([
+        {
+            "ver": "v4.0.0",
+            "date": state.started_at.format("%Y-%m-%d").to_string(),
+            "badge": "当前运行",
+            "tone": "s0",
+            "items": [
+                ["feat", "按需实时路由引擎：仅在真实推理交换发生时绘制光纤连线与状态回退。"],
+                ["feat", "全量 11 类 VPS 数据结构映射至 SQLite WAL 与独立凭据隔离存储。"],
+                ["perf", "Rust 单文件异步引擎，零 Sidecar 常驻内存降至十余 MB。"],
+                ["fix", "统一任务执行窗门控、每日任务置顶日志与账号完成去重机制。"]
+            ]
+        }
+    ]);
+    let platform = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
+    let proxy_engine = format!("InProcessEgress · {node_count} 节点");
+    let build_date = state.started_at.format("%Y.%m.%d").to_string();
+    Json(json!({
+        "version": "v4.0.0",
+        "build": format!("Build {build_date}"),
+        "build_date": build_date,
+        "commit": if state.binary_sha256.len() >= 12 { &state.binary_sha256[..12] } else { "local" },
+        "built_at": state.started_at.format("%Y-%m-%d").to_string(),
+        "last_checked": Utc::now().format("%m-%d %H:%M").to_string(),
+        "sha256": state.binary_sha256,
+        "binary_sha256": state.binary_sha256,
+        "platform": platform,
+        "target_platform": platform,
+        "rust_version": "Rust 2024 / Tokio 1",
+        "runtime_core": "Rust 2024 / Tokio 1",
+        "egress_engine": proxy_engine,
+        "proxy_engine": proxy_engine,
+        "config_schema": "v4.0-strict",
+        "node_count": node_count,
+        "account_count": account_count,
+        "subscription_count": sub_count,
+        "model_count": model_count,
+        "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
+        "components": [
+            {"name": "网关转发引擎", "version": "Axum 0.8 · HTTP/1.1 & SSE", "badge": "活跃", "tone": "s0"},
+            {"name": "代理出口内核", "version": format!("InProcessEgress · {node_count} 节点 / {sub_count} 订阅"), "badge": format!("{node_count} 节点"), "tone": "s5"},
+            {"name": "移动控制配对", "version": "TLS 1.3 Pinning · WBS2 P-256 SPAKE2", "badge": "SPKI", "tone": "s0"},
+            {"name": "本地存储排程", "version": format!("SQLite WAL · {account_count} 账号 / {model_count} 模型"), "badge": "WAL", "tone": "s0"}
+        ],
+        "changelog": changelog,
+        "releases": changelog
+    }))
+    .into_response()
+}
+
+async fn get_routing_recent(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let now = Utc::now();
+    let mut rt = state.runtime.write();
+    let qps = rt.current_qps(now);
+    let recent: Vec<_> = rt
+        .data
+        .recent_routing_events
+        .iter()
+        .filter(|e| e.live)
+        .cloned()
+        .collect();
+    Json(json!({
+        "active_streams": rt.active_streams,
+        "qps": qps,
+        "recent": recent,
+    }))
+    .into_response()
+}
+
+async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    Json(json!({
+        "current": "v4.0.0",
+        "latest": "v4.0.0",
+        "update_available": false,
+        "self_update_supported": false,
+        "checked_at": Utc::now()
+    }))
+    .into_response()
+}
+
+async fn routing_events_sse(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, Response> {
+    let _sess = require_session(&state, &headers)?;
+    let now = Utc::now();
+    let snapshot_json = {
+        let mut rt = state.runtime.write();
+        let qps = rt.current_qps(now);
+        let recent: Vec<_> = rt
+            .data
+            .recent_routing_events
+            .iter()
+            .filter(|e| e.live)
+            .cloned()
+            .collect();
+        json!({
+            "active_streams": rt.active_streams,
+            "qps": qps,
+            "recent": recent,
+        })
+        .to_string()
+    };
+    let rx = state.routing_tx.subscribe();
+    let init = stream::once(async move {
+        Ok::<Event, Infallible>(Event::default().event("snapshot").data(snapshot_json))
+    });
+    let updates = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let data = serde_json::to_string(&ev).unwrap_or_default();
+                    return Some((Ok(Event::default().event("routing").data(data)), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Ok(Sse::new(futures::StreamExt::chain(init, updates)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    ))
+}

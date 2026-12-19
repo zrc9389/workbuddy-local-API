@@ -1,0 +1,53 @@
+/* ==========================================================================
+   WorkBuddy 4.0 Console — Revision 21 (Clean Curved Vertical Shutter Login)
+   Vertical split-shutter reveal with expressive cubic-bezier motion curve,
+   clean login card without top white bar or close button.
+   ========================================================================== */
+:root {
+  color-scheme: dark;
+  --side: 222px;
+  --bg: #080809;
+  --rail: #0b0b0c;
+  --surface: #111112;
+  --surface-2: #171719;
+  --surface-3: #202023;
+  --ink: #f0efe9;
+  --ink-2: #a4a4ab;
+  --muted: #6e6e76;
+  --dim: #46464d;
+  --border: rgba(255, 255, 255, 0.082);
+  --border-strong: rgba(255, 255, 255, 0.165);
+  --hl: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  --shadow-card: none;
+  --shadow-pop: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.10);
+
+  --primary-bg: #f0efe9;
+  --primary-ink: #09090a;
+  --exec: #e09145;
+  --exec-dim: rgba(224, 145, 69, 0.12);
+  --accent: #3fb97a;
+  --accent-dim: rgba(63, 185, 122, 0.10);
+  --accent-on: #09090a;
+  --sky: #6b9bd2;
+  --sky-dim: rgba(107, 155, 210, 0.10);
+  --violet: #b4b4bc;
+  --violet-dim: rgba(180, 180, 188, 0.10);
+  --warn: #d99b38;
+  --warn-dim: rgba(217, 155, 56, 0.10);
+  --err: #d65a62;
+  --err-dim: rgba(214, 90, 98, 0.10);
+
+  --r-sm: 3px;
+  --r-md: 5px;
+  --r-card: 6px;
+  --r-lg: 6px;
+  --r-xl: 8px;
+  --gap-grid: 12px;
+  --gap-sec: 16px;
+  --pad-card: 18px;
+  --pad: clamp(20px, 2.5vw, 36px);
+  --spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'HarmonyOS Sans SC', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  --mono: 'JetBrains Mono', 'Cascadia Code', 'SF Mono', Consolas, monospace;
+}
