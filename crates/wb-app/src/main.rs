@@ -148,8 +148,39 @@ async fn shutdown_signal(notify: std::sync::Arc<tokio::sync::Notify>) {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn trim_heap_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+fn configure_allocator_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // Cap glibc malloc arenas to avoid multi-thread RSS inflation on low-core VPS.
+        const M_ARENA_MAX: libc::c_int = -8;
+        libc::mallopt(M_ARENA_MAX, 2);
+    }
+}
+
+fn main() -> ExitCode {
+    configure_allocator_arenas();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("failed to build tokio runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -262,7 +293,7 @@ async fn main() -> ExitCode {
         }
     }
 
-    // Background 1-minute retention + 7-day quarantine pruner
+    // Background 1-minute retention + 7-day quarantine pruner + RSS trim
     let bg_state = state.clone();
     let retention_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
@@ -276,6 +307,11 @@ async fn main() -> ExitCode {
             if let Err(e) = bg_state.creds.prune_quarantine(now) {
                 warn!(error = %e, "credential quarantine prune error");
             }
+            {
+                let mut rt = bg_state.runtime.write();
+                rt.prune_ephemeral_memory(now);
+            }
+            trim_heap_memory();
         }
     });
 
@@ -711,6 +747,7 @@ async fn main() -> ExitCode {
         web_dir = ?cli.web_dir,
         "WorkBuddy Rust 4.0 HTTP control & inference server started"
     );
+    trim_heap_memory();
 
     let mobile_handle = if let Some(ref mobile_addr) = cfg.mobile_listen {
         match MobileTlsListener::bind(mobile_addr, &state.mobile_tls).await {

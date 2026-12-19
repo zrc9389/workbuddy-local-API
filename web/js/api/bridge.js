@@ -97,7 +97,7 @@
       }
     },
     async changePassword(currentPassword, newPassword) {
-      return api('/panel/api/auth/password', {
+      return api('/auth/password', {
         method: 'POST',
         body: { current_password: currentPassword, new_password: newPassword },
         timeoutMs: 12000,
@@ -226,11 +226,17 @@
     async getCreditHistory(range = '7D') {
       return api(`/panel/api/credits/history?range=${encodeURIComponent(range)}`);
     },
+    async getUsage(range = '24H') {
+      return api(`/panel/api/usage?range=${encodeURIComponent(range)}`);
+    },
     async getVersion() {
       return api('/panel/api/version');
     },
     async checkVersion() {
       return api('/panel/api/version/check');
+    },
+    async applyVersionUpdate() {
+      return api('/panel/api/version/update', { method: 'POST', body: {} });
     },
     connectRoutingEvents({ onSnapshot, onRouting, onError } = {}) {
       if (typeof EventSource === 'undefined') return { close() {} };
@@ -259,6 +265,9 @@
         body: { node_id: nodeId, force },
         expectedRevision: rev,
       });
+    },
+    async exportAccount(uid) {
+      return api(`/panel/api/accounts/${encodeURIComponent(uid)}/export`);
     },
     async deleteAccount(uid) {
       return api(`/panel/api/accounts/${encodeURIComponent(uid)}`, {

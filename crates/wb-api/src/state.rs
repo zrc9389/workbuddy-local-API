@@ -105,6 +105,14 @@ pub fn normalize_account_name(raw: &str) -> String {
     {
         let t = tail.trim_start_matches([' ', '-', '_']);
         if t.len() >= 7 { t } else { trimmed }
+    } else if let Some(tail) = ["852", "853", "886", "86"]
+        .iter()
+        .find_map(|cc| trimmed.strip_prefix(cc))
+    {
+        let t = tail.trim_start_matches([' ', '-', '_']);
+        let looks_phone = t.len() >= 4
+            && t.chars().all(|c| c.is_ascii_digit() || c == '*');
+        if looks_phone { t } else { trimmed }
     } else {
         trimmed
     };
@@ -542,6 +550,16 @@ fn default_display_state() -> String {
     "waiting".into()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ModelLatencyHour {
+    pub hour: u8,
+    pub sum_ms: u64,
+    pub count: u64,
+    pub avg_ms: u64,
+    #[serde(default)]
+    pub updated_unix: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedModel {
     pub id: String,
@@ -556,6 +574,38 @@ pub struct ManagedModel {
     pub synced: String,
     #[serde(default)]
     pub request_count: u64,
+    #[serde(default)]
+    pub hourly_ttft_24h: Vec<ModelLatencyHour>,
+}
+
+impl ManagedModel {
+    pub fn record_ttft(&mut self, cst_hour: usize, ttft_ms: u64, now: DateTime<Utc>) {
+        self.ttft = ttft_ms;
+        if self.hourly_ttft_24h.len() != 24 {
+            self.hourly_ttft_24h = (0..24u8)
+                .map(|h| ModelLatencyHour {
+                    hour: h,
+                    ..ModelLatencyHour::default()
+                })
+                .collect();
+        }
+        let h = cst_hour % 24;
+        if let Some(slot) = self.hourly_ttft_24h.get_mut(h) {
+            let now_ts = now.timestamp();
+            if now_ts.saturating_sub(slot.updated_unix) > 20 * 3600 {
+                slot.sum_ms = 0;
+                slot.count = 0;
+            }
+            slot.sum_ms = slot.sum_ms.saturating_add(ttft_ms);
+            slot.count = slot.count.saturating_add(1);
+            slot.avg_ms = slot.sum_ms / slot.count.max(1);
+            slot.updated_unix = now_ts;
+        }
+        self.trend.push(ttft_ms);
+        if self.trend.len() > 24 {
+            self.trend.remove(0);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -880,6 +930,32 @@ impl ControlRuntime {
             if e.pinned && e.id.starts_with(prefix) && e.id != keep_id {
                 e.pinned = false;
             }
+        }
+    }
+
+    pub fn prune_ephemeral_memory(&mut self, now: DateTime<Utc>) {
+        let req_cutoff = now - chrono::Duration::minutes(15);
+        while let Some(&front) = self.recent_req_timestamps.front() {
+            if front < req_cutoff {
+                self.recent_req_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        let oauth_cutoff = now - chrono::Duration::minutes(15);
+        self.oauth_sessions.retain(|_, s| s.created_at >= oauth_cutoff);
+        if self.deletion_plans.len() > 32 {
+            self.deletion_plans.clear();
+        }
+        while self.data.recent_routing_events.len() > MAX_ROUTING_RECENT {
+            self.data.recent_routing_events.pop_back();
+        }
+        while self.data.logs.len() > MAX_LOGS {
+            self.data.logs.pop_back();
+        }
+        if self.data.usage_buckets.len() > 4000 {
+            let drain_n = self.data.usage_buckets.len() - 4000;
+            self.data.usage_buckets.drain(0..drain_n);
         }
     }
 
@@ -1790,6 +1866,38 @@ impl AppState {
         runtime.evaluate_task_windows(now);
         runtime.sort_models_by_usage();
         runtime.sort_logs(now);
+        // Normalize legacy stored account names (strip area codes including bare 852/86 prefixes).
+        for acc in &mut runtime.data.accounts {
+            let clean = normalize_account_name(&acc.name);
+            if !clean.is_empty() {
+                acc.name = clean;
+            }
+        }
+        // Backfill 24h hourly TTFT slots for models from existing usage_buckets without erasing persisted ttft.
+        for m in &mut runtime.data.models {
+            if m.hourly_ttft_24h.len() != 24 {
+                m.hourly_ttft_24h = (0..24u8)
+                    .map(|h| ModelLatencyHour {
+                        hour: h,
+                        ..ModelLatencyHour::default()
+                    })
+                    .collect();
+            }
+            if m.hourly_ttft_24h.iter().all(|s| s.count == 0) {
+                for b in &runtime.data.usage_buckets {
+                    if b.model == m.id && b.latency_count > 0 {
+                        if let Some(h) = b.slot.rsplit('T').next().and_then(|s| s.parse::<usize>().ok()) {
+                            if let Some(slot) = m.hourly_ttft_24h.get_mut(h % 24) {
+                                slot.sum_ms = slot.sum_ms.saturating_add(b.latency_sum_ms);
+                                slot.count = slot.count.saturating_add(b.latency_count);
+                                slot.avg_ms = slot.sum_ms / slot.count.max(1);
+                                slot.updated_unix = now.timestamp();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Prime host & process CPU/NIC baselines cleanly.
         sysmon.prime_baselines();
         let snap = sysmon.sample(now.timestamp());
@@ -1843,6 +1951,11 @@ impl AppState {
             shutdown_notify: Arc::new(Notify::new()),
         });
         state.persist_runtime()?;
+        // Ensure every existing account has an immutable initial snapshot persisted in SQLite KV.
+        let existing_accs = state.runtime.read().data.accounts.clone();
+        for acc in &existing_accs {
+            state.save_account_initial_if_absent(acc);
+        }
         Ok(state)
     }
 
@@ -1867,6 +1980,109 @@ impl AppState {
             .put(MOBILE_DEVICES_KV_KEY, &bytes)
             .map_err(|e| format!("sqlite put devices: {e}"))?;
         Ok(())
+    }
+
+    pub fn account_initial_key(uid: &str) -> String {
+        format!("account_initial/{uid}")
+    }
+
+    pub fn account_export_snapshot(acc: &ManagedAccount) -> serde_json::Value {
+        serde_json::json!({
+            "uid": acc.uid,
+            "name": acc.name,
+            "realm": acc.realm,
+            "status": acc.status,
+            "disabled": acc.disabled,
+            "force_enabled": acc.force_enabled,
+            "node_id": acc.node_id,
+            "node_name": acc.node_name,
+            "credits": acc.credits,
+            "credits_total": acc.credits_total,
+            "credits_expiring": acc.credits_expiring,
+            "credits_known": acc.credits_known,
+            "today_bonus": acc.today_bonus,
+            "ok": acc.ok,
+            "failed": acc.failed,
+            "latency_ms": acc.latency_ms,
+            "source": acc.source,
+            "domain": acc.domain,
+            "enterprise_id": acc.enterprise_id,
+            "notes": acc.notes,
+            "packages": acc.packages,
+        })
+    }
+
+    pub fn save_account_initial_if_absent(&self, acc: &ManagedAccount) {
+        let key = Self::account_initial_key(&acc.uid);
+        if matches!(self.store.get(&key), Ok(None)) {
+            if let Ok(bytes) = serde_json::to_vec(&Self::account_export_snapshot(acc)) {
+                let _ = self.store.put(&key, &bytes);
+            }
+        }
+    }
+
+    pub fn export_account_payload(&self, uid: &str) -> Option<serde_json::Value> {
+        let acc = self
+            .runtime
+            .read()
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.uid == uid)
+            .cloned()?;
+        let current = Self::account_export_snapshot(&acc);
+        let key = Self::account_initial_key(uid);
+        let initial = self
+            .store
+            .get(&key)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or_else(|| {
+                self.save_account_initial_if_absent(&acc);
+                current.clone()
+            });
+        let cur_str = serde_json::to_string_pretty(&current).unwrap_or_else(|_| "{}".into());
+        let init_str = serde_json::to_string_pretty(&initial).unwrap_or_else(|_| "{}".into());
+        let identical = init_str == cur_str;
+        let short_uid: String = acc.uid.chars().take(8).collect();
+        let safe_name: String = acc
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let files = if identical {
+            vec![serde_json::json!({
+                "filename": format!("{safe_name}-{short_uid}-snapshot.json"),
+                "kind": "snapshot",
+                "content": current,
+            })]
+        } else {
+            vec![
+                serde_json::json!({
+                    "filename": format!("{safe_name}-{short_uid}-initial.json"),
+                    "kind": "initial",
+                    "content": initial,
+                }),
+                serde_json::json!({
+                    "filename": format!("{safe_name}-{short_uid}-current.json"),
+                    "kind": "current",
+                    "content": current,
+                }),
+            ]
+        };
+        Some(serde_json::json!({
+            "uid": acc.uid,
+            "name": acc.name,
+            "identical": identical,
+            "files": files,
+        }))
     }
 
     pub fn panel_upstream_call_count(&self) -> u64 {
@@ -2127,6 +2343,7 @@ mod state_tests {
     #[test]
     fn normalize_account_name_strips_area_code_and_preserves_masked_stars() {
         assert_eq!(normalize_account_name("+85291234567"), "91234567");
+        assert_eq!(normalize_account_name("852****5764"), "****5764");
         assert_eq!(normalize_account_name("+86 138****1234"), "138****1234");
         assert_eq!(normalize_account_name("+86-13912345678"), "13912345678");
         assert_eq!(normalize_account_name("138****1234"), "138****1234");

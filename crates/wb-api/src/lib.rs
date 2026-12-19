@@ -494,6 +494,7 @@ mod integration_tests {
                     trend: vec![100],
                     synced: "00:00".into(),
                     request_count: 0,
+                    hourly_ttft_24h: Vec::new(),
                 },
                 state::ManagedModel {
                     id: "m-high".into(),
@@ -507,6 +508,7 @@ mod integration_tests {
                     trend: vec![80],
                     synced: "00:00".into(),
                     request_count: 0,
+                    hourly_ttft_24h: Vec::new(),
                 },
             ];
             rt.data.usage_buckets = vec![
@@ -653,6 +655,7 @@ mod integration_tests {
                 trend: vec![100, 120],
                 synced: "12:00".into(),
                 request_count: 5,
+                hourly_ttft_24h: Vec::new(),
             });
         }
 
@@ -851,6 +854,142 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_dedup_credit_checkpoints_usage_and_removed_dead_routes() {
+        let (dir, state) = test_state();
+        let app = build_main_router(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"admin-password-123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = json_body(resp).await["csrf_token"].as_str().unwrap().to_string();
+
+        // Import account -> initial snapshot persisted automatically
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"accounts":[{"uid":"exp_1","name":"+85212345678","realm":"cn_personal","credits":100.0}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Export before change -> identical=true, 1 file
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/panel/api/accounts/exp_1/export")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let exp1 = json_body(resp).await;
+        assert_eq!(exp1["identical"], true);
+        assert_eq!(exp1["files"].as_array().unwrap().len(), 1);
+
+        // Mutate account -> identical=false, 2 files (initial + current)
+        {
+            let mut rt = state.runtime.write();
+            if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == "exp_1") {
+                a.credits = Some(250.0);
+                a.notes = "updated".into();
+            }
+        }
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/panel/api/accounts/exp_1/export")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let exp2 = json_body(resp).await;
+        assert_eq!(exp2["identical"], false);
+        let files = exp2["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["kind"], "initial");
+        assert_eq!(files[1]["kind"], "current");
+
+        // Credit history 7D=7 pts, 30D=6 checkpoints
+        let r7 = json_body(
+            app.clone()
+                .oneshot(Request::builder().uri("/panel/api/credits/history?range=7D").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        ).await;
+        assert_eq!(r7["points"].as_array().unwrap().len(), 7);
+        let r30 = json_body(
+            app.clone()
+                .oneshot(Request::builder().uri("/panel/api/credits/history?range=30D").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        ).await;
+        assert_eq!(r30["points"].as_array().unwrap().len(), 6);
+
+        // Usage 24H -> 6 axis labels + today_tokens present
+        let ru = json_body(
+            app.clone()
+                .oneshot(Request::builder().uri("/panel/api/usage?range=24H").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        ).await;
+        assert_eq!(ru["labels"].as_array().unwrap().len(), 6);
+        assert_eq!(ru["trend"].as_array().unwrap().len(), 24);
+        assert!(ru.get("today_tokens").is_some());
+
+        // Removed dead/duplicate routes return 404
+        for dead in [
+            "/panel/api/egress/matrix",
+            "/panel/api/packages",
+            "/panel/api/request_logs",
+            "/panel/api/mobile/pairing",
+            "/panel/api/auth/login",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(dead).header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "expected 404 for removed route {dead}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

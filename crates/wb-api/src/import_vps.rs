@@ -429,6 +429,7 @@ pub fn import_vps_snapshot(
                                 trend,
                                 synced: synced.clone(),
                                 request_count: 0,
+                                hourly_ttft_24h: Vec::new(),
                             });
                         }
                     }

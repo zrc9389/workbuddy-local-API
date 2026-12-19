@@ -502,11 +502,7 @@ async fn handle_inference(
         }
         if let Some(model) = rt.data.models.iter_mut().find(|m| m.id == ingested.model) {
             model.request_count += 1;
-            model.ttft = ttft_ms;
-            model.trend.push(ttft_ms);
-            if model.trend.len() > 12 {
-                model.trend.remove(0);
-            }
+            model.record_ttft(cst_hour, ttft_ms, now);
         }
         rt.sort_models_by_usage();
         let qps = rt.current_qps(now);

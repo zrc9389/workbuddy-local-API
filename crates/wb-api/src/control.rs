@@ -47,10 +47,6 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
         .route("/auth/password", post(auth_change_password))
-        .route("/panel/api/auth/session", get(auth_session))
-        .route("/panel/api/auth/login", post(auth_login))
-        .route("/panel/api/auth/logout", post(auth_logout))
-        .route("/panel/api/auth/password", post(auth_change_password))
         // Overview & Telemetry (strictly 0 upstream calls)
         .route("/panel/api/overview", get(panel_overview))
         .route("/panel/api/refresh", post(panel_refresh))
@@ -58,12 +54,9 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         // Accounts
         .route("/panel/api/accounts", get(list_accounts))
         .route("/panel/api/accounts/import", post(import_accounts))
-        .route(
-            "/panel/api/accounts/{uid}",
-            get(get_account).delete(delete_account),
-        )
+        .route("/panel/api/accounts/{uid}", delete(delete_account))
+        .route("/panel/api/accounts/{uid}/export", get(export_account))
         .route("/panel/api/accounts/{uid}/refresh", post(refresh_account_credits))
-        .route("/panel/api/accounts/{uid}/toggle-disabled", post(toggle_disabled_account))
         .route("/panel/api/meta/accounts/{uid}", patch(update_account))
         .route("/panel/api/meta/accounts/{uid}/force-enable", post(force_enable_account))
         .route("/panel/api/meta/accounts/{uid}/bind", post(bind_account))
@@ -72,9 +65,7 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         // Egress / Nodes / Subscriptions
         .route("/panel/api/egress", get(get_egress))
         .route("/panel/api/egress/test", post(test_all_nodes))
-        .route("/panel/api/egress/matrix", get(get_egress_matrix))
         .route("/panel/api/egress/nodes/import", post(import_node))
-        .route("/panel/api/egress/nodes/{id}", get(get_node))
         .route("/panel/api/egress/nodes/{id}/test", post(test_node))
         .route("/panel/api/egress/subscriptions", post(add_subscription))
         .route(
@@ -94,11 +85,9 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         // Credits / Usage / Logs
         .route("/panel/api/credits", get(get_credits))
         .route("/panel/api/credits/history", get(get_credit_history))
-        .route("/panel/api/packages", get(get_packages))
         .route("/panel/api/usage", get(get_usage))
         .route("/panel/api/logs", get(get_logs))
         .route("/panel/api/logs/{id}", get(get_log_detail))
-        .route("/panel/api/request_logs", get(get_logs))
         // Settings & Preferences
         .route(
             "/panel/api/settings",
@@ -108,21 +97,15 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
             "/panel/api/preferences",
             get(get_preferences).post(update_preferences),
         )
-        // Mobile Pairing (primary + 3.2.2 aliases)
+        // Mobile Pairing
         .route("/panel/api/pairing", get(get_pairing).patch(update_pairing))
         .route("/panel/api/pairing/code", post(create_pairing_code))
         .route("/panel/api/pairing/tls/rotate", post(rotate_spki))
         .route("/panel/api/pairing/devices/{id}", delete(revoke_device))
-        .route(
-            "/panel/api/mobile/pairing",
-            get(get_pairing).patch(update_pairing),
-        )
-        .route("/panel/api/mobile/pairing/code", post(create_pairing_code))
-        .route("/panel/api/mobile/tls/rotate", post(rotate_spki))
-        .route("/panel/api/mobile/devices/{id}", delete(revoke_device))
         // Version & Routing SSE & Health
         .route("/panel/api/version", get(get_version))
         .route("/panel/api/version/check", get(check_version))
+        .route("/panel/api/version/update", post(apply_version_update))
         .route("/panel/api/routing/recent", get(get_routing_recent))
         .route("/panel/api/events/routing", get(routing_events_sse))
         .route("/healthz", get(healthz))
@@ -178,7 +161,7 @@ fn capabilities_json() -> Value {
         "creditHistory": true,
         "nodeHistory": true,
         "onlineModelProbe": false,
-        "selfUpdate": false,
+        "selfUpdate": true,
         "oauthPrebind": true,
         "topbar": true
     })
@@ -577,7 +560,7 @@ async fn list_accounts(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     .into_response()
 }
 
-async fn get_account(
+async fn export_account(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(uid): Path<String>,
@@ -585,9 +568,8 @@ async fn get_account(
     if let Err(e) = require_session(&state, &headers) {
         return e;
     }
-    let rt = state.runtime.read();
-    match rt.data.accounts.iter().find(|a| a.uid == uid) {
-        Some(acc) => Json(serde_json::to_value(acc).unwrap_or_default()).into_response(),
+    match state.export_account_payload(&uid) {
+        Some(payload) => Json(payload).into_response(),
         None => json_err(StatusCode::NOT_FOUND, "账号不存在"),
     }
 }
@@ -654,33 +636,6 @@ async fn refresh_account_credits(
         }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("上游余额拉取失败: {e}")),
     }
-}
-
-#[derive(Deserialize)]
-struct ToggleDisabledReq {
-    disabled: bool,
-    expected_revision: Option<u64>,
-}
-
-async fn toggle_disabled_account(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(uid): Path<String>,
-    Json(body): Json<ToggleDisabledReq>,
-) -> Response {
-    update_account(
-        State(state),
-        headers,
-        Path(uid),
-        Json(UpdateAccountReq {
-            name: None,
-            disabled: Some(body.disabled),
-            force_enabled: None,
-            notes: None,
-            expected_revision: body.expected_revision,
-        }),
-    )
-    .await
 }
 
 #[derive(Deserialize)]
@@ -1170,18 +1125,24 @@ async fn import_accounts(
                 acc.source = "已确认".into();
             }
             rt.data.deleted_blacklist.remove(&item.uid);
+            let snapshot_acc = acc.clone();
             rt.data.accounts.push(acc);
-            imported.push(item.uid);
+            imported.push((item.uid, snapshot_acc));
         }
         rt.sync_account_pool();
         rt.record_credit_snapshot(Utc::now());
         rt.rebuild_schedule_slots(Utc::now());
         rt.evaluate_task_windows(Utc::now());
     }
+    let mut imported_ids = Vec::with_capacity(imported.len());
+    for (uid, acc) in imported {
+        state.save_account_initial_if_absent(&acc);
+        imported_ids.push(uid);
+    }
     let rev = state.persist_runtime().unwrap_or(1);
     Json(json!({
         "revision": rev,
-        "imported": imported,
+        "imported": imported_ids,
         "skipped": skipped
     }))
     .into_response()
@@ -1454,6 +1415,9 @@ async fn oauth_poll(
     if let Some(nid) = bind_node_id {
         let _ = state.egress.bind_route(&format!("acct:{}", acct.uid), nid);
     }
+    if let Some(saved_acc) = state.runtime.read().data.accounts.iter().find(|a| a.uid == acct.uid).cloned() {
+        state.save_account_initial_if_absent(&saved_acc);
+    }
     let _ = state.persist_runtime();
     Json(json!({
         "id": key,
@@ -1472,11 +1436,31 @@ async fn get_egress(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     }
     let rt = state.runtime.read();
     let stats = state.egress.snapshot_stats();
+    let refresh_hours = rt.data.settings.refresh_hours.max(1);
+    let subs: Vec<Value> = rt
+        .data
+        .subscriptions
+        .iter()
+        .map(|s| {
+            let next_refresh_at = s.updated_at + chrono::Duration::hours(refresh_hours as i64);
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "url": s.url,
+                "node_count": s.node_count,
+                "updated_at": s.updated_at,
+                "next_refresh_at": next_refresh_at,
+                "refresh_hours": refresh_hours,
+                "revision": s.revision
+            })
+        })
+        .collect();
     Json(json!({
         "revision": rt.data.revision,
         "engine": "in_process",
+        "refresh_hours": refresh_hours,
         "nodes": rt.data.nodes,
-        "subscriptions": rt.data.subscriptions,
+        "subscriptions": subs,
         "stats": {
             "active_connections": stats.total.active_connections,
             "tx_bytes": stats.total.bytes_up,
@@ -1484,48 +1468,6 @@ async fn get_egress(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         }
     }))
     .into_response()
-}
-
-async fn get_egress_matrix(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = require_session(&state, &headers) {
-        return e;
-    }
-    let rt = state.runtime.read();
-    let mut occupied: HashMap<&str, Vec<&str>> = HashMap::new();
-    for acc in &rt.data.accounts {
-        if let Some(ref nid) = acc.node_id {
-            occupied
-                .entry(nid.as_str())
-                .or_default()
-                .push(acc.uid.as_str());
-        }
-    }
-    let conflicts: Vec<Value> = occupied
-        .into_iter()
-        .filter(|(_, uids)| uids.len() > 1)
-        .map(|(nid, uids)| json!({ "node_id": nid, "accounts": uids }))
-        .collect();
-    Json(json!({
-        "revision": rt.data.revision,
-        "total_nodes": rt.data.nodes.len(),
-        "conflicts": conflicts
-    }))
-    .into_response()
-}
-
-async fn get_node(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(e) = require_session(&state, &headers) {
-        return e;
-    }
-    let rt = state.runtime.read();
-    match rt.data.nodes.iter().find(|n| n.id == id) {
-        Some(n) => Json(serde_json::to_value(n).unwrap_or_default()).into_response(),
-        None => json_err(StatusCode::NOT_FOUND, "节点不存在"),
-    }
 }
 
 #[derive(Deserialize)]
@@ -2575,6 +2517,7 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                                         trend: Vec::new(),
                                         synced: now.format("%H:%M").to_string(),
                                         request_count: 0,
+                                        hourly_ttft_24h: Vec::new(),
                                     });
                                 }
                             }
@@ -2670,57 +2613,85 @@ async fn get_credit_history(
     if let Err(e) = require_session(&state, &headers) {
         return e;
     }
-    let days = if q.range.as_deref() == Some("30D") {
-        30usize
-    } else {
-        7usize
-    };
+    let is_30 = q.range.as_deref() == Some("30D");
     let rt = state.runtime.read();
+    let today = wb_domain::cst_date(Utc::now());
     let mut entries: Vec<(&String, &f64)> = rt.data.credit_snapshots.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
-    let tail_start = entries.len().saturating_sub(days);
-    let points: Vec<Value> = entries[tail_start..]
-        .iter()
-        .map(|(date, balance)| json!({ "date": date, "balance": balance }))
-        .collect();
+    let current_total: f64 = rt.data.accounts.iter().filter_map(|a| a.credits).sum();
+    let earliest_val = entries.first().map(|(_, v)| **v).unwrap_or(current_total);
+
+    let lookup_balance = |target_date: chrono::NaiveDate| -> (f64, bool) {
+        let key = target_date.format("%Y-%m-%d").to_string();
+        if let Some(v) = rt.data.credit_snapshots.get(&key) {
+            return (*v, false);
+        }
+        // Fallback to closest prior recorded snapshot, else earliest known balance.
+        if let Some((_, v)) = entries.iter().rev().find(|(k, _)| k.as_str() <= key.as_str()) {
+            return (**v, true);
+        }
+        (earliest_val, true)
+    };
+
+    let points: Vec<Value> = if is_30 {
+        let checkpoints: [(i64, &str); 6] = [
+            (29, "30天"),
+            (19, "20天"),
+            (13, "14天"),
+            (6, "7天"),
+            (2, "3天"),
+            (0, "1天"),
+        ];
+        checkpoints
+            .iter()
+            .map(|(ago, lbl)| {
+                let d = today - chrono::Duration::days(*ago);
+                let (bal, est) = lookup_balance(d);
+                json!({
+                    "date": lbl,
+                    "full_date": d.format("%Y-%m-%d").to_string(),
+                    "balance": (bal * 100.0).round() / 100.0,
+                    "estimated": est
+                })
+            })
+            .collect()
+    } else {
+        (0..7)
+            .rev()
+            .map(|ago| {
+                let d = today - chrono::Duration::days(ago);
+                let (bal, est) = lookup_balance(d);
+                let lbl = if ago == 0 {
+                    "今日".to_string()
+                } else {
+                    d.format("%m-%d").to_string()
+                };
+                json!({
+                    "date": lbl,
+                    "full_date": d.format("%Y-%m-%d").to_string(),
+                    "balance": (bal * 100.0).round() / 100.0,
+                    "estimated": est
+                })
+            })
+            .collect()
+    };
     Json(json!({
-        "days": days,
-        "collecting": points.len() < 2,
+        "days": if is_30 { 30 } else { 7 },
+        "collecting": entries.len() < 2,
         "points": points
     }))
     .into_response()
 }
 
-async fn get_packages(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = require_session(&state, &headers) {
-        return e;
-    }
-    let rt = state.runtime.read();
-    let items: Vec<Value> = rt
-        .data
-        .accounts
-        .iter()
-        .map(|a| {
-            json!({
-                "uid": a.uid,
-                "name": a.name,
-                "credits": a.credits,
-                "packages": a.packages
-            })
-        })
-        .collect();
-    Json(json!({
-        "revision": rt.data.revision,
-        "items": items
-    }))
-    .into_response()
-}
-
 fn format_tokens_short(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n >= 1_000_000_000_000 {
+        format!("{:.2}T", n as f64 / 1_000_000_000_000.0)
+    } else if n >= 1_000_000_000 {
+        format!("{:.2}G", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
         format!("{:.2}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
-        format!("{:.1}K", n as f64 / 1_000.0)
+        format!("{:.2}K", n as f64 / 1_000.0)
     } else {
         n.to_string()
     }
@@ -2731,18 +2702,23 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
     let mut hours_ok = [0u64; 24];
     let mut hours_fail = [0u64; 24];
     let mut per_model: HashMap<String, (u64, u64, u64, u64, u64, f64)> = HashMap::new();
+    let mut per_model_hours: HashMap<String, [u64; 24]> = HashMap::new();
+    let mut total_tokens_all = 0u64;
 
     if !data.usage_buckets.is_empty() {
         for b in &data.usage_buckets {
             let ok = b.requests.saturating_sub(b.errors);
+            let mut h_idx: Option<usize> = None;
             if let Some(h_str) = b.slot.rsplit('T').next() {
                 if let Ok(h) = h_str.parse::<usize>() {
                     if h < 24 {
                         hours_ok[h] += ok;
                         hours_fail[h] += b.errors;
+                        h_idx = Some(h);
                     }
                 }
             }
+            total_tokens_all = total_tokens_all.saturating_add(b.total_tokens);
             let entry = per_model.entry(b.model.clone()).or_default();
             entry.0 += b.requests;
             entry.1 += b.errors;
@@ -2750,11 +2726,17 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
             entry.3 += b.latency_sum_ms;
             entry.4 += b.latency_count;
             entry.5 += b.credits_cost;
+            if let Some(h) = h_idx {
+                per_model_hours.entry(b.model.clone()).or_insert([0u64; 24])[h] += b.requests;
+            }
         }
     } else if data.hourly_requests_24h.len() == 24 {
         for (h, &v) in data.hourly_requests_24h.iter().enumerate() {
             hours_ok[h] = v;
         }
+    }
+    if total_tokens_all == 0 {
+        total_tokens_all = data.input_tokens_24h;
     }
 
     let total_req = if data.requests_24h > 0 {
@@ -2806,7 +2788,7 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
         }
         (lbls, tr, bks, r_ok + r_fail, r_ok, r_fail)
     } else {
-        let lbls: Vec<String> = (0..24).map(|h| format!("{h:02}:00")).collect();
+        let lbls: Vec<String> = (0..6).map(|g| format!("{:02}:00", g * 4)).collect();
         let tr: Vec<u64> = (0..24).map(|h| hours_ok[h] + hours_fail[h]).collect();
         let mut bks = Vec::with_capacity(6);
         for g in 0..6 {
@@ -2822,32 +2804,50 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
         (lbls, tr, bks, total_req, total_ok, fail)
     };
 
+    let now_h = ((Utc::now() + chrono::Duration::hours(8))
+        .format("%H")
+        .to_string()
+        .parse::<usize>()
+        .unwrap_or(0))
+        % 24;
+    let build_model_hours = |mid: &str| -> (Vec<u64>, Vec<u64>) {
+        let arr = per_model_hours.get(mid).copied().unwrap_or([0u64; 24]);
+        let h24 = arr.to_vec();
+        let h6 = (0..6)
+            .rev()
+            .map(|offset| arr[(now_h + 24 - offset) % 24])
+            .collect();
+        (h24, h6)
+    };
+
     let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
-    let mut model_rows: Vec<(u64, Value)> = Vec::new();
+    let mut model_rows: Vec<(u64, u64, Value)> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     for (idx, m) in data.models.iter().enumerate() {
         seen_ids.insert(m.id.clone());
         let (req, err, toks, lat_s, lat_n, pts) =
             per_model.get(&m.id).copied().unwrap_or((0, 0, 0, 0, 0, 0.0));
-        if req == 0 && !per_model.is_empty() {
-            continue;
-        }
         let rate = if req > 0 {
             (((req.saturating_sub(err)) as f64 / req as f64) * 1000.0).round() / 10.0
         } else {
             100.0
         };
         let ttft = if lat_n > 0 { lat_s / lat_n } else { m.ttft };
+        let (h24, h6) = build_model_hours(&m.id);
         model_rows.push((
+            toks,
             req,
             json!({
                 "name": m.name,
                 "id": m.id,
                 "req": req,
                 "rate": rate,
+                "tokens_raw": toks,
                 "tokens": format_tokens_short(toks),
                 "points": pts.round() as u64,
                 "ttft": ttft,
+                "hourly_24h": h24,
+                "hourly_6h": h6,
                 "color": if m.color.is_empty() { palette[idx % palette.len()] } else { m.color.as_str() }
             }),
         ));
@@ -2858,23 +2858,28 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
         }
         let rate = (((req.saturating_sub(*err)) as f64 / *req as f64) * 1000.0).round() / 10.0;
         let ttft = if *lat_n > 0 { lat_s / lat_n } else { 0 };
+        let (h24, h6) = build_model_hours(mid);
         let idx = model_rows.len();
         model_rows.push((
+            *toks,
             *req,
             json!({
                 "name": mid,
                 "id": mid,
                 "req": req,
                 "rate": rate,
+                "tokens_raw": toks,
                 "tokens": format_tokens_short(*toks),
                 "points": pts.round() as u64,
                 "ttft": ttft,
+                "hourly_24h": h24,
+                "hourly_6h": h6,
                 "color": palette[idx % palette.len()]
             }),
         ));
     }
-    model_rows.sort_by(|a, b| b.0.cmp(&a.0));
-    let models_json: Vec<Value> = model_rows.into_iter().take(12).map(|(_, v)| v).collect();
+    model_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let models_json: Vec<Value> = model_rows.into_iter().take(60).map(|(_, _, v)| v).collect();
 
     json!({
         "revision": data.revision,
@@ -2883,6 +2888,8 @@ fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value
         "ok": range_ok,
         "fail": range_fail,
         "bonus": bonus,
+        "today_tokens_raw": total_tokens_all,
+        "today_tokens": format_tokens_short(total_tokens_all),
         "labels": labels,
         "trend": trend,
         "buckets": buckets,
@@ -3389,10 +3396,10 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             "badge": "当前运行",
             "tone": "s0",
             "items": [
-                ["feat", "按需实时路由引擎：仅在真实推理交换发生时绘制光纤连线与状态回退。"],
-                ["feat", "全量 11 类 VPS 数据结构映射至 SQLite WAL 与独立凭据隔离存储。"],
-                ["perf", "Rust 单文件异步引擎，零 Sidecar 常驻内存降至十余 MB。"],
-                ["fix", "统一任务执行窗门控、每日任务置顶日志与账号完成去重机制。"]
+                ["新增", "按需实时路由引擎：仅在真实推理交换发生时绘制光纤连线与状态回退。"],
+                ["新增", "全量 11 类 VPS 数据结构映射至 SQLite WAL 与独立凭据隔离存储。"],
+                ["优化", "Rust 单文件异步引擎，限制 glibc 线程竞技场并定期回收闲置堆内存。"],
+                ["BUG 修复", "统一任务执行窗门控、每日任务置顶日志与账号导出快照机制。"]
             ]
         }
     ]);
@@ -3494,11 +3501,69 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         "current": "v4.0.0",
         "latest": "v4.0.0",
         "update_available": false,
-        "self_update_supported": false,
+        "self_update_supported": true,
         "integrity_ok": integrity_ok,
         "sha256_match": sha_match,
         "db_revision": db_rev,
         "checked_at": Utc::now()
+    }))
+    .into_response()
+}
+
+async fn apply_version_update(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let staged = std::env::var("WB_UPDATE_BIN_PATH").ok().filter(|s| !s.trim().is_empty());
+    let replaced = if let Some(ref src_path) = staged {
+        let src = std::path::Path::new(src_path);
+        let Ok(cur) = std::env::current_exe() else {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "无法定位当前运行二进制");
+        };
+        if !src.exists() {
+            return json_err(StatusCode::BAD_REQUEST, "未找到待更新二进制包");
+        }
+        let tmp = cur.with_extension("wb-update-tmp");
+        if let Err(e) = std::fs::copy(src, &tmp) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("复制更新包失败: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &cur) {
+            let _ = std::fs::remove_file(&tmp);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("替换二进制失败: {e}"));
+        }
+        true
+    } else {
+        false
+    };
+    {
+        let mut rt = state.runtime.write();
+        rt.push_log(
+            "系统",
+            if replaced { "已替换更新包，正在优雅重启服务" } else { "校验完成，正在触发优雅重启" },
+            "完成",
+            "s0",
+            "已保存运行状态并向进程发送退出码 75 重启信号。",
+            vec![("模式".into(), if replaced { "二进制热替换".into() } else { "优雅重启".into() })],
+        );
+    }
+    let _ = state.persist_runtime();
+    let restart_flag = state.restart_requested.clone();
+    let notify = state.shutdown_notify.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        restart_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        notify.notify_waiters();
+    });
+    Json(json!({
+        "ok": true,
+        "replaced_binary": replaced,
+        "restarting": true,
+        "message": if replaced { "更新包已应用，服务即将重启" } else { "当前已是最新版本，服务即将优雅重启" }
     }))
     .into_response()
 }
