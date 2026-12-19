@@ -1,5 +1,7 @@
 //! Request normalization, safe upstream wire handling, and streaming parsers.
 
+pub mod chrome133;
+pub mod compat;
 pub mod fingerprint;
 pub mod jsonscan;
 pub mod live_client;
@@ -7,6 +9,16 @@ pub mod payload;
 pub mod sanitize;
 pub mod spool;
 pub mod sse;
+
+pub use chrome133::{
+    AccountTlsSessionCache, CHROME133_H2_CONNECTION_FLOW, CHROME133_H2_HEADER_TABLE_SIZE,
+    CHROME133_H2_INITIAL_WINDOW_SIZE, CHROME133_H2_MAX_HEADER_LIST_SIZE,
+    CHROME133_SESSION_CACHE_SIZE, Chrome133TlsEngine,
+};
+pub use compat::{
+    ExplicitRealm, mirror_upstream_reasoning, reads_upstream_reasoning, split_realm_prefix,
+    validate_strict_history,
+};
 
 pub use fingerprint::{
     EndpointClass, EndpointClassifier, FailClosedDial, FingerprintConfig, FingerprintProfile,

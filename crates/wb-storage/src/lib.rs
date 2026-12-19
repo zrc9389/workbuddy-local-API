@@ -247,6 +247,8 @@ pub struct Credential {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_profile: Option<wb_domain::account::DeviceProfile>,
 }
 impl Credential {
     fn validate(&self) -> bool {
@@ -417,6 +419,7 @@ mod tests {
             access_token: "secret".into(),
             refresh_token: None,
             expires_at: None,
+            device_profile: None,
         })
         .unwrap();
         assert_eq!(c.load("u1").unwrap().unwrap().uid, "u1");
@@ -427,6 +430,7 @@ mod tests {
             access_token: "old".into(),
             refresh_token: None,
             expires_at: None,
+            device_profile: None,
         })
         .unwrap();
         c.save(&Credential {
@@ -434,6 +438,7 @@ mod tests {
             access_token: "new".into(),
             refresh_token: None,
             expires_at: None,
+            device_profile: None,
         })
         .unwrap();
         assert_eq!(c.load("u2").unwrap().unwrap().access_token, "new");

@@ -78,10 +78,11 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/maintenance/status", get(get_maintenance))
         .route("/panel/api/maintenance/run", post(run_maintenance))
         .route("/panel/api/maintenance/pause", post(pause_maintenance))
-        // Models
+        // Models & Policy
         .route("/panel/api/models", get(get_models))
         .route("/panel/api/models/refresh", post(refresh_models))
         .route("/panel/api/models/{id}/probe", post(probe_model))
+        .route("/panel/api/model_policy", get(get_model_policy).post(update_model_policy))
         // Credits / Usage / Logs
         .route("/panel/api/credits/history", get(get_credit_history))
         .route("/panel/api/usage", get(get_usage))
@@ -970,6 +971,8 @@ async fn delete_account(
         return e;
     }
     let mut plan = DeletionPlan::new(&uid);
+    // 先落盘两阶段删除日志，若进程中途崩溃重启后会自动继续清理并写入墓碑黑名单
+    state.record_pending_deletion_journal(&uid);
     let mut stages_out = Vec::with_capacity(12);
     let mut stage_idx = 0usize;
     let route_key = format!("acct:{uid}");
@@ -1041,6 +1044,7 @@ async fn delete_account(
         );
     }
     let rev = state.persist_runtime().unwrap_or(1);
+    state.complete_pending_deletion_journal(&uid);
     Json(json!({
         "revision": rev,
         "deleted": true,
@@ -1101,6 +1105,13 @@ async fn import_accounts(
                 Some("cn_personal") | Some("CN") => AccountRealm::CnPersonal,
                 _ => AccountRealm::Global,
             };
+            let existing_profiles: Vec<wb_domain::account::DeviceProfile> = rt
+                .data
+                .accounts
+                .iter()
+                .filter_map(|a| a.device_profile.clone())
+                .collect();
+            let dp = wb_domain::account::DeviceProfile::generate(&existing_profiles).ok();
             // Persist credential file atomically if token provided.
             if let Some(tok) = item.access_token.filter(|s| !s.is_empty()) {
                 let cred = Credential {
@@ -1108,6 +1119,7 @@ async fn import_accounts(
                     access_token: tok,
                     refresh_token: item.refresh_token,
                     expires_at: None,
+                    device_profile: dp.clone(),
                 };
                 if let Err(e) = state.creds.save(&cred) {
                     skipped.push(json!({"uid": item.uid, "reason": format!("cred_save: {e}")}));
@@ -1130,6 +1142,10 @@ async fn import_accounts(
                 realm,
                 "healthy",
             );
+            acc.device_profile = dp.clone();
+            if let Some(ref p) = dp {
+                state.upstream.register_device_profile(&item.uid, p.clone());
+            }
             if let Some(c) = item.credits {
                 acc.credits = Some(c);
                 acc.credits_known = true;
@@ -1325,6 +1341,26 @@ async fn oauth_poll(
     } else {
         None
     };
+    let existing_dp = state
+        .creds
+        .load(&acct.uid)
+        .ok()
+        .flatten()
+        .and_then(|c| c.device_profile)
+        .or_else(|| {
+            let existing: Vec<wb_domain::account::DeviceProfile> = state
+                .runtime
+                .read()
+                .data
+                .accounts
+                .iter()
+                .filter_map(|a| a.device_profile.clone())
+                .collect();
+            wb_domain::account::DeviceProfile::generate(&existing).ok()
+        });
+    if let Some(ref dp) = existing_dp {
+        state.upstream.register_device_profile(&acct.uid, dp.clone());
+    }
     let cred = Credential {
         uid: acct.uid.clone(),
         access_token: tok.access_token,
@@ -1334,6 +1370,7 @@ async fn oauth_poll(
             Some(tok.refresh_token)
         },
         expires_at,
+        device_profile: existing_dp,
     };
     if let Err(e) = state.creds.save(&cred) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("凭证落盘失败: {e}"));
@@ -2504,6 +2541,70 @@ async fn get_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     .into_response()
 }
 
+async fn get_model_policy(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_session(&state, &headers) {
+        return e;
+    }
+    let rt = state.runtime.read();
+    Json(json!({
+        "revision": rt.data.revision,
+        "models": rt.data.models
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateModelPolicyReq {
+    id: String,
+    #[serde(default)]
+    disabled: Option<bool>,
+    #[serde(default)]
+    context_length: Option<u64>,
+}
+
+async fn update_model_policy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateModelPolicyReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let target_id = req.id.trim();
+    if target_id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "模型 ID 不能为空");
+    }
+    let models = {
+        let mut rt = state.runtime.write();
+        let Some(m) = rt.data.models.iter_mut().find(|m| m.id == target_id) else {
+            return json_err(StatusCode::NOT_FOUND, "模型不存在");
+        };
+        if let Some(dis) = req.disabled {
+            m.disabled = dis;
+        }
+        if let Some(ctx_len) = req.context_length {
+            if ctx_len == 0 {
+                m.context_length_override = None;
+            } else {
+                m.context_length_override = Some(ctx_len);
+                m.ctx = if ctx_len >= 1_000_000 {
+                    format!("{}M", ctx_len / 1_000_000)
+                } else {
+                    format!("{}K", (ctx_len / 1_000).max(1))
+                };
+            }
+        }
+        rt.data.models.clone()
+    };
+    let rev = state.persist_runtime().unwrap_or(1);
+    Json(json!({
+        "ok": true,
+        "revision": rev,
+        "models": models
+    }))
+    .into_response()
+}
+
 async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
@@ -2586,6 +2687,8 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                                         synced: now.format("%H:%M").to_string(),
                                         request_count: 0,
                                         hourly_ttft_24h: Vec::new(),
+                                        disabled: false,
+                                        context_length_override: None,
                                     });
                                 }
                             }

@@ -38,12 +38,15 @@ use wb_upstream::{
 
 use crate::{
     auth::AdminAuth,
+    conversation::ConversationStore,
     egress_probe::EgressProbeService,
     mobile::MobileTlsManager,
     spake2::{PairedDevice, PairingManager},
     sysmon::SystemMonitor,
     updater::UpdateArtifact,
 };
+
+pub const DELETION_JOURNAL_KV_KEY: &str = "deletion_journal/pending";
 
 pub const RUNTIME_KV_KEY: &str = "control/runtime_v4";
 pub const MOBILE_DEVICES_KV_KEY: &str = "mobile/devices_v4";
@@ -322,6 +325,8 @@ pub struct ManagedAccount {
     pub packages: Vec<AccountPackageView>,
     #[serde(default)]
     pub credit_state: CreditState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_profile: Option<wb_domain::account::DeviceProfile>,
 }
 
 impl ManagedAccount {
@@ -362,6 +367,7 @@ impl ManagedAccount {
             hist30: Vec::new(),
             packages: Vec::new(),
             credit_state: CreditState::default(),
+            device_profile: None,
         }
     }
 
@@ -607,6 +613,10 @@ pub struct ManagedModel {
     pub request_count: u64,
     #[serde(default)]
     pub hourly_ttft_24h: Vec<ModelLatencyHour>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length_override: Option<u64>,
 }
 
 impl ManagedModel {
@@ -1963,6 +1973,7 @@ pub struct AppState {
     pub shutdown_notify: Arc<Notify>,
     pub verified_update: Arc<parking_lot::Mutex<Option<UpdateArtifact>>>,
     pub egress_probe: Arc<EgressProbeService>,
+    pub conversations: Arc<ConversationStore>,
 }
 
 impl AppState {
@@ -2135,6 +2146,7 @@ impl AppState {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
+        let conversations = Arc::new(ConversationStore::new(store.clone()));
         let state = Arc::new(Self {
             data_dir,
             web_dir,
@@ -2162,7 +2174,12 @@ impl AppState {
             shutdown_notify: Arc::new(Notify::new()),
             verified_update: Arc::new(parking_lot::Mutex::new(None)),
             egress_probe: Arc::new(EgressProbeService::new()),
+            conversations,
         });
+        // 1. 崩溃恢复：继续清理任何因意外中断遗留在 deletion_journal 的待删账号，防止防复活墓碑失效
+        state.recover_pending_deletions();
+        // 2. 为所有账号确保并持久化独立硬件 DeviceProfile，并注册到 LiveUpstreamClient 出站指纹表
+        state.ensure_all_device_profiles();
         state.persist_runtime()?;
         // Ensure every existing account has an immutable initial snapshot persisted in SQLite KV.
         let existing_accs = state.runtime.read().data.accounts.clone();
@@ -2300,6 +2317,128 @@ impl AppState {
 
     pub fn panel_upstream_call_count(&self) -> u64 {
         self.panel_upstream_calls.load(Ordering::Relaxed)
+    }
+
+    pub fn record_pending_deletion_journal(&self, uid: &str) {
+        let mut pending: Vec<String> = self
+            .store
+            .get(DELETION_JOURNAL_KV_KEY)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if !pending.iter().any(|u| u == uid) {
+            pending.push(uid.to_string());
+            if let Ok(bytes) = serde_json::to_vec(&pending) {
+                let _ = self.store.put(DELETION_JOURNAL_KV_KEY, &bytes);
+            }
+        }
+    }
+
+    pub fn complete_pending_deletion_journal(&self, uid: &str) {
+        let mut pending: Vec<String> = self
+            .store
+            .get(DELETION_JOURNAL_KV_KEY)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let before = pending.len();
+        pending.retain(|u| u != uid);
+        if pending.len() != before {
+            if pending.is_empty() {
+                let _ = self.store.delete(DELETION_JOURNAL_KV_KEY);
+            } else if let Ok(bytes) = serde_json::to_vec(&pending) {
+                let _ = self.store.put(DELETION_JOURNAL_KV_KEY, &bytes);
+            }
+        }
+    }
+
+    pub fn recover_pending_deletions(&self) {
+        let pending: Vec<String> = self
+            .store
+            .get(DELETION_JOURNAL_KV_KEY)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        {
+            let mut rt = self.runtime.write();
+            for uid in &pending {
+                let _ = self.creds.quarantine(uid, now);
+                rt.data.accounts.retain(|a| a.uid != *uid);
+                for n in &mut rt.data.nodes {
+                    if n.account_uid.as_deref() == Some(uid.as_str()) {
+                        n.account_uid = None;
+                        n.account_name = None;
+                        n.status = "idle".into();
+                    }
+                }
+                rt.data.deleted_blacklist.insert(uid.clone());
+            }
+            rt.sync_account_pool();
+            rt.rebuild_schedule_slots(now);
+        }
+        let _ = self.store.delete(DELETION_JOURNAL_KV_KEY);
+    }
+
+    pub fn ensure_all_device_profiles(&self) {
+        let mut existing_profiles: Vec<wb_domain::account::DeviceProfile> = Vec::new();
+        {
+            let rt = self.runtime.read();
+            for acc in &rt.data.accounts {
+                if let Some(ref dp) = acc.device_profile {
+                    existing_profiles.push(dp.clone());
+                }
+            }
+        }
+        let mut rt = self.runtime.write();
+        for acc in &mut rt.data.accounts {
+            let mut cred_opt = self.creds.load(&acc.uid).ok().flatten();
+            let resolved = acc
+                .device_profile
+                .clone()
+                .or_else(|| cred_opt.as_ref().and_then(|c| c.device_profile.clone()))
+                .or_else(|| wb_domain::account::DeviceProfile::generate(&existing_profiles).ok());
+            if let Some(dp) = resolved {
+                if acc.device_profile.is_none() {
+                    acc.device_profile = Some(dp.clone());
+                    existing_profiles.push(dp.clone());
+                }
+                if let Some(ref mut cred) = cred_opt {
+                    if cred.device_profile.is_none() {
+                        cred.device_profile = Some(dp.clone());
+                        let _ = self.creds.save(cred);
+                    }
+                }
+                self.upstream.register_device_profile(&acc.uid, dp);
+            }
+        }
+    }
+
+    pub fn ensure_device_profile_for(&self, uid: &str) -> Option<wb_domain::account::DeviceProfile> {
+        let existing_profiles: Vec<wb_domain::account::DeviceProfile> = self
+            .runtime
+            .read()
+            .data
+            .accounts
+            .iter()
+            .filter_map(|a| a.device_profile.clone())
+            .collect();
+        let mut rt = self.runtime.write();
+        let acc = rt.data.accounts.iter_mut().find(|a| a.uid == uid)?;
+        if let Some(ref dp) = acc.device_profile {
+            self.upstream.register_device_profile(uid, dp.clone());
+            return Some(dp.clone());
+        }
+        let dp = wb_domain::account::DeviceProfile::generate(&existing_profiles).ok()?;
+        acc.device_profile = Some(dp.clone());
+        self.upstream.register_device_profile(uid, dp.clone());
+        Some(dp)
     }
 
     pub async fn sync_egress_from_runtime(&self) {

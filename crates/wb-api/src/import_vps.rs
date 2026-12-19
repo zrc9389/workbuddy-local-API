@@ -358,6 +358,37 @@ pub fn import_vps_snapshot(
                 report.bindings_applied += 1;
             }
 
+            // Parse or generate persisted per-account hardware DeviceProfile
+            let imported_dp: Option<wb_domain::account::DeviceProfile> =
+                doc.get("device_profile").and_then(|dpv| {
+                    let mid = dpv["machine_id"].as_str()?.trim().to_ascii_lowercase();
+                    let sid = dpv["session_id"].as_str()?.trim().to_ascii_lowercase();
+                    let wid = dpv["web_machine_id"].as_str()?.trim().to_ascii_lowercase();
+                    let os_ver = dpv["os_version"].as_str().unwrap_or("10.0.22621").to_string();
+                    let cores = dpv["cpu_cores"].as_u64().unwrap_or(8).clamp(4, 32) as u8;
+                    let mem = dpv["memory_size"].as_u64().unwrap_or(16).clamp(8, 64) as u8;
+                    let plat = if os_ver.starts_with("10.0.19") { "Windows 10" } else { "Windows 11" };
+                    let dp = wb_domain::account::DeviceProfile {
+                        machine_id: mid,
+                        session_id: sid,
+                        web_machine_id: wid,
+                        hardware: wb_domain::account::HardwarePreset {
+                            platform: plat.into(),
+                            architecture: dpv["arch"].as_str().unwrap_or("x64").into(),
+                            os_version: os_ver,
+                            cpu_cores: cores,
+                            memory_gib: mem,
+                        },
+                    };
+                    dp.validate().ok().map(|()| dp)
+                });
+            let dp_final = imported_dp
+                .or_else(|| wb_domain::account::DeviceProfile::generate(&[]).ok());
+            acc.device_profile = dp_final.clone();
+            if let Some(ref dp) = dp_final {
+                state.upstream.register_device_profile(uid, dp.clone());
+            }
+
             // Save credential atomically
             let access = auth["accessToken"].as_str().unwrap_or_default();
             if !access.is_empty() {
@@ -366,6 +397,7 @@ pub fn import_vps_snapshot(
                     access_token: access.to_string(),
                     refresh_token: auth["refreshToken"].as_str().map(str::to_owned),
                     expires_at: auth["expiresAt"].as_i64(),
+                    device_profile: dp_final,
                 };
                 state
                     .creds
@@ -430,6 +462,8 @@ pub fn import_vps_snapshot(
                                 synced: synced.clone(),
                                 request_count: 0,
                                 hourly_ttft_24h: Vec::new(),
+                                disabled: false,
+                                context_length_override: None,
                             });
                         }
                     }

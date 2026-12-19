@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod control;
+pub mod conversation;
 pub mod egress_probe;
 pub mod gateway;
 pub mod import_vps;
@@ -370,6 +371,7 @@ mod integration_tests {
             shutdown_notify: base.shutdown_notify.clone(),
             verified_update: base.verified_update.clone(),
             egress_probe: base.egress_probe.clone(),
+            conversations: base.conversations.clone(),
         });
         let app = build_main_router(state);
 
@@ -503,6 +505,8 @@ mod integration_tests {
                     synced: "00:00".into(),
                     request_count: 0,
                     hourly_ttft_24h: Vec::new(),
+                    disabled: false,
+                    context_length_override: None,
                 },
                 state::ManagedModel {
                     id: "m-high".into(),
@@ -517,6 +521,8 @@ mod integration_tests {
                     synced: "00:00".into(),
                     request_count: 0,
                     hourly_ttft_24h: Vec::new(),
+                    disabled: false,
+                    context_length_override: None,
                 },
             ];
             rt.data.usage_buckets = vec![
@@ -664,6 +670,8 @@ mod integration_tests {
                 synced: "12:00".into(),
                 request_count: 5,
                 hourly_ttft_24h: Vec::new(),
+                disabled: false,
+                context_length_override: None,
             });
         }
 
@@ -1117,6 +1125,194 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn model_policy_strict_history_and_responses_previous_id_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("wb-parity-e2e-{}", uuid::Uuid::new_v4()));
+        let mut cfg = AppConfig::default();
+        cfg.update.github_owner.clear();
+        cfg.update.github_repo.clear();
+        let base = AppState::open(dir.clone(), None, cfg, 27864).unwrap();
+        let state = std::sync::Arc::new(AppState {
+            data_dir: base.data_dir.clone(),
+            web_dir: base.web_dir.clone(),
+            started_at: base.started_at,
+            store: base.store.clone(),
+            creds: base.creds.clone(),
+            egress: base.egress.clone(),
+            egress_guard: base.egress_guard.clone(),
+            spool: base.spool.clone(),
+            auth: base.auth.clone(),
+            pairing: base.pairing.clone(),
+            sysmon: base.sysmon.clone(),
+            mobile_tls: base.mobile_tls.clone(),
+            runtime: base.runtime.clone(),
+            routing_tx: base.routing_tx.clone(),
+            mobile_revoke_tx: base.mobile_revoke_tx.clone(),
+            gateway_sem: parking_lot::RwLock::new(base.gateway_sem.read().clone()),
+            auth_sem: base.auth_sem.clone(),
+            upstream: base.upstream.clone(),
+            no_auto_upstream: base.no_auto_upstream.clone(),
+            panel_upstream_calls: std::sync::atomic::AtomicU64::new(0),
+            local_gateway_echo: true,
+            binary_sha256: base.binary_sha256.clone(),
+            restart_requested: base.restart_requested.clone(),
+            shutdown_notify: base.shutdown_notify.clone(),
+            verified_update: base.verified_update.clone(),
+            egress_probe: base.egress_probe.clone(),
+            conversations: base.conversations.clone(),
+        });
+        {
+            let mut rt = state.runtime.write();
+            rt.data.models.push(state::ManagedModel {
+                id: "glm-5.2".into(),
+                name: "GLM 5.2".into(),
+                realm: "CN".into(),
+                tier: "Auto".into(),
+                ctx: "128K".into(),
+                out: "16K".into(),
+                ttft: 100,
+                color: "#3fb97a".into(),
+                trend: vec![100],
+                synced: "00:00".into(),
+                request_count: 0,
+                hourly_ttft_24h: Vec::new(),
+                disabled: false,
+                context_length_override: None,
+            });
+        }
+        let app = build_main_router(state.clone());
+
+        // 1. Orphan tool history rejected with 400 BEFORE hitting upstream
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"cn:glm-5.2","messages":[{"role":"tool","tool_call_id":"orphan","content":"x"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. /v1/responses turn 1 -> returns id & persists conversation; turn 2 chains previous_response_id
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/responses")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"cn:glm-5.2","input":"first turn"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let j1 = json_body(resp1).await;
+        let rid1 = j1["id"].as_str().unwrap().to_string();
+        let saved1 = state.conversations.load(&rid1, chrono::Utc::now()).unwrap();
+        assert!(saved1.messages.len() >= 2);
+
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/responses")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"model":"cn:glm-5.2","previous_response_id":"{rid1}","input":"second turn"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let j2 = json_body(resp2).await;
+        let rid2 = j2["id"].as_str().unwrap().to_string();
+        let saved2 = state.conversations.load(&rid2, chrono::Utc::now()).unwrap();
+        assert!(saved2.messages.len() >= 4, "turn 2 must include stitched turn 1 history");
+
+        // 3. Model policy disable blocks model with 403
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"admin-password-123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = json_body(login).await["csrf_token"].as_str().unwrap().to_string();
+        let pol = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/model_policy")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"id":"glm-5.2","disabled":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pol.status(), StatusCode::OK);
+
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"cn:glm-5.2","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        // 4. Crash-safe deletion journal recovery cleans up pending account on reopen
+        state.record_pending_deletion_journal("ghost_acc");
+        {
+            let mut rt = state.runtime.write();
+            rt.data.accounts.push(state::ManagedAccount::new(
+                "ghost_acc".into(),
+                "Ghost".into(),
+                wb_domain::account::AccountRealm::CnPersonal,
+                "healthy",
+            ));
+        }
+        state.recover_pending_deletions();
+        let rt = state.runtime.read();
+        assert!(!rt.data.accounts.iter().any(|a| a.uid == "ghost_acc"));
+        assert!(rt.data.deleted_blacklist.contains("ghost_acc"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

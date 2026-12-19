@@ -1,0 +1,481 @@
+//! Chrome 133 Windows BoringSSL TLS ClientHello + HTTP/2 SETTINGS 引擎（1:1 对齐 Go v3.2.2 `internal/upstream/chrome133.go`）。
+//!
+//! 核心能力：
+//! 1. **真实 BoringSSL Chrome 133 TLS ClientHello**：开启 GREASE、扩展随机排列（`permute_extensions`）、
+//!    Chrome 133 密码套件/签名算法/后量子密钥共享（`X25519MLKEM768:X25519:P-256:P-384`）、OCSP Stapling、SCT、ALPN `h2`+`http/1.1`；
+//! 2. **按账号完全隔离的 32 条 TLS Session Ticket LRU 缓存**（`chrome133SessionCacheSize = 32`），
+//!    杜绝跨账号 TLS 会话票据关联指纹；
+//! 3. **Chrome 133 HTTP/2 SETTINGS 与流控**：`HeaderTableSize=65536`、`EnablePush=0`、
+//!    `InitialWindowSize=6291456`、`MaxHeaderListSize=262144`、`ConnectionFlow=15663105`，
+//!    直接架设在任意 `AsyncRead + AsyncWrite + Unpin + Send` 流之上（完美叠加 `wb-proxy-core` 加密代理隧道），
+//!    同时支持普通 JSON 请求与零缓冲增量 SSE 流式读取。
+
+use std::{
+    collections::{HashMap, VecDeque},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+
+use boring::ssl::{SslConnector, SslMethod, SslSession, SslVerifyMode, SslVersion};
+use bytes::Bytes;
+use futures::{Stream, stream};
+use http::{HeaderName, HeaderValue, Method, Request, Uri};
+use parking_lot::Mutex;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::timeout,
+};
+use tokio_boring::SslStream;
+
+use crate::{CanonicalEvent, FinishReason, LiveClientError, RawHeader, SseDecoder};
+
+/// 每账号隔离 TLS Session Ticket LRU 容量（对齐 Go `chrome133SessionCacheSize`）。
+pub const CHROME133_SESSION_CACHE_SIZE: usize = 32;
+/// Chrome 133 HTTP/2 SETTINGS 常量（对齐 Go `chrome133.go`）。
+pub const CHROME133_H2_HEADER_TABLE_SIZE: u32 = 65_536;
+pub const CHROME133_H2_INITIAL_WINDOW_SIZE: u32 = 6_291_456;
+pub const CHROME133_H2_MAX_HEADER_LIST_SIZE: u32 = 262_144;
+pub const CHROME133_H2_CONNECTION_FLOW: u32 = 15_663_105;
+
+const CHROME133_CIPHERS: &str = concat!(
+    "TLS_AES_128_GCM_SHA256:",
+    "TLS_AES_256_GCM_SHA384:",
+    "TLS_CHACHA20_POLY1305_SHA256:",
+    "ECDHE-ECDSA-AES128-GCM-SHA256:",
+    "ECDHE-RSA-AES128-GCM-SHA256:",
+    "ECDHE-ECDSA-AES256-GCM-SHA384:",
+    "ECDHE-RSA-AES256-GCM-SHA384:",
+    "ECDHE-ECDSA-CHACHA20-POLY1305:",
+    "ECDHE-RSA-CHACHA20-POLY1305:",
+    "ECDHE-RSA-AES128-SHA:",
+    "ECDHE-RSA-AES256-SHA:",
+    "AES128-GCM-SHA256:",
+    "AES256-GCM-SHA384:",
+    "AES128-SHA:",
+    "AES256-SHA"
+);
+
+const CHROME133_SIGALGS: &str = concat!(
+    "ecdsa_secp256r1_sha256:",
+    "rsa_pss_rsae_sha256:",
+    "rsa_pkcs1_sha256:",
+    "ecdsa_secp384r1_sha384:",
+    "rsa_pss_rsae_sha384:",
+    "rsa_pkcs1_sha384:",
+    "rsa_pss_rsae_sha512:",
+    "rsa_pkcs1_sha512"
+);
+
+/// 按账号 UID 严格隔离的 32 条 TLS Session Ticket LRU 缓存。
+#[derive(Default)]
+pub struct AccountTlsSessionCache {
+    per_account: Mutex<HashMap<String, VecDeque<(String, SslSession)>>>,
+}
+
+impl AccountTlsSessionCache {
+    pub fn get(&self, uid: &str, host: &str) -> Option<SslSession> {
+        if uid.is_empty() || host.is_empty() {
+            return None;
+        }
+        let mut map = self.per_account.lock();
+        let queue = map.get_mut(uid)?;
+        let pos = queue.iter().position(|(h, _)| h == host)?;
+        let entry = queue.remove(pos)?;
+        let cloned = entry.1.clone();
+        queue.push_back(entry);
+        Some(cloned)
+    }
+
+    pub fn put(&self, uid: &str, host: &str, session: SslSession) {
+        if uid.is_empty() || host.is_empty() {
+            return;
+        }
+        let mut map = self.per_account.lock();
+        let queue = map.entry(uid.to_string()).or_default();
+        if let Some(pos) = queue.iter().position(|(h, _)| h == host) {
+            queue.remove(pos);
+        }
+        while queue.len() >= CHROME133_SESSION_CACHE_SIZE {
+            queue.pop_front();
+        }
+        queue.push_back((host.to_string(), session));
+    }
+
+    pub fn cached_count_for(&self, uid: &str) -> usize {
+        self.per_account.lock().get(uid).map_or(0, VecDeque::len)
+    }
+}
+
+#[derive(Clone)]
+pub struct Chrome133TlsEngine {
+    connector_h2: Arc<SslConnector>,
+    connector_h1: Arc<SslConnector>,
+    sessions: Arc<AccountTlsSessionCache>,
+}
+
+impl Chrome133TlsEngine {
+    pub fn new() -> Result<Self, String> {
+        let connector_h2 = build_chrome133_connector(true)?;
+        let connector_h1 = build_chrome133_connector(false)?;
+        Ok(Self {
+            connector_h2: Arc::new(connector_h2),
+            connector_h1: Arc::new(connector_h1),
+            sessions: Arc::new(AccountTlsSessionCache::default()),
+        })
+    }
+
+    pub fn sessions(&self) -> &AccountTlsSessionCache {
+        &self.sessions
+    }
+
+    /// 在任意底层流（直连 TCP 或 `wb-proxy-core` 加密代理隧道）之上完成 Chrome 133 BoringSSL TLS 握手。
+    /// 返回 `(SslStream<S>, negotiated_h2)`。
+    pub async fn connect_over_stream<S>(
+        &self,
+        stream: S,
+        host: &str,
+        account_uid: &str,
+        enable_h2: bool,
+        handshake_timeout: Duration,
+    ) -> Result<(SslStream<S>, bool), LiveClientError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let connector = if enable_h2 {
+            &self.connector_h2
+        } else {
+            &self.connector_h1
+        };
+        let mut cfg = connector
+            .configure()
+            .map_err(|e| LiveClientError::Transport(format!("boring configure: {e}")))?;
+        cfg.set_verify_hostname(true);
+        if let Some(sess) = self.sessions.get(account_uid, host) {
+            // SAFETY: BoringSSL `SslSession` comes from the same connector context & valid handle.
+            unsafe {
+                let _ = cfg.set_session(&sess);
+            }
+        }
+        let tls_stream = timeout(handshake_timeout, tokio_boring::connect(cfg, host, stream))
+            .await
+            .map_err(|_| LiveClientError::Transport("Chrome133 TLS handshake timeout".into()))?
+            .map_err(|e| LiveClientError::Transport(format!("Chrome133 TLS handshake: {e}")))?;
+
+        let negotiated_h2 = tls_stream.ssl().selected_alpn_protocol() == Some(b"h2");
+        if !account_uid.is_empty() {
+            if let Some(sess) = tls_stream.ssl().session() {
+                self.sessions.put(account_uid, host, sess.to_owned());
+            }
+        }
+        Ok((tls_stream, negotiated_h2))
+    }
+}
+
+fn build_chrome133_connector(offer_h2: bool) -> Result<SslConnector, String> {
+    let mut b = SslConnector::builder(SslMethod::tls())
+        .map_err(|e| format!("boring builder: {e}"))?;
+    b.set_verify(SslVerifyMode::PEER);
+    let _ = b.set_default_verify_paths();
+    for ca_file in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ] {
+        if std::path::Path::new(ca_file).exists() && b.set_ca_file(ca_file).is_ok() {
+            break;
+        }
+    }
+    b.set_min_proto_version(Some(SslVersion::TLS1_2))
+        .map_err(|e| format!("min proto: {e}"))?;
+    b.set_max_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|e| format!("max proto: {e}"))?;
+    b.set_grease_enabled(true);
+    b.set_permute_extensions(true);
+    b.set_cipher_list(CHROME133_CIPHERS)
+        .map_err(|e| format!("ciphers: {e}"))?;
+    b.set_sigalgs_list(CHROME133_SIGALGS)
+        .map_err(|e| format!("sigalgs: {e}"))?;
+    if b.set_curves_list("X25519MLKEM768:X25519:P-256:P-384").is_err() {
+        b.set_curves_list("X25519:P-256:P-384")
+            .map_err(|e| format!("curves: {e}"))?;
+    }
+    let _ = b.enable_ocsp_stapling();
+    let _ = b.enable_signed_cert_timestamps();
+    let alpn: &[u8] = if offer_h2 {
+        b"\x02h2\x08http/1.1"
+    } else {
+        b"\x08http/1.1"
+    };
+    b.set_alpn_protos(alpn)
+        .map_err(|e| format!("alpn: {e}"))?;
+    Ok(b.build())
+}
+
+fn build_h2_request(
+    method: &str,
+    scheme: &str,
+    authority: &str,
+    target: &str,
+    headers: &[RawHeader],
+) -> Result<Request<()>, LiveClientError> {
+    let m = Method::from_bytes(method.as_bytes())
+        .map_err(|e| LiveClientError::Transport(format!("h2 method: {e}")))?;
+    let uri = Uri::builder()
+        .scheme(scheme)
+        .authority(authority)
+        .path_and_query(target)
+        .build()
+        .map_err(|e| LiveClientError::Url(format!("h2 uri: {e}")))?;
+    let mut rb = Request::builder().method(m).uri(uri);
+    for h in headers {
+        let lower = h.name.to_ascii_lowercase();
+        // HTTP/2 禁止连接级头与 Host 重复头（由 :authority 承载）
+        if matches!(
+            lower.as_str(),
+            "host" | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+        ) {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_bytes(&h.value),
+        ) {
+            rb = rb.header(name, val);
+        }
+    }
+    rb.body(())
+        .map_err(|e| LiveClientError::Transport(format!("h2 build req: {e}")))
+}
+
+fn chrome133_h2_builder() -> h2::client::Builder {
+    let mut b = h2::client::Builder::new();
+    b.header_table_size(CHROME133_H2_HEADER_TABLE_SIZE)
+        .enable_push(false)
+        .initial_window_size(CHROME133_H2_INITIAL_WINDOW_SIZE)
+        .max_header_list_size(CHROME133_H2_MAX_HEADER_LIST_SIZE)
+        .initial_connection_window_size(CHROME133_H2_CONNECTION_FLOW);
+    b
+}
+
+/// 通过 Chrome 133 HTTP/2 SETTINGS 发送普通 JSON 请求并读取完整响应体。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_h2_json<S>(
+    io: S,
+    method: &str,
+    scheme: &str,
+    authority: &str,
+    target: &str,
+    headers: &[RawHeader],
+    body: Vec<u8>,
+    req_timeout: Duration,
+) -> Result<(u16, Vec<u8>), LiveClientError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let req = build_h2_request(method, scheme, authority, target, headers)?;
+    let (mut send_req, conn) = timeout(req_timeout, chrome133_h2_builder().handshake(io))
+        .await
+        .map_err(|_| LiveClientError::Transport("h2 handshake timeout".into()))?
+        .map_err(|e| LiveClientError::Transport(format!("h2 handshake: {e}")))?;
+
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let end_of_stream = body.is_empty();
+    let (resp_fut, mut send_stream) = send_req
+        .send_request(req, end_of_stream)
+        .map_err(|e| LiveClientError::Transport(format!("h2 send_request: {e}")))?;
+    if !end_of_stream {
+        send_stream
+            .send_data(Bytes::from(body), true)
+            .map_err(|e| LiveClientError::Transport(format!("h2 send_data: {e}")))?;
+    }
+    let resp = timeout(req_timeout, resp_fut)
+        .await
+        .map_err(|_| LiveClientError::Transport("h2 response head timeout".into()))?
+        .map_err(|e| LiveClientError::Transport(format!("h2 response head: {e}")))?;
+    let status = resp.status().as_u16();
+    let mut recv_body = resp.into_body();
+    let mut out = Vec::new();
+    while let Some(chunk_res) = timeout(req_timeout, recv_body.data())
+        .await
+        .map_err(|_| LiveClientError::Transport("h2 body timeout".into()))?
+    {
+        let chunk = chunk_res.map_err(|e| LiveClientError::Transport(format!("h2 body: {e}")))?;
+        let _ = recv_body.flow_control().release_capacity(chunk.len());
+        out.extend_from_slice(&chunk);
+    }
+    Ok((status, out))
+}
+
+/// 通过 Chrome 133 HTTP/2 SETTINGS 发送推理请求并返回零缓冲增量 SSE `CanonicalEvent` 流。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_h2_sse_stream<S>(
+    io: S,
+    scheme: &str,
+    authority: &str,
+    target: &str,
+    headers: &[RawHeader],
+    body: Vec<u8>,
+    req_timeout: Duration,
+    parse_payload_fn: fn(&str) -> Vec<CanonicalEvent>,
+    parse_json_fn: fn(&[u8]) -> Result<Vec<CanonicalEvent>, LiveClientError>,
+) -> Result<
+    Pin<Box<dyn Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
+    LiveClientError,
+>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let req = build_h2_request("POST", scheme, authority, target, headers)?;
+    let (mut send_req, conn) = timeout(req_timeout, chrome133_h2_builder().handshake(io))
+        .await
+        .map_err(|_| LiveClientError::Transport("h2 handshake timeout".into()))?
+        .map_err(|e| LiveClientError::Transport(format!("h2 handshake: {e}")))?;
+
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let end_of_stream = body.is_empty();
+    let (resp_fut, mut send_stream) = send_req
+        .send_request(req, end_of_stream)
+        .map_err(|e| LiveClientError::Transport(format!("h2 send_request: {e}")))?;
+    if !end_of_stream {
+        send_stream
+            .send_data(Bytes::from(body), true)
+            .map_err(|e| LiveClientError::Transport(format!("h2 send_data: {e}")))?;
+    }
+    let resp = timeout(req_timeout, resp_fut)
+        .await
+        .map_err(|_| LiveClientError::Transport("h2 stream head timeout".into()))?
+        .map_err(|e| LiveClientError::Transport(format!("h2 stream head: {e}")))?;
+    let status = resp.status().as_u16();
+    let is_sse = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+    let mut recv_body = resp.into_body();
+
+    if status >= 400 || !is_sse {
+        let mut out = Vec::new();
+        while let Some(chunk_res) = timeout(req_timeout, recv_body.data())
+            .await
+            .map_err(|_| LiveClientError::Transport("h2 response body timeout".into()))?
+        {
+            let chunk = chunk_res.map_err(|e| LiveClientError::Transport(format!("h2 body: {e}")))?;
+            let _ = recv_body.flow_control().release_capacity(chunk.len());
+            out.extend_from_slice(&chunk);
+        }
+        if status >= 400 {
+            return Err(LiveClientError::Status {
+                status,
+                body: String::from_utf8_lossy(&out).into_owned(),
+            });
+        }
+        let events = parse_json_fn(&out)?;
+        return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
+    }
+
+    // 真实零缓冲增量读取 HTTP/2 DATA 帧并实时解码 SSE
+    let sse_stream = stream::unfold(
+        (
+            recv_body,
+            SseDecoder::new(),
+            VecDeque::<CanonicalEvent>::new(),
+            false,
+            req_timeout,
+            parse_payload_fn,
+        ),
+        |(mut body, mut decoder, mut pending, mut finished, io_timeout, parse_fn)| async move {
+            loop {
+                if let Some(ev) = pending.pop_front() {
+                    return Some((Ok(ev), (body, decoder, pending, finished, io_timeout, parse_fn)));
+                }
+                if finished {
+                    return None;
+                }
+                match timeout(io_timeout, body.data()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        match decoder.feed(&chunk) {
+                            Ok(frames) => {
+                                for frame in frames {
+                                    let data = frame.data.trim();
+                                    if data == "[DONE]" {
+                                        finished = true;
+                                        pending.push_back(CanonicalEvent::Finish {
+                                            reason: FinishReason::Stop,
+                                        });
+                                        break;
+                                    }
+                                    for ev in parse_fn(data) {
+                                        pending.push_back(ev);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                finished = true;
+                                return Some((
+                                    Err(LiveClientError::Transport(format!("h2 sse decode: {e}"))),
+                                    (body, decoder, pending, finished, io_timeout, parse_fn),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(Some(Err(e))) => {
+                        finished = true;
+                        return Some((
+                            Err(LiveClientError::Transport(format!("h2 sse recv: {e}"))),
+                            (body, decoder, pending, finished, io_timeout, parse_fn),
+                        ));
+                    }
+                    Ok(None) => {
+                        finished = true;
+                        if let Ok(tail_frames) = decoder.finish() {
+                            for frame in tail_frames {
+                                let data = frame.data.trim();
+                                if data != "[DONE]" && !data.is_empty() {
+                                    for ev in parse_fn(data) {
+                                        pending.push_back(ev);
+                                    }
+                                }
+                            }
+                        }
+                        if pending.is_empty() {
+                            return None;
+                        }
+                    }
+                    Err(_) => {
+                        finished = true;
+                        return Some((
+                            Err(LiveClientError::Transport("h2 sse idle timeout".into())),
+                            (body, decoder, pending, finished, io_timeout, parse_fn),
+                        ));
+                    }
+                }
+            }
+        },
+    );
+    Ok(Box::pin(sse_stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome133_tls_connector_builds_with_grease_and_h2_settings() {
+        let engine = Chrome133TlsEngine::new().expect("chrome133 boring connector builds");
+        assert_eq!(engine.sessions().cached_count_for("u1"), 0);
+        assert_eq!(CHROME133_SESSION_CACHE_SIZE, 32);
+        assert_eq!(CHROME133_H2_HEADER_TABLE_SIZE, 65_536);
+        assert_eq!(CHROME133_H2_INITIAL_WINDOW_SIZE, 6_291_456);
+        assert_eq!(CHROME133_H2_MAX_HEADER_LIST_SIZE, 262_144);
+        assert_eq!(CHROME133_H2_CONNECTION_FLOW, 15_663_105);
+    }
+}

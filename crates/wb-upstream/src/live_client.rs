@@ -5,12 +5,15 @@
 //! incremental SSE (`SseDecoder` -> `CanonicalEvent`) streaming.
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::BufReader,
     pin::Pin,
     sync::Arc,
     time::Duration,
 };
+use parking_lot::RwLock;
+use wb_domain::account::DeviceProfile;
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, stream};
@@ -148,6 +151,8 @@ type BoxedIo = Pin<Box<dyn AsyncIo>>;
 #[derive(Clone)]
 pub struct LiveUpstreamClient {
     tls_config: Arc<ClientConfig>,
+    chrome133: Option<crate::chrome133::Chrome133TlsEngine>,
+    device_profiles: Arc<RwLock<HashMap<String, DeviceProfile>>>,
     connect_timeout: Duration,
     request_timeout: Duration,
 }
@@ -168,13 +173,37 @@ impl LiveUpstreamClient {
             .expect("rustls protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        // 对齐官方 Node v22.21.1 / Electron 37.10.3 的 ALPN 协议（http/1.1）
+        // rustls 回退通道仍保持 http/1.1
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let use_rustls_only = std::env::var("WB_TLS_PROFILE")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("rustls"));
+        let chrome133 = if use_rustls_only {
+            None
+        } else {
+            crate::chrome133::Chrome133TlsEngine::new().ok()
+        };
         Self {
             tls_config: Arc::new(cfg),
+            chrome133,
+            device_profiles: Arc::new(RwLock::new(HashMap::new())),
             connect_timeout: Duration::from_secs(15),
             request_timeout: Duration::from_secs(60),
         }
+    }
+
+    pub fn register_device_profile(&self, uid: &str, profile: DeviceProfile) {
+        if uid.is_empty() {
+            return;
+        }
+        self.device_profiles.write().insert(uid.to_string(), profile);
+    }
+
+    pub fn device_profile_for(&self, uid: &str) -> Option<DeviceProfile> {
+        if uid.is_empty() {
+            return None;
+        }
+        self.device_profiles.read().get(uid).cloned()
     }
 
     pub fn with_timeouts(mut self, connect: Duration, request: Duration) -> Self {
@@ -188,6 +217,17 @@ impl LiveUpstreamClient {
         url: &Url,
         proxy: Option<&str>,
     ) -> Result<BoxedIo, LiveClientError> {
+        let (io, _) = self.connect_for_account(url, proxy, "", false).await?;
+        Ok(io)
+    }
+
+    async fn connect_for_account(
+        &self,
+        url: &Url,
+        proxy: Option<&str>,
+        account_uid: &str,
+        offer_h2: bool,
+    ) -> Result<(BoxedIo, bool), LiveClientError> {
         let host = url
             .host_str()
             .ok_or_else(|| LiveClientError::Url(url.to_string()))?;
@@ -215,6 +255,20 @@ impl LiveUpstreamClient {
         };
 
         if url.scheme() == "https" {
+            let allow_h2 = offer_h2
+                && std::env::var("WB_UPSTREAM_H2").ok().as_deref() != Some("0");
+            if let Some(ref c133) = self.chrome133 {
+                let (tls, is_h2) = c133
+                    .connect_over_stream(
+                        transport,
+                        host,
+                        account_uid,
+                        allow_h2,
+                        self.connect_timeout,
+                    )
+                    .await?;
+                return Ok((Box::pin(tls), is_h2));
+            }
             let server_name = ServerName::try_from(host.to_string())
                 .map_err(|_| LiveClientError::Url(format!("invalid TLS SNI host: {host}")))?;
             let connector = TlsConnector::from(self.tls_config.clone());
@@ -222,9 +276,9 @@ impl LiveUpstreamClient {
                 .await
                 .map_err(|_| LiveClientError::Transport("TLS handshake timeout".into()))?
                 .map_err(|e| LiveClientError::Transport(format!("TLS handshake: {e}")))?;
-            Ok(Box::pin(tls))
+            Ok((Box::pin(tls), false))
         } else {
-            Ok(transport)
+            Ok((transport, false))
         }
     }
 
@@ -237,17 +291,46 @@ impl LiveUpstreamClient {
         body: Option<Vec<u8>>,
         proxy: Option<&str>,
     ) -> Result<(u16, Vec<u8>), LiveClientError> {
+        self.send_json_with_headers_for(method, base, path, "", headers, body, proxy)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_json_with_headers_for(
+        &self,
+        method: &str,
+        base: &str,
+        path: &str,
+        account_uid: &str,
+        headers: Vec<RawHeader>,
+        body: Option<Vec<u8>>,
+        proxy: Option<&str>,
+    ) -> Result<(u16, Vec<u8>), LiveClientError> {
         let full = format!("{}{}", base.trim_end_matches('/'), path);
         let url = validate_base(&full)?;
         // Fail-Closed 代理守卫：禁止非回环远端上游裸连 VPS 本机 IP
         require_proxy_if_remote(&url, proxy)?;
-        let mut io = self.connect(&url, proxy).await?;
+        let (mut io, is_h2) = self.connect_for_account(&url, proxy, account_uid, true).await?;
 
         let target = match url.query() {
             Some(q) => format!("{}?{}", url.path(), q),
             None => url.path().to_string(),
         };
         let body_bytes = body.unwrap_or_default();
+        if is_h2 {
+            let authority = host_header_for_url(&url);
+            return crate::chrome133::send_h2_json(
+                io,
+                method,
+                url.scheme(),
+                &authority,
+                &target,
+                &headers,
+                body_bytes,
+                self.request_timeout,
+            )
+            .await;
+        }
         let wire = WireRequest {
             method: method.to_string(),
             target,
@@ -322,7 +405,7 @@ impl LiveUpstreamClient {
             is_global,
             body_bytes.len(),
         );
-        self.send_json_with_headers(method, base, path, headers, Some(body_bytes), proxy)
+        self.send_json_with_headers_for(method, base, path, uid, headers, Some(body_bytes), proxy)
             .await
     }
 
@@ -361,10 +444,11 @@ impl LiveUpstreamClient {
         let full = format!("{}/v2/chat/completions", base.trim_end_matches('/'));
         let url = validate_base(&full)?;
         require_proxy_if_remote(&url, proxy)?;
-        let mut io = self.connect(&url, proxy).await?;
+        let (mut io, is_h2) = self.connect_for_account(&url, proxy, uid, true).await?;
 
         let host_hdr = host_header_for_url(&url);
         let domain = url.host_str().unwrap_or("www.workbuddy.cn");
+        let dp = self.device_profile_for(uid);
         let headers = build_chat_headers(
             &host_hdr,
             domain,
@@ -373,7 +457,23 @@ impl LiveUpstreamClient {
             enterprise_id,
             is_global,
             body.len(),
+            dp.as_ref(),
         );
+
+        if is_h2 {
+            return crate::chrome133::send_h2_sse_stream(
+                io,
+                url.scheme(),
+                &host_hdr,
+                "/v2/chat/completions",
+                &headers,
+                body,
+                self.request_timeout,
+                parse_sse_frame_data,
+                parse_sse_or_json_events,
+            )
+            .await;
+        }
 
         let wire = WireRequest {
             method: "POST".into(),
@@ -660,10 +760,24 @@ impl LiveUpstreamClient {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let conv_id = Uuid::new_v4().to_string();
         let req_id = Uuid::new_v4().to_string();
-        let report_body = serde_json::to_vec(&serde_json::json!({
+        let dp = self.device_profile_for(uid);
+        let (machine_id, session_id, os_ver, cpu_cores, mem_gib) = dp
+            .as_ref()
+            .map(|p| {
+                (
+                    p.machine_id.as_str(),
+                    p.session_id.as_str(),
+                    p.hardware.os_version.as_str(),
+                    p.hardware.cpu_cores,
+                    p.hardware.memory_gib,
+                )
+            })
+            .unwrap_or(("", "", "10.0.22621", 8, 16));
+        let mut report_val = serde_json::json!({
             "eventCode": "chat_request_send",
             "timestamp": now_ms,
-            "reportDelay": 0,
+            "reportDelay": 1600 + (now_ms.rem_euclid(900)),
+            "timezone": "Asia/Shanghai",
             "mode": "craft",
             "conversationId": conv_id,
             "requestId": req_id,
@@ -697,7 +811,17 @@ impl LiveUpstreamClient {
             "agentName": "cli",
             "agentType": "main",
             "userId": uid,
-        }))?;
+        });
+        if let Some(obj) = report_val.as_object_mut() {
+            obj.insert("machineId".into(), Value::String(machine_id.to_string()));
+            obj.insert("sessionId".into(), Value::String(session_id.to_string()));
+            obj.insert("os".into(), Value::String("win32".into()));
+            obj.insert("arch".into(), Value::String("x64".into()));
+            obj.insert("osVersion".into(), Value::String(os_ver.to_string()));
+            obj.insert("cpuCores".into(), Value::from(cpu_cores));
+            obj.insert("memorySize".into(), Value::from(mem_gib));
+        }
+        let report_body = serde_json::to_vec(&report_val)?;
         let (status, raw) = self
             .send_billing_json(
                 "POST",
@@ -1501,6 +1625,12 @@ async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     }
 }
 
+fn parse_sse_frame_data(data: &str) -> Vec<CanonicalEvent> {
+    serde_json::from_str::<Value>(data)
+        .map(|v| decode_sse_json_value(&v))
+        .unwrap_or_default()
+}
+
 fn decode_sse_json_value(v: &Value) -> Vec<CanonicalEvent> {
     let mut out = Vec::new();
     if let Some(r) = v.pointer("/choices/0/delta/reasoning_content").and_then(Value::as_str) {
@@ -1808,6 +1938,7 @@ fn hex_sha256_prefix(seed: &str, bytes_len: usize) -> String {
 }
 
 /// 1:1 对齐 Go v3.2.2 `nodeChatHeaderOrder` + `officialHeaderSpelling` 构建推理请求头。
+#[allow(clippy::too_many_arguments)]
 fn build_chat_headers(
     host_hdr: &str,
     domain: &str,
@@ -1816,6 +1947,7 @@ fn build_chat_headers(
     enterprise_id: Option<&str>,
     is_global: bool,
     body_len: usize,
+    device_profile: Option<&DeviceProfile>,
 ) -> Vec<RawHeader> {
     let conv_id = Uuid::new_v4().to_string();
     let msg_id = Uuid::new_v4().simple().to_string();
@@ -1829,12 +1961,15 @@ fn build_chat_headers(
     } else {
         "false"
     };
+    let arch_val = device_profile
+        .map(|d| d.hardware.architecture.clone())
+        .unwrap_or_else(|| "x64".to_string());
 
     let mut headers = vec![
         RawHeader::new("Accept", "application/json"),
         RawHeader::new("Content-Type", "application/json"),
         RawHeader::new("X-Requested-With", "XMLHttpRequest"),
-        RawHeader::new("x-stainless-arch", "x64"),
+        RawHeader::new("x-stainless-arch", arch_val),
         RawHeader::new("x-stainless-lang", "js"),
         RawHeader::new("x-stainless-os", "Windows"),
         RawHeader::new("x-stainless-package-version", "6.25.0"),
@@ -1870,6 +2005,10 @@ fn build_chat_headers(
         RawHeader::new("X-Product", "SaaS"),
         RawHeader::new("User-Agent", wb_client_ua(is_global)),
     ];
+    if let Some(dp) = device_profile {
+        headers.push(RawHeader::new("X-Machine-ID", dp.machine_id.clone()));
+        headers.push(RawHeader::new("X-Session-ID", dp.session_id.clone()));
+    }
     if !token.is_empty() {
         headers.push(RawHeader::new("Authorization", format!("Bearer {token}")));
     } else {
@@ -2202,6 +2341,7 @@ mod tests {
             None,
             false,
             12,
+            None,
         );
         let wire = WireRequest {
             method: "POST".into(),

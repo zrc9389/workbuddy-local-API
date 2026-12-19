@@ -1,0 +1,165 @@
+//! `/v1/responses` 有状态多轮对话历史存储（对齐 Go v3.2.2 `internal/conversation/store.go`）。
+//!
+//! 特性：
+//! - 热内存有界 LRU（上限 256 条 / 32 MiB）+ SQLite WAL 持久化（`conv/{response_id}`，24 小时 TTL）；
+//! - 收到携带 `previous_response_id` 的 `/v1/responses` 请求时自动还原历史消息列表并拼接本轮输入；
+//! - 本轮完成后保存新 `response_id -> 完整 messages[]`（含 assistant 回复），支持连续多轮与重启恢复。
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
+
+use chrono::{DateTime, Duration, Utc};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use wb_storage::{Repository, SqliteWalStore};
+
+const MAX_HOT_ENTRIES: usize = 256;
+const MAX_HOT_BYTES: usize = 32 * 1024 * 1024;
+const CONV_TTL_HOURS: i64 = 24;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredConversation {
+    pub response_id: String,
+    pub model: String,
+    pub messages: Vec<Value>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct HotCache {
+    map: HashMap<String, (StoredConversation, usize)>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+pub struct ConversationStore {
+    store: Arc<SqliteWalStore>,
+    hot: Mutex<HotCache>,
+}
+
+impl ConversationStore {
+    pub fn new(store: Arc<SqliteWalStore>) -> Self {
+        Self {
+            store,
+            hot: Mutex::new(HotCache::default()),
+        }
+    }
+
+    fn kv_key(response_id: &str) -> String {
+        format!("conv/{response_id}")
+    }
+
+    pub fn load(&self, response_id: &str, now: DateTime<Utc>) -> Option<StoredConversation> {
+        let id = response_id.trim();
+        if id.is_empty() || id.len() > 128 {
+            return None;
+        }
+        {
+            let mut hot = self.hot.lock();
+            if let Some((conv, _)) = hot.map.get(id).cloned() {
+                if conv.expires_at > now {
+                    if let Some(pos) = hot.order.iter().position(|k| k == id) {
+                        hot.order.remove(pos);
+                    }
+                    hot.order.push_back(id.to_string());
+                    return Some(conv);
+                } else {
+                    if let Some((_, sz)) = hot.map.remove(id) {
+                        hot.total_bytes = hot.total_bytes.saturating_sub(sz);
+                    }
+                    hot.order.retain(|k| k != id);
+                }
+            }
+        }
+        let key = Self::kv_key(id);
+        let bytes = self.store.get(&key).ok().flatten()?;
+        let conv: StoredConversation = serde_json::from_slice(&bytes).ok()?;
+        if conv.expires_at <= now {
+            let _ = self.store.delete(&key);
+            return None;
+        }
+        self.insert_hot(conv.clone(), bytes.len());
+        Some(conv)
+    }
+
+    pub fn save(
+        &self,
+        response_id: &str,
+        model: &str,
+        messages: Vec<Value>,
+        now: DateTime<Utc>,
+    ) {
+        let id = response_id.trim();
+        if id.is_empty() || id.len() > 128 || messages.is_empty() {
+            return;
+        }
+        let conv = StoredConversation {
+            response_id: id.to_string(),
+            model: model.to_string(),
+            messages,
+            expires_at: now + Duration::hours(CONV_TTL_HOURS),
+        };
+        let Ok(bytes) = serde_json::to_vec(&conv) else {
+            return;
+        };
+        if bytes.len() > 8 * 1024 * 1024 {
+            return;
+        }
+        let _ = self.store.put(&Self::kv_key(id), &bytes);
+        self.insert_hot(conv, bytes.len());
+    }
+
+    fn insert_hot(&self, conv: StoredConversation, byte_len: usize) {
+        let mut hot = self.hot.lock();
+        let id = conv.response_id.clone();
+        if let Some((_, old_sz)) = hot.map.remove(&id) {
+            hot.total_bytes = hot.total_bytes.saturating_sub(old_sz);
+            hot.order.retain(|k| k != &id);
+        }
+        while hot.map.len() >= MAX_HOT_ENTRIES || hot.total_bytes.saturating_add(byte_len) > MAX_HOT_BYTES {
+            let Some(oldest) = hot.order.pop_front() else {
+                break;
+            };
+            if let Some((_, sz)) = hot.map.remove(&oldest) {
+                hot.total_bytes = hot.total_bytes.saturating_sub(sz);
+            }
+        }
+        hot.total_bytes = hot.total_bytes.saturating_add(byte_len);
+        hot.order.push_back(id.clone());
+        hot.map.insert(id, (conv, byte_len));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn conversation_store_persists_across_reopen_and_enforces_ttl() {
+        let path = std::env::temp_dir().join(format!("wb-conv-{}.db", uuid::Uuid::new_v4()));
+        let db = Arc::new(SqliteWalStore::open(&path).unwrap());
+        let cs = ConversationStore::new(db.clone());
+        let now = Utc::now();
+        cs.save(
+            "wb_resp_1",
+            "gpt-5",
+            vec![
+                json!({"role": "user", "content": "hello"}),
+                json!({"role": "assistant", "content": "world"}),
+            ],
+            now,
+        );
+        // Drop hot cache and reopen to prove SQLite persistence
+        let cs2 = ConversationStore::new(db);
+        let loaded = cs2.load("wb_resp_1", now + Duration::minutes(5)).unwrap();
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.messages[1]["content"], "world");
+        // Expired after 25h
+        assert!(cs2.load("wb_resp_1", now + Duration::hours(25)).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+}

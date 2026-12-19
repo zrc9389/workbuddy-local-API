@@ -22,10 +22,12 @@ aho-corasick = "1"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
+boring = "5.7"
 bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
+h2 = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
 http = "1"
@@ -44,6 +46,7 @@ sha2 = "0.10"
 subtle = "2.6"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-boring = "5.7"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "trace"] }

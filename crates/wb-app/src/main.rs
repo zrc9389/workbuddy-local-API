@@ -394,11 +394,19 @@ async fn async_main() -> ExitCode {
                         .await
                     {
                         Ok(tr) if !tr.access_token.is_empty() => {
+                            let existing_dp = worker_state
+                                .creds
+                                .load(&acc.uid)
+                                .ok()
+                                .flatten()
+                                .and_then(|c| c.device_profile)
+                                .or_else(|| acc.device_profile.clone());
                             let new_cred = wb_storage::Credential {
                                 uid: acc.uid.clone(),
                                 access_token: tr.access_token,
                                 refresh_token: if tr.refresh_token.is_empty() { Some(rt_tok) } else { Some(tr.refresh_token) },
                                 expires_at: tr.expires_at,
+                                device_profile: existing_dp,
                             };
                             let _ = worker_state.creds.save(&new_cred);
                             let mut rt = worker_state.runtime.write();

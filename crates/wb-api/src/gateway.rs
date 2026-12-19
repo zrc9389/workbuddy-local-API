@@ -232,7 +232,41 @@ async fn handle_inference(
         },
     };
 
-    let is_global_model = ingested.model.contains("claude") || ingested.model.contains("gpt");
+    let (explicit_realm, bare_model_ref) = wb_upstream::split_realm_prefix(&ingested.model);
+    let bare_model = bare_model_ref.to_string();
+
+    // 1. 模型策略门禁（model_policy）：禁用模型立即返回 403，不消耗任何账号额度
+    let (model_disabled, catalog_is_global) = {
+        let rt = state.runtime.read();
+        rt.data
+            .models
+            .iter()
+            .find(|m| m.id == bare_model)
+            .map(|m| (m.disabled, m.realm.eq_ignore_ascii_case("Global")))
+            .unwrap_or((false, false))
+    };
+    if model_disabled {
+        return error_resp(
+            StatusCode::FORBIDDEN,
+            "model_disabled",
+            &format!("模型 {bare_model} 已被模型策略禁用"),
+        );
+    }
+
+    // 2. 严格工具调用历史完整性前置校验（对齐 Go strict_history.go）
+    if let Some(ref inline_bytes) = ingested.inline_body {
+        if let Ok(v) = serde_json::from_slice::<Value>(inline_bytes) {
+            if let Err(msg) = wb_upstream::validate_strict_history(&v) {
+                return error_resp(StatusCode::BAD_REQUEST, "invalid_history", &msg);
+            }
+        }
+    }
+
+    let is_global_model = match explicit_realm {
+        Some(wb_upstream::ExplicitRealm::Global) => true,
+        Some(wb_upstream::ExplicitRealm::Cn) => false,
+        None => catalog_is_global || bare_model.contains("claude") || bare_model.contains("gpt"),
+    };
     let realm_key = if is_global_model { "global" } else { "cn" };
     // Choose account via AccountPool (Water-Filling + 3-tier observed cost + conditional exploration + 6004 exemption + credit floor + 12h sticky).
     let (selected, active_count) = {
@@ -246,7 +280,7 @@ async fn handle_inference(
                 global: is_global_model,
                 now,
             },
-            &ingested.model,
+            &bare_model,
             realm_key,
         );
         if let Some(ref uid) = chosen_uid {
@@ -358,11 +392,13 @@ async fn handle_inference(
                 }
             };
             let upstream_body = prepare_upstream_body(
+                &state,
                 protocol,
                 &raw_payload,
                 sanitize_fp,
                 &active_acc.uid,
                 &req_id,
+                now,
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
@@ -477,13 +513,24 @@ async fn handle_inference(
         let ttft_ms = started.elapsed().as_millis().max(1) as u64;
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
         let state_bg = state.clone();
-        let model_bg = ingested.model.clone();
+        let model_bg = bare_model.clone();
+        let req_id_bg = req_id.clone();
         let total_bytes = ingested.total_bytes;
+        let responses_base_msgs = if protocol == GatewayProtocol::Responses {
+            ingested
+                .inline_body
+                .as_ref()
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                .map(|v| build_responses_messages(&state, &v, now))
+        } else {
+            None
+        };
 
         tokio::spawn(async move {
             let mut encoder = SseStreamEncoder::new(protocol, req_id, model_bg.clone());
             let mut guarded = GuardedStream::new(StreamLimits::default());
             let mut usage_acc: Option<(u64, u64, u64, f64)> = None;
+            let mut reply_acc = String::new();
 
             async fn emit(
                 frames: Vec<(String, String)>,
@@ -520,12 +567,22 @@ async fn handle_inference(
                         credit.unwrap_or(0.0).max(0.0),
                     ));
                 }
+                if let CanonicalEvent::TextDelta { ref text } = first_ev {
+                    if responses_base_msgs.is_some() && reply_acc.len() < 512 * 1024 {
+                        reply_acc.push_str(text);
+                    }
+                }
                 client_alive = emit(encoder.encode_event(&first_ev), &mut guarded, &tx).await;
             }
 
             while client_alive {
                 match upstream_stream.next().await {
                     Some(Ok(ev)) => {
+                        if let CanonicalEvent::TextDelta { ref text } = ev {
+                            if responses_base_msgs.is_some() && reply_acc.len() < 512 * 1024 {
+                                reply_acc.push_str(text);
+                            }
+                        }
                         if let CanonicalEvent::Usage {
                             prompt_tokens,
                             completion_tokens,
@@ -551,6 +608,13 @@ async fn handle_inference(
                 let _ = emit(encoder.finish_frames(), &mut guarded, &tx).await;
             }
             let _ = guarded.complete();
+
+            if let Some(mut conv_msgs) = responses_base_msgs {
+                if !reply_acc.is_empty() {
+                    conv_msgs.push(json!({"role": "assistant", "content": reply_acc}));
+                }
+                state_bg.conversations.save(&req_id_bg, &model_bg, conv_msgs, now);
+            }
 
             let (prompt_tok, completion_tok, cached_tok, credit_cost) =
                 usage_acc.unwrap_or(((total_bytes / 4).max(16), 24, 0, 0.0));
@@ -653,11 +717,13 @@ async fn handle_inference(
                 }
             };
             let upstream_body = prepare_upstream_body(
+                &state,
                 protocol,
                 &raw_payload,
                 sanitize_fp,
                 &active_acc.uid,
                 &req_id,
+                now,
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
@@ -802,6 +868,25 @@ async fn handle_inference(
     }
 
     let headers = resp_headers;
+
+    // /v1/responses 有状态多轮持久化：拼接历史与本轮 assistant 输出并写入 ConversationStore
+    if protocol == GatewayProtocol::Responses {
+        if let Some(ref inline_bytes) = ingested.inline_body {
+            if let Ok(req_v) = serde_json::from_slice::<Value>(inline_bytes) {
+                let mut conv_msgs = build_responses_messages(&state, &req_v, now);
+                let mut reply_text = String::new();
+                for ev in &events {
+                    if let CanonicalEvent::TextDelta { text } = ev {
+                        reply_text.push_str(text);
+                    }
+                }
+                if !reply_text.is_empty() {
+                    conv_msgs.push(json!({"role": "assistant", "content": reply_text}));
+                }
+                state.conversations.save(&req_id, &bare_model, conv_msgs, now);
+            }
+        }
+    }
 
     if ingested.stream {
         let frames = render_canonical_sse(protocol, &req_id, &ingested.model, &events);
@@ -1399,14 +1484,44 @@ impl SseStreamEncoder {
     }
 }
 
+fn build_responses_messages(state: &AppState, v: &Value, now: chrono::DateTime<Utc>) -> Vec<Value> {
+    let mut msgs: Vec<Value> = v
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .and_then(|pid| state.conversations.load(pid, now))
+        .map(|c| c.messages)
+        .unwrap_or_default();
+    if let Some(existing) = v.get("messages").and_then(Value::as_array) {
+        msgs.extend(existing.iter().cloned());
+    } else if let Some(input) = v.get("input") {
+        if let Some(s) = input.as_str() {
+            msgs.push(json!({"role": "user", "content": s}));
+        } else if let Some(arr) = input.as_array() {
+            msgs.extend(arr.iter().cloned());
+        }
+    }
+    msgs
+}
+
 fn prepare_upstream_body(
+    state: &AppState,
     protocol: GatewayProtocol,
     raw: &[u8],
     sanitize: bool,
     uid: &str,
     conv_seed: &str,
+    now: chrono::DateTime<Utc>,
 ) -> Vec<u8> {
     let mut bytes = if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
+        // 剥离显式分池前缀（cn: / global:），仅透传裸模型名给上游
+        if let Some(m) = v.get("model").and_then(Value::as_str).map(str::to_owned) {
+            let (_, bare) = wb_upstream::split_realm_prefix(&m);
+            if bare != m {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("model".into(), Value::String(bare.to_string()));
+                }
+            }
+        }
         if protocol == GatewayProtocol::Anthropic {
             if let Some(obj) = v.as_object_mut() {
                 if let Some(sys) = obj.remove("system") {
@@ -1430,19 +1545,17 @@ fn prepare_upstream_body(
                 }
             }
         } else if protocol == GatewayProtocol::Responses {
+            let stitched = build_responses_messages(state, &v, now);
             if let Some(obj) = v.as_object_mut() {
-                if obj.get("messages").is_none() {
-                    if let Some(input) = obj.remove("input") {
-                        let msgs = if let Some(s) = input.as_str() {
-                            json!([{"role": "user", "content": s}])
-                        } else {
-                            input
-                        };
-                        obj.insert("messages".into(), msgs);
-                    }
+                obj.remove("input");
+                obj.remove("previous_response_id");
+                if !stitched.is_empty() {
+                    obj.insert("messages".into(), Value::Array(stitched));
                 }
             }
         }
+        // 多模型家族（Kimi/GLM/MiniMax/MiMo/Step/Space-Bunny）历史思考字段镜像：reasoning_content -> reasoning
+        wb_upstream::mirror_upstream_reasoning(&mut v);
         // 剥离客户端 metadata 设备指纹并注入账号隔离的稳定 prompt_cache_key
         sanitize_metadata_and_inject_cache_key(&mut v, uid, conv_seed);
         serde_json::to_vec(&v).unwrap_or_else(|_| raw.to_vec())
