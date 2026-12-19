@@ -421,7 +421,7 @@ pub fn parse_subscription(provider_id: &str, input: &str) -> Result<ParsedSubscr
         ));
     }
     let trimmed = text.trim_start_matches('\u{feff}').trim();
-    let nodes = if trimmed.starts_with("proxies:") || trimmed.starts_with("---\nproxies:") {
+    let nodes = if is_clash_yaml(trimmed) {
         parse_clash_yaml(provider_id, trimmed)?
     } else {
         parse_uri_list(provider_id, trimmed)?
@@ -437,17 +437,21 @@ pub fn parse_subscription(provider_id: &str, input: &str) -> Result<ParsedSubscr
     })
 }
 
+fn is_clash_yaml(trimmed: &str) -> bool {
+    trimmed.lines().any(|line| {
+        let s = line.trim();
+        s == "proxies:" || s.starts_with("proxies: ")
+    })
+}
+
 fn decode_subscription(input: &str) -> Result<String> {
-    let trimmed = input.trim();
+    let trimmed = input.trim().trim_start_matches('\u{feff}');
     let first_nonempty = trimmed
         .lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default()
         .trim();
-    if first_nonempty.starts_with("proxies:")
-        || first_nonempty.starts_with("---")
-        || is_uri_line(first_nonempty)
-    {
+    if is_clash_yaml(trimmed) || first_nonempty.starts_with("---") || is_uri_line(first_nonempty) {
         return Ok(trimmed.to_owned());
     }
     let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -474,6 +478,7 @@ fn is_uri_line(line: &str) -> bool {
         "http://",
         "https://",
         "hysteria2://",
+        "hy2://",
         "tuic://",
         "wireguard://",
         "anytls://",
@@ -489,19 +494,22 @@ fn parse_uri_list(provider: &str, text: &str) -> Result<Vec<NodeSpec>> {
         if line.starts_with('#') {
             continue;
         }
-        if line.to_ascii_lowercase().starts_with("vmess://") {
-            nodes.push(parse_vmess(provider, line)?);
+        let parsed = if line.to_ascii_lowercase().starts_with("vmess://") {
+            parse_vmess(provider, line)
         } else if line.to_ascii_lowercase().starts_with("ssr://") {
-            nodes.push(parse_ssr(provider, line)?);
+            parse_ssr(provider, line)
         } else {
-            nodes.push(parse_uri_node(provider, line)?);
+            parse_uri_node(provider, line)
+        };
+        if let Ok(spec) = parsed {
+            nodes.push(spec);
         }
     }
     Ok(nodes)
 }
 
 fn parse_uri_node(provider: &str, value: &str) -> Result<NodeSpec> {
-    let url =
+    let mut url =
         Url::parse(value).map_err(|_| EgressError::Subscription("invalid node URI".into()))?;
     let scheme = url.scheme().to_ascii_lowercase();
     if !matches!(
@@ -513,21 +521,12 @@ fn parse_uri_node(provider: &str, value: &str) -> Result<NodeSpec> {
             | "http"
             | "https"
             | "hysteria2"
+            | "hy2"
             | "tuic"
             | "wireguard"
             | "anytls"
     ) {
         return Err(EgressError::UnsupportedProtocol(scheme));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(EgressError::Subscription(
-            "node URI userinfo is forbidden".into(),
-        ));
-    }
-    if url.fragment().is_some() {
-        return Err(EgressError::Subscription(
-            "node URI fragments are forbidden".into(),
-        ));
     }
     let host = url
         .host_str()
@@ -535,9 +534,16 @@ fn parse_uri_node(provider: &str, value: &str) -> Result<NodeSpec> {
         .to_owned();
     validate_subscription_host(&host)?;
     let port = url
-        .port()
+        .port_or_known_default()
+        .filter(|p| *p > 0)
         .ok_or_else(|| EgressError::Subscription("node URI has no server port".into()))?;
-    let raw_name = format!("{host}:{port}");
+    let raw_name = url
+        .fragment()
+        .filter(|f| !f.is_empty())
+        .and_then(|f| decode_component(f).ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{host}:{port}"));
+    url.set_fragment(None);
     Ok(NodeSpec {
         id: stable_node_id(provider, &raw_name),
         name: raw_name,
@@ -547,13 +553,15 @@ fn parse_uri_node(provider: &str, value: &str) -> Result<NodeSpec> {
 }
 
 fn parse_vmess(provider: &str, value: &str) -> Result<NodeSpec> {
-    let encoded = value
+    let trimmed = value.trim();
+    let encoded = trimmed
         .strip_prefix("vmess://")
-        .or_else(|| value.strip_prefix("VMESS://"))
+        .or_else(|| trimmed.strip_prefix("VMESS://"))
         .ok_or_else(|| EgressError::Subscription("invalid vmess URI".into()))?;
     let decoded = STANDARD
-        .decode(encoded)
-        .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
+        .decode(encoded.trim())
+        .or_else(|_| URL_SAFE_NO_PAD.decode(encoded.trim()))
+        .or_else(|_| URL_SAFE.decode(encoded.trim()))
         .map_err(|_| EgressError::Subscription("invalid vmess base64".into()))?;
     let json: Value = serde_json::from_slice(&decoded)
         .map_err(|_| EgressError::Subscription("invalid vmess JSON".into()))?;
@@ -562,7 +570,7 @@ fn parse_vmess(provider: &str, value: &str) -> Result<NodeSpec> {
         .and_then(Value::as_str)
         .ok_or_else(|| EgressError::Subscription("vmess node has no address".into()))?;
     validate_subscription_host(host)?;
-    let port = json
+    let _port = json
         .get("port")
         .and_then(|v| {
             v.as_str()
@@ -580,7 +588,7 @@ fn parse_vmess(provider: &str, value: &str) -> Result<NodeSpec> {
     Ok(NodeSpec {
         id: stable_node_id(provider, &raw_name),
         name: raw_name,
-        endpoint: format!("vmess://{}:{}", host_authority(host), port),
+        endpoint: trimmed.to_owned(),
         official: false,
     })
 }
@@ -620,109 +628,501 @@ fn parse_ssr(provider: &str, value: &str) -> Result<NodeSpec> {
     })
 }
 
+#[derive(Debug, Clone)]
+enum YamlVal {
+    Str(String),
+    Map(HashMap<String, YamlVal>),
+}
+
+impl YamlVal {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            YamlVal::Str(s) => Some(s.as_str()),
+            YamlVal::Map(_) => None,
+        }
+    }
+
+    fn as_map(&self) -> Option<&HashMap<String, YamlVal>> {
+        match self {
+            YamlVal::Map(m) => Some(m),
+            YamlVal::Str(_) => None,
+        }
+    }
+}
+
 fn parse_clash_yaml(provider: &str, text: &str) -> Result<Vec<NodeSpec>> {
     let mut in_proxies = false;
-    let mut entries: Vec<HashMap<String, String>> = Vec::new();
-    let mut current: Option<HashMap<String, String>> = None;
+    let mut proxies_indent: Option<usize> = None;
+    let mut entries: Vec<HashMap<String, YamlVal>> = Vec::new();
+    let mut current: Option<HashMap<String, YamlVal>> = None;
+    let mut item_indent: usize = 0;
+    let mut nest_stack: Vec<(usize, String)> = Vec::new();
+
     for raw_line in text.lines() {
         let line = strip_yaml_comment(raw_line).trim_end();
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("---") {
             continue;
         }
-        if trimmed == "proxies:" {
-            in_proxies = true;
-            continue;
-        }
-        if !in_proxies {
-            continue;
-        }
         let indent = line.len() - line.trim_start().len();
-        if indent == 0 {
-            if let Some(entry) = current.take() {
-                entries.push(entry);
+        if !in_proxies {
+            if trimmed == "proxies:" || trimmed.starts_with("proxies: ") {
+                in_proxies = true;
+                proxies_indent = Some(indent);
             }
-            in_proxies = false;
             continue;
         }
-        if trimmed.starts_with('-') {
+        if let Some(pind) = proxies_indent {
+            if indent <= pind && !trimmed.starts_with('-') {
+                if let Some(entry) = current.take() {
+                    entries.push(entry);
+                }
+                in_proxies = false;
+                nest_stack.clear();
+                continue;
+            }
+        }
+        if trimmed.starts_with('-') && (trimmed == "-" || trimmed.starts_with("- ")) {
             if let Some(entry) = current.take() {
                 entries.push(entry);
             }
-            current = Some(HashMap::new());
-            let first = trimmed.trim_start_matches('-').trim();
-            if !first.is_empty() {
-                insert_yaml_pair(current.as_mut().expect("entry initialized"), first)?;
+            nest_stack.clear();
+            item_indent = indent;
+            let rest = trimmed.strip_prefix('-').unwrap_or("").trim();
+            if rest.starts_with('{') && rest.ends_with('}') {
+                if let Ok(map) = parse_yaml_flow_map(rest) {
+                    entries.push(map);
+                }
+                current = None;
+                continue;
             }
+            let mut map = HashMap::new();
+            if !rest.is_empty() {
+                let _ = insert_block_kv(&mut map, &mut nest_stack, indent + 2, rest);
+            }
+            current = Some(map);
             continue;
         }
         if let Some(entry) = current.as_mut() {
-            insert_yaml_pair(entry, trimmed)?;
+            if indent <= item_indent {
+                continue;
+            }
+            let _ = insert_block_kv(entry, &mut nest_stack, indent, trimmed);
         }
     }
     if let Some(entry) = current {
         entries.push(entry);
     }
+
     let mut nodes = Vec::new();
-    for fields in entries {
-        let kind = field(&fields, "type")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !matches!(
-            kind.as_str(),
-            "http"
-                | "socks5"
-                | "socks5h"
-                | "ss"
-                | "trojan"
-                | "vless"
-                | "vmess"
-                | "hysteria2"
-                | "tuic"
-                | "wireguard"
-                | "anytls"
-                | "ssr"
-        ) {
-            return Err(EgressError::UnsupportedProtocol(kind));
+    for entry in entries {
+        if let Some(spec) = build_node_from_yaml(provider, &entry) {
+            nodes.push(spec);
         }
-        let host = field(&fields, "server")
-            .ok_or_else(|| EgressError::Subscription("Clash proxy has no server".into()))?;
-        validate_subscription_host(&host)?;
-        let port = field(&fields, "port")
-            .and_then(|value| value.parse::<u16>().ok())
-            .filter(|port| *port != 0)
-            .ok_or_else(|| EgressError::Subscription("Clash proxy has invalid port".into()))?;
-        let raw_name = field(&fields, "name")
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| format!("{host}:{port}"));
-        let mut endpoint = build_endpoint(&kind, &host, port)?;
-        if let Ok(mut url) = Url::parse(&endpoint) {
-            if let Some(username) = field(&fields, "username") {
-                url.set_username(&username)
-                    .map_err(|_| EgressError::Subscription("invalid proxy username".into()))?;
-            }
-            if let Some(password) = field(&fields, "password") {
-                url.set_password(Some(&password))
-                    .map_err(|_| EgressError::Subscription("invalid proxy password".into()))?;
-            }
-            endpoint = url.to_string();
-        }
-        nodes.push(NodeSpec {
-            id: stable_node_id(provider, &raw_name),
-            name: raw_name,
-            endpoint,
-            official: false,
-        });
     }
     Ok(nodes)
 }
 
-fn build_endpoint(scheme: &str, host: &str, port: u16) -> Result<String> {
+fn insert_block_kv(
+    root: &mut HashMap<String, YamlVal>,
+    stack: &mut Vec<(usize, String)>,
+    indent: usize,
+    item: &str,
+) -> Result<()> {
+    let Some((raw_k, raw_v)) = split_yaml_kv(item) else {
+        return Ok(());
+    };
+    let key = unquote_yaml(raw_k.trim()).to_ascii_lowercase();
+    if key.is_empty() {
+        return Ok(());
+    }
+    while let Some((top_ind, _)) = stack.last() {
+        if indent <= *top_ind {
+            stack.pop();
+        } else {
+            break;
+        }
+    }
+    let val_str = raw_v.trim();
+    let val = if val_str.is_empty() {
+        let mut target = root;
+        for (_, seg) in stack.iter() {
+            target = match target
+                .entry(seg.clone())
+                .or_insert_with(|| YamlVal::Map(HashMap::new()))
+            {
+                YamlVal::Map(m) => m,
+                other => {
+                    *other = YamlVal::Map(HashMap::new());
+                    match other {
+                        YamlVal::Map(m) => m,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+        }
+        target
+            .entry(key.clone())
+            .or_insert_with(|| YamlVal::Map(HashMap::new()));
+        stack.push((indent, key));
+        return Ok(());
+    } else if val_str.starts_with('{') && val_str.ends_with('}') {
+        YamlVal::Map(parse_yaml_flow_map(val_str).unwrap_or_default())
+    } else {
+        YamlVal::Str(unquote_yaml(val_str))
+    };
+
+    let mut target = root;
+    for (_, seg) in stack.iter() {
+        target = match target
+            .entry(seg.clone())
+            .or_insert_with(|| YamlVal::Map(HashMap::new()))
+        {
+            YamlVal::Map(m) => m,
+            other => {
+                *other = YamlVal::Map(HashMap::new());
+                match other {
+                    YamlVal::Map(m) => m,
+                    _ => unreachable!(),
+                }
+            }
+        };
+    }
+    target.insert(key, val);
+    Ok(())
+}
+
+fn parse_yaml_flow_map(input: &str) -> Result<HashMap<String, YamlVal>> {
+    let s = input.trim();
+    let inner = s
+        .strip_prefix('{')
+        .and_then(|x| x.strip_suffix('}'))
+        .ok_or_else(|| EgressError::Subscription("invalid flow map".into()))?;
+    let mut map = HashMap::new();
+    for part in split_flow_entries(inner) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = split_yaml_kv(part) else {
+            continue;
+        };
+        let key = unquote_yaml(raw_k.trim()).to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let v = raw_v.trim();
+        if v.starts_with('{') && v.ends_with('}') {
+            map.insert(key, YamlVal::Map(parse_yaml_flow_map(v).unwrap_or_default()));
+        } else {
+            map.insert(key, YamlVal::Str(unquote_yaml(v)));
+        }
+    }
+    Ok(map)
+}
+
+fn split_flow_entries(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
+            Some(b'"') => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    out.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn split_yaml_kv(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
+            Some(b'"') => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'\'' | b'"' => quote = Some(b),
+                b':' if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() => {
+                    return Some((&s[..i], &s[i + 1..]));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn ystr<'a>(m: &'a HashMap<String, YamlVal>, key: &str) -> Option<&'a str> {
+    m.get(key).and_then(YamlVal::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn ybool(m: &HashMap<String, YamlVal>, key: &str) -> bool {
+    matches!(
+        ystr(m, key).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("true" | "1" | "yes")
+    )
+}
+
+fn ymap<'a>(m: &'a HashMap<String, YamlVal>, key: &str) -> Option<&'a HashMap<String, YamlVal>> {
+    m.get(key).and_then(YamlVal::as_map)
+}
+
+fn parse_first_port(m: &HashMap<String, YamlVal>) -> Option<u16> {
+    if let Some(p) = ystr(m, "port").and_then(|v| v.parse::<u16>().ok()).filter(|p| *p > 0) {
+        return Some(p);
+    }
+    for key in ["mport", "ports"] {
+        if let Some(raw) = ystr(m, key) {
+            let first = raw
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .split('-')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if let Ok(p) = first.parse::<u16>() {
+                if p > 0 {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_node_from_yaml(provider: &str, m: &HashMap<String, YamlVal>) -> Option<NodeSpec> {
+    let kind = ystr(m, "type")?.to_ascii_lowercase();
+    let host = ystr(m, "server")?;
+    if validate_subscription_host(host).is_err() {
+        return None;
+    }
+    let port = parse_first_port(m)?;
+    let raw_name = ystr(m, "name")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{host}:{port}"));
     let url_host = host_authority(host);
-    let mut url = Url::parse(&format!("{scheme}://{url_host}:{port}"))
-        .map_err(|_| EgressError::Subscription("invalid proxy endpoint".into()))?;
-    url.set_fragment(None);
-    Ok(url.to_string())
+
+    let endpoint = match kind.as_str() {
+        "vless" => {
+            let uuid = ystr(m, "uuid")?;
+            let mut url = Url::parse(&format!("vless://{url_host}:{port}")).ok()?;
+            url.set_username(uuid).ok()?;
+            let reality = ymap(m, "reality-opts");
+            let pbk = reality.and_then(|r| ystr(r, "public-key"));
+            let sid = reality.and_then(|r| ystr(r, "short-id"));
+            let sec = if pbk.is_some() {
+                "reality"
+            } else if ybool(m, "tls") {
+                "tls"
+            } else {
+                "none"
+            };
+            let sni = ystr(m, "servername").or_else(|| ystr(m, "sni"));
+            let net = ystr(m, "network").unwrap_or("tcp");
+            let flow = ystr(m, "flow");
+            let insecure = ybool(m, "skip-cert-verify");
+            let ws = ymap(m, "ws-opts");
+            let ws_path = ws.and_then(|w| ystr(w, "path"));
+            let ws_host = ws.and_then(|w| ymap(w, "headers")).and_then(|h| ystr(h, "host"));
+            {
+                let mut qp = url.query_pairs_mut();
+                qp.append_pair("security", sec);
+                qp.append_pair("type", net);
+                if let Some(v) = sni {
+                    qp.append_pair("sni", v);
+                }
+                if let Some(v) = pbk {
+                    qp.append_pair("pbk", v);
+                }
+                if let Some(v) = sid {
+                    qp.append_pair("sid", v);
+                }
+                if let Some(v) = flow {
+                    qp.append_pair("flow", v);
+                }
+                if let Some(v) = ws_host {
+                    qp.append_pair("host", v);
+                }
+                if let Some(v) = ws_path {
+                    qp.append_pair("path", v);
+                }
+                if insecure {
+                    qp.append_pair("allowInsecure", "1");
+                }
+            }
+            url.to_string()
+        }
+        "trojan" => {
+            let pass = ystr(m, "password")?;
+            let mut url = Url::parse(&format!("trojan://{url_host}:{port}")).ok()?;
+            url.set_username(pass).ok()?;
+            let sni = ystr(m, "sni").or_else(|| ystr(m, "peer"));
+            let net = ystr(m, "network").unwrap_or("tcp");
+            let insecure = ybool(m, "skip-cert-verify");
+            let ws = ymap(m, "ws-opts");
+            let ws_path = ws.and_then(|w| ystr(w, "path"));
+            let ws_host = ws.and_then(|w| ymap(w, "headers")).and_then(|h| ystr(h, "host"));
+            {
+                let mut qp = url.query_pairs_mut();
+                if let Some(v) = sni {
+                    qp.append_pair("sni", v);
+                }
+                qp.append_pair("type", net);
+                if let Some(v) = ws_host {
+                    qp.append_pair("host", v);
+                }
+                if let Some(v) = ws_path {
+                    qp.append_pair("path", v);
+                }
+                if insecure {
+                    qp.append_pair("allowInsecure", "1");
+                }
+            }
+            url.to_string()
+        }
+        "hysteria2" | "hy2" => {
+            let pass = ystr(m, "password")?;
+            let mut url = Url::parse(&format!("hysteria2://{url_host}:{port}")).ok()?;
+            url.set_username(pass).ok()?;
+            let sni = ystr(m, "sni");
+            let insecure = ybool(m, "skip-cert-verify");
+            let obfs = ystr(m, "obfs");
+            let obfs_pass = ystr(m, "obfs-password");
+            let mport = ystr(m, "mport").or_else(|| ystr(m, "ports"));
+            {
+                let mut qp = url.query_pairs_mut();
+                if let Some(v) = sni {
+                    qp.append_pair("sni", v);
+                }
+                if insecure {
+                    qp.append_pair("insecure", "1");
+                }
+                if let Some(v) = obfs {
+                    qp.append_pair("obfs", v);
+                }
+                if let Some(v) = obfs_pass {
+                    qp.append_pair("obfs-password", v);
+                }
+                if let Some(v) = mport {
+                    qp.append_pair("mport", v);
+                }
+            }
+            url.to_string()
+        }
+        "ss" => {
+            let cipher = ystr(m, "cipher")?;
+            let pass = ystr(m, "password")?;
+            let userinfo = URL_SAFE_NO_PAD.encode(format!("{cipher}:{pass}").as_bytes());
+            let mut url = Url::parse(&format!("ss://{url_host}:{port}")).ok()?;
+            url.set_username(&userinfo).ok()?;
+            url.to_string()
+        }
+        "vmess" => {
+            let uuid = ystr(m, "uuid")?;
+            let aid = ystr(m, "alterid")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let net = ystr(m, "network").unwrap_or("tcp");
+            let tls_str = if ybool(m, "tls") { "tls" } else { "" };
+            let sni = ystr(m, "servername").or_else(|| ystr(m, "sni")).unwrap_or("");
+            let ws = ymap(m, "ws-opts");
+            let ws_path = ws.and_then(|w| ystr(w, "path")).unwrap_or("");
+            let ws_host = ws
+                .and_then(|w| ymap(w, "headers"))
+                .and_then(|h| ystr(h, "host"))
+                .unwrap_or("");
+            let payload = serde_json::json!({
+                "v": "2",
+                "ps": raw_name,
+                "add": host,
+                "port": port.to_string(),
+                "id": uuid,
+                "aid": aid.to_string(),
+                "net": net,
+                "type": "none",
+                "host": ws_host,
+                "path": ws_path,
+                "tls": tls_str,
+                "sni": sni,
+            });
+            format!("vmess://{}", STANDARD.encode(payload.to_string().as_bytes()))
+        }
+        "http" | "https" | "socks5" | "socks5h" => {
+            let mut url = Url::parse(&format!("{kind}://{url_host}:{port}")).ok()?;
+            if let Some(u) = ystr(m, "username") {
+                url.set_username(u).ok()?;
+            }
+            if let Some(p) = ystr(m, "password") {
+                url.set_password(Some(p)).ok()?;
+            }
+            url.to_string()
+        }
+        _ => return None,
+    };
+
+    Some(NodeSpec {
+        id: stable_node_id(provider, &raw_name),
+        name: raw_name,
+        endpoint,
+        official: false,
+    })
 }
 
 fn host_authority(host: &str) -> String {
@@ -731,22 +1131,6 @@ fn host_authority(host: &str) -> String {
     } else {
         host.to_owned()
     }
-}
-
-fn field(fields: &HashMap<String, String>, key: &str) -> Option<String> {
-    fields.get(key).cloned()
-}
-
-fn insert_yaml_pair(fields: &mut HashMap<String, String>, item: &str) -> Result<()> {
-    let (key, value) = item
-        .split_once(':')
-        .ok_or_else(|| EgressError::Subscription("invalid Clash YAML mapping".into()))?;
-    let key = key.trim().to_ascii_lowercase();
-    let value = unquote_yaml(value.trim());
-    if !key.is_empty() {
-        fields.insert(key, value);
-    }
-    Ok(())
 }
 
 fn unquote_yaml(value: &str) -> String {

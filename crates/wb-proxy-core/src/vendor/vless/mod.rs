@@ -1,3 +1,10 @@
 #![allow(dead_code, unused_imports, clippy::all)]
+pub mod tls_fuzzy_deframer;
+pub mod tls_handshake_util;
+pub mod vision_filter;
+pub mod vision_pad;
+pub mod vision_stream;
+pub mod vision_transport;
+pub mod vision_unpad;
 pub mod vless_response_stream;
 pub mod vless_util;

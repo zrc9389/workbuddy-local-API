@@ -136,30 +136,14 @@ pub async fn dial_hysteria2(
         Some("1" | "true" | "TRUE")
     );
 
-    let remote_addr = lookup_host((server, port))
+    let base_remote = lookup_host((server, port))
         .await?
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "cannot resolve hy2 server"))?;
-
-    let bind_addr = match remote_addr {
-        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-    };
-    let std_udp = StdUdpSocket::bind(bind_addr)?;
-    std_udp.set_nonblocking(true)?;
-
-    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-    let udp_sock: Arc<dyn quinn::AsyncUdpSocket> = runtime.wrap_udp_socket(std_udp)?;
+    let candidate_ports = pick_hy2_ports(port, query.get("mport").map(String::as_str));
+    let multi_port = candidate_ports.len() > 1;
+    let obfs_name = query.get("obfs").map(String::as_str);
     let obfs_pass = query.get("obfs-password").filter(|s| !s.is_empty()).cloned();
-    let final_sock = if query.get("obfs").map(String::as_str) == Some("salamander") {
-        if let Some(op) = obfs_pass {
-            Salamander::wrap(udp_sock, Secret(op))
-        } else {
-            udp_sock
-        }
-    } else {
-        udp_sock
-    };
 
     let tls_cfg = build_tls_client_config(&[b"h3"], insecure)?;
     let quic_tls = QuicClientConfig::try_from(tls_cfg)
@@ -169,19 +153,67 @@ pub async fn dial_hysteria2(
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
     client_cfg.transport_config(Arc::new(transport));
 
-    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        None,
-        final_sock,
-        runtime,
-    )?;
-    endpoint.set_default_client_config(client_cfg);
+    let mut last_err: Option<io::Error> = None;
+    let mut connected: Option<(quinn::Endpoint, quinn::Connection)> = None;
+    for try_port in candidate_ports {
+        let mut remote_addr = base_remote;
+        remote_addr.set_port(try_port);
+        let bind_addr = match remote_addr {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        let std_udp = StdUdpSocket::bind(bind_addr)?;
+        std_udp.set_nonblocking(true)?;
 
-    let conn = endpoint
-        .connect(remote_addr, sni)
-        .map_err(|e| io::Error::other(format!("hy2 connect init: {e}")))?
-        .await
-        .map_err(|e| io::Error::other(format!("hy2 quic handshake: {e}")))?;
+        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+        let udp_sock: Arc<dyn quinn::AsyncUdpSocket> = runtime.wrap_udp_socket(std_udp)?;
+        let final_sock = if obfs_name == Some("salamander") {
+            if let Some(op) = obfs_pass.clone() {
+                Salamander::wrap(udp_sock, Secret(op))
+            } else {
+                udp_sock
+            }
+        } else {
+            udp_sock
+        };
+
+        let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            final_sock,
+            runtime,
+        )?;
+        endpoint.set_default_client_config(client_cfg.clone());
+
+        let connecting = match endpoint.connect(remote_addr, sni) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(io::Error::other(format!("hy2 connect init: {e}")));
+                continue;
+            }
+        };
+        let res = if multi_port {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), connecting).await {
+                Ok(inner) => inner.map_err(|e| io::Error::other(format!("hy2 quic handshake: {e}"))),
+                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "hy2 port handshake timeout")),
+            }
+        } else {
+            connecting
+                .await
+                .map_err(|e| io::Error::other(format!("hy2 quic handshake: {e}")))
+        };
+        match res {
+            Ok(conn) => {
+                connected = Some((endpoint, conn));
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    let (endpoint, conn) = connected
+        .ok_or_else(|| last_err.unwrap_or_else(|| io::Error::other("hy2 connect failed")))?;
 
     let (mut driver, mut sender) = h3::client::builder()
         .max_field_section_size(16 * 1024)
@@ -266,4 +298,74 @@ pub async fn dial_hysteria2(
         _endpoint: endpoint,
         _h3_task: h3_task,
     }))
+}
+
+pub fn pick_hy2_ports(base_port: u16, mport: Option<&str>) -> Vec<u16> {
+    let mut out = vec![base_port];
+    let Some(raw) = mport.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out;
+    };
+    let mut rng = rand::rng();
+    let mut singles = Vec::new();
+    let mut ranges: Vec<(u16, u16)> = Vec::new();
+    for seg in raw.split(',') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = seg.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                if start > 0 && end >= start {
+                    ranges.push((start, end));
+                }
+            }
+        } else if let Ok(p) = seg.parse::<u16>() {
+            if p > 0 {
+                singles.push(p);
+            }
+        }
+    }
+    let mut extras = Vec::new();
+    for p in singles {
+        if !out.contains(&p) && !extras.contains(&p) {
+            extras.push(p);
+        }
+    }
+    if !ranges.is_empty() {
+        for _ in 0..8 {
+            if out.len() + extras.len() >= 3 {
+                break;
+            }
+            let &(s, e) = &ranges[rng.random_range(0..ranges.len())];
+            let p = if s == e { s } else { rng.random_range(s..=e) };
+            if !out.contains(&p) && !extras.contains(&p) {
+                extras.push(p);
+            }
+        }
+    }
+    for p in extras.into_iter().take(2) {
+        out.push(p);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_hy2_ports;
+
+    #[test]
+    fn parses_single_and_mport_ranges() {
+        assert_eq!(pick_hy2_ports(443, None), vec![443]);
+        assert_eq!(pick_hy2_ports(443, Some("")), vec![443]);
+
+        let p = pick_hy2_ports(35000, Some("35000-39000"));
+        assert_eq!(p[0], 35000);
+        assert!(p.len() >= 2 && p.len() <= 3);
+        assert!(p.iter().all(|&x| (35000..=39000).contains(&x)));
+
+        let p2 = pick_hy2_ports(52013, Some("52013-62013,443"));
+        assert_eq!(p2[0], 52013);
+        assert!(p2.contains(&443));
+        assert!(p2.len() <= 3);
+    }
 }

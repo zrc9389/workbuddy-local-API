@@ -1,4 +1,4 @@
-//! VLESS 纯出站拨号器（支持 Plain TCP / TLS / XTLS-REALITY + 可选 WebSocket，恒按域名编码目标防 DNS 泄露）。
+//! VLESS 纯出站拨号器（支持 Plain TCP / TLS / XTLS-REALITY / XTLS-Vision + 可选 WebSocket，恒按域名编码目标防 DNS 泄露）。
 
 use std::collections::HashMap;
 use std::io;
@@ -14,7 +14,9 @@ use crate::vendor::reality::{
     parse_server_name,
 };
 use crate::vendor::uuid_util::parse_uuid;
+use crate::vendor::vless::vision_stream::VisionStream;
 use crate::vendor::vless::vless_response_stream::VlessResponseStream;
+use crate::vendor::vless::vless_util::vision_flow_addon_data;
 use crate::ws::WsClientStream;
 
 pub async fn dial_vless(
@@ -32,12 +34,71 @@ pub async fn dial_vless(
     let server = url.host_str().unwrap_or("");
     let sec = query.get("security").map(String::as_str).unwrap_or("none");
     let net = query.get("type").map(String::as_str).unwrap_or("tcp");
+    let flow = query.get("flow").map(String::as_str).unwrap_or("");
     let sni = query
         .get("sni")
         .or_else(|| query.get("servername"))
         .filter(|s| !s.is_empty())
         .map(String::as_str)
         .unwrap_or(server);
+
+    let use_vision = flow.eq_ignore_ascii_case("xtls-rprx-vision")
+        && sec.eq_ignore_ascii_case("reality")
+        && !net.eq_ignore_ascii_case("ws");
+
+    let hb = target_host.as_bytes();
+    if hb.is_empty() || hb.len() > 255 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid vless target host"));
+    }
+
+    if use_vision {
+        let pbk_str = query
+            .get("pbk")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "vless reality missing pbk"))?;
+        let public_key = decode_public_key(pbk_str)?;
+        let short_id = match query.get("sid").filter(|s| !s.is_empty()) {
+            Some(sid) => decode_short_id(sid)?,
+            None => [0u8; 8],
+        };
+        let mldsa65_verify = match query.get("pqv").filter(|s| !s.is_empty()) {
+            Some(pqv) => Some(decode_mldsa65_verify(pqv)?),
+            None => None,
+        };
+        let server_name = parse_server_name(sni)?;
+        let cfg = RealityClientConfig {
+            mldsa65_verify,
+            public_key,
+            short_id,
+            server_name,
+            cipher_suites: vec![
+                CipherSuite::AES_128_GCM_SHA256,
+                CipherSuite::AES_256_GCM_SHA384,
+                CipherSuite::CHACHA20_POLY1305_SHA256,
+            ],
+        };
+        let conn = cfg.create_connection()?;
+        let mut tls = CryptoTlsStream::handshake(tcp, conn, TlsReadMode::PreserveRecords, &[]).await?;
+        tls.require_record_framing()?;
+
+        let addon = vision_flow_addon_data();
+        let mut header = Vec::with_capacity(23 + addon.len() + hb.len());
+        header.push(0x00);
+        header.extend_from_slice(&user_id);
+        header.push(addon.len() as u8);
+        header.extend_from_slice(addon);
+        header.push(0x01); // COMMAND_TCP
+        header.extend_from_slice(&target_port.to_be_bytes());
+        header.push(0x02); // ADDR_TYPE_DOMAIN（强制远端节点解析 DNS）
+        header.push(hb.len() as u8);
+        header.extend_from_slice(hb);
+
+        tls.write_all(&header).await?;
+        tls.flush().await?;
+        let mut user_uuid = [0u8; 16];
+        user_uuid.copy_from_slice(&user_id);
+        return Ok(Box::new(VisionStream::new_client(tls, user_uuid)?));
+    }
 
     let mut stream: Box<dyn AsyncStream> = if sec.eq_ignore_ascii_case("reality") {
         let pbk_str = query
@@ -97,10 +158,6 @@ pub async fn dial_vless(
         stream = WsClientStream::connect(stream, ws_host, ws_path).await?;
     }
 
-    let hb = target_host.as_bytes();
-    if hb.is_empty() || hb.len() > 255 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid vless target host"));
-    }
     let mut header = Vec::with_capacity(23 + hb.len());
     header.push(0x00);
     header.extend_from_slice(&user_id);

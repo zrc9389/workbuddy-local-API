@@ -31,6 +31,7 @@ pub struct VpsImportReport {
     pub accounts_imported: usize,
     pub credentials_saved: usize,
     pub nodes_imported: usize,
+    pub real_node_uris_hydrated: usize,
     pub subscriptions_imported: usize,
     pub bindings_applied: usize,
     pub models_imported: usize,
@@ -87,7 +88,36 @@ pub fn import_vps_snapshot(
         }
     }
 
-    // 3. Import subscriptions/providers & 150 nodes from meta/state.json
+    // 3. Hydrate real unredacted proxy URIs from meta/providers/*.txt (read-only)
+    let mut uri_by_prov_raw: HashMap<(String, String), String> = HashMap::new();
+    let mut uri_by_prov_clean: HashMap<(String, String), String> = HashMap::new();
+    let mut uri_by_raw: HashMap<String, String> = HashMap::new();
+    let mut uri_by_clean: HashMap<String, String> = HashMap::new();
+    if let Some(providers) = meta_json.get("providers").and_then(Value::as_array) {
+        for p in providers {
+            let Some(pid) = p.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(rel) = p.get("file").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let file_path = var.join("meta").join(rel);
+            let Ok(raw_text) = fs::read_to_string(&file_path) else {
+                continue;
+            };
+            if let Ok(parsed) = wb_egress::parse_subscription(pid, &raw_text) {
+                for spec in parsed.nodes {
+                    let clean = clean_node_name(&spec.name);
+                    uri_by_prov_raw.insert((pid.to_string(), spec.name.clone()), spec.endpoint.clone());
+                    uri_by_prov_clean.insert((pid.to_string(), clean.clone()), spec.endpoint.clone());
+                    uri_by_raw.entry(spec.name).or_insert_with(|| spec.endpoint.clone());
+                    uri_by_clean.entry(clean).or_insert(spec.endpoint);
+                }
+            }
+        }
+    }
+
+    // 4. Import subscriptions/providers & nodes from meta/state.json
     let mut imported_subs = Vec::new();
     let mut node_count_by_sub: HashMap<String, usize> = HashMap::new();
     let mut imported_nodes = Vec::new();
@@ -154,7 +184,28 @@ pub fn import_vps_snapshot(
             } else {
                 "idle"
             };
-            let uri = format!("{proto}://127.0.0.1:0#{id}");
+            let stripped_raw = provider
+                .as_deref()
+                .and_then(|pid| raw_name.strip_prefix(&format!("{pid}/")))
+                .unwrap_or(raw_name);
+            let real_uri = provider
+                .as_deref()
+                .and_then(|pid| {
+                    uri_by_prov_raw
+                        .get(&(pid.to_string(), stripped_raw.to_string()))
+                        .or_else(|| uri_by_prov_raw.get(&(pid.to_string(), raw_name.to_string())))
+                        .or_else(|| uri_by_prov_clean.get(&(pid.to_string(), display_name.clone())))
+                })
+                .or_else(|| uri_by_raw.get(stripped_raw))
+                .or_else(|| uri_by_raw.get(raw_name))
+                .or_else(|| uri_by_clean.get(&display_name))
+                .cloned();
+            let uri = if let Some(u) = real_uri {
+                report.real_node_uris_hydrated += 1;
+                u
+            } else {
+                format!("{proto}://127.0.0.1:0#{id}")
+            };
             egress_specs.push(NodeSpec {
                 id: id.to_string(),
                 name: display_name.clone(),
@@ -354,6 +405,14 @@ pub fn import_vps_snapshot(
                 if let Some(node) = imported_nodes.iter_mut().find(|n| n.id == *nid) {
                     node.account_name = Some(nickname.clone());
                     acc.latency_ms = node.latency_ms;
+                    if wb_proxy_core::is_supported_proxy_uri(&node.uri) {
+                        let is_legacy_loopback = acc.proxy_url.as_deref().is_some_and(|u| {
+                            u.contains("127.0.0.1:") || u.contains("localhost:")
+                        });
+                        if is_legacy_loopback {
+                            acc.proxy_url = None;
+                        }
+                    }
                 }
                 report.bindings_applied += 1;
             }
@@ -1159,6 +1218,44 @@ mod tests {
         assert_eq!(rep.tombstones_imported, 1);
         assert_eq!(state.runtime.read().data.accounts[0].packages.len(), 1);
         assert_eq!(state.runtime.read().data.accounts[0].node_name, "香港节点01");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hydrates_real_unredacted_node_uris_from_clash_provider_files() {
+        let dir = std::env::temp_dir().join(format!("wb-vps-uri-{}", uuid::Uuid::new_v4()));
+        let snap = dir.join("snap");
+        let var = snap.join("var/lib/workbuddy-local");
+        fs::create_dir_all(var.join("auths")).unwrap();
+        fs::create_dir_all(var.join("meta/providers")).unwrap();
+        fs::write(
+            var.join("auths/workbuddy-u1.json"),
+            r#"{"account":{"uid":"u1","nickname":"test"},"auth":{"accessToken":"t","refreshToken":"r","expiresAt":1893456000,"realm":"cn_personal","domain":"https://www.workbuddy.cn"},"proxy":"http://127.0.0.1:38325"}"#,
+        )
+        .unwrap();
+        fs::write(
+            var.join("meta/providers/sub-1-abc.txt"),
+            "mixed-port: 7890\nproxies:\n  - { name: '🇭🇰 香港01', type: vless, server: hk.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111, network: tcp, tls: true, flow: xtls-rprx-vision, servername: www.microsoft.com, reality-opts: { public-key: 'pubkey123', short-id: 'ab12cd34' } }\n  - { name: '✅官网续费', type: vless, server: 127.0.0.1, port: 443, uuid: bad }\n",
+        )
+        .unwrap();
+        fs::write(
+            var.join("meta/state.json"),
+            r#"{"providers":[{"id":"sub-1","name":"主力","file":"providers/sub-1-abc.txt","url":"https://sub.invalid"}],"nodes":[{"id":"n1","name":"sub-1/🇭🇰 香港01","type":"vless","provider":"sub-1"}],"bindings":[{"uid":"u1","node":"n1","port":38325,"name":"sub-1/🇭🇰 香港01"}]}"#,
+        )
+        .unwrap();
+
+        let state = AppState::open(dir.join("data"), None, AppConfig::default(), 27864).unwrap();
+        let rep = import_vps_snapshot(&snap, &state).unwrap();
+        assert_eq!(rep.real_node_uris_hydrated, 1);
+        let rt = state.runtime.read();
+        let node = rt.data.nodes.iter().find(|n| n.id == "n1").unwrap();
+        assert!(wb_proxy_core::is_supported_proxy_uri(&node.uri), "uri={}", node.uri);
+        assert!(node.uri.contains("security=reality"));
+        assert!(node.uri.contains("pbk=pubkey123"));
+        assert!(node.uri.contains("sid=ab12cd34"));
+        assert!(node.uri.contains("flow=xtls-rprx-vision"));
+        let acc = rt.data.accounts.iter().find(|a| a.uid == "u1").unwrap();
+        assert!(acc.proxy_url.is_none(), "legacy loopback proxy_url should be cleared");
         let _ = fs::remove_dir_all(&dir);
     }
 }

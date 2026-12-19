@@ -627,10 +627,33 @@ impl LiveUpstreamClient {
                 } else {
                     &["/v2/billing/meter/get-user-resource"]
                 };
+                let cst_now = chrono::Utc::now() + chrono::Duration::hours(8);
+                let range_begin = cst_now.format("%Y-%m-%d %H:%M:%S").to_string();
+                let range_end = (cst_now + chrono::Duration::days(365 * 101))
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
+                let req_body = serde_json::to_vec(&serde_json::json!({
+                    "PageNumber": 1,
+                    "PageSize": 100,
+                    "ProductCode": "p_tcaca",
+                    "Status": [0, 3],
+                    "PackageEndTimeRangeBegin": range_begin,
+                    "PackageEndTimeRangeEnd": range_end,
+                }))?;
                 let mut last = (404u16, Vec::new());
                 for (idx, p) in paths.iter().enumerate() {
                     let res = self
-                        .send_billing_json("GET", base, p, token, uid, None, is_global, None, proxy)
+                        .send_billing_json(
+                            "POST",
+                            base,
+                            p,
+                            token,
+                            uid,
+                            None,
+                            is_global,
+                            Some(req_body.clone()),
+                            proxy,
+                        )
                         .await?;
                     last = res;
                     if last.0 != 404 || idx + 1 == paths.len() {
@@ -648,6 +671,89 @@ impl LiveUpstreamClient {
         }
         let v: Value = serde_json::from_slice(&raw)?;
         let node = v.get("data").unwrap_or(&v);
+        if let Some(accounts) = node
+            .get("Response")
+            .and_then(|r| r.get("Data"))
+            .and_then(|d| d.get("Accounts"))
+            .and_then(Value::as_array)
+        {
+            let mut pkgs = Vec::with_capacity(accounts.len());
+            let mut remain_sum = 0.0;
+            let mut total_sum = 0.0;
+            let cst_now = chrono::Utc::now() + chrono::Duration::hours(8);
+            for acct in accounts {
+                let name = acct
+                    .get("PackageName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| acct.get("SubProductName").and_then(Value::as_str))
+                    .unwrap_or("积分包")
+                    .to_string();
+                let cycle_size = acct.get("CycleCapacitySize").and_then(Value::as_f64).unwrap_or(0.0);
+                let (remaining, total, used) = if cycle_size > 0.0 {
+                    let cyc_rem = acct.get("CycleCapacityRemain").and_then(Value::as_f64).unwrap_or(0.0);
+                    let cyc_used = acct.get("CycleCapacityUsed").and_then(Value::as_f64).unwrap_or(0.0);
+                    let mut u = cycle_size - cyc_rem;
+                    let mut r = cyc_rem;
+                    if cyc_used > u {
+                        u = cyc_used;
+                        r = (cycle_size - u).max(0.0);
+                    }
+                    (r.max(0.0), cycle_size, u.max(0.0))
+                } else {
+                    let cap_rem = acct.get("CapacityRemain").and_then(Value::as_f64).unwrap_or(0.0);
+                    let cap_size = acct.get("CapacitySize").and_then(Value::as_f64).unwrap_or(0.0);
+                    let cap_used = acct.get("CapacityUsed").and_then(Value::as_f64).unwrap_or(0.0);
+                    let u = if cap_used == 0.0 && cap_size > cap_rem {
+                        cap_size - cap_rem
+                    } else {
+                        cap_used
+                    };
+                    (cap_rem.max(0.0), cap_size.max(0.0), u.max(0.0))
+                };
+                let ded_end_ms = acct.get("DeductionEndTime").and_then(Value::as_i64).unwrap_or(0);
+                let end_str = if ded_end_ms > 0 {
+                    chrono::DateTime::from_timestamp_millis(ded_end_ms)
+                        .map(|dt| dt.to_rfc3339())
+                } else {
+                    acct.get("ExpiredTime")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| acct.get("PackageEndTime").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                        .or_else(|| acct.get("CycleEndTime").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                        .map(str::to_owned)
+                };
+                let days = end_str
+                    .as_deref()
+                    .and_then(|s| {
+                        chrono::DateTime::parse_from_rfc3339(s)
+                            .ok()
+                            .map(|dt| dt.with_timezone(&chrono::Utc))
+                            .or_else(|| {
+                                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                                    .ok()
+                                    .map(|ndt| (ndt - chrono::Duration::hours(8)).and_utc())
+                            })
+                    })
+                    .map(|end_utc| (end_utc - (cst_now - chrono::Duration::hours(8))).num_days().max(0))
+                    .unwrap_or(0);
+                remain_sum += remaining;
+                total_sum += total;
+                pkgs.push(CreditPackage {
+                    name,
+                    remaining,
+                    total,
+                    used,
+                    days,
+                    expires_at: end_str,
+                });
+            }
+            return Ok(UserResource {
+                credits: remain_sum,
+                credits_total: total_sum,
+                credit_packages: pkgs,
+            });
+        }
         let mut res: UserResource = serde_json::from_value(node.clone()).unwrap_or_default();
         if res.credits == 0.0 && !res.credit_packages.is_empty() {
             res.credits = res.credit_packages.iter().map(|p| p.remaining).sum();
@@ -2190,8 +2296,8 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                if req.starts_with("GET /v2/billing/meter/get-user-resource") {
-                    let json = r#"{"data":{"credits":487,"credits_total":2991,"credit_packages":[{"name":"赠送包","remain":487,"size":500}]}}"#;
+                if req.starts_with("POST /v2/billing/meter/get-user-resource") {
+                    let json = r#"{"code":0,"data":{"Response":{"Data":{"Accounts":[{"PackageName":"赠送包","CycleCapacityRemain":487,"CycleCapacitySize":500,"CycleEndTime":"2027-01-01 00:00:00"}]}}}}"#;
                     let chunk = format!("{:x}\r\n{json}\r\n0\r\n\r\n", json.len());
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}"
@@ -2381,7 +2487,7 @@ mod tests {
                 let m = sock.read(&mut buf).await.unwrap();
                 http_seen.push_str(&String::from_utf8_lossy(&buf[..m]));
             }
-            assert!(http_seen.contains("GET /v2/billing/meter/get-user-resource HTTP/1.1"));
+            assert!(http_seen.contains("POST /v2/billing/meter/get-user-resource HTTP/1.1"));
             assert!(http_seen.contains("Host: remote-only.workbuddy.invalid"));
             let body = r#"{"code":0,"data":{"credits":321.5,"creditsTotal":500.0}}"#;
             let resp = format!(
