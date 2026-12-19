@@ -285,61 +285,64 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .spin-ring { width: 12px; height: 12px; border: 1.8px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 0.6s linear infinite; display: inline-block; flex-shrink: 0; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* Component-Specific Refresh Micro-Interactions (Zero generic sheen) */
-.fx-num-roll { display: inline-block; animation: fxNumRoll 0.42s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+/* Component-Specific Refresh Micro-Interactions (Zero opacity flash / zero blank redraw) */
+.fx-num-roll { display: inline-block; animation: fxNumRoll 0.36s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxNumRoll {
-  0% { opacity: 0.42; transform: translateY(4px); color: #ffffff; }
-  55% { opacity: 1; transform: translateY(-1px); color: #ffffff; }
-  100% { opacity: 1; transform: translateY(0); }
+  0% { transform: translateY(3px); }
+  55% { transform: translateY(-1px); color: #ffffff; }
+  100% { transform: translateY(0); }
 }
-.fx-meter-rebound { transform-origin: left center; animation: fxMeterRebound 0.56s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.fx-meter-rebound { transform-origin: left center; animation: fxMeterRebound 0.48s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxMeterRebound {
-  0% { transform: scaleX(0.38); filter: brightness(1.25); }
-  65% { transform: scaleX(1.02); }
+  0% { transform: scaleX(0.92); filter: brightness(1.18); }
+  65% { transform: scaleX(1.015); }
   100% { transform: scaleX(1); filter: brightness(1); }
 }
 .fx-svg-redraw path[fill="none"] {
-  stroke-dasharray: 900; stroke-dashoffset: 900;
-  animation: fxSvgDraw 0.64s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) forwards;
+  animation: fxSvgPulse 0.46s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both;
 }
 .fx-svg-redraw circle {
   transform-box: fill-box; transform-origin: center;
-  animation: fxDotPulse 0.52s cubic-bezier(0.22, 1, 0.36, 1) calc(var(--ri, 0ms) + 220ms) both;
+  animation: fxDotPulse 0.46s cubic-bezier(0.22, 1, 0.36, 1) calc(var(--ri, 0ms) + 80ms) both;
 }
-@keyframes fxSvgDraw { to { stroke-dashoffset: 0; } }
+@keyframes fxSvgPulse {
+  0% { filter: brightness(1); }
+  45% { filter: brightness(1.45); }
+  100% { filter: brightness(1); }
+}
 @keyframes fxDotPulse {
-  0% { transform: scale(0.5); opacity: 0.5; }
-  50% { transform: scale(1.9); opacity: 1; }
-  100% { transform: scale(1); opacity: 1; }
+  0% { transform: scale(1); }
+  45% { transform: scale(1.75); }
+  100% { transform: scale(1); }
 }
-.fx-bar-spring { transform-origin: bottom center; transform-box: fill-box; animation: fxBarSpring 0.5s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.fx-bar-spring { transform-origin: bottom center; transform-box: fill-box; animation: fxBarSpring 0.44s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxBarSpring {
-  0% { transform: scaleY(0.18); opacity: 0.45; }
-  70% { transform: scaleY(1.04); opacity: 1; }
-  100% { transform: scaleY(1); opacity: 1; }
+  0% { transform: scaleY(0.84); }
+  70% { transform: scaleY(1.03); }
+  100% { transform: scaleY(1); }
 }
-.fx-node-ping { animation: fxNodePing 0.56s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.fx-node-ping { animation: fxNodePing 0.52s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxNodePing {
   0% { border-color: var(--border); transform: scale(1); }
-  38% { border-color: var(--primary-bg); color: var(--ink); transform: scale(1.08); box-shadow: 0 0 0 3px rgba(240, 239, 233, 0.14); }
+  38% { border-color: var(--primary-bg); color: var(--ink); transform: scale(1.06); box-shadow: 0 0 0 3px rgba(240, 239, 233, 0.14); }
   100% { transform: scale(1); box-shadow: none; }
 }
-.fx-timeline-sweep .timeline-now { animation: fxPlayheadCal 0.58s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
-.fx-timeline-sweep .timeline-fill, .fx-timeline-sweep .timeline-recover { animation: fxWinCal 0.54s ease var(--ri, 0ms) both; }
+.fx-timeline-sweep .timeline-now { animation: fxPlayheadCal 0.52s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.fx-timeline-sweep .timeline-fill, .fx-timeline-sweep .timeline-recover { animation: fxWinCal 0.48s ease var(--ri, 0ms) both; }
 @keyframes fxPlayheadCal {
-  0% { transform: translateX(-8px); opacity: 0.4; }
-  60% { transform: translateX(2px); opacity: 1; }
-  100% { transform: translateX(0); opacity: 1; }
+  0% { transform: translateX(-5px); }
+  60% { transform: translateX(1.5px); }
+  100% { transform: translateX(0); }
 }
 @keyframes fxWinCal {
   0%, 100% { filter: brightness(1); }
-  45% { filter: brightness(1.32); }
+  45% { filter: brightness(1.3); }
 }
-.fx-log-slide { animation: fxLogSlide 0.44s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
-.fx-log-slide time { animation: fxTimeFlash 0.5s ease var(--ri, 0ms) both; }
+.fx-log-slide { animation: fxLogSlide 0.38s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.fx-log-slide time { animation: fxTimeFlash 0.46s ease var(--ri, 0ms) both; }
 @keyframes fxLogSlide {
-  0% { opacity: 0.45; transform: translateX(-6px); }
-  100% { opacity: 1; transform: translateX(0); }
+  0% { transform: translateX(-5px); }
+  100% { transform: translateX(0); }
 }
 @keyframes fxTimeFlash {
   0%, 100% { color: var(--muted); }
@@ -847,14 +850,6 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .tq-row.is-disabled time, .tq-row.is-disabled span { color: var(--task-disabled); }
 @keyframes tqScan { 0%, 100% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } }
 .tq-row.tq-enter { opacity: 0; transform: translateY(20px); }
-.task-live-acc b.tick-roll { animation: tickRoll 0.36s var(--spring) both; }
-@keyframes tickRoll { 0% { opacity: 0; transform: translateY(8px); } 100% { opacity: 1; transform: translateY(0); } }
-.slot-roll-wrap { display: inline-grid; vertical-align: bottom; overflow: hidden; height: 1.38em; line-height: 1.38em; position: relative; }
-.slot-roll-item { grid-area: 1 / 1; display: inline-block; white-space: nowrap; will-change: transform, opacity; }
-.slot-roll-out { animation: slotRollOut 0.36s var(--spring) forwards; }
-.slot-roll-in { animation: slotRollIn 0.42s var(--spring) both; }
-@keyframes slotRollOut { from { transform: translateY(0); opacity: 1; } to { transform: translateY(-105%); opacity: 0; } }
-@keyframes slotRollIn { from { transform: translateY(105%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 
 .model-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .model-card { padding: 17px; display: flex; flex-direction: column; gap: 13px; cursor: pointer; transition: border-color 0.18s, background 0.18s; }

@@ -153,19 +153,21 @@ pub fn canonical_status_tone(display_state: &str) -> &'static str {
     }
 }
 
-/// 规范化日志 5 大标准分类，确保筛选栏与详情口径一致。
+/// 规范化日志标准分类（对齐原版 Rev-21 简洁双字标签），确保筛选栏与详情口径一致。
 pub fn canonical_log_category(raw: &str) -> &'static str {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.contains("任务") || lower.contains("task") || lower.contains("排程") {
-        "任务执行"
+        "任务"
     } else if lower.contains("账号") || lower.contains("account") || lower.contains("令牌") {
-        "账号状态"
+        "账号"
     } else if lower.contains("节点") || lower.contains("订阅") || lower.contains("sub") || lower.contains("egress") {
-        "节点订阅"
-    } else if lower.contains("网关") || lower.contains("路由") || lower.contains("模型") || lower.contains("积分") || lower.contains("gateway") || lower.contains("route") {
-        "网关路由"
+        "节点"
+    } else if lower.contains("积分") || lower.contains("credit") || lower.contains("bonus") || lower.contains("余额") {
+        "积分"
+    } else if lower.contains("网关") || lower.contains("路由") || lower.contains("模型") || lower.contains("gateway") || lower.contains("route") {
+        "网关"
     } else {
-        "系统维护"
+        "系统"
     }
 }
 
@@ -746,8 +748,8 @@ impl PersistedRuntime {
                 time: cst_now_dt(now).format("%m-%d %H:%M:%S").to_string(),
                 created_at: now,
                 level: "INFO".into(),
-                log_type: "系统维护".into(),
-                category: "系统维护".into(),
+                log_type: "系统".into(),
+                category: "系统".into(),
                 kind: "system".into(),
                 pinned: false,
                 msg: "WorkBuddy Rust 4.0 核心已启动 · 内嵌代理与 SQLite WAL 就绪".into(),
@@ -872,7 +874,14 @@ impl ControlRuntime {
     }
 
     pub fn sort_logs(&mut self, now: DateTime<Utc>) {
+        // 移除历史遗留的手动刷新噪音日志，并统一归一化分类标签
+        self.data.logs.retain(|e| e.msg != "本地快照刷新完成 · 0 次上游请求");
         let mut items: Vec<LogEntry> = self.data.logs.drain(..).collect();
+        for e in &mut items {
+            let norm = canonical_log_category(if e.category.is_empty() { &e.log_type } else { &e.category });
+            e.log_type = norm.into();
+            e.category = norm.into();
+        }
         items.sort_by(|a, b| {
             let pa = is_active_pinned(a, now);
             let pb = is_active_pinned(b, now);
@@ -930,8 +939,8 @@ impl ControlRuntime {
             time: cst_now_dt(now).format("%m-%d %H:%M:%S").to_string(),
             created_at: now,
             level: level.into(),
-            log_type: "任务执行".into(),
-            category: "任务执行".into(),
+            log_type: "任务".into(),
+            category: "任务".into(),
             kind: "task_round".into(),
             pinned: true,
             msg: msg.clone(),
@@ -2058,11 +2067,12 @@ mod state_tests {
 
     #[test]
     fn log_normalization_and_task_window_parity() {
-        assert_eq!(canonical_log_category("任务"), "任务执行");
-        assert_eq!(canonical_log_category("account_state"), "账号状态");
-        assert_eq!(canonical_log_category("订阅刷新"), "节点订阅");
-        assert_eq!(canonical_log_category("网关路由"), "网关路由");
-        assert_eq!(canonical_log_category("unknown"), "系统维护");
+        assert_eq!(canonical_log_category("任务"), "任务");
+        assert_eq!(canonical_log_category("account_state"), "账号");
+        assert_eq!(canonical_log_category("订阅刷新"), "节点");
+        assert_eq!(canonical_log_category("积分奖励"), "积分");
+        assert_eq!(canonical_log_category("网关路由"), "网关");
+        assert_eq!(canonical_log_category("unknown"), "系统");
 
         assert_eq!(canonical_log_meta("s0"), ("完成", "INFO"));
         assert_eq!(canonical_log_meta("s1"), ("异常", "ERROR"));

@@ -1015,6 +1015,15 @@ async fn delete_account(
     let mut stages_out = Vec::with_capacity(12);
     let mut stage_idx = 0usize;
     let route_key = format!("acct:{uid}");
+    let deleted_acc_name = state
+        .runtime
+        .read()
+        .data
+        .accounts
+        .iter()
+        .find(|a| a.uid == uid)
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| uid.chars().take(8).collect());
 
     while let Some(stage) = plan.next() {
         stage_idx += 1;
@@ -1066,7 +1075,7 @@ async fn delete_account(
         rt.deletion_plans.insert(uid.clone(), plan);
         rt.push_log(
             "账号",
-            format!("账号 {uid} 已完成 12 阶段原子注销并移入 7 天隔离区"),
+            format!("已注销账号 {deleted_acc_name}，凭证已移入隔离区"),
             "完成",
             "s0",
             "所有活跃连接、凭证文件与出口绑定已清理，并写入墓碑黑名单。",

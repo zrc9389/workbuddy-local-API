@@ -143,9 +143,16 @@
         jobs.push(['settings', api('/panel/api/settings')]);
         jobs.push(['pairing', api('/panel/api/pairing')]);
       }
+      let authExpired = false;
       const entries = await Promise.all(
-        jobs.map(([k, p]) => p.then(v => [k, v]).catch(() => [k, null]))
+        jobs.map(([k, p]) =>
+          p.then(v => [k, v]).catch(err => {
+            if (err && err.status === 401) authExpired = true;
+            return [k, null];
+          })
+        )
       );
+      if (authExpired) return { __authExpired: true };
       return Object.fromEntries(entries);
     },
     async importAccount(item) {

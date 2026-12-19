@@ -199,6 +199,12 @@
   }
 
   const fmtMem = mb => (mb < 100 ? `${Number(mb).toFixed(2)} MB` : `${Math.round(mb).toLocaleString('en-US')} MB`);
+  const fmtHostMemPair = (usedMb, totalMb) => {
+    if (usedMb == null || !Number.isFinite(Number(usedMb))) return '—';
+    const used = fmtMem(Number(usedMb));
+    const tot = Number(totalMb || 0);
+    return tot > 0 ? `${used} / ${(tot / 1024).toFixed(1)} GB` : used;
+  };
   const fmtRate = kbps => {
     const v = Number(kbps || 0);
     return v >= 1024 ? `${(v / 1024).toFixed(2)} MB/s` : `${v.toFixed(1)} KB/s`;
@@ -471,7 +477,7 @@
           time: l.time || '—',
           level: l.level || 'INFO',
           pinned: !!l.pinned,
-          type: l.type || l.category || '系统维护',
+          type: l.type || l.category || '系统',
           msg: l.msg || l.message || '',
           status: l.status || '完成',
           tone: l.tone || 's0',
@@ -497,8 +503,8 @@
         state.host.down = [Number(tel.net_down_kbps || 0)];
       }
 
-      if ($('side-conn-label')) $('side-conn-label').textContent = tel.rss_mb != null ? `${Number(tel.rss_mb).toFixed(1)} MB` : '在线';
-      if ($('side-ver-label') && state.versionInfo?.version) $('side-ver-label').textContent = state.versionInfo.version;
+      if ($('side-conn-label')) $('side-conn-label').textContent = tel.rss_mb != null ? `核心 ${Number(tel.rss_mb).toFixed(1)} MB` : '在线';
+      if ($('side-ver-label') && state.versionInfo?.version) $('side-ver-label').textContent = String(state.versionInfo.version).startsWith('v') ? state.versionInfo.version : `v${state.versionInfo.version}`;
       drawMenu(false);
       if (rerender) navTo(state.page);
       return true;
@@ -1597,7 +1603,7 @@
             <h3>系统资源</h3>
             <div class="chart-legend">
               <span><i style="background:var(--accent)"></i>CPU <b id="h-cpu">${state.host.cpu.length ? state.host.cpu.at(-1) + '%' : '—'}</b></span>
-              <span><i style="background:var(--sky)"></i>内存 <b id="h-mem">${state.host.mem.length ? fmtMem(state.host.mem.at(-1)) : '—'}</b></span>
+              <span><i style="background:var(--sky)"></i>内存 <b id="h-mem">${state.host.mem.length ? fmtHostMemPair(state.host.mem.at(-1), state.host.memTotal) : '—'}</b></span>
             </div>
           </div>
           <div class="svg-box" id="chart-sys"></div>
@@ -1669,7 +1675,7 @@
       );
     }
     if ($('h-cpu')) $('h-cpu').textContent = state.host.cpu.length ? state.host.cpu.at(-1) + '%' : '—';
-    if ($('h-mem')) $('h-mem').textContent = state.host.mem.length ? fmtMem(state.host.mem.at(-1)) : '—';
+    if ($('h-mem')) $('h-mem').textContent = state.host.mem.length ? fmtHostMemPair(state.host.mem.at(-1), state.host.memTotal) : '—';
     if ($('h-up')) $('h-up').textContent = state.host.up.length ? fmtRate(state.host.up.at(-1)) : '—';
     if ($('h-down')) $('h-down').textContent = state.host.down.length ? fmtRate(state.host.down.at(-1)) : '—';
   }
@@ -1891,7 +1897,13 @@
     const cstNow = new Date(Date.now() + 8 * 3600000);
     const nowPct = (((cstNow.getUTCHours() * 60) + cstNow.getUTCMinutes()) / 14.4).toFixed(1);
     const c = computeTaskSummaryCounts();
-    const setTxt = (id, val) => { const el = $(id); if (el && el.textContent !== String(val)) el.textContent = String(val); };
+    const setTxt = (id, val) => {
+      const el = $(id);
+      if (!el) return;
+      const s = String(val);
+      if (el.textContent !== s) el.textContent = s;
+      if (el.dataset.countTo != null && el.dataset.countTo !== s) el.dataset.countTo = s;
+    };
     setTxt('ts-running', c.runningAccs);
     setTxt('ts-pending', c.pendingAccs);
     setTxt('ts-waiting', c.waitingAccs);
@@ -2838,13 +2850,6 @@
   /* ========================================================================
      6. DRAWERS
      ======================================================================== */
-  function randomBase64UrlSpki() {
-    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-    let out = '';
-    for (let k = 0; k < 43; k++) out += alphabet[Math.floor(Math.random() * alphabet.length)];
-    return out + '=';
-  }
-
   // Telegram-grade directional mask erosion + high-density sand/pixel dust disintegration
   function disintegrateElement(el, opts = {}) {
     if (!el || reducedMotion()) { opts.onEroded?.(); return; }
@@ -3786,11 +3791,11 @@
     const nsub = e.target.closest('[data-node-sub]');
     if (nsub) { if (state.nodeSub === nsub.dataset.nodeSub) return; state.nodeSub = nsub.dataset.nodeSub; renderExit(true); return; }
     const nc = e.target.closest('[data-node-idx]');
-    if (nc) { openNodeDrawer(+nc.dataset.nodeIdx); return; }
+    if (nc && !e.target.closest('[data-action]')) { openNodeDrawer(+nc.dataset.nodeIdx); return; }
     const mr = e.target.closest('[data-model-realm]');
     if (mr) { if (state.modelRealm === mr.dataset.modelRealm) return; state.modelRealm = mr.dataset.modelRealm; renderModels(true); return; }
     const md = e.target.closest('[data-model]');
-    if (md) { openModelDrawer(md.dataset.model); return; }
+    if (md && !e.target.closest('[data-action]')) { openModelDrawer(md.dataset.model); return; }
 
     const pf = e.target.closest('[data-pts-filter]');
     if (pf) { if (state.ptsFilter === pf.dataset.ptsFilter) return; state.ptsFilter = pf.dataset.ptsFilter; renderPoints(true); return; }
@@ -3957,14 +3962,14 @@
       const act = actEl.dataset.action;
       if (act === 'refresh-ov') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => { renderHostCharts(true); animateCountUps($('view-overview')); }).catch(() => {}); }
-        else { renderHostCharts(true); animateCountUps($('view-overview')); }
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderHostCharts(false)).catch(() => {}); }
+        animateCountUps($('view-overview'));
         morphActionBtn(actEl, '已刷新本地快照');
       }
       else if (act === 'refresh-tasks') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => { updateTasksLiveInPlace(false); animateCountUps($('view-tasks')); }).catch(() => {}); }
-        else { updateTasksLiveInPlace(false); animateCountUps($('view-tasks')); }
+        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => updateTasksLiveInPlace(false)).catch(() => {}); }
+        animateCountUps($('view-tasks'));
         morphActionBtn(actEl, '已刷新今日任务计划');
       }
       else if (act === 'refresh-people') {
@@ -3975,10 +3980,11 @@
             setTimeout(() => hm.classList.remove('wave'), 900);
           });
         };
+        runWave();
         if (window.WB_BRIDGE?.isLive) {
-          window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => { renderPeople(true, false); runWave(); }).catch(() => {});
-        } else {
-          runWave();
+          window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => {
+            if (computeAccSig() !== lastAccSig) renderPeople(true, true);
+          }).catch(() => {});
         }
         morphActionBtn(actEl, '已刷新账号池状态');
       }
@@ -3986,10 +3992,8 @@
         sonarPing(e.clientX, e.clientY);
         if (window.WB_BRIDGE?.isLive) {
           window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => {
-            if (act === 'refresh-exit') renderExit(true);
-            else if (act === 'refresh-points') renderPoints(true);
-            else if (act === 'refresh-usage') renderUsage(true);
-            else if (act === 'refresh-logs') renderLogs(true);
+            if (act === 'refresh-exit' && computeExitSig() !== lastExitSig) renderExit(true, true);
+            else if (act === 'refresh-logs' && computeLogSig() !== lastLogSig) renderLogs(true, true);
           }).catch(() => {});
         }
         morphActionBtn(actEl, '已同步实时数据');
@@ -4896,6 +4900,10 @@
     try {
       const snap = await window.WB_BRIDGE.pollLive(state.page);
       if (!snap) return;
+      if (snap.__authExpired) {
+        if (!document.body.classList.contains('console-locked')) openLogin();
+        return;
+      }
       const tel = snap.telemetry || {};
       const ov = snap.overview || {};
 
@@ -4920,7 +4928,7 @@
         if (state.host.down.length > 24) state.host.down.shift();
       }
       if (tel.rss_mb != null && $('side-conn-label')) {
-        $('side-conn-label').textContent = `${Number(tel.rss_mb).toFixed(1)} MB`;
+        $('side-conn-label').textContent = `核心 ${Number(tel.rss_mb).toFixed(1)} MB`;
       }
 
       // Overview accounts, cache, usage, routing
@@ -5019,7 +5027,7 @@
         MODELS.sort((a, b) => (b.request_count - a.request_count) || ((b.ttft > 0) - (a.ttft > 0)));
       }
       if (snap.logs?.logs && Array.isArray(snap.logs.logs)) {
-        const rustLogs = snap.logs.logs.map(l => ({ id: l.id, time: l.time || '—', level: l.level || 'INFO', pinned: !!l.pinned, type: l.type || l.category || '系统维护', msg: l.msg || l.message || '', status: l.status || '完成', tone: l.tone || 's0', detail: l.detail || l.msg || '', extra: Array.isArray(l.extra) ? l.extra : [] }));
+        const rustLogs = snap.logs.logs.map(l => ({ id: l.id, time: l.time || '—', level: l.level || 'INFO', pinned: !!l.pinned, type: l.type || l.category || '系统', msg: l.msg || l.message || '', status: l.status || '完成', tone: l.tone || 's0', detail: l.detail || l.msg || '', extra: Array.isArray(l.extra) ? l.extra : [] }));
         LOGS.splice(0, LOGS.length, ...rustLogs);
       }
 
@@ -5032,16 +5040,25 @@
         if (snap.maintenance.server_cst_date) state.maintMeta.server_cst_date = snap.maintenance.server_cst_date;
       }
       drawMenu(false);
-      const setTxtDiff = (id, val) => { const el = $(id); if (el && el.textContent !== String(val)) el.textContent = String(val); };
+      const setTxtDiff = (id, val, rawNum = null) => {
+        const el = $(id);
+        if (!el) return;
+        const s = String(val);
+        if (el.textContent !== s) el.textContent = s;
+        if (el.dataset.countTo != null) {
+          const nextNum = String(rawNum != null ? rawNum : String(val).replace(/,/g, ''));
+          if (el.dataset.countTo !== nextNum) el.dataset.countTo = nextNum;
+        }
+      };
       if (state.page === 'overview') {
         renderHostCharts(false);
         const t = totals();
         const availPct = state.accounts.length ? Math.round((t.available / state.accounts.length) * 100) : 0;
         setTxtDiff('ov-avail-pct', `${availPct}% 在线`);
-        setTxtDiff('ov-avail-num', t.available);
+        setTxtDiff('ov-avail-num', t.available, t.available);
         setTxtDiff('ov-avail-tot', `/ ${state.accounts.length}`);
-        setTxtDiff('ov-req-num', fmt(t.req));
-        setTxtDiff('ov-rate-num', t.rate.toFixed(1));
+        setTxtDiff('ov-req-num', fmt(t.req), t.req);
+        setTxtDiff('ov-rate-num', t.rate.toFixed(1), t.rate.toFixed(1));
         const rateEl = $('ov-rate-pill');
         if (rateEl) {
           const nextRateSig = `${fmt(t.ok)}/${fmt(t.req)}:${t.rate >= 95 ? 's0' : t.rate >= 80 ? 's2' : 's1'}`;
@@ -5050,7 +5067,7 @@
             rateEl.innerHTML = pill(`${fmt(t.ok)}/${fmt(t.req)}`, t.rate >= 95 ? 's0' : t.rate >= 80 ? 's2' : 's1');
           }
         }
-        setTxtDiff('ov-credit-num', fmt(t.credit));
+        setTxtDiff('ov-credit-num', fmt(t.credit), t.credit);
         setTxtDiff('ov-bonus-chip', `今日 +${fmt(t.bonus)}`);
         setTxtDiff('ov-src-pair', `${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}`);
         setTxtDiff('ov-unknown-num', t.unknown);
