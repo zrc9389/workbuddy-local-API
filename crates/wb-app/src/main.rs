@@ -266,36 +266,7 @@ async fn async_main() -> ExitCode {
         .no_auto_upstream
         .store(cli.no_auto_upstream, Ordering::Relaxed);
     state.sync_egress_from_runtime().await;
-    // 若存在未脱敏多协议节点（vless/vmess/trojan/ss/hysteria2），按需启动隔离 Mihomo 本地桥接
-    let mut mihomo_bridge: Option<wb_egress::MihomoBridgeProcess> = {
-        let multi_nodes: Vec<(String, String)> = {
-            let rt = state.runtime.read();
-            rt.data
-                .nodes
-                .iter()
-                .filter(|n| wb_api::state::ControlRuntime::is_multi_protocol_node_uri(&n.uri))
-                .map(|n| (n.id.clone(), n.uri.clone()))
-                .collect()
-        };
-        if multi_nodes.is_empty() {
-            None
-        } else if let Some(proc_handle) = wb_egress::spawn_mihomo_bridge(&cli.data_dir, &multi_nodes) {
-            let mapped = proc_handle.node_proxies.clone();
-            info!(
-                binary = %proc_handle.binary.display(),
-                mapped_nodes = mapped.len(),
-                "Mihomo multi-protocol egress bridge started"
-            );
-            state.runtime.write().local_node_proxies = mapped;
-            Some(proc_handle)
-        } else {
-            warn!(
-                multi_protocol_nodes = multi_nodes.len(),
-                "Multi-protocol nodes present but mihomo binary not found (install /usr/local/bin/mihomo or set WB_MIHOMO_BIN / WB_PROXY_GATEWAY_URL)"
-            );
-            None
-        }
-    };
+    info!("Embedded pure-Rust outbound proxy kernel ready (VLESS/REALITY, Hysteria2, Trojan, SS/SS2022, VMess, SOCKS5, HTTP; strict Fail-Closed single-exit)");
     if let Some(snapshot) = &cli.import_vps {
         match wb_api::import_vps::import_vps_snapshot(snapshot, &state) {
             Ok(report) => {
@@ -865,9 +836,6 @@ async fn async_main() -> ExitCode {
     refresh_worker_task.abort();
     if let Some(h) = mobile_handle {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
-    }
-    if let Some(mut bridge) = mihomo_bridge.take() {
-        bridge.shutdown();
     }
     let _ = state.persist_runtime();
     info!("WorkBuddy Rust 4.0 graceful shutdown complete");

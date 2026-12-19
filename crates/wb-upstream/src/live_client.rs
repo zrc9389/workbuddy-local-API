@@ -12,7 +12,6 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use bytes::Bytes;
 use futures::{Stream, StreamExt, stream};
 use rustls::{
@@ -196,173 +195,36 @@ impl LiveUpstreamClient {
             .port_or_known_default()
             .ok_or_else(|| LiveClientError::Url(url.to_string()))?;
 
-        let tcp = match proxy.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(proxy_uri) => self.dial_via_proxy(proxy_uri, host, port).await?,
-            None => timeout(self.connect_timeout, TcpStream::connect((host, port)))
-                .await
-                .map_err(|_| LiveClientError::Transport("TCP connect timeout".into()))?
-                .map_err(|e| LiveClientError::Transport(format!("TCP connect: {e}")))?,
+        // 有代理节点时直接走内置纯 Rust 多协议出站内核（VLESS/REALITY·HY2·Trojan·SS·VMess·SOCKS5·HTTP）
+        // 目标域名严格在远端节点解析，绝不泄露本机 DNS 或真实 VPS IP
+        let transport: BoxedIo = match proxy.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(proxy_uri) => {
+                let s = wb_proxy_core::dial_proxy(proxy_uri, host, port, self.connect_timeout)
+                    .await
+                    .map_err(|e| LiveClientError::Transport(format!("embedded proxy dial: {e}")))?;
+                Box::pin(s)
+            }
+            None => {
+                let tcp = timeout(self.connect_timeout, TcpStream::connect((host, port)))
+                    .await
+                    .map_err(|_| LiveClientError::Transport("TCP connect timeout".into()))?
+                    .map_err(|e| LiveClientError::Transport(format!("TCP connect: {e}")))?;
+                let _ = tcp.set_nodelay(true);
+                Box::pin(tcp)
+            }
         };
-        let _ = tcp.set_nodelay(true);
 
         if url.scheme() == "https" {
             let server_name = ServerName::try_from(host.to_string())
                 .map_err(|_| LiveClientError::Url(format!("invalid TLS SNI host: {host}")))?;
             let connector = TlsConnector::from(self.tls_config.clone());
-            let tls = timeout(self.connect_timeout, connector.connect(server_name, tcp))
+            let tls = timeout(self.connect_timeout, connector.connect(server_name, transport))
                 .await
                 .map_err(|_| LiveClientError::Transport("TLS handshake timeout".into()))?
                 .map_err(|e| LiveClientError::Transport(format!("TLS handshake: {e}")))?;
             Ok(Box::pin(tls))
         } else {
-            Ok(Box::pin(tcp))
-        }
-    }
-
-    async fn dial_via_proxy(
-        &self,
-        proxy_uri: &str,
-        target_host: &str,
-        target_port: u16,
-    ) -> Result<TcpStream, LiveClientError> {
-        let p = Url::parse(proxy_uri)
-            .map_err(|e| LiveClientError::Url(format!("proxy url: {e}")))?;
-        let phost = p
-            .host_str()
-            .ok_or_else(|| LiveClientError::Url("proxy missing host".into()))?;
-        let pport = p
-            .port_or_known_default()
-            .ok_or_else(|| LiveClientError::Url("proxy missing port".into()))?;
-
-        let mut stream = timeout(self.connect_timeout, TcpStream::connect((phost, pport)))
-            .await
-            .map_err(|_| LiveClientError::Transport("proxy TCP timeout".into()))?
-            .map_err(|e| LiveClientError::Transport(format!("proxy TCP connect: {e}")))?;
-
-        match p.scheme() {
-            "http" | "https" => {
-                let mut req = format!(
-                    "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
-                );
-                if !p.username().is_empty() {
-                    let creds = format!("{}:{}", p.username(), p.password().unwrap_or(""));
-                    req.push_str(&format!(
-                        "Proxy-Authorization: Basic {}\r\n",
-                        BASE64_STD.encode(creds.as_bytes())
-                    ));
-                }
-                req.push_str("Proxy-Connection: Keep-Alive\r\n\r\n");
-                stream
-                    .write_all(req.as_bytes())
-                    .await
-                    .map_err(|e| LiveClientError::Transport(format!("proxy CONNECT write: {e}")))?;
-                let mut buf = Vec::with_capacity(512);
-                let mut byte = [0u8; 1];
-                while buf.len() < 8192 {
-                    let n = stream.read(&mut byte).await.map_err(|e| {
-                        LiveClientError::Transport(format!("proxy CONNECT read: {e}"))
-                    })?;
-                    if n == 0 {
-                        return Err(LiveClientError::Transport("proxy CONNECT EOF".into()));
-                    }
-                    buf.push(byte[0]);
-                    if buf.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let head = String::from_utf8_lossy(&buf);
-                if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-                    return Err(LiveClientError::Transport(format!(
-                        "proxy CONNECT rejected: {}",
-                        head.lines().next().unwrap_or("")
-                    )));
-                }
-                Ok(stream)
-            }
-            "socks5" | "socks5h" => {
-                let has_auth = !p.username().is_empty();
-                let greet: &[u8] = if has_auth {
-                    &[0x05, 0x02, 0x00, 0x02]
-                } else {
-                    &[0x05, 0x01, 0x00]
-                };
-                stream
-                    .write_all(greet)
-                    .await
-                    .map_err(|e| LiveClientError::Transport(format!("socks5 greet: {e}")))?;
-                let mut resp = [0u8; 2];
-                stream
-                    .read_exact(&mut resp)
-                    .await
-                    .map_err(|e| LiveClientError::Transport(format!("socks5 greet resp: {e}")))?;
-                if resp[0] != 0x05 {
-                    return Err(LiveClientError::Transport("invalid socks5 version".into()));
-                }
-                if resp[1] == 0x02 {
-                    let user = p.username().as_bytes();
-                    let pass = p.password().unwrap_or("").as_bytes();
-                    let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
-                    auth.push(0x01);
-                    auth.push(user.len() as u8);
-                    auth.extend_from_slice(user);
-                    auth.push(pass.len() as u8);
-                    auth.extend_from_slice(pass);
-                    stream
-                        .write_all(&auth)
-                        .await
-                        .map_err(|e| LiveClientError::Transport(format!("socks5 auth: {e}")))?;
-                    let mut aresp = [0u8; 2];
-                    stream.read_exact(&mut aresp).await.map_err(|e| {
-                        LiveClientError::Transport(format!("socks5 auth resp: {e}"))
-                    })?;
-                    if aresp[1] != 0x00 {
-                        return Err(LiveClientError::Transport("socks5 auth rejected".into()));
-                    }
-                } else if resp[1] != 0x00 {
-                    return Err(LiveClientError::Transport("socks5 no acceptable auth".into()));
-                }
-                let hb = target_host.as_bytes();
-                let mut req = Vec::with_capacity(7 + hb.len());
-                req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
-                req.extend_from_slice(hb);
-                req.extend_from_slice(&target_port.to_be_bytes());
-                stream
-                    .write_all(&req)
-                    .await
-                    .map_err(|e| LiveClientError::Transport(format!("socks5 req: {e}")))?;
-                let mut hdr = [0u8; 4];
-                stream
-                    .read_exact(&mut hdr)
-                    .await
-                    .map_err(|e| LiveClientError::Transport(format!("socks5 reply: {e}")))?;
-                if hdr[1] != 0x00 {
-                    return Err(LiveClientError::Transport(format!(
-                        "socks5 connect failed code={}",
-                        hdr[1]
-                    )));
-                }
-                match hdr[3] {
-                    0x01 => {
-                        let mut skip = [0u8; 6];
-                        stream.read_exact(&mut skip).await.ok();
-                    }
-                    0x03 => {
-                        let mut len = [0u8; 1];
-                        stream.read_exact(&mut len).await.ok();
-                        let mut skip = vec![0u8; len[0] as usize + 2];
-                        stream.read_exact(&mut skip).await.ok();
-                    }
-                    0x04 => {
-                        let mut skip = [0u8; 18];
-                        stream.read_exact(&mut skip).await.ok();
-                    }
-                    _ => {}
-                }
-                Ok(stream)
-            }
-            other => Err(LiveClientError::Url(format!(
-                "unsupported proxy scheme: {other}"
-            ))),
+            Ok(transport)
         }
     }
 
@@ -2356,5 +2218,56 @@ mod tests {
         assert!(text.contains("X-Client-Version: 5.12.3\r\n"));
         assert!(text.contains("X-User-Id: u_999\r\n"));
         assert!(text.contains("traceparent: 00-"));
+    }
+
+    #[tokio::test]
+    async fn live_client_dials_unresolvable_remote_host_end_to_end_via_embedded_vless_core() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let proxy_server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            // 验证 VLESS 头中携带了远端目标域名（绝非本机 DNS 解析后的 IP）
+            assert_eq!(buf[0], 0x00);
+            assert_eq!(buf[21], 0x02);
+            let dlen = buf[22] as usize;
+            assert_eq!(&buf[23..23 + dlen], b"remote-only.workbuddy.invalid");
+            // 可能同包携带了 HTTP 请求，也可能下一包到达
+            let mut http_seen = String::from_utf8_lossy(&buf[23 + dlen..n]).to_string();
+            if !http_seen.contains("\r\n\r\n") {
+                let m = sock.read(&mut buf).await.unwrap();
+                http_seen.push_str(&String::from_utf8_lossy(&buf[..m]));
+            }
+            assert!(http_seen.contains("GET /v2/billing/meter/get-user-resource HTTP/1.1"));
+            assert!(http_seen.contains("Host: remote-only.workbuddy.invalid"));
+            let body = r#"{"code":0,"data":{"credits":321.5,"creditsTotal":500.0}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            // 先回 2 字节 VLESS 响应头，再回 HTTP 响应
+            sock.write_all(&[0x00, 0x00]).await.unwrap();
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let client = LiveUpstreamClient::new();
+        let proxy_uri = format!("vless://11111111-1111-1111-1111-111111111111@{addr}?security=none");
+        let res = client
+            .fetch_user_resource_for(
+                "http://remote-only.workbuddy.invalid",
+                "tok_e2e",
+                "uid_e2e",
+                None,
+                false,
+                Some(&proxy_uri),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.credits, 321.5);
+        proxy_server.await.unwrap();
     }
 }

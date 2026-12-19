@@ -1,0 +1,39 @@
+[package]
+name = "wb-proxy-core"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+rust-version.workspace = true
+
+[dependencies]
+aws-lc-rs = { version = "1", default-features = false }
+base64.workspace = true
+blake3 = "1"
+zeroize = "1"
+serde.workspace = true
+blake2 = "0.10"
+bytes.workspace = true
+digest = "0.11"
+futures.workspace = true
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+http.workspace = true
+log = "0.4"
+md-5 = "0.11"
+memchr = "2"
+parking_lot.workspace = true
+percent-encoding = "2"
+quinn = { version = "0.11", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11", default-features = false }
+rand = "0.10"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json.workspace = true
+sha2.workspace = true
+shake = "0.1"
+subtle.workspace = true
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url.workspace = true
+webpki-roots = "1"
+x509-parser = { version = "0.18", default-features = false, features = ["verify-aws"] }

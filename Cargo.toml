@@ -3,6 +3,7 @@ members = [
     "crates/wb-domain",
     "crates/wb-storage",
     "crates/wb-egress",
+    "crates/wb-proxy-core",
     "crates/wb-upstream",
     "crates/wb-engine",
     "crates/wb-api",
@@ -56,3 +57,6 @@ panic = "unwind"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[patch.crates-io]
+rustls = { git = "https://github.com/cfal/rustls", rev = "6703a28b844bfe36708a2f65f92f58856d2ddea7" }

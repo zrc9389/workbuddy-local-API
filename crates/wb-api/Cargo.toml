@@ -36,6 +36,7 @@ uuid.workspace = true
 wb-domain = { path = "../wb-domain" }
 wb-egress = { path = "../wb-egress" }
 wb-engine = { path = "../wb-engine" }
+wb-proxy-core = { path = "../wb-proxy-core" }
 wb-storage = { path = "../wb-storage" }
 wb-upstream = { path = "../wb-upstream" }
 

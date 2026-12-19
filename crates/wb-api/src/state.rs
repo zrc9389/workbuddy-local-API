@@ -1609,47 +1609,37 @@ impl ControlRuntime {
     }
 
     pub fn is_usable_proxy_uri(uri: &str) -> bool {
-        let trimmed = uri.trim();
-        let Ok(u) = url::Url::parse(trimmed) else {
-            return false;
-        };
-        matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h")
-            && u.host_str().is_some_and(|h| !h.is_empty())
-            && u.port_or_known_default().is_some_and(|p| p > 0)
-            && !trimmed.ends_with(":0")
-            && !trimmed.contains(":0#")
+        wb_proxy_core::is_supported_proxy_uri(uri)
     }
 
     pub fn is_multi_protocol_node_uri(uri: &str) -> bool {
         let trimmed = uri.trim();
-        let Ok(u) = url::Url::parse(trimmed) else {
+        if trimmed.ends_with(":0") || trimmed.contains(":0#") {
             return false;
-        };
-        matches!(
-            u.scheme(),
-            "vless" | "vmess" | "trojan" | "ss" | "ssr" | "hysteria2" | "hy2" | "tuic"
-        ) && !trimmed.ends_with(":0")
-            && !trimmed.contains(":0#")
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("vless://")
+            || lower.starts_with("vmess://")
+            || lower.starts_with("trojan://")
+            || lower.starts_with("ss://")
+            || lower.starts_with("hysteria2://")
+            || lower.starts_with("hy2://")
     }
 
     pub fn resolve_node_proxy(&self, node_id: &str) -> Option<String> {
-        // 1) 优先命中已由本地 mihomo 代理内核映射的独立槽位监听端口
         if let Some(mapped) = self.local_node_proxies.get(node_id) {
             if Self::is_usable_proxy_uri(mapped) {
                 return Some(mapped.clone());
             }
         }
         let node = self.data.nodes.iter().find(|n| n.id == node_id)?;
-        // 2) 原生 HTTP/SOCKS5 节点直接拨号
+        // 内置 Rust 多协议代理内核原生支持 VLESS/REALITY、Hysteria2、Trojan、SS、VMess、SOCKS5、HTTP 直接进程内单口出站
         if Self::is_usable_proxy_uri(&node.uri) {
             return Some(node.uri.clone());
         }
-        // 3) 多协议节点若未启动托管 mihomo，则回落到外部配置的本地代理网关（如 WB_PROXY_GATEWAY_URL=socks5h://127.0.0.1:7890）
-        if Self::is_multi_protocol_node_uri(&node.uri) {
-            if let Ok(gw) = std::env::var("WB_PROXY_GATEWAY_URL") {
-                if Self::is_usable_proxy_uri(&gw) {
-                    return Some(gw.trim().to_string());
-                }
+        if let Ok(gw) = std::env::var("WB_PROXY_GATEWAY_URL") {
+            if Self::is_usable_proxy_uri(&gw) {
+                return Some(gw.trim().to_string());
             }
         }
         None

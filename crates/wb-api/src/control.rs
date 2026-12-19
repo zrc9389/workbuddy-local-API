@@ -3415,7 +3415,7 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         }
     ]);
     let platform = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
-    let proxy_engine = format!("InProcessEgress · {node_count} 节点");
+    let proxy_engine = format!("BuiltInRustProxyCore · {node_count} 节点");
     let build_date = state.started_at.format("%Y.%m.%d").to_string();
     Json(json!({
         "version": "v4.0.0",
@@ -3440,7 +3440,7 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
         "components": [
             {"name": "网关转发引擎", "version": "Axum 0.8 · HTTP/1.1 & SSE", "badge": "活跃", "tone": "s0"},
-            {"name": "代理出口内核", "version": format!("InProcessEgress · {node_count} 节点 / {sub_count} 订阅"), "badge": format!("{node_count} 节点"), "tone": "s5"},
+            {"name": "代理出口内核", "version": format!("内置纯 Rust 内核 (VLESS/REALITY·HY2·Trojan·SS·VMess) · {node_count} 节点 / {sub_count} 订阅"), "badge": format!("{node_count} 节点"), "tone": "s5"},
             {"name": "移动控制配对", "version": "TLS 1.3 Pinning · WBS2 P-256 SPAKE2", "badge": "SPKI", "tone": "s0"},
             {"name": "本地存储排程", "version": format!("SQLite WAL · {account_count} 账号 / {model_count} 模型"), "badge": "WAL", "tone": "s0"}
         ],
