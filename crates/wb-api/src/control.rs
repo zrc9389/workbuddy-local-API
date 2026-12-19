@@ -64,6 +64,7 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/login/poll", get(oauth_poll))
         // Egress / Nodes / Subscriptions
         .route("/panel/api/egress", get(get_egress))
+        .route("/panel/api/egress/probe", post(probe_egress_public_ips))
         .route("/panel/api/egress/test", post(test_all_nodes))
         .route("/panel/api/egress/nodes/import", post(import_node))
         .route("/panel/api/egress/nodes/{id}/test", post(test_node))
@@ -101,8 +102,10 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/pairing/devices/{id}", delete(revoke_device))
         // Version & Routing SSE & Health
         .route("/panel/api/version", get(get_version))
-        .route("/panel/api/version/check", get(check_version))
+        .route("/panel/api/version/check", get(check_version).post(check_version))
         .route("/panel/api/version/update", post(apply_version_update))
+        .route("/panel/api/update/check", post(check_version))
+        .route("/panel/api/update/apply", post(apply_version_update))
         .route("/panel/api/routing/recent", get(get_routing_recent))
         .route("/panel/api/events/routing", get(routing_events_sse))
         .route("/healthz", get(healthz))
@@ -411,7 +414,7 @@ async fn auth_change_password(
     }
 }
 
-fn build_overview_json(state: &AppState) -> Value {
+pub(crate) fn build_overview_json(state: &AppState) -> Value {
     let now = Utc::now();
     let snap = state.sysmon.sample(now.timestamp());
     let rss_mb = snap.memory_rss_mb;
@@ -1465,17 +1468,85 @@ async fn get_egress(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             })
         })
         .collect();
+    let matrix = state
+        .egress_probe
+        .build_matrix(&rt.data.accounts, &rt.data.nodes, Utc::now());
     Json(json!({
         "revision": rt.data.revision,
-        "engine": "in_process",
+        "engine": "built_in_rust_proxy_core",
         "refresh_hours": refresh_hours,
         "nodes": rt.data.nodes,
         "subscriptions": subs,
+        "egress_matrix": matrix,
         "stats": {
             "active_connections": stats.total.active_connections,
             "tx_bytes": stats.total.bytes_up,
             "rx_bytes": stats.total.bytes_down
         }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ProbeEgressReq {
+    #[serde(default)]
+    uid: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn probe_egress_public_ips(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<ProbeEgressReq>>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let targets: Vec<(String, Option<String>, Option<String>, bool)> = {
+        let rt = state.runtime.read();
+        rt.data
+            .accounts
+            .iter()
+            .filter(|a| req.uid.as_deref().is_none_or(|u| u == a.uid))
+            .map(|a| {
+                let bound = a
+                    .node_id
+                    .as_deref()
+                    .and_then(|nid| rt.data.nodes.iter().find(|n| n.id == nid));
+                let missing = a.node_id.is_some() && bound.is_none();
+                let name = bound
+                    .map(|n| n.name.clone())
+                    .or_else(|| (!a.node_name.is_empty()).then(|| a.node_name.clone()));
+                let uri = bound
+                    .map(|n| n.uri.clone())
+                    .or_else(|| a.proxy_url.clone());
+                (a.uid.clone(), uri, name, missing)
+            })
+            .collect()
+    };
+    let mut handles = Vec::with_capacity(targets.len());
+    for (uid, uri, bname, missing) in targets {
+        let svc = state.egress_probe.clone();
+        let force = req.force;
+        handles.push(tokio::spawn(async move {
+            svc.probe_account(&uid, uri.as_deref(), bname, missing, force)
+                .await
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    let matrix = {
+        let rt = state.runtime.read();
+        state
+            .egress_probe
+            .build_matrix(&rt.data.accounts, &rt.data.nodes, Utc::now())
+    };
+    Json(json!({
+        "ok": true,
+        "egress_matrix": matrix
     }))
     .into_response()
 }
@@ -1851,7 +1922,7 @@ async fn test_node(
             "该节点为只读快照脱敏节点（不含真实主机端口），已保留原有 VPS 延迟数据；如需实机测速请先通过订阅刷新或导入真实节点。",
         );
     }
-    let latency = probe_node_tcp(&uri).await;
+    let latency = crate::egress_probe::probe_node_via_tunnel(&uri).await;
     let now = Utc::now();
     let updated = {
         let mut rt = state.runtime.write();
@@ -1929,7 +2000,7 @@ async fn test_all_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         let sem = sem.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            let latency = probe_node_tcp(&uri).await;
+            let latency = crate::egress_probe::probe_node_via_tunnel(&uri).await;
             (id, latency)
         }));
     }
@@ -2019,32 +2090,7 @@ async fn test_all_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 }
 
 fn is_probeable_node_uri(uri: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(uri.trim()) else {
-        return false;
-    };
-    parsed.host_str().is_some_and(|h| !h.is_empty())
-        && parsed.port().is_some_and(|p| p > 0)
-        && !uri.contains(":0#")
-        && !uri.trim().ends_with(":0")
-}
-
-async fn probe_node_tcp(uri: &str) -> Option<u64> {
-    let parsed = url::Url::parse(uri).ok()?;
-    let host = parsed.host_str()?;
-    let port = parsed.port()?;
-    if port == 0 {
-        return None;
-    }
-    let started = std::time::Instant::now();
-    match tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::net::TcpStream::connect((host, port)),
-    )
-    .await
-    {
-        Ok(Ok(_)) => Some(started.elapsed().as_millis().max(1) as u64),
-        _ => None,
-    }
+    wb_proxy_core::is_supported_proxy_uri(uri)
 }
 
 async fn get_maintenance(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2667,7 +2713,7 @@ fn format_tokens_short(n: u64) -> String {
     }
 }
 
-fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value {
+pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &str) -> Value {
     let bonus: f64 = data.accounts.iter().map(|a| a.today_bonus).sum();
     let mut hours_ok = [0u64; 24];
     let mut hours_fail = [0u64; 24];
@@ -3478,6 +3524,8 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     }
     use sha2::{Digest, Sha256};
     use wb_storage::Repository;
+    const CURRENT_VER: &str = "v4.0.0";
+
     let disk_sha = std::env::current_exe()
         .ok()
         .and_then(|p| std::fs::read(p).ok())
@@ -3489,31 +3537,88 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let sha_match = !state.binary_sha256.is_empty() && disk_sha == state.binary_sha256;
     let db_rev = state.store.revision().unwrap_or(0);
     let integrity_ok = sha_match && db_rev > 0;
-    let staged_differs = std::env::var("WB_UPDATE_BIN_PATH")
+
+    // 每次检查先清空旧缓存工件，防止过时工件被误安装
+    *state.verified_update.lock() = None;
+
+    // 1. 优先检查本地显式预置二进制（离线/预发通道 WB_UPDATE_BIN_PATH）
+    let staged_artifact = std::env::var("WB_UPDATE_BIN_PATH")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .and_then(|p| std::fs::read(p).ok())
-        .map(|bytes| {
+        .and_then(|p| {
+            let bytes = std::fs::read(&p).ok()?;
             let digest = Sha256::digest(&bytes);
-            let staged_sha = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            !staged_sha.is_empty() && staged_sha != state.binary_sha256
-        })
-        .unwrap_or(false);
-    let env_update_flag = std::env::var("WB_UPDATE_AVAILABLE")
-        .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-    let update_available = staged_differs || env_update_flag;
-    let latest_version = if update_available {
-        std::env::var("WB_UPDATE_VERSION")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v4.0.1".to_string())
+            let staged_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if staged_sha.is_empty() || staged_sha == state.binary_sha256 {
+                return None;
+            }
+            let ver = std::env::var("WB_UPDATE_VERSION")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "v4.0.1".to_string());
+            Some(crate::updater::UpdateArtifact {
+                current_version: CURRENT_VER.into(),
+                version: ver.clone(),
+                tag: ver,
+                name: std::path::Path::new(&p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("wb-app")
+                    .to_string(),
+                url: format!("file://{p}"),
+                sha256: staged_sha,
+                verified: true,
+            })
+        });
+
+    let mut update_available = false;
+    let mut latest_version = CURRENT_VER.to_string();
+    let mut verified_artifact: Option<crate::updater::UpdateArtifact> = None;
+    let mut remote_source = "disabled".to_string();
+    let mut remote_error: Option<String> = None;
+
+    if let Some(art) = staged_artifact {
+        update_available = true;
+        latest_version = art.version.clone();
+        remote_source = "local_staged".into();
+        verified_artifact = Some(art);
     } else {
-        "v4.0.0".to_string()
-    };
+        // 2. 对齐原版 Go v3.2.2：查询 GitHub Releases API 正式版 + 平台资产 + SHA-256 校验
+        let upd_cfg = {
+            let rt = state.runtime.read();
+            crate::updater::effective_update_config(&rt.data.settings.app.update)
+        };
+        if !upd_cfg.github_owner.is_empty() && !upd_cfg.github_repo.is_empty() {
+            remote_source = format!("{}/{}", upd_cfg.github_owner, upd_cfg.github_repo);
+            match crate::updater::check_github_release(&upd_cfg, CURRENT_VER, None).await {
+                Ok(res) => {
+                    latest_version = if res.latest_version.is_empty() {
+                        CURRENT_VER.to_string()
+                    } else {
+                        res.latest_version
+                    };
+                    if res.has_update {
+                        if let Some(art) = res.artifact.filter(|a| a.verified) {
+                            update_available = true;
+                            verified_artifact = Some(art);
+                        } else {
+                            remote_error = Some("发现新版本但缺少已校验的当前平台二进制资产".into());
+                        }
+                    }
+                }
+                Err(e) => {
+                    remote_error = Some(format!("{}: {}", e.code, e.message));
+                }
+            }
+        }
+    }
+
+    if let Some(ref art) = verified_artifact {
+        *state.verified_update.lock() = Some(art.clone());
+    }
+
     if !integrity_ok {
         let mut rt = state.runtime.write();
         rt.push_log(
@@ -3529,11 +3634,34 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         );
         drop(rt);
         let _ = state.persist_runtime();
+    } else if update_available {
+        let mut rt = state.runtime.write();
+        rt.push_log(
+            "系统",
+            format!("发现新版本 {CURRENT_VER} -> {latest_version}"),
+            "完成",
+            "s0",
+            format!("已完成远端发行校验（更新源：{remote_source}），可执行更新并重启。"),
+            vec![
+                ("当前版本".into(), CURRENT_VER.into()),
+                ("最新版本".into(), latest_version.clone()),
+            ],
+        );
+        drop(rt);
+        let _ = state.persist_runtime();
     }
+
     Json(json!({
-        "current": "v4.0.0",
+        "ok": true,
+        "current": CURRENT_VER,
+        "current_version": CURRENT_VER,
         "latest": latest_version,
+        "latest_version": latest_version,
         "update_available": update_available,
+        "has_update": update_available,
+        "artifact": verified_artifact,
+        "remote_source": remote_source,
+        "remote_error": remote_error,
         "self_update_supported": true,
         "integrity_ok": integrity_ok,
         "sha256_match": sha_match,
@@ -3547,41 +3675,72 @@ async fn apply_version_update(State(state): State<Arc<AppState>>, headers: Heade
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
-    let staged = std::env::var("WB_UPDATE_BIN_PATH").ok().filter(|s| !s.trim().is_empty());
-    let replaced = if let Some(ref src_path) = staged {
-        let src = std::path::Path::new(src_path);
-        let Ok(cur) = std::env::current_exe() else {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "无法定位当前运行二进制");
-        };
+    let artifact = state.verified_update.lock().clone();
+    let Some(art) = artifact.filter(|a| a.verified) else {
+        return json_err(
+            StatusCode::PRECONDITION_FAILED,
+            "请先点击检查更新并获取通过校验的同平台更新包，再执行更新并重启",
+        );
+    };
+    let Ok(cur) = std::env::current_exe() else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "无法定位当前运行二进制");
+    };
+
+    if let Some(local_path) = art.url.strip_prefix("file://") {
+        let src = std::path::Path::new(local_path);
         if !src.exists() {
-            return json_err(StatusCode::BAD_REQUEST, "未找到待更新二进制包");
+            return json_err(StatusCode::BAD_REQUEST, "未找到待更新本地二进制包");
         }
-        let tmp = cur.with_extension("wb-update-tmp");
+        let tmp = cur.with_extension(format!("wb-update-{}", uuid::Uuid::new_v4().simple()));
         if let Err(e) = std::fs::copy(src, &tmp) {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("复制更新包失败: {e}"));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-        }
-        if let Err(e) = std::fs::rename(&tmp, &cur) {
+        if let Err(e) = crate::updater::atomic_replace_with_backup(&tmp, &cur) {
             let _ = std::fs::remove_file(&tmp);
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("替换二进制失败: {e}"));
         }
-        true
     } else {
-        false
-    };
+        let test_origin = std::env::var("WB_UPDATE_API_BASE")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"));
+        if let Err(e) =
+            crate::updater::download_and_install_artifact(&art, &cur, test_origin.as_deref()).await
+        {
+            let status = match e.code {
+                "unverified_artifact" | "invalid_checksum" | "invalid_url" | "version_rejected" => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            {
+                let mut rt = state.runtime.write();
+                rt.push_log(
+                    "系统",
+                    format!("安装系统更新失败 ({})", art.version),
+                    "异常",
+                    "s1",
+                    e.message.clone(),
+                    vec![("错误码".into(), e.code.into())],
+                );
+            }
+            let _ = state.persist_runtime();
+            return json_err(status, e.message);
+        }
+    }
+    *state.verified_update.lock() = None;
     {
         let mut rt = state.runtime.write();
         rt.push_log(
             "系统",
-            if replaced { "已替换更新包，正在优雅重启服务" } else { "校验完成，正在触发优雅重启" },
+            format!("已校验并替换更新包 {}，正在优雅重启服务", art.version),
             "完成",
             "s0",
-            "已保存运行状态并向进程发送退出码 75 重启信号。",
-            vec![("模式".into(), if replaced { "二进制热替换".into() } else { "优雅重启".into() })],
+            "已完成 SHA-256 校验、.bak 备份轮转与原子替换，正在优雅重启进程。",
+            vec![
+                ("目标版本".into(), art.version.clone()),
+                ("工件".into(), art.name.clone()),
+            ],
         );
     }
     let _ = state.persist_runtime();
@@ -3594,9 +3753,11 @@ async fn apply_version_update(State(state): State<Arc<AppState>>, headers: Heade
     });
     Json(json!({
         "ok": true,
-        "replaced_binary": replaced,
+        "status": "restarting",
+        "replaced_binary": true,
         "restarting": true,
-        "message": if replaced { "更新包已应用，服务即将重启" } else { "当前已是最新版本，服务即将优雅重启" }
+        "version": art.version,
+        "message": format!("更新包 {} 已校验安装，服务即将重启", art.version)
     }))
     .into_response()
 }

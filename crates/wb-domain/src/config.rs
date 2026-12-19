@@ -10,6 +10,36 @@ pub enum RevisionDomain {
     Preferences,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default = "default_update_owner")]
+    pub github_owner: String,
+    #[serde(default = "default_update_repo")]
+    pub github_repo: String,
+    #[serde(default = "default_update_channel")]
+    pub channel: String,
+}
+
+fn default_update_owner() -> String {
+    "zrc9389".into()
+}
+fn default_update_repo() -> String {
+    "workbuddy-local-API".into()
+}
+fn default_update_channel() -> String {
+    "stable".into()
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            github_owner: default_update_owner(),
+            github_repo: default_update_repo(),
+            channel: default_update_channel(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub listen: String,
     pub auth_dir: String,
@@ -34,6 +64,8 @@ pub struct AppConfig {
     pub mobile_listen: Option<String>,
     #[serde(default)]
     pub upstream_endpoint: Option<String>,
+    #[serde(default)]
+    pub update: UpdateConfig,
 }
 impl Default for AppConfig {
     fn default() -> Self {
@@ -51,6 +83,7 @@ impl Default for AppConfig {
             retention_window_hours: 24,
             mobile_listen: None,
             upstream_endpoint: None,
+            update: UpdateConfig::default(),
         }
     }
 }

@@ -2,12 +2,14 @@
 
 pub mod auth;
 pub mod control;
+pub mod egress_probe;
 pub mod gateway;
 pub mod import_vps;
 pub mod mobile;
 pub mod spake2;
 pub mod state;
 pub mod sysmon;
+pub mod updater;
 
 pub use auth::AdminAuth;
 pub use control::build_main_router;
@@ -30,7 +32,11 @@ mod integration_tests {
 
     fn test_state() -> (std::path::PathBuf, std::sync::Arc<AppState>) {
         let dir = std::env::temp_dir().join(format!("wb-api-int-{}", uuid::Uuid::new_v4()));
-        let state = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+        let mut cfg = AppConfig::default();
+        // Disable live GitHub network calls during hermetic offline unit tests.
+        cfg.update.github_owner.clear();
+        cfg.update.github_repo.clear();
+        let state = AppState::open(dir.clone(), None, cfg, 27864).unwrap();
         (dir, state)
     }
 
@@ -362,6 +368,8 @@ mod integration_tests {
             binary_sha256: base.binary_sha256.clone(),
             restart_requested: base.restart_requested.clone(),
             shutdown_notify: base.shutdown_notify.clone(),
+            verified_update: base.verified_update.clone(),
+            egress_probe: base.egress_probe.clone(),
         });
         let app = build_main_router(state);
 
@@ -837,6 +845,22 @@ mod integration_tests {
         assert_eq!(vc["sha256_match"], true);
         assert!(vc["db_revision"].as_u64().unwrap() > 0);
 
+        // 7b. Applying update without prior verified check returns 412 Precondition Failed
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/version/update")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+
         // 8. --no-auto-upstream strictly rejects run_maintenance with 409 (no fake success)
         state.no_auto_upstream.store(true, std::sync::atomic::Ordering::Relaxed);
         let resp = app
@@ -990,6 +1014,109 @@ mod integration_tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "expected 404 for removed route {dead}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mobile_v2_full_surface_settings_revision_and_device_revocation() {
+        let (dir, state) = test_state();
+        let mob = build_mobile_router(state.clone());
+
+        // Pair a test device via PairingManager directly using WBS2 handshake helper or device store
+        let now = chrono::Utc::now();
+        let raw_token = "wbt_test_mobile_token_parity_12345";
+        let mut h = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut h, raw_token.as_bytes());
+        let sha_hex: String = sha2::Digest::finalize(h)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        state.pairing.load_devices(
+            vec![crate::spake2::PairedDevice {
+                id: "dev_parity_1".into(),
+                name: "Pixel 9".into(),
+                token_sha256: sha_hex,
+                paired_at: now,
+                expires_at: now + chrono::Duration::days(30),
+                last_seen_at: now,
+                last_ip_redacted: "127.0.*.*".into(),
+            }],
+            now,
+        );
+        let auth_hdr = format!("Bearer {raw_token}");
+
+        // Verify newly aligned GET endpoints
+        for uri in [
+            "/api/v2/keepalive",
+            "/api/v2/overview",
+            "/api/v2/tasks",
+            "/api/v2/proxy/providers",
+            "/api/v2/proxy/nodes",
+            "/api/v2/proxies",
+            "/api/v2/usage?window=6h",
+            "/api/v2/packages",
+            "/api/v2/logs?limit=20",
+            "/api/v2/settings",
+            "/api/v2/devices",
+        ] {
+            let resp = mob
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, &auth_hdr)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "mobile GET {uri} failed");
+        }
+
+        // Settings optimistic revision mismatch -> 409 Conflict
+        let resp = mob
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/settings")
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"expected_revision":999999,"threshold":50}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Revoke device -> subsequent call gets 401
+        let resp = mob
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v2/devices/dev_parity_1")
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = mob
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/keepalive")
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

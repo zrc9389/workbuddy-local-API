@@ -578,6 +578,13 @@ impl PairingManager {
         self.inner.lock().devices.remove(device_id).is_some()
     }
 
+    pub fn revoke_all_devices(&self) -> Vec<String> {
+        let mut inner = self.inner.lock();
+        let ids: Vec<String> = inner.devices.keys().cloned().collect();
+        inner.devices.clear();
+        ids
+    }
+
     pub fn export_devices(&self) -> Vec<PairedDevice> {
         self.inner.lock().devices.values().cloned().collect()
     }

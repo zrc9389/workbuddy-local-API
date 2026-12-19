@@ -4657,6 +4657,14 @@
                   state.verCheckPhase = 'available';
                   syncVersionActionBar();
                   sonner(`发现可用更新 ${chk.latest || ''}，点击即可更新并重启`, 'ok');
+                } else if (chk && chk.remote_error) {
+                  state.verLatestTag = '';
+                  state.verCheckPhase = 'err';
+                  syncVersionActionBar();
+                  sonner(`检查更新异常：${chk.remote_error}`, 'error');
+                  state.verTimer = setTimeout(() => {
+                    if (state.verCheckPhase === 'err') { state.verCheckPhase = 'idle'; syncVersionActionBar(); }
+                  }, 2800);
                 } else {
                   state.verLatestTag = '';
                   state.verCheckPhase = 'latest';

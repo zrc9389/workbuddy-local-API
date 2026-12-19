@@ -904,6 +904,10 @@ pub fn import_vps_snapshot(
                                     state: real_state,
                                     scheduled_at: dt,
                                     second_at,
+                                    retry_at: None,
+                                    retry_done: false,
+                                    carried_over: false,
+                                    downtime_missed: false,
                                     reason,
                                 });
                                 report.schedule_slots_imported += 1;

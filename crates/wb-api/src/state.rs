@@ -38,9 +38,11 @@ use wb_upstream::{
 
 use crate::{
     auth::AdminAuth,
+    egress_probe::EgressProbeService,
     mobile::MobileTlsManager,
     spake2::{PairedDevice, PairingManager},
     sysmon::SystemMonitor,
+    updater::UpdateArtifact,
 };
 
 pub const RUNTIME_KV_KEY: &str = "control/runtime_v4";
@@ -508,6 +510,14 @@ pub struct ManagedTaskSlot {
     pub scheduled_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub retry_done: bool,
+    #[serde(default)]
+    pub carried_over: bool,
+    #[serde(default)]
+    pub downtime_missed: bool,
     #[serde(default)]
     pub reason: String,
 }
@@ -1533,11 +1543,9 @@ impl ControlRuntime {
                 PoolRoutingStatus::Disabled
             } else if acc.force_enabled {
                 PoolRoutingStatus::Healthy
-            } else if low_balance {
-                PoolRoutingStatus::Disabled
             } else {
                 match acc.status.as_str() {
-                    "healthy" | "node_timeout" => PoolRoutingStatus::Healthy,
+                    "healthy" | "node_timeout" | "low_quota" => PoolRoutingStatus::Healthy,
                     "cooldown" | "import_cooldown" => PoolRoutingStatus::CoolSoft,
                     "locked" | "banned" => PoolRoutingStatus::Quarantined,
                     "disabled" => PoolRoutingStatus::Disabled,
@@ -1594,10 +1602,14 @@ impl ControlRuntime {
                     hourly_24h: hourly,
                     today_bonus: acc.today_bonus.round() as i64,
                     soft_streak: 0,
+                    low_balance_floor: low_balance && !acc.force_enabled,
+                    model_costs: HashMap::new(),
+                    model_cooldowns: HashMap::new(),
                 });
             entry.routing = routing;
             entry.display = display;
             entry.credits = credits;
+            entry.low_balance_floor = low_balance && !acc.force_enabled;
             entry.credits_known = acc.credits_known;
             entry.credits_expiring_soon = expiring_soon;
             entry.hourly_24h = hourly;
@@ -1735,8 +1747,23 @@ impl ControlRuntime {
 
         let cst_today = cst_date(now);
         let day_start_utc = (cst_today.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
+        let cst_hour = cst_now_dt(now).hour();
 
         for t in &mut self.data.tasks {
+            // CarryBlackcat / CarryToken：跨 CST 零点时保留前一日仍在有效期内的未完成夜猫子/令牌续期槽位
+            let mut carried_by_uid: HashMap<String, ManagedTaskSlot> = HashMap::new();
+            if (t.key == "night" && cst_hour < 7) || t.key == "token" {
+                for old in &t.schedule_slots {
+                    if matches!(old.state.as_str(), "planned" | "pending" | "running")
+                        && old.scheduled_at <= now + chrono::Duration::hours(8)
+                    {
+                        let mut c = old.clone();
+                        c.carried_over = true;
+                        carried_by_uid.insert(c.uid.clone(), c);
+                    }
+                }
+            }
+
             let mut order_uids: Vec<(u8, String)> = uids
                 .iter()
                 .map(|uid| (plan.order.get(uid).copied().unwrap_or(0), uid.clone()))
@@ -1748,9 +1775,8 @@ impl ControlRuntime {
                 "checkin" | "activity" => (7 * 60 + 30, 22 * 60, 0),
                 "travel" => (7 * 60 + 30, 11 * 60 + 20, 8 * 60),
                 "growth" => (90, 23 * 60 + 40, 0),
-                // If rebuilding past midnight inside the active night window (00:00–06:59 CST), anchor to previous evening 23:15 so normal accounts stay runnable.
                 "night" | "blackcat" => {
-                    if cst_now_dt(now).hour() < 7 {
+                    if cst_hour < 7 {
                         (-45, 6 * 60 + 30, 0)
                     } else {
                         (23 * 60 + 15, 24 * 60 + 6 * 60 + 30, 0)
@@ -1762,6 +1788,10 @@ impl ControlRuntime {
             let n = order_uids.len().max(1) as i64;
             let mut slots = Vec::with_capacity(order_uids.len());
             for (idx, (_card, uid)) in order_uids.iter().enumerate() {
+                if let Some(carried) = carried_by_uid.remove(uid) {
+                    slots.push(carried);
+                    continue;
+                }
                 let acc_opt = self.data.accounts.iter().find(|a| a.uid == *uid);
                 let name = acc_opt.map(|a| a.name.clone()).unwrap_or_else(|| uid.clone());
                 let is_disabled = acc_opt.is_some_and(|a| a.disabled);
@@ -1792,6 +1822,10 @@ impl ControlRuntime {
                     state: slot_state.into(),
                     scheduled_at: planned_at,
                     second_at,
+                    retry_at: None,
+                    retry_done: false,
+                    carried_over: false,
+                    downtime_missed: false,
                     reason: slot_reason.into(),
                 });
             }
@@ -1806,6 +1840,59 @@ impl ControlRuntime {
             t.schedule_slots = slots;
         }
         self.daily_plan = Some(plan);
+    }
+
+    /// 跨 CST 自然日自动滚动每日任务计划（保留 CarryBlackcat / CarryToken，并应用停机恢复容量预算）。
+    pub fn rollover_daily_plan_if_needed(&mut self, now: DateTime<Utc>) -> bool {
+        let today = cst_date(now);
+        if today == self.last_cst_day {
+            return false;
+        }
+        self.last_cst_day = today;
+        for acc in &mut self.data.accounts {
+            acc.today_bonus = 0.0;
+        }
+        self.rebuild_schedule_slots(now);
+        self.apply_downtime_recovery_budget(now);
+        self.evaluate_task_windows(now);
+        self.upsert_daily_task_pinned_log(now);
+        true
+    }
+
+    /// 停机恢复容量预算（对齐 Go daily_plan.go DowntimeMissed）：
+    /// 若重启或恢复暂停后剩余窗口容量不足以跑完所有过期未执行槽位，超出预算的槽位标记为跳过而非失败。
+    pub fn apply_downtime_recovery_budget(&mut self, now: DateTime<Utc>) {
+        let cst_today = cst_date(now);
+        let day_start_utc = (cst_today.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
+        for t in &mut self.data.tasks {
+            if t.key == "token" {
+                continue;
+            }
+            let deadline_min = match t.key.as_str() {
+                "checkin" | "activity" => 22 * 60 + 30,
+                "travel" => 11 * 60 + 30,
+                "growth" => 23 * 60 + 59,
+                "night" => 6 * 60 + 30,
+                _ => 22 * 60,
+            };
+            let deadline = day_start_utc + chrono::Duration::minutes(deadline_min);
+            let budget = wb_engine::scheduler::downtime_budget(deadline, now) as usize;
+            let mut overdue_indices = Vec::new();
+            for (idx, s) in t.schedule_slots.iter().enumerate() {
+                if matches!(s.state.as_str(), "planned" | "pending") && s.scheduled_at + chrono::Duration::minutes(30) < now {
+                    overdue_indices.push(idx);
+                }
+            }
+            if overdue_indices.len() > budget {
+                for &idx in &overdue_indices[budget..] {
+                    if let Some(slot) = t.schedule_slots.get_mut(idx) {
+                        slot.state = "skipped".into();
+                        slot.downtime_missed = true;
+                        slot.reason = "停机恢复容量预算已满，按超时跳过".into();
+                    }
+                }
+            }
+        }
     }
 
     /// Executes the unified post-task refresh decision (fixing Go 3.2.2 bugs #1-#5).
@@ -1874,6 +1961,8 @@ pub struct AppState {
     pub binary_sha256: String,
     pub restart_requested: Arc<AtomicBool>,
     pub shutdown_notify: Arc<Notify>,
+    pub verified_update: Arc<parking_lot::Mutex<Option<UpdateArtifact>>>,
+    pub egress_probe: Arc<EgressProbeService>,
 }
 
 impl AppState {
@@ -2071,6 +2160,8 @@ impl AppState {
             binary_sha256,
             restart_requested: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
+            verified_update: Arc::new(parking_lot::Mutex::new(None)),
+            egress_probe: Arc::new(EgressProbeService::new()),
         });
         state.persist_runtime()?;
         // Ensure every existing account has an immutable initial snapshot persisted in SQLite KV.

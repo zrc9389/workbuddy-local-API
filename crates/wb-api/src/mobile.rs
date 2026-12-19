@@ -10,10 +10,10 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::sse::{Event, KeepAlive, Sse},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -257,11 +257,36 @@ pub fn build_mobile_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/ping", get(mobile_ping))
         .route("/api/v2/pair/start", post(mobile_pair_start))
         .route("/api/v2/pair/finish", post(mobile_pair_finish))
+        // Authenticated Android / Mobile v2 plane (1:1 parity with Go internal/mobile/server.go)
+        .route("/api/v2/keepalive", get(mobile_keepalive))
         .route("/api/v2/overview", get(mobile_overview))
         .route("/api/v2/accounts", get(mobile_accounts))
-        .route("/api/v2/egress", get(mobile_egress))
+        .route("/api/v2/accounts/{uid}", get(mobile_account_detail))
+        .route("/api/v2/accounts/{uid}/{action}", post(mobile_account_action))
         .route("/api/v2/maintenance/status", get(mobile_maintenance))
+        .route("/api/v2/maintenance/run", post(mobile_tasks_run))
+        .route("/api/v2/maintenance/pause", post(mobile_tasks_pause))
+        .route("/api/v2/tasks", get(mobile_maintenance))
+        .route("/api/v2/tasks/run", post(mobile_tasks_run))
+        .route("/api/v2/tasks/pause", post(mobile_tasks_pause))
+        .route("/api/v2/tasks/toggle", post(mobile_tasks_pause))
+        .route("/api/v2/proxy/providers", get(mobile_proxy_providers))
+        .route("/api/v2/proxy/nodes", get(mobile_proxy_nodes))
+        .route("/api/v2/proxy/probe", post(mobile_proxy_probe))
+        .route("/api/v2/proxies", get(mobile_egress))
+        .route("/api/v2/proxy", get(mobile_egress))
+        .route("/api/v2/proxies/test", post(mobile_proxy_probe))
+        .route("/api/v2/egress", get(mobile_egress))
+        .route("/api/v2/usage", get(mobile_usage))
+        .route("/api/v2/packages", get(mobile_packages))
+        .route("/api/v2/logs", get(mobile_logs))
+        .route("/api/v2/logs/{id}", get(mobile_log_detail))
+        .route("/api/v2/settings", get(mobile_get_settings).post(mobile_save_settings))
+        .route("/api/v2/refresh", post(mobile_refresh))
+        .route("/api/v2/devices", get(mobile_devices).delete(mobile_revoke_all_devices))
+        .route("/api/v2/devices/{id}", delete(mobile_revoke_device))
         .route("/api/v2/events", get(mobile_events))
+        .route("/api/v2/stream", get(mobile_events))
         .with_state(state)
 }
 
@@ -340,31 +365,31 @@ async fn mobile_pair_finish(
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
+async fn mobile_keepalive(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let device_id = verify_device(&state, &headers)?;
+    let rev = state.runtime.read().data.revision;
+    Ok(Json(json!({
+        "ok": true,
+        "device_id": device_id,
+        "revision": rev,
+        "server_time": Utc::now(),
+        "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0)
+    })))
+}
+
 async fn mobile_overview(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let _dev_id = verify_device(&state, &headers)?;
-    let rt = state.runtime.read();
-    let total = rt.data.accounts.len();
-    let healthy = rt
-        .data
-        .accounts
-        .iter()
-        .filter(|a| a.status == "healthy")
-        .count();
-    let credits: f64 = rt.data.accounts.iter().filter_map(|a| a.credits).sum();
-    let snap = state.sysmon.sample(Utc::now().timestamp());
-    Ok(Json(json!({
-        "revision": rt.data.revision,
-        "total_accounts": total,
-        "available_accounts": healthy,
-        "credits": credits,
-        "cpu_percent": snap.cpu_percent,
-        "rss_bytes": snap.memory_rss_bytes,
-        "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
-        "upstream_calls_triggered": 0,
-    })))
+    let mut ov = crate::control::build_overview_json(&state);
+    if let Some(obj) = ov.as_object_mut() {
+        obj.insert("upstream_calls_triggered".into(), json!(0));
+    }
+    Ok(Json(ov))
 }
 
 async fn mobile_accounts(
@@ -379,7 +404,205 @@ async fn mobile_accounts(
     })))
 }
 
+async fn mobile_account_detail(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let rt = state.runtime.read();
+    let Some(acc) = rt.data.accounts.iter().find(|a| a.uid == uid).cloned() else {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "account not found" }))));
+    };
+    Ok(Json(json!({
+        "revision": rt.data.revision,
+        "account": acc
+    })))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct MobileAccountActionBody {
+    #[serde(default)]
+    disabled: Option<bool>,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    confirm: Option<bool>,
+}
+
+async fn mobile_account_action(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((uid, action)): Path<(String, String)>,
+    body: Option<Json<MobileAccountActionBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let payload = body.map(|b| b.0).unwrap_or_default();
+    let act = action.trim().to_ascii_lowercase();
+    let now = Utc::now();
+    match act.as_str() {
+        "disable" | "enable" | "toggle_disabled" => {
+            let mut rt = state.runtime.write();
+            let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) else {
+                return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "account not found" }))));
+            };
+            let next_disabled = match act.as_str() {
+                "disable" => true,
+                "enable" => false,
+                _ => payload.disabled.unwrap_or(!acc.disabled),
+            };
+            acc.disabled = next_disabled;
+            if next_disabled {
+                acc.status = "disabled".into();
+            } else if acc.status == "disabled" {
+                acc.status = "healthy".into();
+            }
+            let disabled_val = acc.disabled;
+            rt.sync_account_pool();
+            rt.evaluate_task_windows(now);
+            drop(rt);
+            let rev = state.persist_runtime().unwrap_or(1);
+            Ok(Json(json!({ "ok": true, "uid": uid, "disabled": disabled_val, "revision": rev })))
+        }
+        "force_enable" | "force-enable" => {
+            let mut rt = state.runtime.write();
+            let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) else {
+                return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "account not found" }))));
+            };
+            if (acc.status == "locked" || acc.status == "banned") && !payload.confirm.unwrap_or(false) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "locked account requires confirm=true" })),
+                ));
+            }
+            acc.disabled = false;
+            acc.force_enabled = true;
+            acc.status = "healthy".into();
+            rt.sync_account_pool();
+            rt.evaluate_task_windows(now);
+            drop(rt);
+            let rev = state.persist_runtime().unwrap_or(1);
+            Ok(Json(json!({ "ok": true, "uid": uid, "status": "healthy", "revision": rev })))
+        }
+        "rebind" | "bind" => {
+            let target_node = payload.node_id.or(payload.node);
+            {
+                let mut rt = state.runtime.write();
+                if !rt.data.accounts.iter().any(|a| a.uid == uid) {
+                    return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "account not found" }))));
+                }
+                let node_info = if let Some(ref nid) = target_node {
+                    let Some(n) = rt.data.nodes.iter().find(|n| n.id == *nid || n.name == *nid) else {
+                        return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "node not found" }))));
+                    };
+                    if let Some(ref owner) = n.account_uid {
+                        if owner != &uid {
+                            return Err((
+                                StatusCode::CONFLICT,
+                                Json(json!({ "error": "node already bound to another account" })),
+                            ));
+                        }
+                    }
+                    Some((n.id.clone(), n.name.clone(), n.uri.clone(), n.latency_ms))
+                } else {
+                    None
+                };
+                for n in &mut rt.data.nodes {
+                    if n.account_uid.as_deref() == Some(uid.as_str()) {
+                        n.account_uid = None;
+                        if n.status == "occupied" {
+                            n.status = "idle".into();
+                        }
+                    }
+                }
+                if let Some((ref nid, ref nname, ref nuri, nlat)) = node_info {
+                    if let Some(n) = rt.data.nodes.iter_mut().find(|n| n.id == *nid) {
+                        n.account_uid = Some(uid.clone());
+                        n.status = "occupied".into();
+                    }
+                    if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
+                        acc.node_id = Some(nid.clone());
+                        acc.node_name = nname.clone();
+                        acc.proxy_url = Some(nuri.clone());
+                        acc.latency_ms = nlat;
+                    }
+                } else if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
+                    acc.node_id = None;
+                    acc.node_name.clear();
+                    acc.proxy_url = None;
+                }
+                rt.sync_account_pool();
+            }
+            state.sync_egress_from_runtime().await;
+            let rev = state.persist_runtime().unwrap_or(1);
+            Ok(Json(json!({ "ok": true, "uid": uid, "revision": rev })))
+        }
+        "remove" | "delete" => {
+            {
+                let mut rt = state.runtime.write();
+                let before = rt.data.accounts.len();
+                rt.data.accounts.retain(|a| a.uid != uid);
+                if rt.data.accounts.len() == before {
+                    return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "account not found" }))));
+                }
+                for n in &mut rt.data.nodes {
+                    if n.account_uid.as_deref() == Some(uid.as_str()) {
+                        n.account_uid = None;
+                        if n.status == "occupied" {
+                            n.status = "idle".into();
+                        }
+                    }
+                }
+                rt.sync_account_pool();
+                rt.rebuild_schedule_slots(now);
+                rt.evaluate_task_windows(now);
+            }
+            let _ = state.creds.quarantine(&uid, now);
+            state.sync_egress_from_runtime().await;
+            let rev = state.persist_runtime().unwrap_or(1);
+            Ok(Json(json!({ "ok": true, "uid": uid, "revision": rev })))
+        }
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("unsupported account action: {act}") })),
+        )),
+    }
+}
+
 async fn mobile_egress(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let rt = state.runtime.read();
+    let matrix = state
+        .egress_probe
+        .build_matrix(&rt.data.accounts, &rt.data.nodes, Utc::now());
+    Ok(Json(json!({
+        "revision": rt.data.revision,
+        "engine": "built_in_rust_proxy_core",
+        "nodes": rt.data.nodes,
+        "subscriptions": rt.data.subscriptions,
+        "egress_matrix": matrix,
+    })))
+}
+
+async fn mobile_proxy_providers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let rt = state.runtime.read();
+    Ok(Json(json!({
+        "revision": rt.data.revision,
+        "providers": rt.data.subscriptions,
+        "subscriptions": rt.data.subscriptions,
+    })))
+}
+
+async fn mobile_proxy_nodes(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -388,7 +611,66 @@ async fn mobile_egress(
     Ok(Json(json!({
         "revision": rt.data.revision,
         "nodes": rt.data.nodes,
-        "subscriptions": rt.data.subscriptions,
+    })))
+}
+
+async fn mobile_proxy_probe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let nodes: Vec<(String, String)> = state
+        .runtime
+        .read()
+        .data
+        .nodes
+        .iter()
+        .filter(|n| wb_proxy_core::is_supported_proxy_uri(&n.uri))
+        .map(|n| (n.id.clone(), n.uri.clone()))
+        .collect();
+    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+    let mut handles = Vec::with_capacity(nodes.len());
+    for (id, uri) in nodes {
+        let sem = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let lat = crate::egress_probe::probe_node_via_tunnel(&uri).await;
+            (id, lat)
+        }));
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            results.push(r);
+        }
+    }
+    let now = Utc::now();
+    let mut ok_cnt = 0usize;
+    let mut timeout_cnt = 0usize;
+    {
+        let mut rt = state.runtime.write();
+        for (id, lat) in results {
+            if let Some(n) = rt.data.nodes.iter_mut().find(|n| n.id == id) {
+                n.latency_ms = lat;
+                n.sampled_at = Some(now);
+                if lat.is_some() {
+                    n.status = if n.account_uid.is_some() { "occupied" } else { "idle" }.into();
+                    ok_cnt += 1;
+                } else {
+                    n.status = "timeout".into();
+                    timeout_cnt += 1;
+                }
+            }
+        }
+        rt.sync_account_pool();
+    }
+    let rev = state.persist_runtime().unwrap_or(1);
+    Ok(Json(json!({
+        "ok": true,
+        "tested": ok_cnt + timeout_cnt,
+        "passed": ok_cnt,
+        "timeout": timeout_cnt,
+        "revision": rev
     })))
 }
 
@@ -397,12 +679,260 @@ async fn mobile_maintenance(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let _dev_id = verify_device(&state, &headers)?;
-    let rt = state.runtime.read();
+    let mut rt = state.runtime.write();
+    rt.evaluate_task_windows(Utc::now());
     Ok(Json(json!({
         "revision": rt.data.revision,
         "tasks": rt.data.tasks,
         "paused": rt.data.tasks_paused,
     })))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct MobilePauseBody {
+    #[serde(default)]
+    paused: Option<bool>,
+}
+
+async fn mobile_tasks_pause(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<MobilePauseBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let now = Utc::now();
+    let paused = {
+        let mut rt = state.runtime.write();
+        let next = body
+            .and_then(|b| b.0.paused)
+            .unwrap_or(!rt.data.tasks_paused);
+        rt.data.tasks_paused = next;
+        rt.data.settings.daily_tasks = !next;
+        rt.evaluate_task_windows(now);
+        rt.upsert_daily_task_pinned_log(now);
+        next
+    };
+    let rev = state.persist_runtime().unwrap_or(1);
+    Ok(Json(json!({ "ok": true, "paused": paused, "revision": rev })))
+}
+
+async fn mobile_tasks_run(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    if state.no_auto_upstream.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "current instance started with --no-auto-upstream" })),
+        ));
+    }
+    let rt = state.runtime.read();
+    Ok(Json(json!({
+        "ok": true,
+        "revision": rt.data.revision,
+        "tasks": rt.data.tasks,
+        "paused": rt.data.tasks_paused
+    })))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct MobileUsageQuery {
+    #[serde(default)]
+    window: Option<String>,
+    #[serde(default)]
+    range: Option<String>,
+}
+
+async fn mobile_usage(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MobileUsageQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let raw = q.window.or(q.range).unwrap_or_else(|| "24H".into());
+    let range = if raw.eq_ignore_ascii_case("6h") { "6H" } else { "24H" };
+    let rt = state.runtime.read();
+    let view = crate::control::build_usage_view(&rt.data, range);
+    Ok(Json(view))
+}
+
+async fn mobile_packages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let rt = state.runtime.read();
+    let accounts: Vec<Value> = rt
+        .data
+        .accounts
+        .iter()
+        .map(|a| {
+            json!({
+                "uid": a.uid,
+                "name": a.name,
+                "realm": a.realm,
+                "credits": a.credits,
+                "credits_total": a.credits_total,
+                "packages": a.packages,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "revision": rt.data.revision,
+        "accounts": accounts
+    })))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct MobileLogsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn mobile_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MobileLogsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let rt = state.runtime.read();
+    let entries: Vec<_> = rt.data.logs.iter().take(limit).cloned().collect();
+    Ok(Json(json!({
+        "revision": rt.data.revision,
+        "total": rt.data.logs.len(),
+        "entries": entries
+    })))
+}
+
+async fn mobile_log_detail(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let rt = state.runtime.read();
+    let Some(entry) = rt.data.logs.iter().find(|l| l.id == id).cloned() else {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "log entry not found" }))));
+    };
+    Ok(Json(json!({ "entry": entry })))
+}
+
+async fn mobile_get_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let rt = state.runtime.read();
+    Ok(Json(json!({
+        "revision": rt.data.revision,
+        "settings": rt.data.settings
+    })))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct MobileSaveSettingsBody {
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    threshold: Option<f64>,
+    #[serde(default)]
+    refresh_hours: Option<u32>,
+    #[serde(default)]
+    daily_tasks: Option<bool>,
+}
+
+async fn mobile_save_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MobileSaveSettingsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let now = Utc::now();
+    {
+        let mut rt = state.runtime.write();
+        if let Some(exp) = req.expected_revision {
+            if exp != rt.data.revision {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "settings revision conflict",
+                        "current_revision": rt.data.revision
+                    })),
+                ));
+            }
+        }
+        if let Some(th) = req.threshold {
+            rt.data.settings.threshold = th.max(0.0);
+        }
+        if let Some(rh) = req.refresh_hours {
+            rt.data.settings.refresh_hours = rh.clamp(1, 168);
+        }
+        if let Some(dt) = req.daily_tasks {
+            rt.data.settings.daily_tasks = dt;
+            rt.data.tasks_paused = !dt;
+        }
+        rt.sync_account_pool();
+        rt.evaluate_task_windows(now);
+    }
+    let rev = state.persist_runtime().unwrap_or(1);
+    let settings = state.runtime.read().data.settings.clone();
+    Ok(Json(json!({ "ok": true, "revision": rev, "settings": settings })))
+}
+
+async fn mobile_refresh(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    // Strictly 0 upstream calls: recompute local snapshot state only.
+    let mut rt = state.runtime.write();
+    let now = Utc::now();
+    rt.sync_account_pool();
+    rt.evaluate_task_windows(now);
+    Ok(Json(json!({
+        "ok": true,
+        "revision": rt.data.revision,
+        "upstream_calls_triggered": 0
+    })))
+}
+
+async fn mobile_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let devices = state.pairing.list_devices(Utc::now());
+    Ok(Json(json!({ "devices": devices })))
+}
+
+async fn mobile_revoke_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let removed = state.pairing.revoke_device(&id);
+    if !removed {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "device not found" }))));
+    }
+    let _ = state.mobile_revoke_tx.send(id.clone());
+    let _ = state.persist_devices();
+    Ok(Json(json!({ "ok": true, "revoked": id })))
+}
+
+async fn mobile_revoke_all_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _dev_id = verify_device(&state, &headers)?;
+    let ids = state.pairing.revoke_all_devices();
+    for id in &ids {
+        let _ = state.mobile_revoke_tx.send(id.clone());
+    }
+    let _ = state.persist_devices();
+    Ok(Json(json!({ "ok": true, "revoked_count": ids.len() })))
 }
 
 /// Throttled mobile SSE stream:

@@ -55,13 +55,40 @@ impl GatewayProtocol {
     }
 }
 
-#[derive(Debug)]
 struct SpoolFileGuard {
+    spool_id: Option<Uuid>,
+    spool: Option<Arc<wb_upstream::DispatchSpool>>,
+    dispatched: std::sync::atomic::AtomicBool,
     path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for SpoolFileGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpoolFileGuard")
+            .field("spool_id", &self.spool_id)
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl SpoolFileGuard {
+    fn begin_dispatch(&self) {
+        if let (Some(id), Some(sp)) = (self.spool_id, self.spool.as_ref()) {
+            if !self.dispatched.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _ = sp.begin_dispatch(id);
+            }
+        }
+    }
 }
 
 impl Drop for SpoolFileGuard {
     fn drop(&mut self) {
+        if let (Some(id), Some(sp)) = (self.spool_id.take(), self.spool.take()) {
+            if self.dispatched.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = sp.mark_complete(id);
+            }
+            let _ = sp.remove(id);
+        }
         if let Some(p) = self.path.take() {
             let _ = std::fs::remove_file(p);
         }
@@ -206,18 +233,21 @@ async fn handle_inference(
     };
 
     let is_global_model = ingested.model.contains("claude") || ingested.model.contains("gpt");
-    // Choose account via AccountPool (Peak EWMA + 12h sticky + busy spill + expiring credit 3x).
+    let realm_key = if is_global_model { "global" } else { "cn" };
+    // Choose account via AccountPool (Water-Filling + 3-tier observed cost + conditional exploration + 6004 exemption + credit floor + 12h sticky).
     let (selected, active_count) = {
         let mut rt = state.runtime.write();
         rt.active_streams += 1;
         let active = rt.active_streams;
-        let chosen_uid = rt.pool.choose(
+        let chosen_uid = rt.pool.choose_for_model(
             session_hint.as_deref(),
             RequestProfile {
                 bytes: ingested.total_bytes.min(usize::MAX as u64) as usize,
                 global: is_global_model,
                 now,
             },
+            &ingested.model,
+            realm_key,
         );
         if let Some(ref uid) = chosen_uid {
             if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
@@ -336,6 +366,8 @@ async fn handle_inference(
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
+            // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
+            ingested.spool_guard.begin_dispatch();
             match state
                 .upstream
                 .chat_completions_stream_with_identity(
@@ -357,7 +389,7 @@ async fn handle_inference(
                             break;
                         }
                         Some(Err(err)) => {
-                            record_gateway_failure(&state, &active_acc.uid, now, None);
+                            record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, None, &err.to_string());
                             last_err = Some((Some(502), format!("上游流式首帧异常: {err}")));
                             if attempt == 0 {
                                 if let Some(next_acc) = pick_failover_account(
@@ -390,7 +422,7 @@ async fn handle_inference(
                         LiveClientError::Status { status, .. } => Some(*status),
                         _ => None,
                     };
-                    record_gateway_failure(&state, &active_acc.uid, now, status_opt);
+                    record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err.to_string());
                     last_err = Some((status_opt, format!("上游推理请求失败: {err}")));
                     let retryable = matches!(status_opt, None | Some(429) | Some(500..=599));
                     if attempt == 0 && retryable {
@@ -629,6 +661,8 @@ async fn handle_inference(
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
+            // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
+            ingested.spool_guard.begin_dispatch();
             match state
                 .upstream
                 .chat_completions_stream_with_identity(
@@ -655,7 +689,7 @@ async fn handle_inference(
                         }
                     }
                     if let Some(err_msg) = stream_err {
-                        record_gateway_failure(&state, &active_acc.uid, now, None);
+                        record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, None, &err_msg);
                         last_err = Some((Some(502), format!("上游流式读取异常: {err_msg}")));
                         if attempt == 0 {
                             if let Some(next_acc) =
@@ -681,7 +715,7 @@ async fn handle_inference(
                         LiveClientError::Status { status, .. } => Some(*status),
                         _ => None,
                     };
-                    record_gateway_failure(&state, &active_acc.uid, now, status_opt);
+                    record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err.to_string());
                     last_err = Some((status_opt, format!("上游推理请求失败: {err}")));
                     let retryable = matches!(status_opt, None | Some(429) | Some(500..=599));
                     if attempt == 0 && retryable {
@@ -919,24 +953,48 @@ async fn ingest_streaming_body(
         extract_preview_fields(&preview_buf, has_tools)
     };
 
+    let mut durable_spool_id: Option<Uuid> = None;
+    let mut final_temp_path = spill_path;
+    if let Some(ref p) = final_temp_path {
+        if let Ok(bytes) = tokio::fs::read(p).await {
+            if let Ok(id) = state.spool.enqueue(&bytes) {
+                durable_spool_id = Some(id);
+                let _ = std::fs::remove_file(p);
+                final_temp_path = None;
+            }
+        }
+    }
+    let spilled = durable_spool_id.is_some() || final_temp_path.is_some();
+
     Ok(IngestedRequest {
         total_bytes,
-        spilled_to_disk: spill_path.is_some(),
+        spilled_to_disk: spilled,
         model,
         stream: stream_flag,
         has_tools: tools_flag,
-        inline_body: if spill_path.is_none() {
+        inline_body: if !spilled {
             Some(inline_buf)
         } else {
             None
         },
-        spool_guard: SpoolFileGuard { path: spill_path },
+        spool_guard: SpoolFileGuard {
+            spool_id: durable_spool_id,
+            spool: durable_spool_id.map(|_| state.spool.clone()),
+            dispatched: std::sync::atomic::AtomicBool::new(false),
+            path: final_temp_path,
+        },
     })
 }
 
 async fn load_ingested_payload(ingested: &IngestedRequest) -> Result<Vec<u8>, String> {
     if let Some(ref buf) = ingested.inline_body {
         return Ok(buf.clone());
+    }
+    if let (Some(id), Some(sp)) = (ingested.spool_guard.spool_id, ingested.spool_guard.spool.as_ref()) {
+        return sp
+            .read_payload(id)
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("读取持久化落盘队列失败: {e}"));
     }
     if let Some(ref path) = ingested.spool_guard.path {
         return tokio::fs::read(path)
@@ -1023,6 +1081,13 @@ fn record_gateway_success(
     if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
         acc_rt.peak_ewma_ms = (acc_rt.peak_ewma_ms * 0.75) + (ttft_ms as f64 * 0.25);
     }
+    let total_tok = prompt_tok.saturating_add(completion_tok);
+    let cost_per_1k = if total_tok > 0 {
+        (credit_cost * 1000.0) / (total_tok as f64)
+    } else {
+        0.0
+    };
+    rt.pool.note_model_cost(uid, model_id, cost_per_1k, now);
     if let Some(model) = rt.data.models.iter_mut().find(|m| m.id == model_id) {
         model.request_count += 1;
         model.record_ttft(cst_hour, ttft_ms, now);
@@ -1446,25 +1511,33 @@ fn pick_failover_account(
 fn record_gateway_failure(
     state: &AppState,
     uid: &str,
+    model_id: &str,
     now: chrono::DateTime<Utc>,
     status: Option<u16>,
+    err_msg: &str,
 ) {
     let mut rt = state.runtime.write();
     rt.data.requests_24h += 1;
     let soft_cd = rt.data.settings.soft_cooldown;
     let cst_hour = ((now + chrono::Duration::hours(8)).hour() as usize) % 24;
+    let is_model_6004 = err_msg.contains("6004") || err_msg.contains("model_rate_limit");
     if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
         acc.failed += 1;
         if let Some(b) = acc.hourly_24h.get_mut(cst_hour) {
             b.failed += 1;
         }
-        if soft_cd && (status == Some(403) || status == Some(429)) {
+        // 6004 模型级限流仅冷却当前模型，不封锁同账号其他模型（对齐 Go 6004 豁免机制）
+        if !is_model_6004 && soft_cd && (status == Some(403) || status == Some(429)) {
             acc.status = "cooldown".into();
         }
     }
+    if is_model_6004 || status == Some(429) {
+        rt.pool
+            .note_model_cooldown(uid, model_id, chrono::Duration::minutes(5), now);
+    }
     if status == Some(403) {
         rt.waf_gate.observe_403(uid, now);
-    } else if status == Some(429) {
+    } else if status == Some(429) && !is_model_6004 {
         rt.restrict_gate.observe_11140(uid, now);
     }
     rt.sync_account_pool();

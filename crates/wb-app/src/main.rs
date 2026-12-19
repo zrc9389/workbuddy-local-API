@@ -497,6 +497,15 @@ async fn async_main() -> ExitCode {
                     }
                 }
 
+                // 0.5 CST 零点自动滚动每日计划（保留 CarryBlackcat / CarryToken + 停机容量预算）
+                let rolled = {
+                    let mut rt = worker_state.runtime.write();
+                    rt.rollover_daily_plan_if_needed(now)
+                };
+                if rolled {
+                    let _ = worker_state.persist_runtime();
+                }
+
                 // 1. Staggered automatic task dispatcher (45s min cross-account gap, strictly skips disabled/isolated/banned/global/enterprise)
                 let gap_ok = last_auto_dispatch_at
                     .map(|t| (now - t).num_seconds() >= 45)
@@ -523,13 +532,18 @@ async fn async_main() -> ExitCode {
                                     continue;
                                 }
                                 for s in &mut t.schedule_slots {
-                                    let is_due = match s.state.as_str() {
-                                        "planned" | "pending" => in_sys && s.scheduled_at <= now,
-                                        "waiting_claim" if t.key == "travel" => {
-                                            in_rec && s.second_at.unwrap_or(s.scheduled_at) <= now
-                                        }
-                                        _ => false,
-                                    };
+                                    let is_retry_due = s.state == "failed"
+                                        && !s.retry_done
+                                        && s.retry_at.is_some_and(|r| r <= now)
+                                        && (in_sys || (t.key == "travel" && in_rec));
+                                    let is_due = is_retry_due
+                                        || match s.state.as_str() {
+                                            "planned" | "pending" => in_sys && s.scheduled_at <= now,
+                                            "waiting_claim" if t.key == "travel" => {
+                                                in_rec && s.second_at.unwrap_or(s.scheduled_at) <= now
+                                            }
+                                            _ => false,
+                                        };
                                     if !is_due {
                                         continue;
                                     }
@@ -543,6 +557,10 @@ async fn async_main() -> ExitCode {
                                             s.state = "skipped".into();
                                             s.reason = "国际版/企业账号跳过个人成长任务".into();
                                             continue;
+                                        }
+                                        if is_retry_due {
+                                            s.retry_done = true;
+                                            s.retry_at = None;
                                         }
                                         s.state = "running".into();
                                         let px = proxy_map.get(&acc.uid).and_then(|x| x.clone());
@@ -647,6 +665,10 @@ async fn async_main() -> ExitCode {
                                 if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == tkey) {
                                     if let Some(slot) = task.schedule_slots.iter_mut().find(|s| s.uid == uid) {
                                         slot.state = if !outcome.succeeded {
+                                            if !slot.retry_done {
+                                                slot.retry_at = Some(now + chrono::Duration::minutes(15));
+                                                slot.reason = "执行失败，15 分钟后自动重试一次".into();
+                                            }
                                             "failed".into()
                                         } else if kind == wb_domain::task::TaskKind::Travel && !outcome.verified {
                                             if slot.second_at.is_none() {
@@ -654,6 +676,7 @@ async fn async_main() -> ExitCode {
                                             }
                                             "waiting_claim".into()
                                         } else {
+                                            slot.retry_at = None;
                                             "done".into()
                                         };
                                     }
