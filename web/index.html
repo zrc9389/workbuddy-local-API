@@ -6,9 +6,9 @@
 <meta name="color-scheme" content="dark">
 <title>WorkBuddy 4.0 · 运维控制台</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="./styles/console-21.css?v=20261219-r10">
+<link rel="stylesheet" href="./styles/console-21.css?v=20261219-r11">
 </head>
-<body>
+<body class="console-locked">
 <button class="veil" id="veil" aria-label="关闭侧栏"></button>
 
 <aside aria-label="侧边导航">
@@ -66,7 +66,7 @@
   <div class="cmd-list" id="cmdk-list"></div>
 </dialog>
 
-<section id="login-overlay" aria-hidden="true" aria-label="控制台登录">
+<section id="login-overlay" class="open" aria-hidden="false" aria-label="控制台登录">
   <div class="login-shutter login-shutter-top" aria-hidden="true"></div>
   <div class="login-shutter login-shutter-bot" aria-hidden="true"></div>
   <div class="login-hud login-hud-top" aria-hidden="true">
@@ -111,7 +111,7 @@
 <div id="tooltip" role="tooltip"></div>
 <div id="sonner" aria-live="polite"></div>
 
-<script src="./js/api/bridge.js?v=20261219-r10"></script>
-<script src="./js/console-21.js?v=20261219-r10"></script>
+<script src="./js/api/bridge.js?v=20261219-r11"></script>
+<script src="./js/console-21.js?v=20261219-r11"></script>
 </body>
 </html>

@@ -3353,20 +3353,6 @@
     });
   }
 
-  function openImportNodeDrawer() {
-    openDrawer('导入节点', `
-      <div class="d-card" style="display:grid;gap:14px">
-        <div class="d-card-head" style="margin-bottom:0"><span>节点信息</span></div>
-        <label class="field"><div class="field-label"><span>节点名称</span></div><div class="input-wrap"><input id="imp-node-name" type="text" placeholder="输入节点名称"></div></label>
-        <label class="field"><div class="field-label"><span>节点链接</span></div><textarea id="imp-node-url" class="d-textarea" style="min-height:92px" placeholder="vless://... 或 trojan://... / ss://... / hysteria2://..."></textarea></label>
-      </div>
-    `, {
-      avatar: icon('node', 16),
-      pill: pill('出口节点', 's5'),
-      foot: `<button class="btn-primary btn-sm" data-action="submit-node-import">确认导入节点</button>`
-    });
-  }
-
   function openSwapDrawer(idx) {
     const a = getAcc(idx);
     if (!a) return;
@@ -3717,10 +3703,21 @@
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
           <div style="display:flex;align-items:center;gap:8px;min-width:0"><b style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.name)}</b><span class="count-chip">${s.node_count ?? 0} 节点</span></div>
           <div style="display:flex;gap:6px;flex-shrink:0">
+            <button type="button" class="btn btn-sm" data-action="edit-sub" data-sub-id="${esc(s.id)}">编辑</button>
             <button type="button" class="btn btn-sm" data-action="refresh-sub" data-sub-id="${esc(s.id)}">刷新</button>
             <button type="button" class="btn btn-sm btn-danger" data-action="delete-sub" data-sub-id="${esc(s.id)}">删除</button>
           </div>
         </div>
+        ${state.editingSubId === s.id ? `
+          <div style="display:grid;gap:8px;padding-top:4px;border-top:1px solid var(--border)">
+            <div class="input-wrap"><input id="sub-edit-name-${esc(s.id)}" type="text" value="${esc(s.name)}" placeholder="订阅名称"></div>
+            <div class="input-wrap"><input id="sub-edit-url-${esc(s.id)}" type="url" value="${esc(s.url || '')}" placeholder="订阅 URL（留空保持原内容）"></div>
+            <div style="display:flex;justify-content:flex-end;gap:6px">
+              <button type="button" class="btn btn-sm" data-action="cancel-edit-sub">取消</button>
+              <button type="button" class="btn-primary btn-sm" data-action="save-sub" data-sub-id="${esc(s.id)}" data-sub-rev="${s.revision || 1}">保存</button>
+            </div>
+          </div>
+        ` : ''}
         <div class="mono muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.url || '本地内容导入')}</div>
         <div class="sub-card-meta">
           <span>上次刷新 <b class="mono">${fmtSubTime(s.updated_at)}</b></span>
@@ -4315,25 +4312,6 @@
           sonner(enable ? `已强行启用「${acc.name}」` : `已恢复「${acc.name}」低额保护检查`);
         }).catch(err => sonner(err.message || '操作失败', 'error'));
       }
-      else if (act === 'probe-model') {
-        const mid = actEl.dataset.modelId;
-        if (!mid || !window.WB_BRIDGE?.isLive) return;
-        actEl.disabled = true;
-        window.WB_BRIDGE.probeModel(mid).then(res => {
-          const card = $('model-probe-card');
-          if (card) {
-            card.style.display = '';
-            card.innerHTML = `
-              <div class="d-card-head"><span>健康探针结果</span>${pill(res.available_accounts > 0 ? '可用' : '无可用账号', res.available_accounts > 0 ? 's0' : 's2')}</div>
-              <div class="kv-row"><span>对应域可用账号</span><b class="mono">${res.available_accounts ?? 0} 个</b></div>
-              <div class="kv-row"><span>历史平均延迟</span><b class="mono">${res.avg_latency_ms ? res.avg_latency_ms + ' ms' : '—'}</b></div>
-              <div class="kv-row"><span>历史成功率</span><b class="mono green">${Number(res.success_rate ?? 100).toFixed(1)}%</b></div>
-              <div class="kv-row"><span>探测模式</span><b class="mono">${esc(res.mode || 'local_health_check')}</b></div>
-            `;
-          }
-          sonner(`${mid} 探针校验完成 · 可用账号 ${res.available_accounts ?? 0} 个`);
-        }).catch(err => sonner(err.message || '探针校验失败', 'error')).finally(() => { actEl.disabled = false; });
-      }
       else if (act === 'toggle-tasks-pause') {
         if (!window.WB_BRIDGE?.isLive) return;
         window.WB_BRIDGE.togglePauseMaintenance().then(res => {
@@ -4390,7 +4368,28 @@
           sonner(`已解除「${acc.name}」绑定`);
         }).catch(err => sonner(err.message || '解绑失败', 'error'));
       }
-      else if (act === 'open-sub-manage') { openSubscriptionDrawer(false); }
+      else if (act === 'open-sub-manage') { state.editingSubId = null; openSubscriptionDrawer(false); }
+      else if (act === 'edit-sub') { state.editingSubId = actEl.dataset.subId; openSubscriptionDrawer(true); }
+      else if (act === 'cancel-edit-sub') { state.editingSubId = null; openSubscriptionDrawer(true); }
+      else if (act === 'save-sub') {
+        const sid = actEl.dataset.subId;
+        const rev = +actEl.dataset.subRev || 1;
+        const name = ($(`sub-edit-name-${sid}`)?.value || '').trim();
+        const url = ($(`sub-edit-url-${sid}`)?.value || '').trim();
+        if (!sid || !window.WB_BRIDGE?.isLive) return;
+        const patch = {};
+        if (name) patch.name = name;
+        if (url) patch.url = url;
+        if (!Object.keys(patch).length) { sonner('请填写需修改的字段', 'error'); return; }
+        window.WB_BRIDGE.updateSubscription(sid, patch, rev).then(() => {
+          state.editingSubId = null;
+          hydrateFromRust({ rerender: false }).then(() => {
+            renderExit(true);
+            openSubscriptionDrawer(true);
+          });
+          sonner('订阅信息已更新');
+        }).catch(err => sonner(err.message || '更新订阅失败', 'error'));
+      }
       else if (act === 'submit-add-sub') {
         const name = ($('sub-add-name')?.value || '').trim();
         const url = ($('sub-add-url')?.value || '').trim();
@@ -4497,8 +4496,24 @@
         setTimeout(() => setVerProg(56, '正在触发优雅重启…'), 260);
         window.WB_BRIDGE.applyVersionUpdate()
           .then(res => {
-            setVerProg(100, res.message || '重启指令已下发');
+            setVerProg(82, res.message || '服务重启中，正在等待重连…');
             sonner(res.message || '正在优雅重启服务');
+            let tries = 0;
+            const waitBack = setInterval(async () => {
+              tries++;
+              try {
+                const r = await fetch('/healthz', { cache: 'no-store' });
+                if (r.ok && tries >= 2) {
+                  clearInterval(waitBack);
+                  setVerProg(100, '服务已重启恢复，即将刷新界面');
+                  setTimeout(() => location.reload(), 650);
+                }
+              } catch {}
+              if (tries >= 20) {
+                clearInterval(waitBack);
+                setVerProg(100, '重连超时，请手动刷新页面确认');
+              }
+            }, 1200);
           })
           .catch(err => {
             setVerProg(0, '更新失败');
@@ -4569,19 +4584,6 @@
           window.WB_BRIDGE.deleteAccount(delAcc.uid).catch(() => {});
         }
         deleteAccountWithParticles(+actEl.dataset.accId);
-      }
-      else if (act === 'open-node-import') { openImportNodeDrawer(); }
-      else if (act === 'submit-node-import') {
-        const name = ($('imp-node-name')?.value || '').trim();
-        const url = ($('imp-node-url')?.value || '').trim();
-        if (!name || !url) { sonner('请填写节点名称与节点链接', 'error'); return; }
-        if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
-        window.WB_BRIDGE.importNode({ name, uri: url, region: name.split(' ')[0] || '自定义' }).then(() => {
-          burstSparks(e.clientX, e.clientY);
-          closeDrawer();
-          hydrateFromRust();
-          sonner(`已导入节点「${name}」`);
-        }).catch(err => sonner(err.message || '节点导入失败', 'error'));
       }
       else if (act === 'toggle-hide-timeout') {
         const next = !state.hideTimeoutNodes;
@@ -5019,10 +5021,10 @@
   document.addEventListener('pointercancel', cancelHold);
 
   document.addEventListener('keydown', e => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmdk(); }
-    else if (e.key === 'Escape') {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if (!document.body.classList.contains('console-locked')) { e.preventDefault(); openCmdk(); }
+    } else if (e.key === 'Escape') {
       document.body.classList.remove('menu-open');
-      if ($('login-overlay').classList.contains('open')) closeLogin(true);
     }
   });
   $('cmdk-input').oninput = e => renderCmdList(e.target.value);
@@ -5134,7 +5136,6 @@
       $('login-card').classList.remove('unlocked');
     }, 740);
   };
-  $('login-overlay').onclick = e => { if (e.target === $('login-overlay')) closeLogin(true); };
   $('login-overlay').addEventListener('mousemove', e => { $('login-overlay').style.setProperty('--lx', e.clientX + 'px'); $('login-overlay').style.setProperty('--ly', e.clientY + 'px'); });
   $('toggle-pwd').onclick = () => {
     const i = $('login-pwd');
@@ -5480,7 +5481,6 @@
   setInterval(runGlobalSyncTick, 2000);
 
   window.addEventListener('resize', () => { positionSegments(); positionSubnav(); });
-  navTo('overview');
   (async () => {
     if (window.WB_BRIDGE) {
       const s = await window.WB_BRIDGE.getSession();
@@ -5490,7 +5490,8 @@
         loginInitialized = true;
       }
       if (s && s.authenticated) {
-        await hydrateFromRust();
+        await hydrateFromRust({ rerender: true });
+        closeLogin(false);
         return;
       }
     }

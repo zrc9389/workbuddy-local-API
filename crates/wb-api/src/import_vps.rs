@@ -22,7 +22,7 @@ use crate::{
         AccountPackageView, AppState, LogEntry, MAX_LOGS, ManagedAccount, ManagedModel,
         ManagedNode, ManagedSubscription, ManagedTaskSlot, NodeHistoryPoint, RoutingEvent,
         UsageBucketRecord, canonical_log_category, canonical_log_meta, cst_date_str, cst_now_dt,
-        normalize_account_name, sanitize_log_text,
+        sanitize_log_text,
     },
 };
 
@@ -232,17 +232,17 @@ pub fn import_vps_snapshot(
             if wb_domain::account::validate_uid(uid).is_err() {
                 continue;
             }
-            let raw_nick = account["nickname"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| account["name"].as_str().filter(|s| !s.is_empty()))
-                .unwrap_or(uid);
-            let cleaned_nick = normalize_account_name(raw_nick);
-            let nickname = if cleaned_nick.is_empty() {
-                uid.to_string()
-            } else {
-                cleaned_nick
-            };
+            let nickname = crate::state::pick_preferred_account_name(
+                &[
+                    account["phone"].as_str(),
+                    account["mobile"].as_str(),
+                    account["email"].as_str(),
+                    account["username"].as_str(),
+                    account["name"].as_str(),
+                    account["nickname"].as_str(),
+                ],
+                uid,
+            );
             let enterprise_id = account["enterpriseId"]
                 .as_str()
                 .filter(|s| !s.is_empty())

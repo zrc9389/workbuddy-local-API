@@ -124,6 +124,10 @@ pub struct OAuthAccountResult {
     pub uid: String,
     pub enterprise_id: String,
     pub nickname: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub phone: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -863,6 +867,18 @@ impl LiveUpstreamClient {
             uid: data.get("uid").and_then(Value::as_str).unwrap_or("").to_string(),
             enterprise_id: data.get("enterpriseId").and_then(Value::as_str).unwrap_or("").to_string(),
             nickname: data.get("nickname").and_then(Value::as_str).unwrap_or("").to_string(),
+            email: data
+                .get("email")
+                .or_else(|| data.get("username"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            phone: data
+                .get("phone")
+                .or_else(|| data.get("mobile"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         })
     }
 

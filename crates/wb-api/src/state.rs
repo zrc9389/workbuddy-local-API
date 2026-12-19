@@ -119,6 +119,27 @@ pub fn normalize_account_name(raw: &str) -> String {
     after_plus.trim().to_string()
 }
 
+/// 从多个候选标识字段中优先挑选不含星号（`*`）的完整名称，避免导入或 OAuth 时误用上游脱敏昵称。
+pub fn pick_preferred_account_name(candidates: &[Option<&str>], fallback: &str) -> String {
+    let mut first_non_empty: Option<String> = None;
+    for raw_opt in candidates {
+        let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let clean = normalize_account_name(raw);
+        if clean.is_empty() {
+            continue;
+        }
+        if !clean.contains('*') {
+            return clean;
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(clean);
+        }
+    }
+    first_non_empty.unwrap_or_else(|| fallback.to_string())
+}
+
 pub fn cst_now_dt(now: DateTime<Utc>) -> DateTime<Utc> {
     now + chrono::Duration::hours(8)
 }
@@ -2401,6 +2422,14 @@ mod state_tests {
         assert_eq!(normalize_account_name("138****1234"), "138****1234");
         assert_eq!(normalize_account_name("152****9"), "152****9");
         assert_eq!(normalize_account_name("008613800138000"), "13800138000");
+        assert_eq!(
+            pick_preferred_account_name(&[Some("852****5764"), Some("+85291234567")], "uid1"),
+            "91234567"
+        );
+        assert_eq!(
+            pick_preferred_account_name(&[Some("852****5764"), Some("user@example.com")], "uid1"),
+            "user@example.com"
+        );
     }
 
     #[test]

@@ -217,12 +217,6 @@
       if (res && res.revision != null) preferencesRevision = res.revision;
       return res;
     },
-    async getModelProbes(modelId) {
-      return api(`/panel/api/model_probes?model=${encodeURIComponent(modelId)}`);
-    },
-    async probeModel(modelId) {
-      return api(`/panel/api/models/${encodeURIComponent(modelId)}/probe`, { method: 'POST', body: {} });
-    },
     async getCreditHistory(range = '7D') {
       return api(`/panel/api/credits/history?range=${encodeURIComponent(range)}`);
     },
@@ -274,9 +268,6 @@
         method: 'DELETE',
         body: {},
       });
-    },
-    async importNode(node) {
-      return api('/panel/api/egress/nodes/import', { method: 'POST', body: node });
     },
     async testAllNodes() {
       return api('/panel/api/egress/test', { method: 'POST', body: {} });

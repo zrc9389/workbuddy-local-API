@@ -81,13 +81,10 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/models", get(get_models))
         .route("/panel/api/models/refresh", post(refresh_models))
         .route("/panel/api/models/{id}/probe", post(probe_model))
-        .route("/panel/api/model_probes", get(get_model_probes))
         // Credits / Usage / Logs
-        .route("/panel/api/credits", get(get_credits))
         .route("/panel/api/credits/history", get(get_credit_history))
         .route("/panel/api/usage", get(get_usage))
         .route("/panel/api/logs", get(get_logs))
-        .route("/panel/api/logs/{id}", get(get_log_detail))
         // Settings & Preferences
         .route(
             "/panel/api/settings",
@@ -1051,6 +1048,10 @@ async fn delete_account(
 struct ImportAccountItem {
     uid: String,
     name: Option<String>,
+    nickname: Option<String>,
+    phone: Option<String>,
+    mobile: Option<String>,
+    email: Option<String>,
     realm: Option<String>,
     access_token: Option<String>,
     refresh_token: Option<String>,
@@ -1107,12 +1108,16 @@ async fn import_accounts(
                     continue;
                 }
             }
-            let clean_name = item
-                .name
-                .as_deref()
-                .map(crate::state::normalize_account_name)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| item.uid.clone());
+            let clean_name = crate::state::pick_preferred_account_name(
+                &[
+                    item.name.as_deref(),
+                    item.phone.as_deref(),
+                    item.mobile.as_deref(),
+                    item.email.as_deref(),
+                    item.nickname.as_deref(),
+                ],
+                &item.uid,
+            );
             let mut acc = ManagedAccount::new(
                 item.uid.clone(),
                 clean_name,
@@ -1327,17 +1332,15 @@ async fn oauth_poll(
     if let Err(e) = state.creds.save(&cred) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("凭证落盘失败: {e}"));
     }
-    let display_name = sess
-        .custom_name
-        .clone()
-        .or_else(|| {
-            if acct.nickname.is_empty() {
-                None
-            } else {
-                Some(crate::state::normalize_account_name(&acct.nickname))
-            }
-        })
-        .unwrap_or_else(|| acct.uid.clone());
+    let display_name = crate::state::pick_preferred_account_name(
+        &[
+            sess.custom_name.as_deref(),
+            Some(acct.phone.as_str()),
+            Some(acct.email.as_str()),
+            Some(acct.nickname.as_str()),
+        ],
+        &acct.uid,
+    );
     let bind_node_id = sess.node_id.clone();
     {
         let mut rt = state.runtime.write();
@@ -1351,7 +1354,11 @@ async fn oauth_poll(
                 Some(tok.domain.clone())
             };
             existing.proxy_url = Some(proxy.clone());
-            if !display_name.is_empty() {
+            // Never overwrite an existing unmasked name with a masked string containing '*'.
+            let keep_existing_unmasked = !existing.name.is_empty()
+                && !existing.name.contains('*')
+                && display_name.contains('*');
+            if !display_name.is_empty() && !keep_existing_unmasked {
                 existing.name = display_name.clone();
             }
             existing.revision += 1;
@@ -2549,58 +2556,6 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 }
 
 #[derive(Deserialize)]
-struct ModelProbeQuery {
-    model: Option<String>,
-}
-
-async fn get_model_probes(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(q): Query<ModelProbeQuery>,
-) -> Response {
-    if let Err(e) = require_session(&state, &headers) {
-        return e;
-    }
-    let model_id = q.model.unwrap_or_default();
-    let rt = state.runtime.read();
-    let model_opt = rt.data.models.iter().find(|m| m.id == model_id);
-    let probes: Vec<Value> = model_opt
-        .map(|m| {
-            m.trend
-                .iter()
-                .enumerate()
-                .map(|(i, ms)| json!({ "sample": i + 1, "latency_ms": ms, "status": "ok" }))
-                .collect()
-        })
-        .unwrap_or_default();
-    Json(json!({
-        "model": model_id,
-        "ttft": model_opt.map(|m| m.ttft).unwrap_or(0),
-        "request_count": model_opt.map(|m| m.request_count).unwrap_or(0),
-        "probes": probes,
-        "observed_at": rt.data.models_refreshed_at,
-        "online_probe_enabled": !state.no_auto_upstream.load(std::sync::atomic::Ordering::Relaxed)
-    }))
-    .into_response()
-}
-
-async fn get_credits(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = require_session(&state, &headers) {
-        return e;
-    }
-    let rt = state.runtime.read();
-    let total: f64 = rt.data.accounts.iter().filter_map(|a| a.credits).sum();
-    let today_bonus: f64 = rt.data.accounts.iter().map(|a| a.today_bonus).sum();
-    Json(json!({
-        "revision": rt.data.revision,
-        "accounts": rt.data.accounts,
-        "total": total,
-        "today_bonus": today_bonus
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize)]
 struct RangeQuery {
     range: Option<String>,
 }
@@ -2940,21 +2895,6 @@ async fn get_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
         "logs": rt.data.logs,
     }))
     .into_response()
-}
-
-async fn get_log_detail(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(e) = require_session(&state, &headers) {
-        return e;
-    }
-    let rt = state.runtime.read();
-    match rt.data.logs.iter().find(|l| l.id == id) {
-        Some(l) => Json(serde_json::to_value(l).unwrap_or_default()).into_response(),
-        None => json_err(StatusCode::NOT_FOUND, "日志记录不存在"),
-    }
 }
 
 async fn get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

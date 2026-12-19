@@ -1280,10 +1280,15 @@ dialog#cmdk { margin: auto; width: min(520px, 92vw); padding: 0; border-radius: 
 .cmd-item:hover, .cmd-item.active { background: var(--surface-2); color: var(--ink); }
 .cmd-item small { font-size: 11px; color: var(--muted); }
 
-/* Clean Non-Destructive Console Reveal when Vertical Shutter Lock is Active */
-.canvas { transition: opacity 0.48s cubic-bezier(0.22, 1, 0.36, 1); }
-body.console-locked .canvas { opacity: 0.46; }
-body.console-locked aside, body.console-locked main { pointer-events: none; }
+/* Strictly Hide Authenticated Console Chrome & Data While Locked (Zero Refresh Leak) */
+.canvas { transition: opacity 0.42s cubic-bezier(0.22, 1, 0.36, 1); }
+body.console-locked aside,
+body.console-locked main {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+body.console-locked .canvas { opacity: 0 !important; }
 
 /* Architectural Vertical Split-Shutter Login Screen with Expressive Motion Curve */
 #login-overlay {
