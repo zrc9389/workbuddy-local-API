@@ -279,10 +279,10 @@ async fn main() -> ExitCode {
         }
     });
 
-    // Independent 3-second real Linux host telemetry sampler (host CPU / RAM / NIC KB/s)
+    // Independent 2-second real Linux telemetry sampler (host CPU / project RSS / NIC KB/s)
     let tel_state = state.clone();
     let telemetry_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(3));
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
         ticker.tick().await;
         loop {
             ticker.tick().await;
@@ -537,12 +537,26 @@ async fn main() -> ExitCode {
                                     _ => Err(wb_upstream::LiveClientError::Transport("unsupported".into())),
                                 };
                                 match res {
-                                    Ok(r) => wb_domain::task::TaskExecutionOutcome {
-                                        succeeded: r.succeeded,
-                                        verified: r.verified,
-                                        credits_delta: r.credits_delta,
-                                        ..wb_domain::task::TaskExecutionOutcome::default()
-                                    },
+                                    Ok(r) => {
+                                        let travel = if kind == wb_domain::task::TaskKind::Travel {
+                                            Some(if r.verified {
+                                                wb_domain::task::TravelOutcome::Claimed
+                                            } else if r.succeeded {
+                                                wb_domain::task::TravelOutcome::Departed
+                                            } else {
+                                                wb_domain::task::TravelOutcome::None
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        wb_domain::task::TaskExecutionOutcome {
+                                            succeeded: r.succeeded,
+                                            verified: r.verified,
+                                            credits_delta: r.credits_delta,
+                                            travel,
+                                            ..wb_domain::task::TaskExecutionOutcome::default()
+                                        }
+                                    }
                                     Err(_) => wb_domain::task::TaskExecutionOutcome {
                                         succeeded: false,
                                         verified: false,
@@ -625,12 +639,14 @@ async fn main() -> ExitCode {
                                     }
                                     rt.sync_account_pool();
                                     rt.refresh_queue.succeeded(ticket, now);
+                                    rt.evaluate_task_windows(now);
+                                    rt.upsert_daily_task_pinned_log(now);
                                     rt.push_log(
-                                        "网关路由",
-                                        format!("{} · 后置余额刷新队列实机校准完成", acc.name),
+                                        "积分",
+                                        format!("{} · 后置余额刷新完成", acc.name),
                                         "完成",
                                         "s0",
-                                        "经 LiveUpstreamClient 拉取最新积分并确认后提交当日完成标记。",
+                                        "已通过上游拉取最新积分与积分包明细，并同步当日汇总。",
                                         vec![("账号".into(), uid)],
                                     );
                                     rt.record_credit_snapshot(now);
@@ -643,8 +659,28 @@ async fn main() -> ExitCode {
                                             ..
                                         }
                                     );
+                                    let transient = !permanent;
                                     let mut rt = worker_state.runtime.write();
-                                    rt.refresh_queue.failed(ticket, now, false, permanent);
+                                    if permanent {
+                                        rt.push_log(
+                                            "积分",
+                                            format!("{} · 余额刷新鉴权失效，已终止重试", acc.name),
+                                            "异常",
+                                            "s1",
+                                            format!("上游返回永久性鉴权错误：{e}"),
+                                            vec![("账号".into(), uid)],
+                                        );
+                                    } else if ticket.attempt >= 2 {
+                                        rt.push_log(
+                                            "积分",
+                                            format!("{} · 余额刷新多次重试仍失败", acc.name),
+                                            "告警",
+                                            "s2",
+                                            format!("已达退避重试上限：{e}"),
+                                            vec![("账号".into(), uid)],
+                                        );
+                                    }
+                                    rt.refresh_queue.failed(ticket, now, transient, permanent);
                                 }
                             }
                         } else {

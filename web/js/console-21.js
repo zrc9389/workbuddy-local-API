@@ -104,6 +104,9 @@
     taskFilter: 'all',
     usageRange: '24H',
     logFilter: 'all',
+    logCat: 'all',
+    logQuery: '',
+    rtFeedSig: '',
     settingsTab: 'basic',
     settingsDirty: false,
     settings: {
@@ -169,7 +172,7 @@
   const computeHostSig = () => `${state.host.cpu.join(',')}|${state.host.mem.join(',')}|${state.host.up.join(',')}|${state.host.down.join(',')}`;
   const computeExitSig = () => `${state.nodeSub}|${state.hideTimeoutNodes}|${ALL_NODES.map(n => `${n[3]}:${n[0]}:${n[1]}:${n[4]}`).join(',')}|${state.accounts.map(a => `${a.uid}:${a.nodeId}:${a.ping}`).join(',')}`;
   const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${m.id}:${m.request_count}:${m.ttft}:${m.synced}`).join(',')}`;
-  const computeLogSig = () => `${state.logFilter}|${LOGS.slice(0, 80).map(l => `${l.id}:${l.tone}:${l.pinned}:${l.msg}`).join('|')}`;
+  const computeLogSig = () => `${state.logFilter}|${state.logCat}|${state.logQuery}|${LOGS.slice(0, 120).map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
 
   function buildAccountHeatmapHtml(a, withDelay = false) {
     const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
@@ -1043,29 +1046,34 @@
   const routingAccounts = () => state.accounts.filter(a => a.s !== 4);
   const hasLiveRouting = () => state.rtActiveCount > 0 || state.rtFeed.length > 0;
 
+  const rtKeySafe = s => String(s || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+
   function makeRtModelNodeHtml(m) {
+    const mk = rtKeySafe(m.id);
     return `
-      <div class="rt-node clickable" id="rt-m-${m.id}" data-rt-model-key="${esc(m.id)}" data-model="${esc(m.id)}" tabindex="0">
-        <span class="port port-l" id="port-m-in-${m.id}"></span>
+      <div class="rt-node clickable" id="rt-m-${mk}" data-rt-model-key="${esc(m.id)}" data-model="${esc(m.id)}" tabindex="0">
+        <span class="port port-l" id="port-m-in-${mk}"></span>
         <div class="rt-model-top">
-          <div class="rt-model-name"><i class="rt-model-dot" style="background:${m.color}"></i><b>${esc(m.name)}</b></div>
-          <span class="tier-tag">${m.ttft ? m.ttft + 'ms' : m.tier}</span>
+          <div class="rt-model-name"><i class="rt-model-dot" style="background:${m.color || '#6b9bd2'}"></i><b>${esc(m.name || m.id)}</b></div>
+          <span class="tier-tag">${m.ttft ? m.ttft + 'ms' : (m.tier || 'Auto')}</span>
         </div>
-        <span class="port port-r" id="port-m-out-${m.id}"></span>
+        <span class="port port-r" id="port-m-out-${mk}"></span>
       </div>
     `;
   }
 
   function makeRtAccNodeHtml(a) {
+    const ak = rtKeySafe(a.uid || a.name);
+    const hasIdx = a.i != null && a.i >= 0;
     return `
-      <div class="rt-node rt-acc clickable" id="rt-a-${a.i}" data-rt-acc-key="${esc(a.uid)}" data-acc-detail="${a.i}" tabindex="0">
-        <span class="port port-l" id="port-a-in-${a.i}"></span>
+      <div class="rt-node rt-acc${hasIdx ? ' clickable' : ''}" id="rt-a-${ak}" data-rt-acc-key="${esc(a.uid || a.name)}"${hasIdx ? ` data-acc-detail="${a.i}"` : ''} tabindex="0">
+        <span class="port port-l" id="port-a-in-${ak}"></span>
         <div class="rt-acc-left">
-          <i class="rt-acc-dot s${a.s}"></i>
-          <div class="rt-acc-copy"><b>${esc(a.name)}</b></div>
+          <i class="rt-acc-dot s${a.s ?? 0}"></i>
+          <div class="rt-acc-copy"><b>${esc(a.name || a.uid)}</b></div>
         </div>
         <div class="rt-acc-right">
-          <span class="rt-acc-ping" style="color:${latencyColor(a.ping)}">${a.ping === null ? '超时' : a.ping + ' ms'}</span>
+          <span class="rt-acc-ping" style="color:${latencyColor(a.ping ?? null)}">${a.ping == null ? '超时' : a.ping + ' ms'}</span>
         </div>
       </div>
     `;
@@ -1085,7 +1093,6 @@
 
     if (!reducedMotion()) {
       newEl.style.transform = 'translate3d(0, -100%, 0)';
-      newEl.style.opacity = '0.15';
     }
     listEl.prepend(newEl);
 
@@ -1099,15 +1106,14 @@
       });
       void listEl.offsetHeight;
       requestAnimationFrame(() => {
-        newEl.style.transition = 'transform 0.38s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease';
+        newEl.style.transition = 'transform 0.38s cubic-bezier(0.22, 1, 0.36, 1)';
         newEl.style.transform = 'translate3d(0, 0, 0)';
-        newEl.style.opacity = '1';
         prevItems.forEach(el => {
           el.style.transition = 'transform 0.38s cubic-bezier(0.22, 1, 0.36, 1)';
           el.style.transform = 'translate3d(0, 0, 0)';
           setTimeout(() => { el.style.transition = ''; el.style.transform = ''; }, 420);
         });
-        setTimeout(() => { newEl.style.transition = ''; newEl.style.transform = ''; newEl.style.opacity = ''; }, 420);
+        setTimeout(() => { newEl.style.transition = ''; newEl.style.transform = ''; }, 420);
       });
     }
 
@@ -1352,7 +1358,6 @@
 
     if (!reducedMotion()) {
       newEl.style.transform = 'translate3d(0, -100%, 0)';
-      newEl.style.opacity = '0.15';
     }
     feed.prepend(newEl);
 
@@ -1366,15 +1371,14 @@
       });
       void feed.offsetHeight;
       requestAnimationFrame(() => {
-        newEl.style.transition = 'transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.28s ease';
+        newEl.style.transition = 'transform 0.42s cubic-bezier(0.22, 1, 0.36, 1)';
         newEl.style.transform = 'translate3d(0, 0, 0)';
-        newEl.style.opacity = '1';
         prevRows.forEach(el => {
           el.style.transition = 'transform 0.42s cubic-bezier(0.22, 1, 0.36, 1)';
           el.style.transform = 'translate3d(0, 0, 0)';
           setTimeout(() => { el.style.transition = ''; el.style.transform = ''; }, 460);
         });
-        setTimeout(() => { newEl.style.transition = ''; newEl.style.transform = ''; newEl.style.opacity = ''; }, 460);
+        setTimeout(() => { newEl.style.transition = ''; newEl.style.transform = ''; }, 460);
       });
     }
 
@@ -1416,9 +1420,13 @@
     pushRoutingFeedRowAnimated(row);
 
     const pool = routingAccounts();
-    const targetAcc = pool.find(a => a.uid === ev.uid) || state.accounts.find(a => a.uid === ev.uid) || pool[0];
-    const targetModel = MODELS.find(m => m.id === ev.model || m.name === ev.model) || MODELS[0];
-    if (!targetAcc || !targetModel) return;
+    const targetAcc = pool.find(a => a.uid === ev.uid)
+      || state.accounts.find(a => a.uid === ev.uid)
+      || { i: -1, uid: ev.uid || ev.account || 'ext', name: ev.account || ev.uid || '上游账号', s: Number(ev.status || 200) >= 400 ? 1 : 0, ping: ev.ttft_ms ?? null };
+    const targetModel = MODELS.find(m => m.id === ev.model || m.name === ev.model)
+      || { id: ev.model || 'unknown', name: ev.model || '未知模型', color: '#6b9bd2', tier: 'Auto', ttft: Number(ev.ttft_ms || 0) };
+    const mk = rtKeySafe(targetModel.id);
+    const ak = rtKeySafe(targetAcc.uid || targetAcc.name);
 
     const isFail = Number(ev.status || 200) >= 400;
     const accColor = isFail ? '#d65a62' : ev.failover_from ? '#e09145' : '#3fb97a';
@@ -1427,32 +1435,41 @@
       if (state.rtModelIds.length > MAX_RT_COL_ITEMS) state.rtModelIds.length = MAX_RT_COL_ITEMS;
       rotateRoutingColumnItem($('rt-models-list'), 'data-rt-model-key', targetModel.id, makeRtModelNodeHtml(targetModel), targetModel.color || '#6b9bd2');
     }
-    if (!state.rtAccUids.includes(targetAcc.uid)) {
-      state.rtAccUids.unshift(targetAcc.uid);
+    const accKey = targetAcc.uid || targetAcc.name;
+    if (!state.rtAccUids.includes(accKey)) {
+      state.rtAccUids.unshift(accKey);
       if (state.rtAccUids.length > MAX_RT_COL_ITEMS) state.rtAccUids.length = MAX_RT_COL_ITEMS;
-      rotateRoutingColumnItem($('rt-accounts-list'), 'data-rt-acc-key', targetAcc.uid, makeRtAccNodeHtml(targetAcc), accColor);
+      rotateRoutingColumnItem($('rt-accounts-list'), 'data-rt-acc-key', accKey, makeRtAccNodeHtml(targetAcc), accColor);
     }
 
     flashNode('rt-gw', 'st-call', 620);
-    fireBeam('port-gw-out', `port-m-in-${targetModel.id}`, '#6b9bd2', 320, false);
+    fireBeam('port-gw-out', `port-m-in-${mk}`, '#6b9bd2', 320, false);
 
     setTimeout(() => {
       if (state.page !== 'overview' || state.ovTab !== 'core') return;
-      flashNode(`rt-m-${targetModel.id}`, ev.failover_from ? 'st-warn' : 'st-call', 640);
-      fireBeam(`port-m-out-${targetModel.id}`, `port-a-in-${targetAcc.i}`, ev.failover_from ? '#e09145' : '#6b9bd2', 320, !!ev.failover_from);
+      flashNode(`rt-m-${mk}`, ev.failover_from ? 'st-warn' : 'st-call', 640);
+      fireBeam(`port-m-out-${mk}`, `port-a-in-${ak}`, ev.failover_from ? '#e09145' : '#6b9bd2', 320, !!ev.failover_from);
 
       setTimeout(() => {
         if (state.page !== 'overview' || state.ovTab !== 'core') return;
         const retColor = isFail ? '#d65a62' : '#3fb97a';
-        flashNode(`rt-a-${targetAcc.i}`, isFail ? 'st-fail' : 'st-ok', 660);
-        fireBeam(`port-a-in-${targetAcc.i}`, `port-m-out-${targetModel.id}`, retColor, 320, false);
+        flashNode(`rt-a-${ak}`, isFail ? 'st-fail' : 'st-ok', 660);
+        fireBeam(`port-a-in-${ak}`, `port-m-out-${mk}`, retColor, 320, false);
         setTimeout(() => {
           if (state.page !== 'overview' || state.ovTab !== 'core') return;
-          fireBeam(`port-m-in-${targetModel.id}`, 'port-gw-out', retColor, 320, false);
+          fireBeam(`port-m-in-${mk}`, 'port-gw-out', retColor, 320, false);
           flashNode('rt-gw', isFail ? 'st-fail' : 'st-ok', 600);
         }, 280);
       }, 300);
     }, 280);
+  }
+
+  function setRoutingPillState(text, paused = false) {
+    const lp = $('rt-live-pill');
+    if (!lp) return;
+    lp.classList.toggle('paused', !!paused);
+    const sp = lp.querySelector('span:last-child');
+    if (sp && sp.textContent !== text) sp.textContent = text;
   }
 
   function startRoutingEngine() {
@@ -1460,20 +1477,33 @@
     if (state.page !== 'overview' || state.ovTab !== 'core') return;
     if (!rtEngine.rafId) rtEngine.rafId = requestAnimationFrame(tickBeams);
     if (window.WB_BRIDGE?.isLive && !rtEngine.es) {
+      setRoutingPillState('按需建连', false);
       rtEngine.es = window.WB_BRIDGE.connectRoutingEvents({
         onSnapshot: snap => {
           if (!snap) return;
+          setRoutingPillState('实时已连', false);
           state.rtActiveCount = Number(snap.active_streams || 0);
           state.rtQps = Number(snap.qps || 0);
           if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
           if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
           if (Array.isArray(snap.recent)) {
-            state.rtFeed = snap.recent.filter(ev => ev && ev.live === true).slice(0, 4).map(formatRoutingRow);
-            if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
+            const liveRows = snap.recent.filter(ev => ev && ev.live === true).slice(0, 4).map(formatRoutingRow);
+            const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
+            if (nextFeedSig !== state.rtFeedSig) {
+              state.rtFeedSig = nextFeedSig;
+              state.rtFeed = liveRows;
+              if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
+            }
           }
           syncRoutingIdleState();
         },
-        onRouting: ev => renderRoutingEvent(ev)
+        onRouting: ev => {
+          setRoutingPillState('实时已连', false);
+          renderRoutingEvent(ev);
+        },
+        onError: () => {
+          setRoutingPillState('重连中', true);
+        }
       });
     }
   }
@@ -2540,11 +2570,14 @@
 
   function renderLogs(listOnly = false, silent = false) {
     lastLogSig = computeLogSig();
+    const q = state.logQuery.trim().toLowerCase();
     const shown = LOGS.map((e, idx) => ({ e, idx })).filter(({ e }) => {
       if (state.logFilter === 'ok' && e.tone !== 's0') return false;
       if (state.logFilter === 'exec' && e.tone !== 's3' && e.tone !== 's5') return false;
       if (state.logFilter === 'warn' && e.tone !== 's2') return false;
       if (state.logFilter === 'err' && e.tone !== 's1') return false;
+      if (state.logCat !== 'all' && e.type !== state.logCat) return false;
+      if (q && ![e.id, e.type, e.msg, e.detail, e.status, e.time].join(' ').toLowerCase().includes(q)) return false;
       return true;
     });
     const animCls = silent ? '' : (listOnly ? 'morph-item' : '');
@@ -2555,17 +2588,20 @@
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.msg)}</span>
         ${pill(e.status, e.tone)}
       </button>
-    `).join('') || '<div class="morph-item" style="padding:40px;text-align:center;color:var(--muted)">无匹配日志</div>';
+    `).join('') || `<div class="${silent ? '' : 'morph-item'}" style="padding:40px;text-align:center;color:var(--muted)">无匹配日志</div>`;
 
     if (listOnly && $('logs-list-host')) {
       $('logs-list-host').innerHTML = rowsHtml;
+      if ($('logs-count-chip')) $('logs-count-chip').textContent = `${shown.length}/${LOGS.length}`;
       $('view-logs').querySelectorAll('[data-log-filter]').forEach(b => b.classList.toggle('on', b.dataset.logFilter === state.logFilter));
+      $('view-logs').querySelectorAll('[data-log-cat]').forEach(b => b.classList.toggle('on', b.dataset.logCat === state.logCat));
       positionSegments($('view-logs'));
       return;
     }
+    const cats = [['all', '全部分类'], ['任务', '任务'], ['账号', '账号'], ['节点', '节点'], ['积分', '积分'], ['网关', '网关'], ['系统', '系统']];
     $('view-logs').innerHTML = `
       <div class="page-head">
-        <h1>日志记录</h1>
+        <h1>日志记录 <span class="count-chip" id="logs-count-chip">${shown.length}/${LOGS.length}</span></h1>
         <div class="head-actions">
           <button class="btn" data-action="download-logs">${icon('download', 14)}下载日志</button>
           <button class="btn btn-refresh" data-action="refresh-logs">${icon('reset', 14)}<span>刷新</span></button>
@@ -2579,9 +2615,17 @@
           <button type="button" class="${state.logFilter === 'warn' ? 'on' : ''}" data-log-filter="warn">告警</button>
           <button type="button" class="${state.logFilter === 'err' ? 'on' : ''}" data-log-filter="err">异常</button>
         </div>
+        <div class="toolbar-right">
+          <label class="search-box">${icon('find', 14)}<input id="logs-search" type="search" value="${esc(state.logQuery)}" placeholder="搜索日志内容或分类"></label>
+        </div>
+      </div>
+      <div class="logs-cat-bar" style="margin-bottom:12px">
+        ${cats.map(([k, lbl]) => `<button type="button" class="s-chip ${state.logCat === k ? 'on' : ''}" data-log-cat="${k}">${lbl}</button>`).join('')}
       </div>
       <section class="panel stagger" id="logs-list-host" style="--i:0">${rowsHtml}</section>
     `;
+    const lsrch = $('logs-search');
+    if (lsrch) lsrch.oninput = ev => { state.logQuery = ev.target.value; renderLogs(true, true); };
     positionSegments($('view-logs'));
   }
 
@@ -3557,8 +3601,8 @@
         <div class="d-stat"><span>级别</span><b>${esc(e.level || (e.tone === 's1' ? 'ERROR' : e.tone === 's2' ? 'WARN' : 'INFO'))}</b></div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>事件摘要与属性</span></div>
-        <div class="d-notice" style="margin:0 0 12px">${esc(e.detail)}</div>
+        <div class="d-card-head"><span>事件摘要与属性</span>${e.pinned ? '<span class="log-pin-tag">置顶</span>' : ''}</div>
+        <div class="d-notice" style="margin:0 0 12px"><pre class="log-detail-pre">${esc(e.detail)}</pre></div>
         ${e.extra.map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}
       </div>
       <div class="d-card">
@@ -3944,7 +3988,9 @@
     const ur = e.target.closest('[data-usage-range]');
     if (ur) { if (state.usageRange === ur.dataset.usageRange) return; state.usageRange = ur.dataset.usageRange; persistPreferences(); renderUsage(true); return; }
     const lf = e.target.closest('[data-log-filter]');
-    if (lf) { if (state.logFilter === lf.dataset.logFilter) return; state.logFilter = lf.dataset.logFilter; renderLogs(true); return; }
+    if (lf) { if (state.logFilter === lf.dataset.logFilter) return; state.logFilter = lf.dataset.logFilter; renderLogs(true, true); return; }
+    const lc = e.target.closest('[data-log-cat]');
+    if (lc) { if (state.logCat === lc.dataset.logCat) return; state.logCat = lc.dataset.logCat; renderLogs(true, true); return; }
     const lr = e.target.closest('[data-log-idx]');
     if (lr) { openLogDrawer(+lr.dataset.logIdx); return; }
     const st = e.target.closest('[data-set-tab]');
@@ -4568,16 +4614,26 @@
   function markHoldDone(act, viewId) {
     const btn = document.querySelector(`[data-hold-action="${act}"]`);
     if (btn) {
+      const ring = btn.querySelector('.hold-ring');
+      if (ring && !ring.querySelector('.hold-check')) {
+        const chk = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        chk.setAttribute('d', 'M5.5 9.2 L7.9 11.6 L12.6 6.8');
+        chk.setAttribute('class', 'hold-check');
+        ring.appendChild(chk);
+      }
       const lbl = btn.querySelector('span');
       if (lbl) {
         if (!btn.dataset.origLabel) btn.dataset.origLabel = lbl.textContent;
-        lbl.textContent = '已执行';
+        lbl.textContent = '已完成';
       }
-      btn.classList.remove('holding', 'is-busy', 'hold-cancel');
+      btn.classList.remove('holding', 'is-busy', 'hold-cancel', 'done');
+      void btn.offsetWidth;
       btn.classList.add('done');
-      setTimeout(() => restoreHoldBtn(btn), 1400);
+      setTimeout(() => restoreHoldBtn(btn), 1500);
     }
-    if (viewId && $(viewId)) triggerComponentRefreshFx($(viewId));
+    if (viewId && $(viewId) && act !== 'scan-nodes' && act !== 'pull-models' && act !== 'reset-basic') {
+      triggerComponentRefreshFx($(viewId));
+    }
   }
 
   document.addEventListener('pointerdown', e => {
@@ -4615,7 +4671,7 @@
         if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
         window.WB_BRIDGE.testAllNodes().then(res => {
           hydrateFromRust({ rerender: false }).then(() => {
-            renderExit(true);
+            if (computeExitSig() !== lastExitSig) renderExit(true, true);
             markHoldDone(act, 'view-exit');
           });
           const extra = res.skipped_readonly ? ` · 保留脱敏快照 ${res.skipped_readonly}` : '';
@@ -4628,7 +4684,7 @@
         if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
         window.WB_BRIDGE.refreshModels().then(res => {
           hydrateFromRust({ rerender: false }).then(() => {
-            renderModels(true);
+            if (computeModelSig() !== lastModelSig) renderModels(true, true);
             markHoldDone(act, 'view-box');
           });
           sonner(`模型目录已同步 · ${MODELS.length} 个模型${res.fetched_live ? ` (拉取 ${res.fetched_live})` : ''}`);
@@ -4678,7 +4734,6 @@
   };
   document.addEventListener('pointerup', cancelHold);
   document.addEventListener('pointercancel', cancelHold);
-  document.addEventListener('pointerleave', cancelHold);
 
   document.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmdk(); }
@@ -4985,7 +5040,9 @@
         if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
         if (Array.isArray(ov.routing.recent)) {
           const liveRows = ov.routing.recent.filter(ev => ev && ev.live === true).slice(0, 4).map(formatRoutingRow);
-          if (liveRows.length !== state.rtFeed.length) {
+          const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
+          if (nextFeedSig !== state.rtFeedSig) {
+            state.rtFeedSig = nextFeedSig;
             state.rtFeed = liveRows;
             if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
           }
@@ -5138,7 +5195,7 @@
       globalSyncBusy = false;
     }
   }
-  setInterval(runGlobalSyncTick, 3000);
+  setInterval(runGlobalSyncTick, 2000);
 
   window.addEventListener('resize', () => { positionSegments(); positionSubnav(); });
   navTo('overview');

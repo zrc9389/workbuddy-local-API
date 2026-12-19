@@ -569,6 +569,14 @@ async fn handle_inference(
         let mut resp = Sse::new(owned_stream)
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
             .into_response();
+        resp.headers_mut().insert(
+            "X-Accel-Buffering",
+            "no".parse().unwrap(),
+        );
+        resp.headers_mut().insert(
+            "Cache-Control",
+            "no-cache, no-transform".parse().unwrap(),
+        );
         resp.headers_mut().extend(headers);
         return resp;
     }

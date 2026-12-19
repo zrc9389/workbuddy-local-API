@@ -2323,12 +2323,26 @@ async fn run_maintenance(
                 };
                 live_executed += 1;
                 let outcome = match res {
-                    Ok(r) => TaskExecutionOutcome {
-                        succeeded: r.succeeded,
-                        verified: r.verified,
-                        credits_delta: r.credits_delta,
-                        ..TaskExecutionOutcome::default()
-                    },
+                    Ok(r) => {
+                        let travel = if kind == TaskKind::Travel {
+                            Some(if r.verified {
+                                wb_domain::task::TravelOutcome::Claimed
+                            } else if r.succeeded {
+                                wb_domain::task::TravelOutcome::Departed
+                            } else {
+                                wb_domain::task::TravelOutcome::None
+                            })
+                        } else {
+                            None
+                        };
+                        TaskExecutionOutcome {
+                            succeeded: r.succeeded,
+                            verified: r.verified,
+                            credits_delta: r.credits_delta,
+                            travel,
+                            ..TaskExecutionOutcome::default()
+                        }
+                    }
                     Err(_) => TaskExecutionOutcome {
                         succeeded: false,
                         verified: false,
@@ -2895,6 +2909,8 @@ async fn get_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     }
     let now = Utc::now();
     let mut rt = state.runtime.write();
+    rt.evaluate_task_windows(now);
+    rt.refresh_daily_pinned_if_stale(now);
     rt.sort_logs(now);
     Json(json!({
         "revision": rt.data.revision,

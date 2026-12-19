@@ -125,6 +125,13 @@ impl RefreshIntent {
                     | TravelOutcome::ClaimedAndDeparted
                     | TravelOutcome::AlreadyDoneInPeriod,
                 ) => Self::OncePerDay(task),
+                None if outcome.succeeded || outcome.credits_delta > 0 => {
+                    if outcome.verified {
+                        Self::OncePerDay(task)
+                    } else {
+                        Self::UncappedAfterTask
+                    }
+                }
                 _ => Self::None,
             };
         }
@@ -192,6 +199,30 @@ mod tests {
         );
         assert_eq!(
             RefreshIntent::decide(
+                TaskKind::Travel,
+                CnPersonal,
+                TaskExecutionOutcome {
+                    succeeded: true,
+                    verified: false,
+                    ..Default::default()
+                }
+            ),
+            RefreshIntent::UncappedAfterTask
+        );
+        assert_eq!(
+            RefreshIntent::decide(
+                TaskKind::Travel,
+                CnPersonal,
+                TaskExecutionOutcome {
+                    succeeded: true,
+                    verified: true,
+                    ..Default::default()
+                }
+            ),
+            RefreshIntent::OncePerDay(TaskKind::Travel)
+        );
+        assert_eq!(
+            RefreshIntent::decide(
                 TaskKind::Activity,
                 CnPersonal,
                 TaskExecutionOutcome {
@@ -219,6 +250,30 @@ mod tests {
                 CnPersonal,
                 TaskExecutionOutcome {
                     skip: Some(SkipReason::AlreadyDoneInPeriod),
+                    ..Default::default()
+                }
+            ),
+            RefreshIntent::OncePerDay(TaskKind::Travel)
+        );
+        assert_eq!(
+            RefreshIntent::decide(
+                TaskKind::Travel,
+                CnPersonal,
+                TaskExecutionOutcome {
+                    succeeded: true,
+                    verified: false,
+                    ..Default::default()
+                }
+            ),
+            RefreshIntent::UncappedAfterTask
+        );
+        assert_eq!(
+            RefreshIntent::decide(
+                TaskKind::Travel,
+                CnPersonal,
+                TaskExecutionOutcome {
+                    succeeded: true,
+                    verified: true,
                     ..Default::default()
                 }
             ),
