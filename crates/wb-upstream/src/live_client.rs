@@ -686,13 +686,21 @@ impl LiveUpstreamClient {
             headers,
             body: Bytes::from(body),
         };
-        let serialized = wire
-            .serialize_http1()
-            .map_err(|e| LiveClientError::Transport(format!("serialize h1: {e}")))?;
-        timeout(self.request_timeout, io.write_all(&serialized))
+        let head = wire
+            .serialize_headers_http1()
+            .map_err(|e| LiveClientError::Transport(format!("serialize h1 head: {e}")))?;
+        timeout(self.request_timeout, io.write_all(&head))
             .await
-            .map_err(|_| LiveClientError::Transport("chat write timeout".into()))?
-            .map_err(|e| LiveClientError::Transport(format!("chat write: {e}")))?;
+            .map_err(|_| LiveClientError::Transport("chat head write timeout".into()))?
+            .map_err(|e| LiveClientError::Transport(format!("chat head write: {e}")))?;
+        if !wire.body.is_empty() {
+            timeout(self.request_timeout, io.write_all(&wire.body))
+                .await
+                .map_err(|_| LiveClientError::Transport("chat body write timeout".into()))?
+                .map_err(|e| LiveClientError::Transport(format!("chat body write: {e}")))?;
+        }
+        drop(head);
+        drop(wire);
 
         let mut reader = TokioBufReader::new(io);
         let (status, chunked, content_len, is_sse) =

@@ -23,3 +23,7 @@ wb-domain = { path = "../wb-domain" }
 wb-egress = { path = "../wb-egress" }
 wb-storage = { path = "../wb-storage" }
 wb-upstream = { path = "../wb-upstream" }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libmimalloc-sys.workspace = true
+mimalloc.workspace = true

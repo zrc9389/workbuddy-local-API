@@ -147,7 +147,8 @@ pub struct WireRequest {
 impl WireRequest {
     /// Write HTTP/1.1 incrementally, retaining the exact header spelling and order without
     /// allocating a second body-sized buffer.
-    pub fn write_http1<W: Write>(&self, mut writer: W) -> Result<(), FingerprintError> {
+    /// Validate and write only the HTTP/1.1 request line + headers + blank line (no body copy).
+    pub fn write_headers_http1<W: Write>(&self, mut writer: W) -> Result<(), FingerprintError> {
         validate_method(&self.method)?;
         validate_target(&self.target)?;
         validate_headers(&self.headers)?;
@@ -220,15 +221,27 @@ impl WireRequest {
         writer
             .write_all(b"\r\n")
             .map_err(|error| FingerprintError::Io(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn write_http1<W: Write>(&self, mut writer: W) -> Result<(), FingerprintError> {
+        self.write_headers_http1(&mut writer)?;
         writer
             .write_all(&self.body)
             .map_err(|error| FingerprintError::Io(error.to_string()))?;
         Ok(())
     }
 
+    /// Serialize only HTTP/1.1 head bytes (~500B) so callers can stream `&self.body` without doubling it.
+    pub fn serialize_headers_http1(&self) -> Result<Bytes, FingerprintError> {
+        let mut out = Vec::with_capacity(1024);
+        self.write_headers_http1(&mut out)?;
+        Ok(Bytes::from(out))
+    }
+
     /// Serialize HTTP/1.1 as octets, preserving each field's spelling and input order.
     pub fn serialize_http1(&self) -> Result<Bytes, FingerprintError> {
-        let mut out = Vec::with_capacity(16 * 1024);
+        let mut out = Vec::with_capacity(self.body.len().saturating_add(1024));
         self.write_http1(&mut out)?;
         Ok(Bytes::from(out))
     }

@@ -151,9 +151,15 @@ async fn shutdown_signal(notify: std::sync::Arc<tokio::sync::Notify>) {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn trim_heap_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
+        libmimalloc_sys::mi_collect(true);
+        // 同步回收 boring/rusqlite 等 C 库在 glibc 堆上留下的临时页
         libc::malloc_trim(0);
     }
 }
@@ -161,7 +167,20 @@ fn trim_heap_memory() {
 fn configure_allocator_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
-        // Cap glibc malloc arenas to avoid multi-thread RSS inflation on low-core VPS.
+        // libmimalloc-sys 0.1.49 (mimalloc v3): enum 值核验自 c_src/mimalloc/v3/include/mimalloc.h
+        // 关闭 arena_eager_commit（4→0）防止启动即预提交 ~10MB；限制 arena_reserve（23→64MiB）；
+        // purge_decommits=1（5→1）+ purge_delay=0（15→0）+ arena_purge_mult=1（24→1）确保对话结束后立即归还物理页
+        const MI_OPTION_ARENA_EAGER_COMMIT: libmimalloc_sys::mi_option_t = 4;
+        const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
+        const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+        const MI_OPTION_ARENA_RESERVE: libmimalloc_sys::mi_option_t = 23;
+        const MI_OPTION_ARENA_PURGE_MULT: libmimalloc_sys::mi_option_t = 24;
+        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DECOMMITS, 1);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_RESERVE, 64 * 1024);
+        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_PURGE_MULT, 1);
+        // 同时限制 glibc arena 数，防止 C 依赖（boring/rusqlite）多线程膨胀
         const M_ARENA_MAX: libc::c_int = -8;
         libc::mallopt(M_ARENA_MAX, 2);
     }
@@ -169,6 +188,7 @@ fn configure_allocator_arenas() {
 
 fn main() -> ExitCode {
     configure_allocator_arenas();
+    wb_api::state::register_heap_trim_hook(trim_heap_memory);
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

@@ -103,18 +103,25 @@ impl Drop for SpoolFileGuard {
 struct ActiveStreamGuard {
     state: Arc<AppState>,
     uid: Option<String>,
+    total_bytes: u64,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     _egress_permit: Option<wb_egress::EgressGuardPermit>,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        let mut rt = self.state.runtime.write();
-        rt.active_streams = rt.active_streams.saturating_sub(1);
-        if let Some(ref uid) = self.uid {
-            if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
-                acc_rt.concurrency = acc_rt.concurrency.saturating_sub(1);
+        {
+            let mut rt = self.state.runtime.write();
+            rt.active_streams = rt.active_streams.saturating_sub(1);
+            if let Some(ref uid) = self.uid {
+                if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
+                    acc_rt.concurrency = acc_rt.concurrency.saturating_sub(1);
+                }
             }
+        }
+        // 大于 32KB 的对话/推理结束后立即提示分配器回收空页，避免 RSS 停留在峰值
+        if self.total_bytes >= 32 * 1024 {
+            crate::state::trigger_heap_trim();
         }
     }
 }
@@ -127,6 +134,7 @@ struct IngestedRequest {
     stream: bool,
     has_tools: bool,
     inline_body: Option<Vec<u8>>,
+    parsed_json: Option<Value>,
     spool_guard: SpoolFileGuard,
 }
 
@@ -232,34 +240,25 @@ async fn handle_inference(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let ingested = match ingest_streaming_body(&state, req.into_body(), max_body_bytes).await {
+    let mut ingested = match ingest_streaming_body(&state, req.into_body(), max_body_bytes).await {
         Ok(v) => v,
         Err((code, kind, msg)) => return error_resp(code, kind, &msg),
     };
     let derived_session = if explicit_session_hint.is_none() {
         ingested
-            .inline_body
-            .as_deref()
-            .and_then(derive_conversation_seed)
+            .parsed_json
+            .as_ref()
+            .and_then(derive_conversation_seed_from_value)
+            .or_else(|| {
+                ingested
+                    .inline_body
+                    .as_deref()
+                    .and_then(derive_conversation_seed)
+            })
     } else {
         None
     };
-    let mut session_hint = explicit_session_hint.or(derived_session);
-    // 落盘大请求（> 256KB）的 inline_body 为 None；在生产真实上游模式下先读出请求体并派生稳定会话键，避免粘性会话与 prompt_cache_key 失效
-    let preloaded_payload: Option<Vec<u8>> = if !state.local_gateway_echo
-        && session_hint.is_none()
-        && ingested.spilled_to_disk
-    {
-        match load_ingested_payload(&ingested).await {
-            Ok(bytes) => {
-                session_hint = derive_conversation_seed(&bytes);
-                Some(bytes)
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+    let session_hint = explicit_session_hint.or(derived_session);
 
     // FIFO fair concurrency queue via hot-swappable Tokio Semaphore (None = unlimited).
     let sem_opt = state.gateway_sem.read().clone();
@@ -400,6 +399,7 @@ async fn handle_inference(
     let guard = ActiveStreamGuard {
         state: state.clone(),
         uid: selected.as_ref().map(|a| a.uid.clone()),
+        total_bytes: ingested.total_bytes,
         _permit: permit,
         _egress_permit: egress_permit,
     };
@@ -438,17 +438,14 @@ async fn handle_inference(
                 rt.data.settings.auto_failover_retries.min(3) as usize,
             )
         };
-        let raw_payload = match preloaded_payload {
-            Some(b) => b,
-            None => match load_ingested_payload(&ingested).await {
-                Ok(b) => b,
-                Err(msg) => {
-                    drop(guard);
-                    return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
-                }
-            },
+        let mut first_parsed = ingested.parsed_json.take();
+        let responses_base_msgs = if protocol == GatewayProtocol::Responses {
+            first_parsed
+                .as_ref()
+                .map(|v| build_responses_messages(&state, v, now))
+        } else {
+            None
         };
-
         let mut active_acc = first_acc;
         let mut last_err: Option<(Option<u16>, String)> = None;
         let mut ready_stream: Option<(
@@ -495,21 +492,52 @@ async fn handle_inference(
                 previous_message_id: prev_msg_id.clone(),
                 step_index,
             };
-            let (upstream_body, shape_summary) = prepare_upstream_body(
-                &state,
-                protocol,
-                &raw_payload,
-                sanitize_fp,
-                fallback_11128_used,
-                &active_acc.uid,
-                conv_seed,
-                step_index,
-                prev_msg_id.as_deref(),
-                catalog_max_out,
-                false,
-                auto_repair_ctx,
-                now,
-            );
+            // 首轮直接原位消耗 parsed_json（单次 JSON 解析 + 发包前即释放 DOM）；仅在极少数重试时按需从磁盘 spool/inline 重读
+            let (upstream_body, shape_summary) = if let Some(mut v) = first_parsed.take() {
+                let res = prepare_upstream_body_from_value(
+                    &state,
+                    protocol,
+                    &mut v,
+                    sanitize_fp,
+                    fallback_11128_used,
+                    &active_acc.uid,
+                    conv_seed,
+                    step_index,
+                    prev_msg_id.as_deref(),
+                    catalog_max_out,
+                    false,
+                    auto_repair_ctx,
+                    now,
+                );
+                drop(v);
+                res
+            } else {
+                let raw_payload = match load_ingested_payload(&ingested).await {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        drop(guard);
+                        return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
+                    }
+                };
+                prepare_upstream_body(
+                    &state,
+                    protocol,
+                    &raw_payload,
+                    sanitize_fp,
+                    fallback_11128_used,
+                    &active_acc.uid,
+                    conv_seed,
+                    step_index,
+                    prev_msg_id.as_deref(),
+                    catalog_max_out,
+                    false,
+                    auto_repair_ctx,
+                    now,
+                )
+            };
+            if ingested.total_bytes >= 32 * 1024 {
+                crate::state::trigger_heap_trim();
+            }
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
             // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
@@ -698,16 +726,10 @@ async fn handle_inference(
         let state_bg = state.clone();
         let model_bg = bare_model.clone();
         let req_id_bg = req_id.clone();
+        // 流式输出期间不再需要请求体缓存；立即释放 inline_body 与 parsed_json，避免长流驻留内存
+        ingested.inline_body = None;
+        ingested.parsed_json = None;
         let total_bytes = ingested.total_bytes;
-        let responses_base_msgs = if protocol == GatewayProtocol::Responses {
-            ingested
-                .inline_body
-                .as_ref()
-                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-                .map(|v| build_responses_messages(&state, &v, now))
-        } else {
-            None
-        };
 
         tokio::spawn(async move {
             let mut encoder = SseStreamEncoder::new(protocol, req_id, model_bg.clone());
@@ -870,17 +892,14 @@ async fn handle_inference(
                 rt.data.settings.auto_failover_retries.min(3) as usize,
             )
         };
-        let raw_payload = match preloaded_payload {
-            Some(b) => b,
-            None => match load_ingested_payload(&ingested).await {
-                Ok(b) => b,
-                Err(msg) => {
-                    drop(guard);
-                    return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
-                }
-            },
+        let mut first_parsed = ingested.parsed_json.take();
+        let responses_base_msgs_nonstream = if protocol == GatewayProtocol::Responses {
+            first_parsed
+                .as_ref()
+                .map(|v| build_responses_messages(&state, v, now))
+        } else {
+            None
         };
-
         let mut active_acc = first_acc.clone();
         let mut final_events: Option<Vec<CanonicalEvent>> = None;
         let mut last_err: Option<(Option<u16>, String)> = None;
@@ -927,21 +946,52 @@ async fn handle_inference(
                 previous_message_id: prev_msg_id.clone(),
                 step_index,
             };
-            let (upstream_body, shape_summary) = prepare_upstream_body(
-                &state,
-                protocol,
-                &raw_payload,
-                sanitize_fp,
-                fallback_11128_used,
-                &active_acc.uid,
-                conv_seed,
-                step_index,
-                prev_msg_id.as_deref(),
-                catalog_max_out,
-                starved_rescue_used,
-                auto_repair_ctx,
-                now,
-            );
+            let (upstream_body, shape_summary) = if let Some(mut v) = first_parsed.take() {
+                let res = prepare_upstream_body_from_value(
+                    &state,
+                    protocol,
+                    &mut v,
+                    sanitize_fp,
+                    fallback_11128_used,
+                    &active_acc.uid,
+                    conv_seed,
+                    step_index,
+                    prev_msg_id.as_deref(),
+                    catalog_max_out,
+                    starved_rescue_used,
+                    auto_repair_ctx,
+                    now,
+                );
+                drop(v);
+                res
+            } else {
+                let raw_payload = match load_ingested_payload(&ingested).await {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        drop(guard);
+                        return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
+                    }
+                };
+                prepare_upstream_body(
+                    &state,
+                    protocol,
+                    &raw_payload,
+                    sanitize_fp,
+                    fallback_11128_used,
+                    &active_acc.uid,
+                    conv_seed,
+                    step_index,
+                    prev_msg_id.as_deref(),
+                    catalog_max_out,
+                    starved_rescue_used,
+                    auto_repair_ctx,
+                    now,
+                )
+            };
+            let _ = &responses_base_msgs_nonstream;
+            if ingested.total_bytes >= 32 * 1024 {
+                crate::state::trigger_heap_trim();
+            }
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
             // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
@@ -1329,15 +1379,28 @@ async fn ingest_streaming_body(
 
     let mut durable_spool_id: Option<Uuid> = None;
     let mut final_temp_path = spill_path;
+    let mut parsed_json: Option<Value> = None;
     let (model, stream_flag, tools_flag) = if final_temp_path.is_none() {
-        parse_request_meta_from_bytes(&inline_buf, &preview_buf, has_tools)
+        if let Ok(v) = serde_json::from_slice::<Value>(&inline_buf) {
+            let meta = extract_meta_from_value(&v, has_tools);
+            if !state.local_gateway_echo {
+                parsed_json = Some(v);
+            }
+            meta
+        } else {
+            extract_preview_fields(&preview_buf, has_tools)
+        }
     } else {
         let mut parsed_meta = None;
         if let Some(ref p) = final_temp_path {
             if let Ok(bytes) = tokio::fs::read(p).await {
-                // 大请求（> 256KB）必须从完整 JSON 解析 model/stream/tools，
-                // 绝不能仅扫前 16KB preview_buf（否则末尾 "stream":true 丢失会退化为整包缓冲并导致上游 502）
-                parsed_meta = Some(parse_request_meta_from_bytes(&bytes, &preview_buf, has_tools));
+                // 大请求（> 256KB）只做一次完整 JSON 解析，同时供给 model/stream/tools、会话种子与上游转换
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    parsed_meta = Some(extract_meta_from_value(&v, has_tools));
+                    if !state.local_gateway_echo {
+                        parsed_json = Some(v);
+                    }
+                }
                 if let Ok(id) = state.spool.enqueue(&bytes) {
                     durable_spool_id = Some(id);
                     let _ = std::fs::remove_file(p);
@@ -1360,6 +1423,7 @@ async fn ingest_streaming_body(
         } else {
             None
         },
+        parsed_json,
         spool_guard: SpoolFileGuard {
             spool_id: durable_spool_id,
             spool: durable_spool_id.map(|_| state.spool.clone()),
@@ -2073,8 +2137,7 @@ fn extract_text_snippet(content: Option<&Value>, max_bytes: usize) -> String {
 /// 当客户端未传 `X-Session-ID`/`X-Conversation-ID` 时，从首条 `system` 与首条 `user`
 /// 派生稳定的 `d-...` 会话键（自动忽略 `cwd`/`git status`/`current date` 等易变行），
 /// 让 12h 账号粘性与 `prompt_cache_key` 在多轮对话间保持一致。
-fn derive_conversation_seed(raw: &[u8]) -> Option<String> {
-    let v: Value = serde_json::from_slice(raw).ok()?;
+fn derive_conversation_seed_from_value(v: &Value) -> Option<String> {
     let mut sys_part = String::new();
     let mut user_part = String::new();
     if let Some(sys) = v.get("system") {
@@ -2102,6 +2165,11 @@ fn derive_conversation_seed(raw: &[u8]) -> Option<String> {
         return None;
     }
     Some(derive_session_key(&material, "conv").as_str().to_string())
+}
+
+fn derive_conversation_seed(raw: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(raw).ok()?;
+    derive_conversation_seed_from_value(&v)
 }
 
 fn is_content_or_channel_blocked(status: Option<u16>, err_msg: &str) -> bool {
@@ -2148,6 +2216,99 @@ fn is_non_stream_starved(events: &[CanonicalEvent]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn prepare_upstream_body_from_value(
+    state: &AppState,
+    protocol: GatewayProtocol,
+    v: &mut Value,
+    sanitize: bool,
+    relocate_system_fallback: bool,
+    uid: &str,
+    conv_seed: &str,
+    step_index: usize,
+    previous_message_id: Option<&str>,
+    catalog_max_out: Option<i64>,
+    starved_rescue_disable_thinking: bool,
+    auto_repair_context: bool,
+    now: chrono::DateTime<Utc>,
+) -> (Vec<u8>, String) {
+    // 剥离显式分池前缀（cn: / global:），仅透传裸模型名给上游
+    if let Some(m) = v.get("model").and_then(Value::as_str).map(str::to_owned) {
+        let (_, bare) = wb_upstream::split_realm_prefix(&m);
+        if bare != m {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("model".into(), Value::String(bare.to_string()));
+            }
+        }
+    }
+    if protocol == GatewayProtocol::Anthropic {
+        convert_anthropic_request_to_chat(v);
+    } else if protocol == GatewayProtocol::Responses {
+        let stitched = build_responses_messages(state, v, now);
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("input");
+            obj.remove("previous_response_id");
+            if !stitched.is_empty() {
+                obj.insert("messages".into(), Value::Array(stitched));
+            }
+        }
+        convert_responses_request_to_chat(v);
+    }
+    // workbuddy.cn 上游仅接受 stream=true（stream=false 返回 HTTP 400 code 11101）；网关对非流式客户端自动聚合 SSE
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("stream".into(), Value::Bool(true));
+        if !obj.contains_key("stream_options") {
+            obj.insert("stream_options".into(), json!({"include_usage": true}));
+        }
+        // OpenAI 新规范别名 max_completion_tokens -> max_tokens（对齐 Go v3.2.2 translateMaxCompletionTokens）
+        if let Some(alias) = obj.remove("max_completion_tokens") {
+            if !obj.contains_key("max_tokens") {
+                if let Some(n) = alias.as_i64().filter(|&n| n > 0) {
+                    obj.insert("max_tokens".into(), Value::from(n));
+                }
+            }
+        }
+    }
+    clamp_gpt_min_max_tokens(v);
+    normalize_tool_choice(v);
+    // 上游 role 白名单不含 developer（会返回 HTTP 400 code 11128），统一归一为 system
+    normalize_upstream_messages(v);
+    // 工具调用配对三步自愈（受 settings.autoRepairContext 控制）
+    if auto_repair_context {
+        repair_tool_pairing(v);
+    }
+    // DeepSeek 思考开关归一化与多轮 reasoning_content/reasoning 回填
+    normalize_deepseek_thinking_and_backfill(v);
+    // 动态目录输出预算补全与高档位下限保护（对齐 Go output_budget.go）
+    ensure_min_output_budget(v, catalog_max_out);
+    if starved_rescue_disable_thinking {
+        let _ = force_disable_thinking_for_starved_rescue(v);
+    }
+    // 按 JSON 字段语义安全脱敏（仅改写字符串值，避免破坏数值与键名）
+    if sanitize {
+        sanitize_value(v);
+    }
+    // 11128 自愈重试时：把 system/developer 清洗后无损搬迁进首条 user 的 <instructions>
+    if relocate_system_fallback {
+        relocate_system_to_user_fallback(v);
+    }
+    // 国际版 workbuddy.ai 强制首条为 system，否则 11128
+    if auto_repair_context {
+        ensure_leading_system_message(v);
+    }
+    // 修补空 text 段（防 11151）
+    guard_empty_text_parts(v);
+    // 多模型家族（Kimi/GLM/MiniMax/MiMo/Step/Space-Bunny）历史思考字段镜像：reasoning_content -> reasoning
+    wb_upstream::mirror_upstream_reasoning(v);
+    // 剥离客户端 metadata 设备指纹并注入账号隔离的稳定 prompt_cache_key
+    sanitize_metadata_and_inject_cache_key(v, uid, conv_seed);
+    // 补齐官方 CLI 2.181.0 出站字段（cache_retention / reasoning_summary / extra_vars）
+    apply_official_chat_fields(v, DEFAULT_CLI_VERSION_CN, step_index, previous_message_id);
+    let summary = summarize_request_value(v);
+    let bytes = serde_json::to_vec(v).unwrap_or_default();
+    (bytes, summary)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_upstream_body(
     state: &AppState,
     protocol: GatewayProtocol,
@@ -2164,81 +2325,26 @@ fn prepare_upstream_body(
     now: chrono::DateTime<Utc>,
 ) -> (Vec<u8>, String) {
     if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
-        // 剥离显式分池前缀（cn: / global:），仅透传裸模型名给上游
-        if let Some(m) = v.get("model").and_then(Value::as_str).map(str::to_owned) {
-            let (_, bare) = wb_upstream::split_realm_prefix(&m);
-            if bare != m {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("model".into(), Value::String(bare.to_string()));
-                }
-            }
+        let (bytes, summary) = prepare_upstream_body_from_value(
+            state,
+            protocol,
+            &mut v,
+            sanitize,
+            relocate_system_fallback,
+            uid,
+            conv_seed,
+            step_index,
+            previous_message_id,
+            catalog_max_out,
+            starved_rescue_disable_thinking,
+            auto_repair_context,
+            now,
+        );
+        if bytes.is_empty() {
+            (raw.to_vec(), summary)
+        } else {
+            (bytes, summary)
         }
-        if protocol == GatewayProtocol::Anthropic {
-            convert_anthropic_request_to_chat(&mut v);
-        } else if protocol == GatewayProtocol::Responses {
-            let stitched = build_responses_messages(state, &v, now);
-            if let Some(obj) = v.as_object_mut() {
-                obj.remove("input");
-                obj.remove("previous_response_id");
-                if !stitched.is_empty() {
-                    obj.insert("messages".into(), Value::Array(stitched));
-                }
-            }
-            convert_responses_request_to_chat(&mut v);
-        }
-        // workbuddy.cn 上游仅接受 stream=true（stream=false 返回 HTTP 400 code 11101）；网关对非流式客户端自动聚合 SSE
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("stream".into(), Value::Bool(true));
-            if !obj.contains_key("stream_options") {
-                obj.insert("stream_options".into(), json!({"include_usage": true}));
-            }
-            // OpenAI 新规范别名 max_completion_tokens -> max_tokens（对齐 Go v3.2.2 translateMaxCompletionTokens）
-            if let Some(alias) = obj.remove("max_completion_tokens") {
-                if !obj.contains_key("max_tokens") {
-                    if let Some(n) = alias.as_i64().filter(|&n| n > 0) {
-                        obj.insert("max_tokens".into(), Value::from(n));
-                    }
-                }
-            }
-        }
-        clamp_gpt_min_max_tokens(&mut v);
-        normalize_tool_choice(&mut v);
-        // 上游 role 白名单不含 developer（会返回 HTTP 400 code 11128），统一归一为 system
-        normalize_upstream_messages(&mut v);
-        // 工具调用配对三步自愈（受 settings.autoRepairContext 控制）
-        if auto_repair_context {
-            repair_tool_pairing(&mut v);
-        }
-        // DeepSeek 思考开关归一化与多轮 reasoning_content/reasoning 回填
-        normalize_deepseek_thinking_and_backfill(&mut v);
-        // 动态目录输出预算补全与高档位下限保护（对齐 Go output_budget.go）
-        ensure_min_output_budget(&mut v, catalog_max_out);
-        if starved_rescue_disable_thinking {
-            let _ = force_disable_thinking_for_starved_rescue(&mut v);
-        }
-        // 按 JSON 字段语义安全脱敏（仅改写字符串值，避免破坏数值与键名）
-        if sanitize {
-            sanitize_value(&mut v);
-        }
-        // 11128 自愈重试时：把 system/developer 清洗后无损搬迁进首条 user 的 <instructions>
-        if relocate_system_fallback {
-            relocate_system_to_user_fallback(&mut v);
-        }
-        // 国际版 workbuddy.ai 强制首条为 system，否则 11128
-        if auto_repair_context {
-            ensure_leading_system_message(&mut v);
-        }
-        // 修补空 text 段（防 11151）
-        guard_empty_text_parts(&mut v);
-        // 多模型家族（Kimi/GLM/MiniMax/MiMo/Step/Space-Bunny）历史思考字段镜像：reasoning_content -> reasoning
-        wb_upstream::mirror_upstream_reasoning(&mut v);
-        // 剥离客户端 metadata 设备指纹并注入账号隔离的稳定 prompt_cache_key
-        sanitize_metadata_and_inject_cache_key(&mut v, uid, conv_seed);
-        // 补齐官方 CLI 2.181.0 出站字段（cache_retention / reasoning_summary / extra_vars）
-        apply_official_chat_fields(&mut v, DEFAULT_CLI_VERSION_CN, step_index, previous_message_id);
-        let summary = summarize_request_value(&v);
-        let bytes = serde_json::to_vec(&v).unwrap_or_else(|_| raw.to_vec());
-        (bytes, summary)
     } else if sanitize {
         let bytes = sanitize_workbuddy_body(raw, raw.len().max(16 * 1024 * 1024))
             .unwrap_or_else(|_| raw.to_vec());
@@ -2474,22 +2580,18 @@ fn record_gateway_failure(
     rt.sync_account_pool();
 }
 
-fn parse_request_meta_from_bytes(full: &[u8], preview: &[u8], has_tools: bool) -> (String, bool, bool) {
-    if let Ok(v) = serde_json::from_slice::<Value>(full) {
-        let m = v
-            .get("model")
-            .and_then(|x| x.as_str())
-            .unwrap_or("claude-sonnet-4-5")
-            .to_string();
-        let s = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
-        let t = v
-            .get("tools")
-            .and_then(|x| x.as_array())
-            .is_some_and(|a| !a.is_empty());
-        (m, s, t || has_tools)
-    } else {
-        extract_preview_fields(preview, has_tools)
-    }
+fn extract_meta_from_value(v: &Value, has_tools: bool) -> (String, bool, bool) {
+    let m = v
+        .get("model")
+        .and_then(|x| x.as_str())
+        .unwrap_or("claude-sonnet-4-5")
+        .to_string();
+    let s = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+    let t = v
+        .get("tools")
+        .and_then(|x| x.as_array())
+        .is_some_and(|a| !a.is_empty());
+    (m, s, t || has_tools)
 }
 
 fn extract_preview_fields(preview: &[u8], has_tools: bool) -> (String, bool, bool) {

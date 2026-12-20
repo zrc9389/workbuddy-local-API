@@ -51,6 +51,18 @@ pub const DELETION_JOURNAL_KV_KEY: &str = "deletion_journal/pending";
 pub const RUNTIME_KV_KEY: &str = "control/runtime_v4";
 pub const POOL_STICKY_KV_KEY: &str = "pool/sticky_v4";
 pub const MOBILE_DEVICES_KV_KEY: &str = "mobile/devices_v4";
+
+static HEAP_TRIM_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn register_heap_trim_hook(f: fn()) {
+    let _ = HEAP_TRIM_HOOK.set(f);
+}
+
+pub fn trigger_heap_trim() {
+    if let Some(f) = HEAP_TRIM_HOOK.get() {
+        f();
+    }
+}
 pub const MAX_LOGS: usize = 5000;
 pub const LOG_RETENTION_HOURS: i64 = 24;
 pub const MAX_ROUTING_RECENT: usize = 30;

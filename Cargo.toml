@@ -33,6 +33,8 @@ hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
 libc = "0.2"
+libmimalloc-sys = { version = "=0.1.49", default-features = false, features = ["extended"] }
+mimalloc = { version = "0.1", default-features = false }
 p256 = { version = "0.13", features = ["arithmetic", "ecdsa", "expose-field"] }
 parking_lot = "0.12"
 pbkdf2 = "0.12"
