@@ -449,6 +449,55 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .collect();
     let accounts = rt.data.accounts.clone();
     let total_accounts = accounts.len();
+    let accounts_json: Vec<Value> = accounts
+        .iter()
+        .map(|acc| {
+            let mut v = serde_json::to_value(acc).unwrap_or_else(|_| json!({}));
+            let mut model_cds: Vec<Value> = rt
+                .pool
+                .accounts
+                .get(&acc.uid)
+                .map(|p| {
+                    let mut rows: Vec<(&String, &chrono::DateTime<Utc>)> = p
+                        .model_cooldowns
+                        .iter()
+                        .filter(|(_, until)| **until > now)
+                        .collect();
+                    rows.sort_by_key(|(_, until)| **until);
+                    rows.into_iter()
+                        .map(|(model, until)| {
+                            json!({
+                                "model": model,
+                                "until": until,
+                                "until_cst": crate::state::cst_now_dt(*until).format("%m-%d %H:%M:%S").to_string(),
+                                "until_ms": until.timestamp_millis(),
+                                "remaining_sec": (*until - now).num_seconds().max(0),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(obj) = v.as_object_mut() {
+                if let Some(until) = acc.cooldown_until.filter(|u| *u > now) {
+                    obj.insert(
+                        "cooldown_until_cst".into(),
+                        json!(crate::state::cst_now_dt(until).format("%m-%d %H:%M:%S").to_string()),
+                    );
+                    obj.insert(
+                        "cooldown_remaining_sec".into(),
+                        json!((until - now).num_seconds().max(0)),
+                    );
+                } else {
+                    obj.insert("cooldown_remaining_sec".into(), json!(0));
+                }
+                obj.insert(
+                    "model_cooldowns".into(),
+                    Value::Array(std::mem::take(&mut model_cds)),
+                );
+            }
+            v
+        })
+        .collect();
     let available_accounts = accounts
         .iter()
         .filter(|a| a.status == "healthy" || a.force_enabled)
@@ -469,7 +518,8 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
 
     json!({
         "revision": rt.data.revision,
-        "accounts": accounts,
+        "server_now_ms": now.timestamp_millis(),
+        "accounts": accounts_json,
         "total_accounts": total_accounts,
         "available_accounts": available_accounts,
         "requests_24h": req_24h,

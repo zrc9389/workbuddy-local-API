@@ -126,6 +126,7 @@
     settingsTab: 'basic',
     settingsDirty: false,
     settingsBaseline: null,
+    lockSettingsInputs: false,
     verTimer: null,
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true,
@@ -174,6 +175,7 @@
         usageRange: state.usageRange,
         ptsHeroRange: state.ptsHeroRange,
         ptsDrawerRange: state.ptsDrawerRange,
+        lockSettingsInputs: !!state.lockSettingsInputs,
         sidebarFold: document.body.classList.contains('fold')
       }).catch(() => {});
     }, 300);
@@ -188,7 +190,8 @@
   let lastNavCount = -1;
   const computeAccSig = () => state.accounts.map(a => {
     const hSig = Array.isArray(a.hourly_24h) ? a.hourly_24h.map(b => `${b?.ok || 0}/${b?.failed || 0}`).join(',') : '';
-    return `${a.uid}:${a.s}:${a.credit}:${a.ok}:${a.bad}:${a.ping}:${a.nodeId}:${a.bonus}:${hSig}`;
+    const cdCnt = (a.cooldownRemainingSec > 0 ? 1 : 0) + ':' + (Array.isArray(a.modelCooldowns) ? a.modelCooldowns.length : 0);
+    return `${a.uid}:${a.s}:${a.credit}:${a.ok}:${a.bad}:${a.ping}:${a.nodeId}:${a.bonus}:${cdCnt}:${hSig}`;
   }).join('|');
   const computeHostSig = () => `${state.host.cpu.join(',')}|${state.host.mem.join(',')}|${state.host.up.join(',')}|${state.host.down.join(',')}`;
   const computeExitSig = () => `${state.nodeSub}|${state.hideTimeoutNodes}|${ALL_NODES.map(n => `${n[3]}:${n[0]}:${n[1]}:${n[4]}`).join(',')}|${state.accounts.map(a => `${a.uid}:${a.nodeId}:${a.ping}`).join(',')}`;
@@ -378,6 +381,7 @@
         if (pf.usageRange === '6H' || pf.usageRange === '24H') state.usageRange = pf.usageRange;
         if (pf.ptsHeroRange === '7D' || pf.ptsHeroRange === '30D') state.ptsHeroRange = pf.ptsHeroRange;
         if (pf.ptsDrawerRange === '7D' || pf.ptsDrawerRange === '30D') state.ptsDrawerRange = pf.ptsDrawerRange;
+        if (typeof pf.lockSettingsInputs === 'boolean') state.lockSettingsInputs = pf.lockSettingsInputs;
         if (typeof pf.sidebarFold === 'boolean') document.body.classList.toggle('fold', pf.sidebarFold);
       }
 
@@ -445,7 +449,11 @@
             hist30,
             dailyCredits: (a.daily_credits && typeof a.daily_credits === 'object') ? a.daily_credits : {},
             hourly_24h: Array.isArray(a.hourly_24h) ? a.hourly_24h : [],
-            history: a.notes || ''
+            history: a.notes || '',
+            cooldownUntil: a.cooldown_until || null,
+            cooldownUntilCst: a.cooldown_until_cst || '',
+            cooldownRemainingSec: Number(a.cooldown_remaining_sec || 0),
+            modelCooldowns: Array.isArray(a.model_cooldowns) ? a.model_cooldowns : []
           };
         });
       }
@@ -2875,7 +2883,7 @@
           <button type="button" class="${state.accFilter === 'ok' ? 'on' : ''}" data-acc-filter="ok" id="people-ok-btn">正常 ${t.available}</button>
         </div>
         <div class="toolbar-right">
-          <label class="search-box">${icon('find', 14)}<input id="acc-search" type="search" value="${esc(state.accQuery)}" placeholder="搜索账号或节点"></label>
+          <label class="search-box">${icon('find', 14)}<input id="acc-search" type="search" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(state.accQuery)}" placeholder="搜索账号或节点"></label>
           <button class="btn${state.accSort === 'credit' && state.accDir === 1 ? ' sort-ico-rev' : ''}" id="acc-sort-btn" data-action="acc-sort">${icon('sort', 14)}<span id="acc-sort-label">${state.accSort === 'credit' ? (state.accDir === 1 ? '积分升序' : '积分降序') : '按积分'}</span></button>
         </div>
       </div>
@@ -2957,7 +2965,7 @@
         <div class="sub-link-pills">
           ${SUB_LINKS.map(s => `<button type="button" class="s-chip ${curSub === s.id ? 'on' : ''}" data-node-sub="${s.id}">${icon('link', 13)}${esc(s.name)}</button>`).join('')}
         </div>
-        <label class="search-box">${icon('find', 14)}<input id="node-search" type="search" value="${esc(state.nodeQuery)}" placeholder="搜索节点或账号"></label>
+        <label class="search-box">${icon('find', 14)}<input id="node-search" type="search" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(state.nodeQuery)}" placeholder="搜索节点或账号"></label>
       </div>
 
       <div class="node-grid" id="node-grid-host">${cardsHtml}</div>
@@ -2981,7 +2989,6 @@
             <div class="model-mark" style="color:${m.color}">${esc((m.name || m.id || 'M')[0])}</div>
             <div style="min-width:0"><h3 class="fade-trunc" style="font-size:15px">${esc(m.name)}</h3></div>
           </div>
-          <span class="tier-tag">${esc(m.tier)}</span>
         </div>
         <div class="model-specs">
           <div class="spec-box"><span>上下文</span><b>${esc(m.ctx)}</b></div>
@@ -3367,6 +3374,7 @@
 
   function renderSettings(dir = '') {
     const s = state.settings;
+    const locked = !!state.lockSettingsInputs;
     const root = $('view-settings');
     if (!root.querySelector('.settings-subnav')) {
       root.innerHTML = `
@@ -3406,8 +3414,8 @@
             <section class="panel set-card stagger" style="--i:0">
               <div class="set-card-head"><div><h3>配额保护与订阅</h3></div></div>
               <div class="form-grid">
-                <label class="field"><div class="field-label"><span class="tip-label" data-tip="当账号已知余额低于该阈值时自动标记为低额保护，优先暂停普通推理消耗。">低额退池阈值</span></div><div class="input-wrap"><input id="s-threshold" data-set-input="1" type="number" min="0" value="${s.threshold}"></div></label>
-                <label class="field"><div class="field-label"><span class="tip-label" data-tip="后台自动拉取并同步所有已配置代理订阅节点列表的间隔小时数。">订阅刷新周期（小时）</span><small class="muted">自动同步</small></div><div class="input-wrap"><input id="s-refresh" data-set-input="1" type="number" min="1" value="${s.refreshHours}"></div></label>
+                <label class="field"><div class="field-label"><span class="tip-label" data-tip="当账号已知余额低于该阈值时自动标记为低额保护，优先暂停普通推理消耗。">低额退池阈值</span></div>${locked ? `<div class="input-wrap input-readonly"><span class="mono">${esc(String(s.threshold))}</span></div>` : `<div class="input-wrap"><input id="s-threshold" data-set-input="1" type="number" min="0" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.threshold}"></div>`}</label>
+                <label class="field"><div class="field-label"><span class="tip-label" data-tip="后台自动拉取并同步所有已配置代理订阅节点列表的间隔小时数。">订阅刷新周期（小时）</span><small class="muted">自动同步</small></div>${locked ? `<div class="input-wrap input-readonly"><span class="mono">${esc(String(s.refreshHours))}</span></div>` : `<div class="input-wrap"><input id="s-refresh" data-set-input="1" type="number" min="1" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.refreshHours}"></div>`}</label>
               </div>
             </section>
             <section class="panel set-card stagger" style="--i:1">
@@ -3415,6 +3423,10 @@
               <div class="toggle-row">
                 <div><b class="tip-label" style="font-size:13.5px" data-tip="开启后系统将在每日官方时间窗内按随机抽签计划自动执行签到、旅行及成长任务。">自动执行每日任务</b></div>
                 <button type="button" role="switch" aria-checked="${s.dailyTasks}" class="switch-ui" data-action="toggle-daily"><i></i></button>
+              </div>
+              <div class="toggle-row" style="margin-top:8px">
+                <div><b class="tip-label" style="font-size:13.5px" data-tip="开启后隐藏并移除设置页内全部可编辑输入框，防止 Chrome 等浏览器自动填充；需要修改参数时再关闭此开关。">禁用输入框（防自动填充）</b></div>
+                <button type="button" role="switch" aria-checked="${locked}" class="switch-ui" data-action="toggle-lock-inputs"><i></i></button>
               </div>
             </section>
           </div>
@@ -3440,12 +3452,12 @@
                   </div>
                   <div class="limit-big-wrap">
                     <div class="limit-big-val" id="${c.id}-disp">${isInf ? INF_SVG : `${sliderVal} <small>${c.unit}</small>`}</div>
-                    <div class="limit-num-box">
-                      <input id="${c.id}" type="number" min="${c.min}" max="${c.max}" step="${c.step}" value="${sliderVal}" data-limit-input="${c.id}" aria-label="${c.label}">
-                    </div>
+                    ${locked ? '' : `<div class="limit-num-box">
+                      <input id="${c.id}" type="number" min="${c.min}" max="${c.max}" step="${c.step}" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${sliderVal}" data-limit-input="${c.id}" aria-label="${c.label}">
+                    </div>`}
                   </div>
                   <div class="ruler-slider-wrap">
-                    <input class="range-slider" id="${c.id}-rng" style="--pct:${pct}%" type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${sliderVal}" data-limit-range="${c.id}">
+                    <input class="range-slider" id="${c.id}-rng" style="--pct:${pct}%" type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${sliderVal}" data-limit-range="${c.id}"${locked ? ' disabled' : ''}>
                     <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(11)}</div>
                   </div>
                 </article>
@@ -3453,14 +3465,18 @@
             }).join('')}
           </div>
           <section class="panel set-card stagger" style="--i:6">
-            <div class="set-card-head"><div><h3>面板访问密钥修改</h3></div></div>
-            <div class="form-grid">
-              <label class="field"><div class="field-label"><span class="tip-label" data-tip="用于校验身份的现有控制台访问密钥。">当前访问密钥</span></div><div class="input-wrap"><input id="s-cur-pwd" type="password" autocomplete="current-password" placeholder="输入当前密钥"></div></label>
-              <label class="field"><div class="field-label"><span class="tip-label" data-tip="新的控制台访问密钥（至少 6 位），修改后立即生效。">新访问密钥（至少 6 位）</span></div><div class="input-wrap"><input id="s-new-pwd" type="password" autocomplete="new-password" placeholder="输入新密钥"></div></label>
-            </div>
-            <div style="display:flex;justify-content:flex-end;margin-top:12px">
-              <button type="button" class="btn btn-sm" data-action="change-admin-password">更新访问密钥</button>
-            </div>
+            <div class="set-card-head"><div><h3>面板访问密钥修改</h3></div>${locked ? pill('已锁定', 's4') : ''}</div>
+            ${locked ? `
+              <div class="input-wrap input-readonly"><span class="muted">已隐藏访问密钥输入框 · 关闭顶部「禁用输入框」开关后可修改</span></div>
+            ` : `
+              <div class="form-grid">
+                <label class="field"><div class="field-label"><span class="tip-label" data-tip="用于校验身份的现有控制台访问密钥。">当前访问密钥</span></div><div class="input-wrap"><input id="s-cur-pwd" type="password" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="输入当前密钥"></div></label>
+                <label class="field"><div class="field-label"><span class="tip-label" data-tip="新的控制台访问密钥（至少 6 位），修改后立即生效。">新访问密钥（至少 6 位）</span></div><div class="input-wrap"><input id="s-new-pwd" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" placeholder="输入新密钥"></div></label>
+              </div>
+              <div style="display:flex;justify-content:flex-end;margin-top:12px">
+                <button type="button" class="btn btn-sm" data-action="change-admin-password">更新访问密钥</button>
+              </div>
+            `}
           </section>
           <div class="set-foot-bar">
             <div class="hold-group">
@@ -3487,11 +3503,11 @@
             <section class="panel set-card stagger" style="--i:1">
               <div class="set-card-head">
                 <div><h3><span class="tip-label" data-tip="安卓客户端连接的 TLS 1.3 公网监听地址（默认 27864 端口）。">安卓端接入地址</span></h3></div>
-                ${!s.endpointEditing ? `<div style="display:flex;gap:6px"><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(effEndpoint)}">复制</button><button type="button" class="btn btn-sm" data-action="edit-mobile-endpoint">修改</button></div>` : ''}
+                ${!( !locked && s.endpointEditing ) ? `<div style="display:flex;gap:6px"><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(effEndpoint)}">复制</button>${locked ? '' : '<button type="button" class="btn btn-sm" data-action="edit-mobile-endpoint">修改</button>'}</div>` : ''}
               </div>
-              ${s.endpointEditing ? `
+              ${!locked && s.endpointEditing ? `
                 <div style="display:grid;gap:10px">
-                  <div class="input-wrap"><input id="mobile-public-endpoint" type="url" value="${esc(effEndpoint)}" placeholder="https://45.135.162.53:27864"></div>
+                  <div class="input-wrap"><input id="mobile-public-endpoint" type="url" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(effEndpoint)}" placeholder="https://45.135.162.53:27864"></div>
                   <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
                     <button type="button" class="btn btn-sm" data-action="cancel-mobile-endpoint">取消</button>
                     <button type="button" class="btn btn-sm" data-action="restore-mobile-endpoint">恢复自动</button>
@@ -3992,6 +4008,66 @@
     }, startDelay);
   }
 
+  function formatCooldownRemain(sec) {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    if (s >= 3600) {
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      return `${h}h ${String(m).padStart(2, '0')}m ${String(r).padStart(2, '0')}s`;
+    }
+    if (s >= 60) {
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${m}m ${String(r).padStart(2, '0')}s`;
+    }
+    return `${s}s`;
+  }
+
+  function formatCooldownState(a) {
+    const hasGlobal = !!(a?.cooldownUntil && Number(a.cooldownRemainingSec || 0) > 0);
+    const list = Array.isArray(a?.modelCooldowns)
+      ? a.modelCooldowns.filter(x => x && x.model && Number(x.remaining_sec ?? 0) > 0)
+      : [];
+    const totalCount = (hasGlobal ? 1 : 0) + list.length;
+    const summary = totalCount > 0 ? (list.length ? `${list.length} 个模型` : '全账号冷却') : '无冷却';
+    if (!totalCount) {
+      return {
+        summary,
+        html: '<div class="muted" style="font-size:12px;padding:4px 0">暂无冷却中的模型</div>'
+      };
+    }
+    const rows = [];
+    if (hasGlobal) {
+      const exp = a.cooldownUntilCst || String(a.cooldownUntil).slice(5, 19).replace('T', ' ');
+      rows.push(`<div class="cd-row is-global">
+        <span class="cd-model">全账号冷却</span>
+        <span class="cd-meta mono"><b class="cd-exp">${esc(exp)}</b><em class="cd-rem">${formatCooldownRemain(a.cooldownRemainingSec)}</em></span>
+      </div>`);
+    }
+    list.forEach(item => {
+      const exp = item.until_cst || (item.until ? String(item.until).slice(5, 19).replace('T', ' ') : '—');
+      rows.push(`<div class="cd-row">
+        <span class="cd-model mono fade-trunc" title="${esc(item.model)}">${esc(item.model)}</span>
+        <span class="cd-meta mono"><b class="cd-exp">${esc(exp)}</b><em class="cd-rem">${formatCooldownRemain(item.remaining_sec)}</em></span>
+      </div>`);
+    });
+    return { summary, html: `<div class="cd-list">${rows.join('')}</div>` };
+  }
+
+  function updateAccountDrawerCooldowns(a) {
+    if (!a) return;
+    const sumEl = $('acc-cd-summary');
+    const bodyEl = $('acc-drawer-cooldown-body');
+    if (!sumEl && !bodyEl) return;
+    const st = formatCooldownState(a);
+    if (sumEl && sumEl.textContent !== st.summary) sumEl.textContent = st.summary;
+    if (bodyEl && bodyEl.innerHTML !== st.html) {
+      bodyEl.innerHTML = st.html;
+      refreshOverflowFades(bodyEl);
+    }
+  }
+
   function openAccountDrawer(idx) {
     const a = getAcc(idx);
     if (!a) return;
@@ -4003,6 +4079,7 @@
     const lowQ = isAccLowQuota(a);
     const curRng = state.accDrawerRange === '30D' ? '30D' : '7D';
     const trend = buildAccountCreditTrend(a, curRng);
+    const cdState = formatCooldownState(a);
     openDrawer(a.name, `
       <div class="drawer-stats">
         <div class="d-stat"><span>剩余积分</span><b class="${lowQ ? 'amber' : ''}">${fmtAccCredit(a)}</b></div>
@@ -4039,11 +4116,16 @@
         <div class="kv-row"><span>账号 UID</span><b class="mono">${esc(a.uid)}</b></div>
         <div class="kv-row"><span>最近活跃</span><b>${esc(a.time || '—')}</b></div>
         <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
-          <div class="input-wrap" style="flex:1"><input id="acc-notes-input" type="text" value="${esc(a.history || '')}" placeholder="添加账号备注"></div>
+          <div class="input-wrap" style="flex:1"><input id="acc-notes-input" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(a.history || '')}" placeholder="添加账号备注"></div>
           <button type="button" class="btn btn-sm" data-action="save-acc-notes" data-acc-id="${a.i}">保存备注</button>
         </div>
       </div>
+      <div class="d-card" id="acc-drawer-cooldown-card">
+        <div class="d-card-head"><span>冷却模型与到期时间</span><span class="mono muted" id="acc-cd-summary">${esc(cdState.summary)}</span></div>
+        <div id="acc-drawer-cooldown-body">${cdState.html}</div>
+      </div>
     `, {
+      _accUid: a.uid,
       avatar: icon('people', 16),
       pill: pill(STATES[a.s], 's' + a.s),
       foot: `<div style="display:flex;gap:8px;width:100%;justify-content:space-between;flex-wrap:wrap">
@@ -4086,7 +4168,7 @@
               </button>
             </div>
           </div>
-          <label class="field"><div class="field-label"><span>账号备注名</span></div><div class="input-wrap"><input id="oauth-acc-name" type="text" placeholder="留空自动使用账号昵称"></div></label>
+          <label class="field"><div class="field-label"><span>账号备注名</span></div><div class="input-wrap"><input id="oauth-acc-name" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="留空自动使用账号昵称"></div></label>
           <div>
             <div class="field-label" style="margin-bottom:6px"><span>绑定出口节点（直接点选）</span><span class="mono muted" style="font-size:11px">${freeNodes.length} 个空闲</span></div>
             <div class="oauth-node-chips">${nodeChips}</div>
@@ -4521,8 +4603,8 @@
         </div>
         ${isEditing ? `
           <div style="display:grid;gap:8px;padding-top:8px;border-top:1px solid var(--border)">
-            <div class="input-wrap"><input id="sub-edit-name-${esc(s.id)}" type="text" value="${esc(s.name)}" placeholder="订阅名称"></div>
-            <div class="input-wrap"><input id="sub-edit-url-${esc(s.id)}" type="url" value="${esc(s.url || '')}" placeholder="订阅 URL（留空保持原内容）"></div>
+            <div class="input-wrap"><input id="sub-edit-name-${esc(s.id)}" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(s.name)}" placeholder="订阅名称"></div>
+            <div class="input-wrap"><input id="sub-edit-url-${esc(s.id)}" type="url" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(s.url || '')}" placeholder="订阅 URL（留空保持原内容）"></div>
             <div style="display:flex;justify-content:flex-end;gap:6px">
               <button type="button" class="btn btn-sm" data-action="cancel-edit-sub">取消</button>
               <button type="button" class="btn-primary btn-sm" data-action="save-sub" data-sub-id="${esc(s.id)}" data-sub-rev="${s.revision || 1}">保存</button>
@@ -4550,8 +4632,8 @@
       </div>
       <div class="d-card" style="display:grid;gap:12px">
         <div class="d-card-head" style="margin-bottom:0"><span>新增订阅或导入节点</span></div>
-        <label class="field"><div class="field-label"><span>订阅名称</span></div><div class="input-wrap"><input id="sub-add-name" type="text" placeholder="例如：香港备用线路"></div></label>
-        <label class="field"><div class="field-label"><span>订阅 URL（可选）</span></div><div class="input-wrap"><input id="sub-add-url" type="url" placeholder="https://example.com/sub"></div></label>
+        <label class="field"><div class="field-label"><span>订阅名称</span></div><div class="input-wrap"><input id="sub-add-name" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="例如：香港备用线路"></div></label>
+        <label class="field"><div class="field-label"><span>订阅 URL（可选）</span></div><div class="input-wrap"><input id="sub-add-url" type="url" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="https://example.com/sub"></div></label>
         <label class="field"><div class="field-label"><span>或直接粘贴节点列表（URI/YAML/Base64）</span></div><textarea id="sub-add-content" class="d-textarea" style="min-height:84px" placeholder="vless://... / trojan://... / Clash YAML"></textarea></label>
         <button type="button" class="btn-primary btn-sm" data-action="submit-add-sub">添加订阅 / 节点</button>
       </div>
@@ -5713,6 +5795,17 @@
         if (ph) ph.innerHTML = pill(state.settings.dailyTasks ? '已开启' : '已暂停', state.settings.dailyTasks ? 's0' : 's4');
         syncSettingsDirtyUi();
       }
+      else if (act === 'toggle-lock-inputs') {
+        if (!state.lockSettingsInputs) {
+          Object.assign(state.settings, computeSettingsFormNormalized());
+        }
+        state.lockSettingsInputs = !state.lockSettingsInputs;
+        if (state.lockSettingsInputs) state.settings.endpointEditing = false;
+        persistPreferences();
+        renderSettings();
+        syncSettingsDirtyUi();
+        sonner(state.lockSettingsInputs ? '已禁用并隐藏设置页输入框（防止自动填充）' : '已恢复设置页输入框');
+      }
       else if (act === 'save-all-settings') {
         const norm = computeSettingsFormNormalized();
         Object.assign(state.settings, norm);
@@ -5774,6 +5867,7 @@
         }).catch(err => sonner(err.message, 'error'));
       }
       else if (act === 'edit-mobile-endpoint') {
+        if (state.lockSettingsInputs) { sonner('请先关闭「禁用输入框」开关', 'error'); return; }
         state.settings.endpointEditing = true;
         renderSettings();
         setTimeout(() => $('mobile-public-endpoint')?.focus(), 40);
@@ -6435,7 +6529,11 @@
             creditsEstimated: Boolean(a.credits_estimated || a.source === '估算'),
             hist7, hist30,
             dailyCredits: (a.daily_credits && typeof a.daily_credits === 'object') ? a.daily_credits : {},
-            hourly_24h: Array.isArray(a.hourly_24h) ? a.hourly_24h : [], history: a.notes || ''
+            hourly_24h: Array.isArray(a.hourly_24h) ? a.hourly_24h : [], history: a.notes || '',
+            cooldownUntil: a.cooldown_until || null,
+            cooldownUntilCst: a.cooldown_until_cst || '',
+            cooldownRemainingSec: Number(a.cooldown_remaining_sec || 0),
+            modelCooldowns: Array.isArray(a.model_cooldowns) ? a.model_cooldowns : []
           };
         });
       }
@@ -6524,6 +6622,11 @@
         if (snap.maintenance.server_cst_date) state.maintMeta.server_cst_date = snap.maintenance.server_cst_date;
       }
       drawMenu(false);
+      const openAccUid = $('drawer')?.open ? drawerStack[drawerStack.length - 1]?.opts?._accUid : null;
+      if (openAccUid) {
+        const freshAcc = state.accounts.find(a => a.uid === openAccUid);
+        if (freshAcc) updateAccountDrawerCooldowns(freshAcc);
+      }
       const setTxtDiff = (id, val, rawNum = null) => {
         const el = $(id);
         if (!el) return;

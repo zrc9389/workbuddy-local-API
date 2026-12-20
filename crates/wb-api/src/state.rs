@@ -317,8 +317,8 @@ pub fn task_window_state(key: &str, now: DateTime<Utc>) -> (bool, bool) {
     match key {
         "checkin" | "activity" => (mins >= 7 * 60 + 30 && mins <= 22 * 60 + 30, false),
         "travel" => {
-            let sys = mins >= 7 * 60 + 30 && mins <= 11 * 60 + 30;
-            let rec = mins >= 15 * 60 + 30 && mins <= 22 * 60 + 30;
+            let sys = mins >= 6 * 60 + 30 && mins <= 12 * 60 + 30;
+            let rec = mins >= 14 * 60 && mins <= 23 * 60 + 15;
             (sys, rec)
         }
         "growth" => (mins >= 90 && mins <= 23 * 60 + 59, false),
@@ -1556,12 +1556,12 @@ impl ControlRuntime {
                     t.off_win = "06:00–23:30".into();
                     t.owl = 25.0;
                     t.oww = 72.9;
-                    t.sys_win = "07:30–11:30".into();
-                    t.wl = 31.25;
-                    t.ww = 16.7;
-                    t.rec_win = Some("15:30–22:30".into());
-                    t.rec_wl = Some(64.6);
-                    t.rec_ww = Some(29.2);
+                    t.sys_win = "06:30–12:30".into();
+                    t.wl = 27.1;
+                    t.ww = 25.0;
+                    t.rec_win = Some("14:00–23:15".into());
+                    t.rec_wl = Some(58.3);
+                    t.rec_ww = Some(38.5);
                 }
                 "growth" => {
                     t.name = "成长任务".into();
@@ -1976,6 +1976,7 @@ impl ControlRuntime {
             entry.credits_expiring_soon = expiring_soon;
             entry.hourly_24h = hourly;
             entry.today_bonus = acc.today_bonus.round() as i64;
+            entry.model_cooldowns.retain(|_, until| now < *until);
         }
         self.pool
             .accounts
@@ -2135,7 +2136,7 @@ impl ControlRuntime {
             let (start_min, end_min, rec_offset_min) = match t.key.as_str() {
                 "token" => (9 * 60i64, 22 * 60, 0i64),
                 "checkin" | "activity" => (7 * 60 + 30, 22 * 60, 0),
-                "travel" => (7 * 60 + 30, 11 * 60 + 20, 8 * 60),
+                "travel" => (6 * 60 + 30, 12 * 60 + 20, 8 * 60),
                 "growth" => (90, 23 * 60 + 40, 0),
                 "night" | "blackcat" => {
                     if cst_hour < 7 {
@@ -3334,11 +3335,18 @@ mod state_tests {
         assert!(!task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 19, 15, 5, 0).unwrap()).0); // 23:05 CST
         assert!(!task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 18, 22, 45, 0).unwrap()).0); // 06:45 CST
 
-        // Travel sys window lit at 09:30 CST
+        // Travel sys window lit at 09:30 CST (widened 06:30-12:30 / rec 14:00-23:15)
         let travel_m = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
         assert_eq!(travel_m.name, "猫猫旅行状态");
+        assert_eq!(travel_m.sys_win, "06:30–12:30");
+        assert_eq!(travel_m.rec_win.as_deref(), Some("14:00–23:15"));
         assert!(travel_m.sys_lit);
         assert!(!travel_m.rec_lit);
+        assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 18, 22, 45, 0).unwrap()), (true, false)); // 06:45 CST
+        assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 19, 4, 15, 0).unwrap()), (true, false)); // 12:15 CST
+        assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 19, 6, 15, 0).unwrap()), (false, true)); // 14:15 CST
+        assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 19, 15, 0, 0).unwrap()), (false, true)); // 23:00 CST
+        assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 19, 15, 20, 0).unwrap()), (false, false)); // 23:20 CST
 
         // Travel out of both windows at 13:00 CST -> neither lit
         rt.evaluate_task_windows(now_midday);
@@ -3441,9 +3449,16 @@ mod state_tests {
         a.session_dead_streak = 2;
         rt.data.accounts.push(a);
         rt.sync_account_pool();
+        let entry = rt.pool.accounts.get_mut("u_cd").unwrap();
+        entry.model_cooldowns.insert("expired-model".into(), Utc::now() - chrono::Duration::seconds(1));
+        entry.model_cooldowns.insert("active-model".into(), Utc::now() + chrono::Duration::seconds(120));
+        rt.sync_account_pool();
         let after = &rt.data.accounts[0];
         assert_eq!(after.status, "healthy");
         assert!(after.cooldown_until.is_none());
         assert_eq!(after.session_dead_streak, 0);
+        let cds = &rt.pool.accounts.get("u_cd").unwrap().model_cooldowns;
+        assert!(!cds.contains_key("expired-model"));
+        assert!(cds.contains_key("active-model"));
     }
 }
