@@ -2272,19 +2272,47 @@
     return { values, labels, axisLabels, hasHist, color };
   }
 
-  /* 可中断 WAAPI FLIP：统一为纯水平/空间方块位移动画（与「全部 → 需关注」完全一致：无上跳、无透明度闪烁、无缩放） */
+  /* 统一双相方块切换引擎：
+     - 有重叠卡片（如「全部 → 需关注」「升序 ↔ 降序」「全部订阅 → 单机场」）：保留卡片 FLIP 实距滑行，新增卡片按同轴大位移滑入。
+     - 零重叠卡片（如「需关注 ↔ 正常」「赔钱机场 ↔ 一元机场」）：保留视口内旧卡片退出层，与新卡片同步跨容器宽双向滑行（无渐隐、无上跳、rAF 同步首帧防 92 节点掉帧）。 */
   function flipReorderGrid(hostEl, itemSelector, keyAttr, nextHtml, silent = false, slideDir = 0) {
     if (!hostEl) return;
+    const prevExit = hostEl.querySelector(':scope > .grid-exit-layer');
+    const clearExitArtifacts = () => {
+      hostEl.querySelectorAll(':scope > .grid-exit-layer').forEach(g => g.remove());
+      hostEl.style.minHeight = '';
+    };
     if (!silent && hostEl._slideAnim) { try { hostEl._slideAnim.cancel(); } catch {} hostEl._slideAnim = null; }
-    const oldEls = [...hostEl.querySelectorAll(itemSelector)];
+    const token = (hostEl._flipToken = (hostEl._flipToken || 0) + 1);
+    const dir = slideDir < 0 ? -1 : 1;
+    const vpTop = -140;
+    const vpBot = (window.innerHeight || 900) + 140;
+    const hostRect = hostEl.getBoundingClientRect();
+    const prevH = hostEl.offsetHeight;
+    const oldEls = [...hostEl.querySelectorAll(`:scope > ${itemSelector}`)];
     const firstRects = new Map();
+    const oldVisible = [];
     oldEls.forEach(el => {
       const k = el.getAttribute(keyAttr);
-      if (k != null) firstRects.set(k, el.getBoundingClientRect());
+      const r = el.getBoundingClientRect();
+      if (k != null) firstRects.set(k, r);
+      if (r.width > 0 && r.height > 0 && r.bottom >= vpTop && r.top <= vpBot && oldVisible.length < 24) {
+        oldVisible.push({
+          k,
+          left: r.left - hostRect.left,
+          top: r.top - hostRect.top,
+          width: r.width,
+          height: r.height,
+          html: el.outerHTML
+        });
+      }
       if (el._flipAnim) { try { el._flipAnim.cancel(); } catch {} el._flipAnim = null; }
       el.style.transition = '';
       el.style.transform = '';
     });
+    if (prevExit) prevExit.remove();
+    hostEl.style.minHeight = '';
+
     const tpl = document.createElement('div');
     tpl.innerHTML = nextHtml;
     const nextNodes = [...tpl.children];
@@ -2295,9 +2323,11 @@
     }
     const parentView = hostEl.closest('.view');
     if (parentView) parentView.classList.remove('entering');
+
     const oldMap = new Map(oldEls.map(el => [el.getAttribute(keyAttr), el]));
     const nextSet = new Set();
     const enteringSet = new Set();
+    let overlapCount = 0;
     nextNodes.forEach(nEl => {
       nEl.classList.remove('stagger', 'morph-item');
       const k = nEl.getAttribute(keyAttr);
@@ -2305,6 +2335,7 @@
       nextSet.add(k);
       const prev = oldMap.get(k);
       if (prev) {
+        overlapCount += 1;
         prev.classList.remove('stagger', 'morph-item');
         if (prev.className !== nEl.className) prev.className = nEl.className;
         if (prev.innerHTML !== nEl.innerHTML) prev.innerHTML = nEl.innerHTML;
@@ -2321,40 +2352,124 @@
         el.remove();
       }
     });
-    const liveEls = [...hostEl.querySelectorAll(itemSelector)];
+
+    const liveEls = [...hostEl.querySelectorAll(`:scope > ${itemSelector}`)];
+    const DUR = 360;
+    const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+    // Disjoint switch (e.g. 需关注 ↔ 正常, 赔钱机场 ↔ 一元机场): synchronized full-width block slide
+    if (overlapCount === 0 && oldVisible.length > 0 && typeof hostEl.animate === 'function') {
+      const travel = Math.max(280, Math.round(hostRect.width + 24));
+      const nextH = hostEl.offsetHeight;
+      hostEl.style.minHeight = `${Math.max(prevH, nextH)}px`;
+
+      const exitLayer = document.createElement('div');
+      exitLayer.className = 'grid-exit-layer';
+      exitLayer.setAttribute('aria-hidden', 'true');
+      const exitClones = [];
+      oldVisible.forEach(m => {
+        const w = document.createElement('div');
+        w.innerHTML = m.html.trim();
+        const gEl = w.firstElementChild;
+        if (!gEl) return;
+        gEl.classList.remove('stagger', 'morph-item', 'is-hidden-node');
+        gEl.removeAttribute('id');
+        gEl.style.position = 'absolute';
+        gEl.style.left = `${m.left}px`;
+        gEl.style.top = `${m.top}px`;
+        gEl.style.width = `${m.width}px`;
+        gEl.style.height = `${m.height}px`;
+        gEl.style.margin = '0';
+        gEl.style.transform = 'translate3d(0, 0, 0)';
+        exitLayer.appendChild(gEl);
+        exitClones.push(gEl);
+      });
+      hostEl.appendChild(exitLayer);
+
+      // Single read pass for visible incoming cards (cap 24 so 92-node airports stay locked at 60fps)
+      const incoming = [];
+      for (let i = 0; i < liveEls.length && incoming.length < 24; i++) {
+        const el = liveEls[i];
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && r.bottom >= vpTop && r.top <= vpBot) {
+          el.style.transform = `translate3d(${dir * travel}px, 0, 0)`;
+          incoming.push(el);
+        }
+      }
+      void hostEl.offsetHeight;
+
+      requestAnimationFrame(() => {
+        if (hostEl._flipToken !== token) return;
+        exitClones.forEach(gEl => {
+          gEl.animate(
+            [
+              { transform: 'translate3d(0, 0, 0)' },
+              { transform: `translate3d(${-dir * travel}px, 0, 0)` }
+            ],
+            { duration: DUR, easing: EASE, fill: 'forwards' }
+          );
+        });
+        incoming.forEach(el => {
+          const anim = el.animate(
+            [
+              { transform: `translate3d(${dir * travel}px, 0, 0)` },
+              { transform: 'translate3d(0, 0, 0)' }
+            ],
+            { duration: DUR, easing: EASE }
+          );
+          el._flipAnim = anim;
+          el.style.transform = '';
+          anim.onfinish = () => { if (el._flipAnim === anim) el._flipAnim = null; };
+          anim.oncancel = () => { if (el._flipAnim === anim) el._flipAnim = null; };
+        });
+        setTimeout(() => {
+          if (hostEl._flipToken === token && hostEl.isConnected) clearExitArtifacts();
+        }, DUR + 40);
+      });
+      return;
+    }
+
+    // Shared-element FLIP glide (single read pass, then animate all on rAF so opening frames never drop)
+    const moves = [];
     liveEls.forEach(el => {
       if (typeof el.animate !== 'function') return;
       const k = el.getAttribute(keyAttr);
+      const l = el.getBoundingClientRect();
+      if (l.width === 0 || l.height === 0) return;
+      if (l.bottom < vpTop || l.top > vpBot) return;
       if (enteringSet.has(k)) {
-        // 与 FLIP 滑入保持同一水平空间轴线、同一曲线与不透明度，彻底消除两种动画风格
-        const enterX = (slideDir < 0 ? -42 : 42);
-        el._flipAnim = el.animate(
-          [
-            { transform: `translate3d(${enterX}px, 0, 0)` },
-            { transform: 'translate3d(0, 0, 0)' }
-          ],
-          { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
-        );
-        el._flipAnim.onfinish = () => { el._flipAnim = null; };
-        el._flipAnim.oncancel = () => { el._flipAnim = null; };
+        const enterX = dir * Math.min(260, Math.max(150, Math.round(l.width * 0.68)));
+        moves.push({ el, dx: enterX, dy: 0 });
         return;
       }
       const f = firstRects.get(k);
       if (!f) return;
-      const l = el.getBoundingClientRect();
       const dx = f.left - l.left;
       const dy = f.top - l.top;
       if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-        el._flipAnim = el.animate(
+        moves.push({ el, dx, dy });
+      }
+    });
+    if (!moves.length) return;
+    moves.forEach(m => {
+      m.el.style.transform = `translate3d(${m.dx.toFixed(1)}px, ${m.dy.toFixed(1)}px, 0)`;
+    });
+    void hostEl.offsetHeight;
+    requestAnimationFrame(() => {
+      if (hostEl._flipToken !== token) return;
+      moves.forEach(({ el, dx, dy }) => {
+        const anim = el.animate(
           [
             { transform: `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)` },
             { transform: 'translate3d(0, 0, 0)' }
           ],
-          { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+          { duration: DUR, easing: EASE }
         );
-        el._flipAnim.onfinish = () => { el._flipAnim = null; };
-        el._flipAnim.oncancel = () => { el._flipAnim = null; };
-      }
+        el._flipAnim = anim;
+        el.style.transform = '';
+        anim.onfinish = () => { if (el._flipAnim === anim) el._flipAnim = null; };
+        anim.oncancel = () => { if (el._flipAnim === anim) el._flipAnim = null; };
+      });
     });
   }
 
