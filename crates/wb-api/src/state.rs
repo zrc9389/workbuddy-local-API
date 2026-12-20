@@ -313,15 +313,15 @@ pub fn task_window_state(key: &str, now: DateTime<Utc>) -> (bool, bool) {
     let cst = cst_now_dt(now);
     let mins = cst.hour() * 60 + cst.minute();
     match key {
-        "checkin" | "activity" => (mins >= 7 * 60 + 30 && mins <= 22 * 60 + 30, false),
+        "checkin" | "activity" => (mins >= 5 * 60 && mins <= 22 * 60 + 30, false),
         "travel" => {
-            let sys = mins >= 6 * 60 + 30 && mins <= 12 * 60 + 30;
+            let sys = mins >= 5 * 60 && mins <= 12 * 60 + 30;
             let rec = mins >= 14 * 60 && mins <= 23 * 60 + 15;
             (sys, rec)
         }
         "growth" => (mins >= 90 && mins <= 23 * 60 + 59, false),
         "night" | "blackcat" => (mins >= 23 * 60 + 15 || mins < 7 * 60 + 30, false),
-        "token" => (mins >= 9 * 60 && mins <= 23 * 60, false),
+        "token" => (mins >= 5 * 60 && mins <= 23 * 60, false),
         _ => (false, false),
     }
 }
@@ -1557,9 +1557,9 @@ impl ControlRuntime {
                     t.owl = 0.0;
                     t.oww = 100.0;
                     t.owl2 = None;
-                    t.sys_win = "09:00–23:00".into();
-                    t.wl = 37.5;
-                    t.ww = 58.3;
+                    t.sys_win = "05:00–23:00".into();
+                    t.wl = 20.83;
+                    t.ww = 75.0;
                     t.wl2 = None;
                     t.ww2 = None;
                     t.rec_win = None;
@@ -1572,9 +1572,9 @@ impl ControlRuntime {
                     t.owl = 0.0;
                     t.oww = 100.0;
                     t.owl2 = None;
-                    t.sys_win = "07:30–22:30".into();
-                    t.wl = 31.25;
-                    t.ww = 62.5;
+                    t.sys_win = "05:00–22:30".into();
+                    t.wl = 20.83;
+                    t.ww = 72.92;
                     t.wl2 = None;
                     t.ww2 = None;
                     t.rec_win = None;
@@ -1587,9 +1587,9 @@ impl ControlRuntime {
                     t.owl = 0.0;
                     t.oww = 100.0;
                     t.owl2 = None;
-                    t.sys_win = "07:30–22:30".into();
-                    t.wl = 31.25;
-                    t.ww = 62.5;
+                    t.sys_win = "05:00–22:30".into();
+                    t.wl = 20.83;
+                    t.ww = 72.92;
                     t.wl2 = None;
                     t.ww2 = None;
                     t.rec_win = None;
@@ -1602,9 +1602,9 @@ impl ControlRuntime {
                     t.owl = 0.0;
                     t.oww = 100.0;
                     t.owl2 = None;
-                    t.sys_win = "06:30–12:30".into();
-                    t.wl = 27.1;
-                    t.ww = 25.0;
+                    t.sys_win = "05:00–12:30".into();
+                    t.wl = 20.83;
+                    t.ww = 31.25;
                     t.wl2 = None;
                     t.ww2 = None;
                     t.rec_win = Some("14:00–23:15".into());
@@ -1770,7 +1770,7 @@ impl ControlRuntime {
 
             if t.key == "token" {
                 // 访问令牌续期置顶展示；默认无手动执行权限（灰色“无权限”），
-                // 预隔离账号不额外执行；到达 09:00–23:00 系统窗时进度条保持白色点亮
+                // 预隔离账号不额外执行；到达 05:00–23:00 系统窗时进度条保持白色点亮
                 if running_slots > 0 {
                     t.display_state = "running".into();
                     t.state = "系统执行中".into();
@@ -2185,9 +2185,9 @@ impl ControlRuntime {
             order_uids.sort_by_key(|(o, _)| *o);
 
             let (start_min, end_min, rec_offset_min) = match t.key.as_str() {
-                "token" => (9 * 60i64, 22 * 60, 0i64),
-                "checkin" | "activity" => (7 * 60 + 30, 22 * 60, 0),
-                "travel" => (6 * 60 + 30, 12 * 60 + 20, 4 * 60),
+                "token" => (5 * 60i64, 22 * 60, 0i64),
+                "checkin" | "activity" => (5 * 60, 22 * 60, 0),
+                "travel" => (5 * 60, 12 * 60 + 20, 4 * 60),
                 "growth" => (90, 23 * 60 + 40, 0),
                 "night" | "blackcat" => {
                     if cst_hour < 8 {
@@ -2284,9 +2284,9 @@ impl ControlRuntime {
             }
             let deadline_min = match t.key.as_str() {
                 "checkin" | "activity" => 22 * 60 + 30,
-                "travel" => 11 * 60 + 30,
+                "travel" => 12 * 60 + 30,
                 "growth" => 23 * 60 + 59,
-                "night" => 6 * 60 + 30,
+                "night" => 7 * 60 + 30,
                 _ => 22 * 60,
             };
             let deadline = day_start_utc + chrono::Duration::minutes(deadline_min);
@@ -2984,9 +2984,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             off_win: "00:00–24:00".into(),
             owl: 0.0,
             oww: 100.0,
-            sys_win: "09:00–23:00".into(),
-            wl: 37.5,
-            ww: 58.3,
+            sys_win: "05:00–23:00".into(),
+            wl: 20.83,
+            ww: 75.0,
             owl2: None,
             wl2: None,
             ww2: None,
@@ -3023,9 +3023,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             off_win: "00:00–24:00".into(),
             owl: 0.0,
             oww: 100.0,
-            sys_win: "07:30–22:30".into(),
-            wl: 31.25,
-            ww: 62.5,
+            sys_win: "05:00–22:30".into(),
+            wl: 20.83,
+            ww: 72.92,
             owl2: None,
             wl2: None,
             ww2: None,
@@ -3062,9 +3062,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             off_win: "00:00–24:00".into(),
             owl: 0.0,
             oww: 100.0,
-            sys_win: "07:30–22:30".into(),
-            wl: 31.25,
-            ww: 62.5,
+            sys_win: "05:00–22:30".into(),
+            wl: 20.83,
+            ww: 72.92,
             owl2: None,
             wl2: None,
             ww2: None,
@@ -3101,9 +3101,9 @@ fn default_tasks() -> Vec<ManagedTask> {
             off_win: "00:00–24:00".into(),
             owl: 0.0,
             oww: 100.0,
-            sys_win: "06:30–12:30".into(),
-            wl: 27.1,
-            ww: 25.0,
+            sys_win: "05:00–12:30".into(),
+            wl: 20.83,
+            ww: 31.25,
             owl2: None,
             wl2: None,
             ww2: None,
@@ -3403,14 +3403,32 @@ mod state_tests {
             assert!(task_official_window_open(key, cst_2345), "task {} should allow 23:45 CST", key);
         }
 
-        // Travel sys window lit at 09:30 CST (widened 06:30-12:30 / rec 14:00-23:15)
+        // Four main system windows start at 05:00 CST (04:59 closed, 05:00 open)
+        let cst_0459 = Utc.with_ymd_and_hms(2026, 12, 18, 20, 59, 0).unwrap();
+        let cst_0500 = Utc.with_ymd_and_hms(2026, 12, 18, 21, 0, 0).unwrap();
+        for (key, expected_sys) in [
+            ("token", "05:00–23:00"),
+            ("checkin", "05:00–22:30"),
+            ("activity", "05:00–22:30"),
+            ("travel", "05:00–12:30"),
+        ] {
+            let task = rt.data.tasks.iter().find(|t| t.key == key).unwrap();
+            assert_eq!(task.sys_win, expected_sys, "task {} sys_win mismatch", key);
+            assert!(!task_window_state(key, cst_0459).0, "task {} should stay closed at 04:59 CST", key);
+            assert!(task_window_state(key, cst_0500).0, "task {} should open at 05:00 CST", key);
+            let earliest = task.schedule_slots.iter().map(|s| s.time.as_str()).min().unwrap();
+            assert_eq!(earliest, "05:00", "task {} earliest scheduled slot should start at 05:00 CST", key);
+        }
+
+        // Travel sys window lit at 09:30 CST (05:00-12:30 / rec 14:00-23:15)
         let travel_m = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
         assert_eq!(travel_m.name, "猫猫旅行状态");
-        assert_eq!(travel_m.sys_win, "06:30–12:30");
+        assert_eq!(travel_m.sys_win, "05:00–12:30");
         assert_eq!(travel_m.rec_win.as_deref(), Some("14:00–23:15"));
         assert!(travel_m.sys_lit);
         assert!(!travel_m.rec_lit);
-        assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 18, 22, 45, 0).unwrap()), (true, false)); // 06:45 CST
+        assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 18, 21, 0, 0).unwrap()), (true, false)); // 05:00 CST
+        assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 18, 20, 59, 0).unwrap()), (false, false)); // 04:59 CST
         assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 19, 4, 15, 0).unwrap()), (true, false)); // 12:15 CST
         assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 19, 6, 15, 0).unwrap()), (false, true)); // 14:15 CST
         assert_eq!(task_window_state("travel", Utc.with_ymd_and_hms(2026, 12, 19, 15, 0, 0).unwrap()), (false, true)); // 23:00 CST
