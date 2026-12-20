@@ -39,7 +39,7 @@ use crate::{
 };
 
 /// 实时路由活跃事件保留窗口（秒）：无活跃流且超过该时间未调用时视为空闲，绝不挂满历史账号。
-const LIVE_ROUTE_TTL_SECS: i64 = 120;
+const MAX_CACHED_LIVE_ROUTES: usize = 4;
 
 const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 
@@ -486,7 +486,8 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .data
         .recent_routing_events
         .iter()
-        .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
+        .filter(|e| e.live)
+        .take(MAX_CACHED_LIVE_ROUTES)
         .cloned()
         .collect();
     let accounts = rt.data.accounts.clone();
@@ -4461,7 +4462,8 @@ async fn get_routing_recent(State(state): State<Arc<AppState>>, headers: HeaderM
         .data
         .recent_routing_events
         .iter()
-        .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
+        .filter(|e| e.live)
+        .take(MAX_CACHED_LIVE_ROUTES)
         .cloned()
         .collect();
     Json(json!({
@@ -4730,7 +4732,8 @@ async fn routing_events_sse(
             .data
             .recent_routing_events
             .iter()
-            .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
+            .filter(|e| e.live)
+            .take(MAX_CACHED_LIVE_ROUTES)
             .cloned()
             .collect();
         json!({

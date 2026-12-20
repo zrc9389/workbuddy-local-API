@@ -1373,16 +1373,10 @@
      4. REAL-TIME SSE ROUTING TOPOLOGY (IDLE GATEWAY ONLY / LIVE EXPAND)
      ======================================================================== */
   const MAX_RT_COL_ITEMS = 4;
-  const LIVE_ROUTE_TTL_MS = 120 * 1000;
-  const filterFreshLiveRoutingEvents = (events, activeStreams = 0) => {
+  // 缓存最近 4 条真实调用事件，避免空闲过期后路由图与网关行变得过空
+  const filterFreshLiveRoutingEvents = (events) => {
     if (!Array.isArray(events)) return [];
-    const nowMs = Date.now();
-    return events.filter(ev => {
-      if (!ev || ev.live !== true) return false;
-      if (activeStreams > 0) return true;
-      const ts = ev.time ? Date.parse(ev.time) : NaN;
-      return Number.isFinite(ts) && (nowMs - ts) <= LIVE_ROUTE_TTL_MS;
-    });
+    return events.filter(ev => ev && ev.live === true).slice(0, MAX_RT_COL_ITEMS);
   };
   const clearRoutingStageIfIdle = () => {
     const stage = $('rt-stage');
@@ -2292,31 +2286,7 @@
     return { values, labels, axisLabels, hasHist, color };
   }
 
-  /* 统一的筛选 Tab 水平空间切换动画（无透明度闪烁、无 FLIP/进入动画混杂、可中断防连点） */
-  function animateFilterGridSwap(hostEl, nextHtml, slideDir = 'right') {
-    if (!hostEl) return;
-    if (hostEl._slideAnim) { try { hostEl._slideAnim.cancel(); } catch {} hostEl._slideAnim = null; }
-    [...hostEl.children].forEach(el => {
-      if (el._flipAnim) { try { el._flipAnim.cancel(); } catch {} el._flipAnim = null; }
-    });
-    const parentView = hostEl.closest('.view');
-    if (parentView) parentView.classList.remove('entering');
-    hostEl.innerHTML = nextHtml;
-    [...hostEl.children].forEach(el => el.classList.remove('stagger', 'morph-item'));
-    if (reducedMotion() || typeof hostEl.animate !== 'function') return;
-    const dx = slideDir === 'left' ? -20 : 20;
-    hostEl._slideAnim = hostEl.animate(
-      [
-        { transform: `translate3d(${dx}px, 0, 0)` },
-        { transform: 'translate3d(0, 0, 0)' }
-      ],
-      { duration: 260, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
-    );
-    hostEl._slideAnim.onfinish = () => { hostEl._slideAnim = null; };
-    hostEl._slideAnim.oncancel = () => { hostEl._slideAnim = null; };
-  }
-
-  /* 可中断 WAAPI FLIP：快速连续切换排序时直接读取当前合成位置并取消旧动画，杜绝定时器竞争与动画丢失 */
+  /* 可中断 WAAPI FLIP：筛选/排序/机场切换统一为纯位移动画（无透明度闪烁、无缩放抖动） */
   function flipReorderGrid(hostEl, itemSelector, keyAttr, nextHtml, silent = false) {
     if (!hostEl) return;
     if (!silent && hostEl._slideAnim) { try { hostEl._slideAnim.cancel(); } catch {} hostEl._slideAnim = null; }
@@ -2370,13 +2340,13 @@
       if (typeof el.animate !== 'function') return;
       const k = el.getAttribute(keyAttr);
       if (enteringSet.has(k)) {
-        const delay = Math.min(idx, 8) * 16;
+        const delay = Math.min(idx, 8) * 12;
         el._flipAnim = el.animate(
           [
-            { transform: 'translate3d(0, 12px, 0) scale(0.975)', opacity: 0.72 },
-            { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 }
+            { transform: 'translate3d(0, 18px, 0)' },
+            { transform: 'translate3d(0, 0, 0)' }
           ],
-          { duration: 320, delay, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }
+          { duration: 340, delay, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }
         );
         el._flipAnim.onfinish = () => { el._flipAnim = null; };
         el._flipAnim.oncancel = () => { el._flipAnim = null; };
@@ -2393,7 +2363,7 @@
             { transform: `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)` },
             { transform: 'translate3d(0, 0, 0)' }
           ],
-          { duration: 360, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+          { duration: 340, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
         );
         el._flipAnim.onfinish = () => { el._flipAnim = null; };
         el._flipAnim.oncancel = () => { el._flipAnim = null; };
@@ -3028,7 +2998,7 @@
     if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('run-all-tasks');
   }
 
-  function renderPeople(gridOnly = false, silent = false, slideDir = '') {
+  function renderPeople(gridOnly = false, silent = false) {
     lastAccSig = computeAccSig();
     const t = totals();
     const list = state.accounts
@@ -3076,11 +3046,7 @@
     }).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:44px;text-align:center;color:var(--muted)">没有匹配的账号</div>';
 
     if (gridOnly && $('acc-grid-host')) {
-      if (slideDir && !silent) {
-        animateFilterGridSwap($('acc-grid-host'), cardsHtml, slideDir);
-      } else {
-        flipReorderGrid($('acc-grid-host'), '.acc-card[data-acc-card]', 'data-acc-card', cardsHtml, silent);
-      }
+      flipReorderGrid($('acc-grid-host'), '.acc-card[data-acc-card]', 'data-acc-card', cardsHtml, silent);
       const sortBtn = $('acc-sort-btn');
       if (sortBtn) {
         const lbl = $('acc-sort-label');
@@ -3544,9 +3510,11 @@
 
   const LOG_PAGE_SIZE = 50;
 
-  function renderLogs(listOnly = false, silent = false, slideDir = '') {
+  function renderLogs(listOnly = false, silent = false, animKind = '') {
     lastLogSig = computeLogSig();
     const shown = LOGS.map((e, idx) => ({ e, idx })).filter(({ e }) => {
+      // 置顶日志独立于分类之外，不归属正常/告警/异常任意子筛选
+      if (state.logFilter !== 'all' && e.pinned) return false;
       if (state.logFilter === 'ok' && e.tone !== 's0') return false;
       if (state.logFilter === 'warn' && e.tone !== 's2') return false;
       if (state.logFilter === 'err' && e.tone !== 's1') return false;
@@ -3582,7 +3550,6 @@
     }).join('') || `<div style="padding:40px;text-align:center;color:var(--muted)">暂无日志记录</div>`;
 
     const pagerHtml = `
-      <span class="mono">每页 ${LOG_PAGE_SIZE} 条</span>
       <button type="button" class="pager-btn" data-log-page="prev"${state.logPage <= 1 ? ' disabled' : ''}>上一页</button>
       <span class="mono" style="color:var(--ink)">${state.logPage} / ${totalPages}</span>
       <button type="button" class="pager-btn" data-log-page="next"${state.logPage >= totalPages ? ' disabled' : ''}>下一页</button>
@@ -3590,20 +3557,133 @@
 
     if (listOnly && $('logs-list-host')) {
       const host = $('logs-list-host');
-      if (slideDir && !silent && !reducedMotion() && typeof host.animate === 'function') {
+      const clearLogGhosts = () => {
+        host.querySelectorAll('[data-log-ghost="1"]').forEach(g => g.remove());
+        host.querySelectorAll('.log-row').forEach(r => {
+          if (r._logAnim) { try { r._logAnim.cancel(); } catch {} r._logAnim = null; }
+          if (r._flipAnim) { try { r._flipAnim.cancel(); } catch {} r._flipAnim = null; }
+        });
+      };
+      if ((animKind === 'filter' || animKind === 'page-next' || animKind === 'page-prev') && !silent && !reducedMotion()) {
+        clearLogGhosts();
+        const prevEls = [...host.querySelectorAll('.log-row[data-log-idx]')];
+        const prevMeta = prevEls.map(el => ({
+          k: el.getAttribute('data-log-idx'),
+          top: el.offsetTop,
+          height: el.offsetHeight,
+          html: el.outerHTML
+        }));
+        const prevTopMap = new Map(prevMeta.map(m => [m.k, m.top]));
         host.innerHTML = rowsHtml;
-        if (host._slideAnim) { try { host._slideAnim.cancel(); } catch {} }
-        const dx = slideDir === 'right' ? 18 : -18;
-        host._slideAnim = host.animate(
-          [
-            { transform: `translate3d(${dx}px, 0, 0)`, opacity: 0.72 },
-            { transform: 'translate3d(0, 0, 0)', opacity: 1 }
-          ],
-          { duration: 240, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
-        );
-        host._slideAnim.onfinish = () => { host._slideAnim = null; };
-        host._slideAnim.oncancel = () => { host._slideAnim = null; };
+        const newEls = [...host.querySelectorAll('.log-row[data-log-idx]')];
+        const nextKeySet = new Set(newEls.map(el => el.getAttribute('data-log-idx')));
+
+        const ghostLayer = document.createElement('div');
+        ghostLayer.className = 'log-ghost-layer';
+        ghostLayer.setAttribute('data-log-ghost', '1');
+        let maxExitMs = 0;
+
+        if (animKind === 'filter') {
+          const exiting = prevMeta.filter(m => !nextKeySet.has(m.k));
+          exiting.forEach(m => {
+            const w = document.createElement('div');
+            w.innerHTML = m.html.trim();
+            const gEl = w.firstElementChild;
+            if (!gEl) return;
+            gEl.style.top = `${m.top}px`;
+            gEl.style.height = `${m.height}px`;
+            ghostLayer.appendChild(gEl);
+            const dur = 260;
+            maxExitMs = Math.max(maxExitMs, dur);
+            if (typeof gEl.animate === 'function') {
+              gEl.animate(
+                [
+                  { transform: 'translate3d(0, 0, 0)', opacity: 1 },
+                  { transform: 'translate3d(0, 44px, 0)', opacity: 0 }
+                ],
+                { duration: dur, easing: 'cubic-bezier(0.32, 0, 0.67, 0)', fill: 'forwards' }
+              );
+            }
+          });
+          if (ghostLayer.children.length) host.appendChild(ghostLayer);
+          newEls.forEach((el, idx) => {
+            if (typeof el.animate !== 'function') return;
+            const k = el.getAttribute('data-log-idx');
+            if (prevTopMap.has(k)) {
+              const dy = prevTopMap.get(k) - el.offsetTop;
+              if (Math.abs(dy) > 0.5) {
+                el._logAnim = el.animate(
+                  [
+                    { transform: `translate3d(0, ${dy.toFixed(1)}px, 0)` },
+                    { transform: 'translate3d(0, 0, 0)' }
+                  ],
+                  { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+                );
+                el._logAnim.onfinish = () => { el._logAnim = null; };
+                el._logAnim.oncancel = () => { el._logAnim = null; };
+              }
+            } else {
+              el._logAnim = el.animate(
+                [
+                  { transform: 'translate3d(0, 30px, 0)' },
+                  { transform: 'translate3d(0, 0, 0)' }
+                ],
+                { duration: 300, delay: Math.min(idx, 12) * 10, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }
+              );
+              el._logAnim.onfinish = () => { el._logAnim = null; };
+              el._logAnim.oncancel = () => { el._logAnim = null; };
+            }
+          });
+        } else {
+          const isNext = animKind === 'page-next';
+          const rowDur = 210;
+          const stepOut = prevMeta.length > 1 ? Math.min(18, 220 / (prevMeta.length - 1)) : 0;
+          const stepIn = newEls.length > 1 ? Math.min(18, 220 / (newEls.length - 1)) : 0;
+          // 顶部抽走到仅剩约 1/3 时，下一页按同向顺序跟进滑入
+          const enterBase = Math.round(rowDur * 0.66);
+          const outX = isNext ? -56 : 56;
+          const inX = isNext ? 56 : -56;
+
+          prevMeta.forEach((m, i) => {
+            const w = document.createElement('div');
+            w.innerHTML = m.html.trim();
+            const gEl = w.firstElementChild;
+            if (!gEl) return;
+            gEl.style.top = `${m.top}px`;
+            gEl.style.height = `${m.height}px`;
+            ghostLayer.appendChild(gEl);
+            const delay = Math.round((isNext ? i : (prevMeta.length - 1 - i)) * stepOut);
+            maxExitMs = Math.max(maxExitMs, delay + rowDur);
+            if (typeof gEl.animate === 'function') {
+              gEl.animate(
+                [
+                  { transform: 'translate3d(0, 0, 0)', opacity: 1 },
+                  { transform: `translate3d(${outX}px, 0, 0)`, opacity: 0 }
+                ],
+                { duration: rowDur, delay, easing: 'cubic-bezier(0.32, 0, 0.67, 0)', fill: 'forwards' }
+              );
+            }
+          });
+          if (ghostLayer.children.length) host.appendChild(ghostLayer);
+          newEls.forEach((el, i) => {
+            if (typeof el.animate !== 'function') return;
+            const delay = Math.round(enterBase + (isNext ? i : (newEls.length - 1 - i)) * stepIn);
+            el._logAnim = el.animate(
+              [
+                { transform: `translate3d(${inX}px, 0, 0)`, opacity: 0 },
+                { transform: 'translate3d(0, 0, 0)', opacity: 1 }
+              ],
+              { duration: rowDur, delay, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }
+            );
+            el._logAnim.onfinish = () => { el._logAnim = null; };
+            el._logAnim.oncancel = () => { el._logAnim = null; };
+          });
+        }
+        if (ghostLayer.isConnected) {
+          setTimeout(() => { if (ghostLayer.isConnected) ghostLayer.remove(); }, maxExitMs + 60);
+        }
       } else {
+        clearLogGhosts();
         flipReorderGrid(host, '.log-row[data-log-idx]', 'data-log-idx', rowsHtml, silent);
       }
       if ($('logs-count-chip')) $('logs-count-chip').textContent = `${shown.length} 条`;
@@ -3612,9 +3692,6 @@
       positionSegments($('view-logs'));
       return;
     }
-    const retDays = state.logMeta?.retentionDays || state.settings.logRetentionDays || 1;
-    const minGb = state.logMeta?.minDiskFreeGb ?? state.settings.minDiskFreeGb ?? 1;
-    const diskWarn = state.logMeta?.diskGuardOk === false;
     $('view-logs').innerHTML = `
       <div class="page-head">
         <h1>日志记录 <span class="count-chip" id="logs-count-chip">${shown.length} 条</span></h1>
@@ -3631,9 +3708,6 @@
           <button type="button" class="${state.logFilter === 'err' ? 'on' : ''}" data-log-filter="err">异常</button>
         </div>
         <div class="logs-pager" id="logs-pager">${pagerHtml}</div>
-      </div>
-      <div class="storage-guard-note${diskWarn ? ' is-warn' : ''}" style="margin-bottom:12px">
-        ${diskWarn ? '⚠️ 当前磁盘可用空间已低于预留阈值，系统正在自动清理早期非置顶日志以保护运行稳定性。' : `存储保护声明：日志按设置留存 ${retDays} 天；当日志所在磁盘剩余空间低于 ${minGb} GB 时，系统将自动删除早期非置顶日志（保留置顶汇总与最近 20 条）并回收存储空间。`}
       </div>
       <section class="panel" id="logs-list-host">${rowsHtml}</section>
     `;
@@ -3673,7 +3747,7 @@
       const tiles = [
         { id: 's-body', key: 'maxBodyMb', label: '请求体上限', tip: '单次推理请求允许的最大 HTTP 请求体体积，拉至最右端表示不限制。', unit: 'MB', min: 1, max: 128, step: 1, noInf: false },
         { id: 's-con', key: 'maxConcurrent', label: '最大并发流', tip: '网关同时转发至上游的流式推理连接上限，防止瞬时高并发触发限流。', unit: '个', min: 1, max: 64, step: 1, noInf: false },
-        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当日志所在磁盘可用空间低于该值时，系统自动删除早期非置顶日志并回收空间，防止写满系统盘。', note: '可用空间低于此值时自动删除早期日志（保留置顶与最近 20 条）', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
+        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当日志所在磁盘可用空间低于该值时，系统自动删除早期非置顶日志并回收空间，防止写满系统盘。', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
         { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '当并发已满或临时无空闲账号时，新请求在队列中等待的最大秒数。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
         { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
         { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true }
@@ -3691,7 +3765,7 @@
             <section class="panel set-card stagger" style="--i:1">
               <div class="set-card-head"><div><h3>自动化维护</h3></div><span id="daily-status-pill">${pill(s.dailyTasks ? '已开启' : '已暂停', s.dailyTasks ? 's0' : 's4')}</span></div>
               <div class="toggle-row">
-                <div><b class="tip-label" style="font-size:13.5px" data-tip="开启后系统将在每日官方时间窗内按随机抽签计划自动执行签到、旅行及成长任务。">自动执行每日任务</b></div>
+                <div><b style="font-size:13.5px">自动执行每日任务</b></div>
                 <button type="button" role="switch" aria-checked="${s.dailyTasks}" class="switch-ui" data-action="toggle-daily"><i></i></button>
               </div>
               <div class="toggle-row" style="margin-top:8px">
@@ -3703,8 +3777,8 @@
           <section class="panel set-card stagger" style="--i:2">
             <div class="set-card-head"><div><h3>路由与自愈策略</h3></div></div>
             <div class="set-switches-grid">
-              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
-              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="控制是否记录常规系统运行日志（按下方日志保存时间 1~7 天滚动留存，磁盘低余量时自动清理早期日志）。">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
+              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
+              <div class="toggle-row"><div><b style="font-size:13px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
             </div>
           </section>
           <div class="limit-tile-grid">
@@ -3734,7 +3808,7 @@
             }).join('')}
           </div>
           <section class="panel set-card stagger" style="--i:5" data-limit-tile="s-log-days" data-unit="天" data-min="1" data-max="7" data-no-inf="1">
-            <div class="set-card-head"><div><h3><span class="tip-label" data-tip="配置系统运行日志自动保留天数（1~7 天），超出期限的非置顶日志将自动清理。">日志保存时间与存储保护</span></h3></div><span class="count-chip">1–7 天</span></div>
+            <div class="set-card-head"><div><h3>日志保存时间与存储保护</h3></div><span class="count-chip">1–7 天</span></div>
             <div class="limit-big-wrap">
               <div class="limit-big-val" id="s-log-days-disp">${Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)))} <small>天</small></div>
               <div class="limit-num-box">
@@ -3745,13 +3819,12 @@
               <input class="range-slider" id="s-log-days-rng" style="--pct:${(((Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1))) - 1) / 6) * 100).toFixed(1)}%" type="range" min="1" max="7" step="1" value="${Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)))}" data-limit-range="s-log-days">
               <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(7)}</div>
             </div>
-            <div class="storage-guard-note" style="margin-top:8px">声明：当日志所在磁盘剩余空间低于「磁盘最低预留」（默认 1 GB）时，系统将自动删除早期非置顶日志（保留置顶汇总与最近 20 条），并执行 SQLite WAL 检查点与压缩以回收磁盘空间。</div>
           </section>
           <section class="panel set-card stagger" style="--i:6">
             <div class="set-card-head"><div><h3>面板访问密钥修改</h3></div></div>
             <div class="form-grid">
-              <label class="field"><div class="field-label"><span class="tip-label" data-tip="用于校验身份的现有控制台访问密钥。">当前访问密钥</span></div><div class="input-wrap"><input id="s-cur-pwd" type="password" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="输入当前密钥"></div></label>
-              <label class="field"><div class="field-label"><span class="tip-label" data-tip="新的控制台访问密钥（至少 6 位），修改后立即生效。">新访问密钥（至少 6 位）</span></div><div class="input-wrap"><input id="s-new-pwd" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" placeholder="输入新密钥"></div></label>
+              <label class="field"><div class="field-label"><span>当前访问密钥</span></div><div class="input-wrap"><input id="s-cur-pwd" type="password" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="输入当前密钥"></div></label>
+              <label class="field"><div class="field-label"><span>新访问密钥（至少 6 位）</span></div><div class="input-wrap"><input id="s-new-pwd" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" placeholder="输入新密钥"></div></label>
             </div>
             <div style="display:flex;justify-content:flex-end;margin-top:12px">
               <button type="button" class="btn btn-sm" data-action="change-admin-password">更新访问密钥</button>
@@ -3774,14 +3847,14 @@
           <div class="pair-grid">
             <section class="panel set-card stagger" style="--i:0">
               <div class="set-card-head">
-                <div><h3><span class="tip-label" data-tip="用于安卓端通过 WBS2 P-256 SPAKE2 安全配对协议绑定本控制台的一次性 6 位数字配对码。">6 位数字配对码</span></h3></div>
+                <div><h3><span class="tip-label" data-tip="如需使用 APP 端观测网站，则需前往 GitHub 下载对应 APP。">6 位数字配对码</span></h3></div>
                 <button class="btn btn-sm" data-action="rotate-pair">${icon('reset', 13)}刷新</button>
               </div>
               <div class="otp-row" id="otp-row">${s.pairCode.split('').map(d => `<span class="otp-box">${d}</span>`).join('')}</div>
             </section>
             <section class="panel set-card stagger" style="--i:1">
               <div class="set-card-head">
-                <div><h3><span class="tip-label" data-tip="安卓客户端连接的 TLS 1.3 公网监听地址（默认 27864 端口）。">安卓端接入地址</span></h3></div>
+                <div><h3>安卓端接入地址</h3></div>
                 ${!s.endpointEditing ? `<div style="display:flex;gap:6px"><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(effEndpoint)}">复制</button><button type="button" class="btn btn-sm" data-action="edit-mobile-endpoint">修改</button></div>` : ''}
               </div>
               ${s.endpointEditing ? `
@@ -3804,7 +3877,7 @@
 
           <section class="panel set-card stagger" style="--i:2;padding:22px 26px;gap:14px">
             <div class="set-card-head">
-              <div style="display:flex;align-items:center;gap:8px"><h3><span class="tip-label" data-tip="安卓端用于证书固定（Certificate Pinning）校验的 SPKI SHA-256 指纹，轮换后旧设备需重新配对。">TLS 证书指纹</span></h3><span class="count-chip">SPKI SHA-256 (Base64Url)</span></div>
+              <div style="display:flex;align-items:center;gap:8px"><h3>TLS 证书指纹</h3><span class="count-chip">SPKI SHA-256 (Base64Url)</span></div>
               <div class="pair-head-acts">
                 ${s.tlsConfirm ? `
                   <button type="button" class="btn-primary btn-sm" data-action="confirm-mobile-tls-rotate">确认轮换</button>
@@ -3818,7 +3891,7 @@
           </section>
 
           <section class="panel set-card pair-devices-card stagger" style="--i:3">
-            <div class="set-card-head"><div><h3><span class="tip-label" data-tip="当前已通过安全配对绑定至本实例的移动终端清单，可随时吊销其访问凭证。">已配对控制终端</span></h3></div><span class="count-chip">${s.devices.length} 台</span></div>
+            <div class="set-card-head"><div><h3>已配对控制终端</h3></div><span class="count-chip">${s.devices.length} 台</span></div>
             <div>
               ${s.devices.map(d => `
                 <div class="kv-row">
@@ -4655,7 +4728,7 @@
       <div class="drawer-stats">
         <div class="d-stat"><span>已处理</span><b>${t.processed}/${t.total}</b></div>
         <div class="d-stat"><span>待回收</span><b class="${isTravel ? 'sky' : 'muted'}">${isTravel ? (t.waiting_claim ?? t.waiting.length) : '—'}</b></div>
-        <div class="d-stat"><span>跳过 / 报错</span><b class="${runtimeFailCnt ? 'red' : ''}">${t.skip} / ${runtimeFailCnt}</b></div>
+        <div class="d-stat"><span>跳过 / 报错</span><b><em class="amber" style="font-style:normal">${t.skip}</em> <em style="font-style:normal;color:var(--ink)">/</em> <em class="red" style="font-style:normal">${runtimeFailCnt}</em></b></div>
         <div class="d-stat"><span>本轮耗时</span><b>${esc(t.duration || '—')}</b></div>
       </div>
       <div class="d-card">
@@ -5172,10 +5245,8 @@
     if (accF) {
       const nextF = accF.dataset.accFilter;
       if (state.accFilter === nextF) return;
-      const order = { all: 0, issue: 1, ok: 2 };
-      const slideDir = (order[nextF] ?? 0) >= (order[state.accFilter] ?? 0) ? 'right' : 'left';
       state.accFilter = nextF;
-      renderPeople(true, false, slideDir);
+      renderPeople(true);
       return;
     }
     const accDetail = e.target.closest('[data-acc-detail]');
@@ -5504,11 +5575,9 @@
     if (lf) {
       const next = lf.dataset.logFilter;
       if (state.logFilter === next) return;
-      const order = ['all', 'ok', 'warn', 'err'];
-      const dir = order.indexOf(next) > order.indexOf(state.logFilter) ? 'right' : 'left';
       state.logFilter = next;
       state.logPage = 1;
-      renderLogs(true, false, dir);
+      renderLogs(true, false, 'filter');
       return;
     }
     const lp = e.target.closest('[data-log-page]');
@@ -5517,7 +5586,7 @@
       const prevPage = state.logPage;
       if (act === 'prev') state.logPage = Math.max(1, state.logPage - 1);
       else if (act === 'next') state.logPage = state.logPage + 1;
-      if (state.logPage !== prevPage) renderLogs(true, false, state.logPage > prevPage ? 'right' : 'left');
+      if (state.logPage !== prevPage) renderLogs(true, false, state.logPage > prevPage ? 'page-next' : 'page-prev');
       return;
     }
     const lc = e.target.closest('[data-log-cat]');

@@ -767,7 +767,7 @@ svg.fx-svg-redraw {
 .sub-link-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; min-height: 36px; flex-wrap: wrap; }
 .sub-link-pills { display: flex; align-items: center; gap: 6px; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
 .node-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-.node-card { padding: 15px; display: flex; flex-direction: column; gap: 11px; min-height: 148px; justify-content: space-between; cursor: pointer; transition: border-color 0.18s, background 0.18s, opacity 0.24s ease, transform 0.34s var(--spring); }
+.node-card { padding: 15px; display: flex; flex-direction: column; gap: 11px; min-height: 148px; justify-content: space-between; cursor: pointer; transition: border-color 0.18s, background 0.18s; }
 .node-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
 .node-card.is-free { border-style: dashed; }
 .node-card.is-timeout { border-color: var(--border); }
@@ -1068,6 +1068,9 @@ svg.fx-svg-redraw {
 .storage-guard-note.is-warn { border-color: rgba(214, 90, 98, 0.42); color: #f2a2a7; background: rgba(214, 90, 98, 0.06); }
 .log-pin-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .log-pin-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#logs-list-host { position: relative; overflow: hidden; }
+.log-ghost-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 2; }
+.log-ghost-layer .log-row { position: absolute; left: 0; right: 0; background: var(--surface); border-bottom: 1px solid var(--border); }
 .log-row:last-child { border-bottom: 0; }
 .log-row:hover { background: var(--surface-2); }
 .log-type { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; font: 500 10.5px var(--mono); padding: 2px 7px; border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border); color: var(--ink-2); text-align: center; }
