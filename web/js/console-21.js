@@ -2038,46 +2038,38 @@
   function getTaskHomepageQueue(t) {
     const list = getTaskScheduleList(t);
     if (!list.length) return [];
-    const executed = list.filter(x => x.cat === 'done' || x.cat === 'skip' || x.cat === 'fail');
-    const running = list.filter(x => x.cat === 'running');
-    const waiting = list.filter(x => x.cat === 'waiting');
-    const planned = list.filter(x => x.cat === 'pending');
-    const isolated = list.filter(x => x.cat === 'isolated');
-    const disabled = list.filter(x => x.cat === 'disabled');
+    // 首页右侧执行窗不展示令牌隔离/封号/停用账号（点击进入全部排程抽屉可查看）
+    const runnable = list.filter(x => x.cat !== 'isolated' && x.cat !== 'disabled');
+    if (!runnable.length) return [];
+    const slotTimeKey = x => (t.key === 'travel' && x.cat === 'waiting' && x.recTime) ? x.recTime : (x.time || '99:99');
+    const byTime = (a, b) => slotTimeKey(a).localeCompare(slotTimeKey(b));
 
-    // 第一行：上一个执行过的账号（按时间取最新已执行；失败时文字变红，成功保持默认；无记录时占位以保证第二行恒为当前账号）
-    const executedSorted = executed.slice().sort((a, b) => (a.time || '').localeCompare(b.time || ''));
-    const prevItem = executedSorted.length ? executedSorted[executedSorted.length - 1] : null;
+    const executed = runnable.filter(x => x.cat === 'done' || x.cat === 'skip' || x.cat === 'fail').sort(byTime);
+    const upcoming = runnable.filter(x => x.cat === 'running' || x.cat === 'waiting' || x.cat === 'pending').sort(byTime);
+
+    // 执行过的账号向上位移（失败变红并置顶）；下一个待执行账号在时间顺序中以白色方框框住
+    const prevItem = executed.length ? executed[executed.length - 1] : null;
     const row1 = prevItem
       ? {
           ...prevItem,
           cls: prevItem.cat === 'fail' ? 'is-last-fail' : prevItem.cat === 'skip' ? 'is-last-skip' : 'is-last-done'
         }
-      : {
-          acc: { i: -1, uid: '__prev_empty__', name: '暂无上个执行' },
-          time: '--:--',
-          recTime: '',
-          rawState: 'empty',
-          cat: 'empty',
-          cls: 'is-last-empty',
-          isPlaceholder: true
-        };
+      : null;
 
-    // 第二行：仅当处于官方窗且系统/回收执行窗已点亮（或正在运行）时，才点亮单账号方框；未到执行窗一律不出现白色边框
-    const allowRowGlow = !!(t.in_off_window && (t.sys_lit || t.rec_lit || running.length > 0));
-    const upcoming = [...running, ...waiting, ...planned];
-    const row2AndRest = upcoming.map((r, idx) => {
-      if (idx === 0 && allowRowGlow) {
-        const curCls = r.cat === 'running' ? 'is-cur-running' : (r.cat === 'pending' || r.cat === 'waiting') ? 'is-cur-waiting' : 'is-plain';
+    // 仅当处于官方窗且系统/回收执行窗已点亮（或正在运行）时，才高亮当前待执行/执行中账号
+    const allowRowGlow = !!(t.in_off_window && (t.sys_lit || t.rec_lit || upcoming.some(x => x.cat === 'running')));
+    const nextIdx = upcoming.findIndex(x => x.cat === 'running');
+    const highlightIdx = nextIdx >= 0 ? nextIdx : 0;
+    const upRows = upcoming.map((r, idx) => {
+      if (idx === highlightIdx && allowRowGlow) {
+        const curCls = r.cat === 'running' ? 'is-cur-running' : 'is-cur-waiting';
         return { ...r, isNext: true, cls: curCls };
       }
       return { ...r, cls: 'is-plain' };
     });
 
-    const isoRows = isolated.map(r => ({ ...r, cls: 'is-iso' }));
-    const disRows = disabled.map(r => ({ ...r, cls: 'is-disabled' }));
-
-    return [row1, ...row2AndRest, ...isoRows, ...disRows].slice(0, 6);
+    const out = row1 ? [row1, ...upRows] : upRows;
+    return out.slice(0, 6);
   }
 
   function getTaskNowAcc(t) {
@@ -2319,13 +2311,8 @@
   }
 
   function taskTimelineFillCls(t) {
-    const hasRuntimeFail = Array.isArray(t.failed)
-      ? t.failed.length > 0
-      : Math.max(0, (t.fail || 0) - (t.isolated_count || 0)) > 0;
-    if (t.sys_lit && t.in_off_window) return 'active';
-    if (t.display_state === 'done') return 'done';
-    if (hasRuntimeFail) return 'error';
-    return 'muted';
+    // 系统执行窗始终为白色系（到点点亮为高亮斜纹白，未点亮为柔和暗白）
+    return (t.sys_lit && t.in_off_window) ? 'active' : 'base';
   }
 
   function renderTasks() {
@@ -2777,7 +2764,8 @@
     const safeReq = Math.max(1, set.req || 0);
     const succRate = set.req > 0 ? (set.ok / safeReq * 100) : 0;
     const is24 = state.usageRange === '24H';
-    const tLabels = (set.trend || []).map((_, i) => is24 ? `${String(i).padStart(2, '0')}:00` : (set.labels?.[i] || `T-${set.trend.length - 1 - i}`));
+    const tokSeries = Array.isArray(set.token_trend) && set.token_trend.length ? set.token_trend : (set.trend || []);
+    const tLabels = tokSeries.map((_, i) => is24 ? `${String(i).padStart(2, '0')}:00` : (set.labels?.[i] || `T-${tokSeries.length - 1 - i}`));
     const axisLabels = is24
       ? (Array.isArray(set.labels) && set.labels.length === 6 ? set.labels : ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00'])
       : (Array.isArray(set.labels) && set.labels.length ? set.labels : tLabels);
@@ -2803,8 +2791,8 @@
 
       <div class="usage-main">
         <section class="panel spotlight chart-card ${inPlace ? 'morph-item' : 'stagger'}" style="--i:4">
-          <div class="card-head"><h3>请求趋势</h3><span class="mono muted" style="font-size:11.5px">${is24 ? '24 小时 · 6 段坐标' : '近 6 小时'}</span></div>
-          ${interactiveLineChart({ values: set.trend, labels: tLabels, color: '#3fb97a', unit: ' 次', w: 660, h: 175, yMinZero: true })}
+          <div class="card-head"><h3>Token 消耗趋势</h3><span class="mono muted" style="font-size:11.5px">${is24 ? '24 小时 · 6 段坐标' : '近 6 小时'}</span></div>
+          ${interactiveLineChart({ values: tokSeries, labels: tLabels, color: '#3fb97a', unit: ' Token', w: 660, h: 175, yMinZero: true })}
           <div class="chart-axis">${axisLabels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
         </section>
         <section class="panel spotlight chart-card ${inPlace ? 'morph-item' : 'stagger'}" style="--i:5">
@@ -2828,9 +2816,9 @@
           <thead>
             <tr>
               <th>模型</th>
-              <th class="sort-col ${sortKey === 'tokens' ? 'active' : ''}" data-usage-sort="tokens">消耗 Token</th>
+              <th class="sort-col" data-usage-sort="tokens">消耗 Token</th>
               <th>成功率</th>
-              <th class="sort-col ${sortKey === 'req' ? 'active' : ''}" data-usage-sort="req">请求数</th>
+              <th class="sort-col" data-usage-sort="req">请求数</th>
               <th>估算积分</th>
               <th>首字延迟</th>
             </tr>
@@ -3784,14 +3772,14 @@
     });
   }
 
-  function openTaskScheduleDrawer(taskIdx, focusAccIdx = -1, filter = 'all', replace = false) {
+  function openTaskScheduleDrawer(taskIdx, focusAccIdx = -1, _filter = 'all', replace = false) {
     const t = TASKS[taskIdx];
     if (!t) return;
-    const allRows = getTaskScheduleList(t).slice().sort((a, b) => a.rank - b.rank || a.time.localeCompare(b.time));
-    const filtered = allRows.filter(r => {
-      if (filter === 'all') return true;
-      if (filter === 'issue') return r.cat === 'fail' || r.cat === 'isolated' || r.cat === 'skip';
-      return r.cat === filter;
+    // 全部排程严格按时间顺序排列，包含令牌隔离与已停用账号
+    const allRows = getTaskScheduleList(t).slice().sort((a, b) => {
+      const ta = (a.time && a.time !== '--:--') ? a.time : '99:99';
+      const tb = (b.time && b.time !== '--:--') ? b.time : '99:99';
+      return ta.localeCompare(tb) || a.rank - b.rank || (a.acc.name || '').localeCompare(b.acc.name || '');
     });
     const doneCnt = allRows.filter(r => r.cat === 'done').length;
     const runCnt = allRows.filter(r => r.cat === 'running').length;
@@ -3807,40 +3795,40 @@
         <div class="d-stat"><span>异常 / 停用</span><b class="${issCnt ? 'red' : ''}">${issCnt} / ${disCnt}</b></div>
       </div>
       <div class="d-card">
-        <div class="d-card-head" style="margin-bottom:12px">
+        <div class="d-card-head" style="margin-bottom:10px">
           <span>今日全账号任务时间表</span>
           <span class="mono muted">系统 ${t.sysWin}${t.recWin ? ` · 回收 ${t.recWin}` : ''}</span>
         </div>
-        <div class="seg" style="margin-bottom:12px">
-          <button type="button" class="${filter === 'all' ? 'on' : ''}" data-sched-filter="${taskIdx}:${focusAccIdx}:all">全部 ${allRows.length}</button>
-          <button type="button" class="${filter === 'running' ? 'on' : ''}" data-sched-filter="${taskIdx}:${focusAccIdx}:running">执行中</button>
-          ${t.key === 'travel' ? `<button type="button" class="${filter === 'waiting' ? 'on' : ''}" data-sched-filter="${taskIdx}:${focusAccIdx}:waiting">待回收</button>` : ''}
-          <button type="button" class="${filter === 'pending' ? 'on' : ''}" data-sched-filter="${taskIdx}:${focusAccIdx}:pending">待执行</button>
-          <button type="button" class="${filter === 'done' ? 'on' : ''}" data-sched-filter="${taskIdx}:${focusAccIdx}:done">成功</button>
-          <button type="button" class="${filter === 'issue' ? 'on' : ''}" data-sched-filter="${taskIdx}:${focusAccIdx}:issue">跳过/报错</button>
-          <button type="button" class="${filter === 'disabled' ? 'on' : ''}" data-sched-filter="${taskIdx}:${focusAccIdx}:disabled">停用</button>
+        <div class="sched-head">
+          <span>时间</span>
+          <span>账号名</span>
+          <span>今日所加积分</span>
+          <span>状态</span>
         </div>
         <div class="sched-list">
-          ${filtered.map((r, k) => `
-            <button type="button" class="sched-row morph-item ${r.acc.i === focusAccIdx ? 'is-focus' : ''}" style="--i:${Math.min(k, 20)}" ${r.acc.i >= 0 ? `data-acc-detail="${r.acc.i}"` : ''}>
+          ${allRows.map((r, k) => {
+            const bVal = Math.round(Number(r.acc?.today_bonus ?? r.acc?.bonus ?? 0));
+            const bonusText = bVal > 0 ? `+${fmt(bVal)}` : '0';
+            const tipAttr = r.reason ? ` title="${esc(r.reason)}"` : '';
+            return `
+            <button type="button" class="sched-row ${r.acc.i === focusAccIdx ? 'is-focus' : ''}" style="--i:${Math.min(k, 20)}"${tipAttr} ${r.acc.i >= 0 ? `data-acc-detail="${r.acc.i}"` : ''}>
               <div class="sched-time">
                 <strong>${esc(r.time)}</strong>
-                ${r.recTime ? `<span class="sky" style="font-size:10px">回收 ${esc(r.recTime)}</span>` : ''}
+                ${r.recTime ? `<small>回收 ${esc(r.recTime)}</small>` : ''}
               </div>
               <div class="sched-acc">
                 <b>${esc(r.acc.name)}</b>
-                <span>${r.reason ? esc(r.reason) : `${r.acc.node ? esc(r.acc.node) + ' · ' : ''}${r.acc.credit == null ? '余额待校准' : '剩余 ' + fmt(r.acc.credit) + ' 积分'}`}</span>
               </div>
+              <span class="sched-bonus${bVal > 0 ? ' is-pos' : ''}">${esc(bonusText)}</span>
               ${pill(r.st, r.tone)}
-            </button>
-          `).join('') || '<div class="d-notice morph-item">当前筛选下暂无账号排程</div>'}
+            </button>`;
+          }).join('') || '<div class="d-notice">当前暂无账号排程</div>'}
         </div>
       </div>
     `, {
       avatar: icon('tasks', 16),
       pill: pill(t.state, t.tone),
       replace,
-      animCls: 'tab-morph',
       foot: `<button class="btn btn-sm" data-task-idx="${taskIdx}">查看任务总览</button>`
     });
     if (focusAccIdx >= 0 && !replace) {
@@ -3998,18 +3986,33 @@
       if (isNaN(dt.getTime())) return '—';
       return new Date(dt.getTime() + 8 * 3600000).toISOString().slice(5, 16).replace('T', ' ');
     };
-    const subsHtml = SUB_DETAILS.map(s => `
+    const maskSubUrl = raw => {
+      if (!raw) return '本地内容导入';
+      try {
+        const u = new URL(raw);
+        return `${u.origin}${u.pathname.length > 24 ? u.pathname.slice(0, 18) + '…' : u.pathname}${u.search ? '?***' : ''}`;
+      } catch {
+        return raw.length > 42 ? raw.slice(0, 26) + '…' + raw.slice(-6) : raw;
+      }
+    };
+    const subsHtml = SUB_DETAILS.map(s => {
+      const nCnt = s.node_count ?? 0;
+      const isEditing = state.editingSubId === s.id;
+      return `
       <div class="sub-card-item">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-          <div style="display:flex;align-items:center;gap:8px;min-width:0"><b style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.name)}</b><span class="count-chip">${s.node_count ?? 0} 节点</span></div>
-          <div style="display:flex;gap:6px;flex-shrink:0">
-            <button type="button" class="btn btn-sm" data-action="edit-sub" data-sub-id="${esc(s.id)}">编辑</button>
-            <button type="button" class="btn btn-sm" data-action="refresh-sub" data-sub-id="${esc(s.id)}">刷新</button>
-            <button type="button" class="btn btn-sm btn-danger" data-action="delete-sub" data-sub-id="${esc(s.id)}">删除</button>
+        <div class="sub-card-top">
+          <div class="sub-card-title">
+            <b>${esc(s.name)}</b>
+            ${pill(nCnt > 0 ? '正常' : '空订阅', nCnt > 0 ? 's0' : 's4')}
           </div>
+          <span class="count-chip">${nCnt} 节点</span>
         </div>
-        ${state.editingSubId === s.id ? `
-          <div style="display:grid;gap:8px;padding-top:4px;border-top:1px solid var(--border)">
+        <div class="sub-card-url">
+          <span title="${esc(s.url ? '已脱敏显示，点编辑查看完整地址' : '本地内容导入')}">${esc(maskSubUrl(s.url))}</span>
+          ${s.url ? `<button type="button" class="btn btn-sm" style="height:22px;padding:0 7px;font-size:10.5px;flex-shrink:0" data-action="copy-str" data-str="${esc(s.url)}">复制</button>` : ''}
+        </div>
+        ${isEditing ? `
+          <div style="display:grid;gap:8px;padding-top:8px;border-top:1px solid var(--border)">
             <div class="input-wrap"><input id="sub-edit-name-${esc(s.id)}" type="text" value="${esc(s.name)}" placeholder="订阅名称"></div>
             <div class="input-wrap"><input id="sub-edit-url-${esc(s.id)}" type="url" value="${esc(s.url || '')}" placeholder="订阅 URL（留空保持原内容）"></div>
             <div style="display:flex;justify-content:flex-end;gap:6px">
@@ -4018,14 +4021,20 @@
             </div>
           </div>
         ` : ''}
-        <div class="mono muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.url || '本地内容导入')}</div>
         <div class="sub-card-meta">
-          <span>上次刷新 <b class="mono">${fmtSubTime(s.updated_at)}</b></span>
-          <span>下次刷新 <b class="mono">${fmtSubTime(s.next_refresh_at)}</b></span>
-          <span>周期 <b class="mono">${s.refresh_hours || state.settings.refreshHours || 12}h</b></span>
+          <span>上次刷新<b class="mono">${fmtSubTime(s.updated_at)}</b></span>
+          <span>下次刷新<b class="mono">${fmtSubTime(s.next_refresh_at)}</b></span>
+          <span>刷新周期<b class="mono">${s.refresh_hours || state.settings.refreshHours || 12} 小时</b></span>
         </div>
-      </div>
-    `).join('') || '<div class="d-notice">当前暂无订阅源</div>';
+        ${isEditing ? '' : `
+          <div class="sub-card-actions">
+            <button type="button" class="btn btn-sm" data-action="edit-sub" data-sub-id="${esc(s.id)}">编辑</button>
+            <button type="button" class="btn btn-sm" data-action="refresh-sub" data-sub-id="${esc(s.id)}">立即刷新</button>
+            <button type="button" class="btn btn-sm btn-danger" data-action="delete-sub" data-sub-id="${esc(s.id)}">删除</button>
+          </div>
+        `}
+      </div>`;
+    }).join('') || '<div class="d-notice">当前暂无订阅源</div>';
     openDrawer('管理节点订阅', `
       <div class="d-card" style="display:grid;gap:10px">
         <div class="d-card-head" style="margin-bottom:0"><span>已配置订阅 (${SUB_DETAILS.length})</span><span class="mono muted" style="font-size:11px">周期 ${state.settings.refreshHours || 12} 小时</span></div>
@@ -4204,38 +4213,43 @@
     const morphBtn = e.target.closest('[data-morph-toast]');
     if (morphBtn) { sonarPing(e.clientX, e.clientY); morphActionBtn(morphBtn, morphBtn.dataset.morphToast); return; }
 
-    const retryTask = e.target.closest('[data-retry-task]');
-    if (retryTask) {
-      const idx = +retryTask.dataset.retryTask, t = TASKS[idx];
+    const execTaskBtn = (btn, idx, { onlyFailed = false, inDrawer = false } = {}) => {
+      const t = TASKS[idx];
       if (!t || !window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
       if (!t.in_off_window) { sonner(`「${t.name}」当前不在官方执行窗（${t.offWin} CST）内，禁止执行`, 'error'); return; }
-      window.WB_BRIDGE.runTask(t.key, { onlyFailed: true }).then(res => {
-        burstSparks(e.clientX, e.clientY);
+      if (btn.dataset.busy === '1') return;
+      const origHtml = btn.innerHTML;
+      btn.dataset.busy = '1';
+      btn.disabled = true;
+      btn.innerHTML = `<span class="spin-ring"></span>${onlyFailed ? '重试中…' : '执行中…'}`;
+      sonner(`正在${onlyFailed ? '重试' : '执行'}「${t.name}」…`, 'ok');
+      const cx = e.clientX, cy = e.clientY;
+      window.WB_BRIDGE.runTask(t.key, { onlyFailed }).then(res => {
+        burstSparks(cx, cy);
+        const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0), sc = Number(res.skipped_count || 0);
+        const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
+        const skipTxt = sc > 0 ? ` / 跳 ${sc}` : '';
+        sonner(`「${t.name}」${onlyFailed ? '重试' : '执行'}完成 · 成 ${dc}${skipTxt} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
         hydrateFromRust({ rerender: false }).then(() => {
           updateTasksLiveInPlace();
-          if ($('drawer').open) openTaskDrawer(idx);
+          if (inDrawer && $('drawer').open) openTaskDrawer(idx);
         });
-        const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
-        const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
-        sonner(`${t.name} 重试完成 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
-      }).catch(err => sonner(err.message || '任务重试被拒绝', 'error'));
-      return;
-    }
+      }).catch(err => {
+        sonner(err.message || `任务${onlyFailed ? '重试' : '执行'}失败`, 'error');
+      }).finally(() => {
+        delete btn.dataset.busy;
+        if (btn.isConnected) {
+          btn.disabled = !TASKS[idx]?.in_off_window;
+          btn.innerHTML = origHtml;
+        }
+      });
+    };
+
+    const retryTask = e.target.closest('[data-retry-task]');
+    if (retryTask) { execTaskBtn(retryTask, +retryTask.dataset.retryTask, { onlyFailed: true, inDrawer: true }); return; }
 
     const runTask = e.target.closest('[data-run-task]');
-    if (runTask) {
-      const idx = +runTask.dataset.runTask, t = TASKS[idx];
-      if (!t || !window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
-      if (!t.in_off_window) { sonner(`「${t.name}」当前不在官方执行窗（${t.offWin} CST）内，禁止执行`, 'error'); return; }
-      window.WB_BRIDGE.runTask(t.key).then(res => {
-        burstSparks(e.clientX, e.clientY);
-        hydrateFromRust().then(() => { if ($('drawer').open) openTaskDrawer(idx); });
-        const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
-        const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
-        sonner(`${t.name} 执行完成 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
-      }).catch(err => sonner(err.message || '任务执行被拒绝', 'error'));
-      return;
-    }
+    if (runTask) { execTaskBtn(runTask, +runTask.dataset.runTask, { onlyFailed: false, inDrawer: true }); return; }
 
     const ovVol = e.target.closest('[data-ov-vol]');
     if (ovVol) {
@@ -4445,15 +4459,27 @@
       e.stopPropagation();
       const idx = +qRetry.dataset.quickRetry, t = TASKS[idx];
       if (!t?.in_off_window) { sonner(`「${t?.name || '任务'}」当前不在官方执行窗内，禁止执行`, 'error'); return; }
-      if (t && window.WB_BRIDGE?.isLive) {
-        window.WB_BRIDGE.runTask(t.key, { onlyFailed: true }).then(res => {
-          burstSparks(e.clientX, e.clientY);
-          hydrateFromRust({ rerender: false }).then(() => updateTasksLiveInPlace());
-          const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
-          const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
-          sonner(`「${t.name}」重试 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
-        }).catch(err => sonner(err.message || '重跑任务被拒绝', 'error'));
-      }
+      if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+      if (qRetry.dataset.busy === '1') return;
+      const origHtml = qRetry.innerHTML;
+      qRetry.dataset.busy = '1';
+      qRetry.disabled = true;
+      qRetry.innerHTML = '<span class="spin-ring"></span>重试中…';
+      sonner(`正在重试「${t.name}」…`, 'ok');
+      window.WB_BRIDGE.runTask(t.key, { onlyFailed: true }).then(res => {
+        burstSparks(e.clientX, e.clientY);
+        const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0), sc = Number(res.skipped_count || 0);
+        const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
+        const skipTxt = sc > 0 ? ` / 跳 ${sc}` : '';
+        sonner(`「${t.name}」重试完成 · 成 ${dc}${skipTxt} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
+        hydrateFromRust({ rerender: false }).then(() => updateTasksLiveInPlace());
+      }).catch(err => sonner(err.message || '重跑任务被拒绝', 'error')).finally(() => {
+        delete qRetry.dataset.busy;
+        if (qRetry.isConnected) {
+          qRetry.disabled = !TASKS[idx]?.in_off_window;
+          qRetry.innerHTML = origHtml;
+        }
+      });
       return;
     }
     const qRun = e.target.closest('[data-quick-run]');
@@ -4461,15 +4487,27 @@
       e.stopPropagation();
       const idx = +qRun.dataset.quickRun, t = TASKS[idx];
       if (!t?.in_off_window) { sonner(`「${t?.name || '任务'}」当前不在官方执行窗内，禁止执行`, 'error'); return; }
-      if (t && window.WB_BRIDGE?.isLive) {
-        window.WB_BRIDGE.runTask(t.key).then(res => {
-          burstSparks(e.clientX, e.clientY);
-          hydrateFromRust();
-          const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
-          const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
-          sonner(`「${t.name}」执行 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
-        }).catch(err => sonner(err.message || '执行任务被拒绝', 'error'));
-      }
+      if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+      if (qRun.dataset.busy === '1') return;
+      const origHtml = qRun.innerHTML;
+      qRun.dataset.busy = '1';
+      qRun.disabled = true;
+      qRun.innerHTML = '<span class="spin-ring"></span>执行中…';
+      sonner(`正在执行「${t.name}」…`, 'ok');
+      window.WB_BRIDGE.runTask(t.key).then(res => {
+        burstSparks(e.clientX, e.clientY);
+        const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0), sc = Number(res.skipped_count || 0);
+        const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
+        const skipTxt = sc > 0 ? ` / 跳 ${sc}` : '';
+        sonner(`「${t.name}」执行完成 · 成 ${dc}${skipTxt} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
+        hydrateFromRust({ rerender: false }).then(() => updateTasksLiveInPlace());
+      }).catch(err => sonner(err.message || '执行任务被拒绝', 'error')).finally(() => {
+        delete qRun.dataset.busy;
+        if (qRun.isConnected) {
+          qRun.disabled = !TASKS[idx]?.in_off_window;
+          qRun.innerHTML = origHtml;
+        }
+      });
       return;
     }
 
@@ -5284,10 +5322,12 @@
       holdActiveBtn = null;
       hb.classList.remove('holding');
       hb.classList.add('is-busy');
-      if (lbl) lbl.textContent = '处理中…';
+      const act = hb.dataset.holdAction;
+      if (lbl) {
+        lbl.textContent = act === 'scan-nodes' ? '扫描中…' : act === 'run-all-tasks' ? '执行中…' : act === 'pull-models' ? '同步中…' : '处理中…';
+      }
       const rect = hb.getBoundingClientRect();
       burstSparks(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      const act = hb.dataset.holdAction;
       if (act === 'run-all-tasks') {
         if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
         window.WB_BRIDGE.runAllTasks().then(res => {
@@ -5295,9 +5335,10 @@
             updateTasksLiveInPlace();
             markHoldDone(act, 'view-tasks');
           });
-          const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0);
+          const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0), sc = Number(res.skipped_count || 0);
           const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
-          sonner(`全量维护完成 · 成 ${dc} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
+          const skipTxt = sc > 0 ? ` / 跳 ${sc}` : '';
+          sonner(`全量维护完成 · 成 ${dc}${skipTxt} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
         }).catch(err => {
           restoreHoldBtn(hb);
           sonner(err.message || '全量巡检触发失败', 'error');
@@ -5342,7 +5383,7 @@
         markHoldDone(act, 'view-settings');
         sonner('设置已恢复默认并持久化');
       }
-    }, 650);
+    }, 400);
   });
 
   const cancelHold = () => {
@@ -5355,7 +5396,7 @@
       const lbl = btn.querySelector('span');
       if (elapsed > 60) {
         btn.classList.add('hold-cancel');
-        if (lbl) lbl.textContent = '长按满 0.65s';
+        if (lbl) lbl.textContent = '长按满 0.4s';
         setTimeout(() => {
           btn.classList.remove('hold-cancel');
           if (lbl && btn.dataset.origLabel && !btn.classList.contains('holding') && !btn.classList.contains('done')) {

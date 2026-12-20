@@ -2326,8 +2326,9 @@ async fn run_maintenance(
     };
 
     let mut live_outcomes: HashMap<(String, String), TaskExecutionOutcome> = HashMap::new();
-    let mut skip_reasons: HashMap<(String, String), &'static str> = HashMap::new();
+    let mut skip_reasons: HashMap<(String, String), String> = HashMap::new();
     let mut slot_reasons: HashMap<(String, String), String> = HashMap::new();
+    let mut auto_isolated_uids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut live_executed = 0usize;
     if allow_live && !state.local_gateway_echo {
         for key in &target_keys {
@@ -2340,7 +2341,7 @@ async fn run_maintenance(
                     continue;
                 }
                 if acc.realm != AccountRealm::CnPersonal || acc.enterprise_id.is_some() {
-                    skip_reasons.insert((key.clone(), acc.uid.clone()), "国际版/企业账号跳过个人成长任务");
+                    skip_reasons.insert((key.clone(), acc.uid.clone()), "国际版/企业账号跳过个人成长任务".into());
                     continue;
                 }
                 let Ok(Some(cred)) = state.creds.load(&acc.uid) else {
@@ -2415,6 +2416,15 @@ async fn run_maintenance(
                 live_executed += 1;
                 let outcome = match res {
                     Ok(r) => {
+                        if r.skipped {
+                            let rsn = if r.message.is_empty() {
+                                "暂无可执行项，已跳过".to_string()
+                            } else {
+                                r.message.chars().take(64).collect()
+                            };
+                            skip_reasons.insert((key.clone(), acc.uid.clone()), rsn);
+                            continue;
+                        }
                         if r.already_done {
                             slot_reasons.insert((key.clone(), acc.uid.clone()), "今日已完成".into());
                         } else if !r.message.is_empty() && r.message != "ok" {
@@ -2443,8 +2453,14 @@ async fn run_maintenance(
                         }
                     }
                     Err(e) => {
-                        let concise = summarize_task_error(&e);
-                        tracing::warn!(task = %key, uid = %acc.uid, reason = %concise, "manual task execution failed");
+                        let is_auth_dead = matches!(e, wb_upstream::LiveClientError::Status { status: 401, .. });
+                        let concise = if is_auth_dead {
+                            auto_isolated_uids.insert(acc.uid.clone());
+                            "鉴权失效 (401)，已自动隔离".into()
+                        } else {
+                            summarize_task_error(&e)
+                        };
+                        tracing::warn!(task = %key, uid = %acc.uid, reason = %concise, auto_isolated = is_auth_dead, "manual task execution failed");
                         slot_reasons.insert((key.clone(), acc.uid.clone()), concise);
                         TaskExecutionOutcome {
                             succeeded: false,
@@ -2461,13 +2477,23 @@ async fn run_maintenance(
     let mut enqueued = 0usize;
     let mut total_done = 0usize;
     let mut total_failed = 0usize;
+    let mut total_skipped = 0usize;
     let mut sample_errors: Vec<String> = Vec::new();
     {
         let mut rt = state.runtime.write();
+        if !auto_isolated_uids.is_empty() {
+            for acc in &mut rt.data.accounts {
+                if auto_isolated_uids.contains(&acc.uid) && acc.status != "banned" {
+                    acc.status = "locked".into();
+                }
+            }
+            rt.sync_account_pool();
+        }
         for key in &target_keys {
             let mut outcome_map: HashMap<String, &'static str> = HashMap::new();
             let mut executed_ok = 0usize;
             let mut failed_cnt = 0usize;
+            let mut skipped_cnt = 0usize;
             if let Some(kind) = parse_task_kind(key) {
                 if kind == TaskKind::Token {
                     continue;
@@ -2477,7 +2503,16 @@ async fn run_maintenance(
                         continue;
                     }
                     if skip_reasons.contains_key(&(key.clone(), acc.uid.clone())) {
+                        skipped_cnt += 1;
                         outcome_map.insert(acc.uid.clone(), "skipped");
+                        continue;
+                    }
+                    if auto_isolated_uids.contains(&acc.uid) {
+                        failed_cnt += 1;
+                        if sample_errors.len() < 3 {
+                            sample_errors.push(format!("{}: 鉴权失效 (401)，已自动隔离", acc.name));
+                        }
+                        outcome_map.insert(acc.uid.clone(), "isolated");
                         continue;
                     }
                     let outcome = live_outcomes
@@ -2511,6 +2546,7 @@ async fn run_maintenance(
             }
             total_done += executed_ok;
             total_failed += failed_cnt;
+            total_skipped += skipped_cnt;
             if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == *key) {
                 if task.schedule_slots.is_empty() {
                     task.processed = executed_ok;
@@ -2527,7 +2563,7 @@ async fn run_maintenance(
                             slot.second_at = Some(now + chrono::Duration::hours(8));
                         }
                         if let Some(reason) = skip_reasons.get(&(key.clone(), slot.uid.clone())) {
-                            slot.reason = (*reason).into();
+                            slot.reason = reason.clone();
                         } else if let Some(reason) = slot_reasons.get(&(key.clone(), slot.uid.clone())) {
                             slot.reason = reason.clone();
                         } else if st == "done" {
@@ -2578,7 +2614,9 @@ async fn run_maintenance(
         "incremental": body.incremental.unwrap_or(true),
         "live_executed": live_executed,
         "done_count": total_done,
+        "skipped_count": total_skipped,
         "failed_count": total_failed,
+        "isolated_count": auto_isolated_uids.len(),
         "errors": sample_errors,
         "enqueued_refreshes": enqueued
     }))
@@ -2940,6 +2978,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     let bonus: f64 = data.accounts.iter().map(|a| a.today_bonus).sum();
     let mut hours_ok = [0u64; 24];
     let mut hours_fail = [0u64; 24];
+    let mut hours_tokens = [0u64; 24];
     let mut per_model: HashMap<String, (u64, u64, u64, u64, u64, f64)> = HashMap::new();
     let mut per_model_hours: HashMap<String, [u64; 24]> = HashMap::new();
     let mut total_tokens_all = 0u64;
@@ -2956,11 +2995,13 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         for b in &data.usage_buckets {
             let ok = b.requests.saturating_sub(b.errors);
             let mut h_idx: Option<usize> = None;
+            let norm_m = crate::state::normalize_model_id(&b.model);
             if let Some(h_str) = b.slot.rsplit('T').next() {
                 if let Ok(h) = h_str.parse::<usize>() {
                     if h < 24 {
                         hours_ok[h] += ok;
                         hours_fail[h] += b.errors;
+                        hours_tokens[h] = hours_tokens[h].saturating_add(b.total_tokens);
                         h_idx = Some(h);
                     }
                 }
@@ -2970,11 +3011,11 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 today_tokens_only = today_tokens_only.saturating_add(b.total_tokens);
             }
             if let Some(h) = h_idx {
-                per_model_hours.entry(b.model.clone()).or_insert([0u64; 24])[h] += b.requests;
+                per_model_hours.entry(norm_m.to_string()).or_insert([0u64; 24])[h] += b.requests;
             }
             let in_selected_range = !is_6h || h_idx.is_some_and(|h| six_hour_set.contains(&h));
             if in_selected_range {
-                let entry = per_model.entry(b.model.clone()).or_default();
+                let entry = per_model.entry(norm_m.to_string()).or_default();
                 entry.0 += b.requests;
                 entry.1 += b.errors;
                 entry.2 += b.total_tokens;
@@ -3006,8 +3047,9 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     };
     let fail = total_req.saturating_sub(total_ok);
 
-    let (labels, trend, buckets, range_req, range_ok, range_fail): (
+    let (labels, trend, token_trend, buckets, range_req, range_ok, range_fail): (
         Vec<String>,
+        Vec<u64>,
         Vec<u64>,
         Vec<Value>,
         u64,
@@ -3022,6 +3064,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             % 24;
         let mut lbls = Vec::with_capacity(6);
         let mut tr = Vec::with_capacity(6);
+        let mut tok_tr = Vec::with_capacity(6);
         let mut bks = Vec::with_capacity(6);
         let mut r_ok = 0u64;
         let mut r_fail = 0u64;
@@ -3034,6 +3077,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             r_fail += er;
             lbls.push(format!("{h:02}:00"));
             tr.push(tot);
+            tok_tr.push(hours_tokens[h]);
             bks.push(json!([
                 format!("{h:02}:00 – {:02}:00", (h + 1) % 24),
                 tot,
@@ -3041,10 +3085,11 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 er
             ]));
         }
-        (lbls, tr, bks, r_ok + r_fail, r_ok, r_fail)
+        (lbls, tr, tok_tr, bks, r_ok + r_fail, r_ok, r_fail)
     } else {
         let lbls: Vec<String> = (0..6).map(|g| format!("{:02}:00", g * 4)).collect();
         let tr: Vec<u64> = (0..24).map(|h| hours_ok[h] + hours_fail[h]).collect();
+        let tok_tr: Vec<u64> = hours_tokens.to_vec();
         let mut bks = Vec::with_capacity(6);
         for g in 0..6 {
             let ok: u64 = hours_ok[g * 4..(g + 1) * 4].iter().sum();
@@ -3056,7 +3101,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 er
             ]));
         }
-        (lbls, tr, bks, total_req, total_ok, fail)
+        (lbls, tr, tok_tr, bks, total_req, total_ok, fail)
     };
 
     let now_h = ((Utc::now() + chrono::Duration::hours(8))
@@ -3079,9 +3124,12 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     let mut model_rows: Vec<(u64, u64, Value)> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     for (idx, m) in data.models.iter().enumerate() {
-        seen_ids.insert(m.id.clone());
+        let norm_id = crate::state::normalize_model_id(&m.id).to_string();
+        if !seen_ids.insert(norm_id.clone()) {
+            continue;
+        }
         let (req, err, toks, lat_s, lat_n, pts) =
-            per_model.get(&m.id).copied().unwrap_or((0, 0, 0, 0, 0, 0.0));
+            per_model.get(&norm_id).copied().unwrap_or((0, 0, 0, 0, 0, 0.0));
         if req == 0 {
             continue;
         }
@@ -3091,13 +3139,13 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             100.0
         };
         let ttft = if lat_n > 0 { lat_s / lat_n } else { m.ttft };
-        let (h24, h6) = build_model_hours(&m.id);
+        let (h24, h6) = build_model_hours(&norm_id);
         model_rows.push((
             toks,
             req,
             json!({
                 "name": m.name,
-                "id": m.id,
+                "id": norm_id,
                 "req": req,
                 "rate": rate,
                 "tokens_raw": toks,
@@ -3150,6 +3198,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         "today_tokens": format_tokens_short(total_tokens_all),
         "labels": labels,
         "trend": trend,
+        "token_trend": token_trend,
         "buckets": buckets,
         "models": models_json
     })

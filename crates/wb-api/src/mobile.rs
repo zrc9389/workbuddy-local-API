@@ -227,10 +227,10 @@ impl axum::serve::Listener for MobileTlsListener {
             {
                 Ok(Ok(tls_stream)) => return (tls_stream, addr),
                 Ok(Err(err)) => {
-                    tracing::debug!(%addr, error = %err, "mobile TLS handshake failed");
+                    tracing::warn!(%addr, error = %err, "mobile TLS handshake failed");
                 }
                 Err(_) => {
-                    tracing::debug!(%addr, "mobile TLS handshake timed out");
+                    tracing::warn!(%addr, "mobile TLS handshake timed out");
                 }
             }
         }

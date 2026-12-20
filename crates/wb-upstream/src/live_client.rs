@@ -139,6 +139,8 @@ pub struct LiveTaskResult {
     pub succeeded: bool,
     pub verified: bool,
     pub already_done: bool,
+    #[serde(default)]
+    pub skipped: bool,
     pub credits_delta: i64,
     pub message: String,
     pub raw_status: u16,
@@ -1149,6 +1151,7 @@ impl LiveUpstreamClient {
             }
         }
 
+        let had_action = !to_accept.is_empty() || !to_claim.is_empty();
         if !to_accept.is_empty() {
             let accept_body = serde_json::to_vec(&serde_json::json!({ "task_codes": to_accept }))?;
             let _ = self
@@ -1185,6 +1188,11 @@ impl LiveUpstreamClient {
             }
         }
         res.credits_delta += total_credit;
+        if !had_action {
+            res.skipped = true;
+            res.already_done = true;
+            res.message = "暂无可接取或可领取的成长任务，已跳过".into();
+        }
         Ok(res)
     }
 
@@ -1225,6 +1233,7 @@ impl LiveUpstreamClient {
             succeeded: saw_any,
             verified: saw_any,
             already_done: false,
+            skipped: false,
             credits_delta: 0,
             message: if saw_any { "glm-5.2 夜间对话与活跃上报完成".into() } else { "上游未返回有效流".into() },
             raw_status: 200,
@@ -2009,6 +2018,7 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
                 succeeded: true,
                 verified: true,
                 already_done: true,
+                skipped: false,
                 credits_delta: 0,
                 message: if msg.is_empty() { "今日已完成".into() } else { msg },
                 raw_status: status,
@@ -2032,6 +2042,7 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
                     succeeded: true,
                     verified: true,
                     already_done: true,
+                    skipped: false,
                     credits_delta: 0,
                     message: if msg.is_empty() { "今日已完成".into() } else { msg },
                     raw_status: status,
@@ -2058,6 +2069,7 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
         succeeded: true,
         verified: true,
         already_done,
+        skipped: false,
         credits_delta,
         message: if msg.is_empty() { "ok".into() } else { msg },
         raw_status: status,

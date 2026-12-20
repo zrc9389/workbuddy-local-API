@@ -1154,12 +1154,14 @@ fn record_gateway_success(
     if rt.data.hourly_requests_24h.len() == 24 {
         rt.data.hourly_requests_24h[cst_hour] += 1;
     }
+    let norm_model = crate::state::normalize_model_id(model_id);
     if let Some(bucket) = rt
         .data
         .usage_buckets
         .iter_mut()
-        .find(|b| b.slot == slot_key && b.model == model_id && b.uid == uid)
+        .find(|b| b.slot == slot_key && crate::state::normalize_model_id(&b.model) == norm_model && b.uid == uid)
     {
+        bucket.model = norm_model.to_string();
         bucket.requests += 1;
         bucket.latency_sum_ms += ttft_ms;
         bucket.latency_count += 1;
@@ -1170,7 +1172,7 @@ fn record_gateway_success(
     } else {
         rt.data.usage_buckets.push(UsageBucketRecord {
             slot: slot_key,
-            model: model_id.to_string(),
+            model: norm_model.to_string(),
             uid: uid.to_string(),
             requests: 1,
             errors: 0,
@@ -1207,8 +1209,8 @@ fn record_gateway_success(
     } else {
         0.0
     };
-    rt.pool.note_model_cost(uid, model_id, cost_per_1k, now);
-    if let Some(model) = rt.data.models.iter_mut().find(|m| m.id == model_id) {
+    rt.pool.note_model_cost(uid, norm_model, cost_per_1k, now);
+    if let Some(model) = rt.data.models.iter_mut().find(|m| crate::state::normalize_model_id(&m.id) == norm_model) {
         model.request_count += 1;
         model.record_ttft(cst_hour, ttft_ms, now);
     }
@@ -1217,7 +1219,7 @@ fn record_gateway_success(
     let ev = RoutingEvent {
         time: Utc::now(),
         protocol: protocol.display_name().into(),
-        model: model_id.to_string(),
+        model: norm_model.to_string(),
         uid: uid.to_string(),
         account: account_name,
         node_id,

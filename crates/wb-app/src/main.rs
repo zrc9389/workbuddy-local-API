@@ -365,11 +365,12 @@ async fn async_main() -> ExitCode {
             }
             let auto_upstream = !worker_state.no_auto_upstream.load(Ordering::Relaxed);
             if auto_upstream {
-                // 0. Automatic Token Keepalive (expiring < 24h; manual trigger stays 403; exponential backoff prevents 5s hammering & starvation)
-                let token_candidate: Option<(wb_api::state::ManagedAccount, Option<String>, Option<String>, String)> = {
-                    let rt = worker_state.runtime.read();
+                // 0. Automatic Token Keepalive (expiring < 24h; valid tokens due in slot are marked skipped)
+                let (token_candidate, token_skipped_changed): (Option<(wb_api::state::ManagedAccount, Option<String>, Option<String>, String)>, bool) = {
+                    let mut rt = worker_state.runtime.write();
                     let override_ep = rt.data.settings.app.upstream_endpoint.clone();
                     let mut chosen = None;
+                    let mut valid_uids = std::collections::HashSet::new();
                     for acc in &rt.data.accounts {
                         if acc.disabled || acc.status == "locked" || acc.status == "banned" {
                             continue;
@@ -381,14 +382,38 @@ async fn async_main() -> ExitCode {
                             let has_refresh = cred.refresh_token.as_deref().is_some_and(|s| !s.is_empty());
                             let expiring = cred.expires_at.is_some_and(|exp| exp - now.timestamp() < 24 * 3600);
                             if has_refresh && expiring {
-                                let proxy = rt.resolve_account_proxy(acc);
-                                chosen = Some((acc.clone(), override_ep.clone(), proxy, cred.refresh_token.unwrap_or_default()));
-                                break;
+                                if chosen.is_none() {
+                                    let proxy = rt.resolve_account_proxy(acc);
+                                    chosen = Some((acc.clone(), override_ep.clone(), proxy, cred.refresh_token.unwrap_or_default()));
+                                }
+                            } else if cred.expires_at.is_some_and(|exp| exp - now.timestamp() >= 24 * 3600) {
+                                valid_uids.insert(acc.uid.clone());
                             }
                         }
                     }
-                    chosen
+                    let mut skipped_any = false;
+                    if wb_api::state::task_window_state("token", now).0 && !valid_uids.is_empty() {
+                        if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token") {
+                            for s in &mut t.schedule_slots {
+                                if (s.state == "planned" || s.state == "pending")
+                                    && s.scheduled_at <= now
+                                    && valid_uids.contains(&s.uid)
+                                {
+                                    s.state = "skipped".into();
+                                    s.reason = "令牌有效，跳过续期".into();
+                                    skipped_any = true;
+                                }
+                            }
+                        }
+                        if skipped_any {
+                            rt.evaluate_task_windows(now);
+                        }
+                    }
+                    (chosen, skipped_any)
                 };
+                if token_skipped_changed {
+                    let _ = worker_state.persist_runtime();
+                }
                 if let Some((acc, override_ep, proxy, rt_tok)) = token_candidate {
                     let base = acc.upstream_base(override_ep.as_deref());
                     let is_global = acc.realm == wb_domain::account::AccountRealm::Global;
@@ -663,7 +688,7 @@ async fn async_main() -> ExitCode {
                                     }
                                     _ => Err(wb_upstream::LiveClientError::Transport("unsupported".into())),
                                 };
-                                let (outcome, err_reason) = match res {
+                                let (outcome, err_reason, auto_skipped, auto_isolate) = match res {
                                     Ok(r) => {
                                         let travel = if kind == wb_domain::task::TaskKind::Travel {
                                             Some(if r.verified {
@@ -676,7 +701,9 @@ async fn async_main() -> ExitCode {
                                         } else {
                                             None
                                         };
-                                        let rsn = if r.already_done {
+                                        let rsn = if r.skipped {
+                                            Some(if r.message.is_empty() { "暂无可执行项，已跳过".to_string() } else { r.message.clone() })
+                                        } else if r.already_done {
                                             Some("今日已完成".to_string())
                                         } else {
                                             None
@@ -690,20 +717,26 @@ async fn async_main() -> ExitCode {
                                                 ..wb_domain::task::TaskExecutionOutcome::default()
                                             },
                                             rsn,
+                                            r.skipped,
+                                            false,
                                         )
                                     }
                                     Err(e) => {
-                                        let rsn = match &e {
-                                            wb_upstream::LiveClientError::Status { status: 401, .. } => "鉴权失效 (401)".to_string(),
-                                            wb_upstream::LiveClientError::Status { status: 403, .. } => "上游拒绝 (403)".to_string(),
-                                            wb_upstream::LiveClientError::Status { status, body } => {
-                                                let s: String = body.replace(['\r', '\n'], " ").chars().take(48).collect();
-                                                if s.is_empty() || s.starts_with('<') { format!("HTTP {status}") } else { format!("HTTP {status}: {s}") }
+                                        let auth_dead = matches!(e, wb_upstream::LiveClientError::Status { status: 401, .. });
+                                        let rsn = if auth_dead {
+                                            "鉴权失效 (401)，已自动隔离".to_string()
+                                        } else {
+                                            match &e {
+                                                wb_upstream::LiveClientError::Status { status: 403, .. } => "上游拒绝 (403)".to_string(),
+                                                wb_upstream::LiveClientError::Status { status, body } => {
+                                                    let s: String = body.replace(['\r', '\n'], " ").chars().take(48).collect();
+                                                    if s.is_empty() || s.starts_with('<') { format!("HTTP {status}") } else { format!("HTTP {status}: {s}") }
+                                                }
+                                                wb_upstream::LiveClientError::Transport(m) if m.to_ascii_lowercase().contains("timeout") => "代理连接超时".to_string(),
+                                                other => other.to_string().chars().take(48).collect(),
                                             }
-                                            wb_upstream::LiveClientError::Transport(m) if m.to_ascii_lowercase().contains("timeout") => "代理连接超时".to_string(),
-                                            other => other.to_string().chars().take(48).collect(),
                                         };
-                                        tracing::warn!(task = %tkey, uid = %uid, reason = %rsn, "auto task execution failed");
+                                        tracing::warn!(task = %tkey, uid = %uid, reason = %rsn, auto_isolated = auth_dead, "auto task execution failed");
                                         (
                                             wb_domain::task::TaskExecutionOutcome {
                                                 succeeded: false,
@@ -711,10 +744,12 @@ async fn async_main() -> ExitCode {
                                                 ..wb_domain::task::TaskExecutionOutcome::default()
                                             },
                                             Some(rsn),
+                                            false,
+                                            auth_dead,
                                         )
                                     }
                                 };
-                                (outcome, err_reason)
+                                (outcome, err_reason, auto_skipped, auto_isolate)
                             } else {
                                 (
                                     wb_domain::task::TaskExecutionOutcome {
@@ -723,14 +758,32 @@ async fn async_main() -> ExitCode {
                                         ..wb_domain::task::TaskExecutionOutcome::default()
                                     },
                                     Some("缺少有效凭证".to_string()),
+                                    false,
+                                    false,
                                 )
                             };
-                            let (outcome, err_reason) = outcome;
+                            let (outcome, err_reason, auto_skipped, auto_isolate) = outcome;
                             {
                                 let mut rt = worker_state.runtime.write();
+                                if auto_isolate {
+                                    if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
+                                        if a.status != "banned" {
+                                            a.status = "locked".into();
+                                        }
+                                    }
+                                    rt.sync_account_pool();
+                                }
                                 if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == tkey) {
                                     if let Some(slot) = task.schedule_slots.iter_mut().find(|s| s.uid == uid) {
-                                        slot.state = if !outcome.succeeded {
+                                        slot.state = if auto_isolate {
+                                            slot.retry_at = None;
+                                            slot.reason = err_reason.clone().unwrap_or_else(|| "鉴权失效 (401)，已自动隔离".into());
+                                            "isolated".into()
+                                        } else if auto_skipped {
+                                            slot.retry_at = None;
+                                            slot.reason = err_reason.clone().unwrap_or_else(|| "暂无可执行项，已跳过".into());
+                                            "skipped".into()
+                                        } else if !outcome.succeeded {
                                             if !slot.retry_done {
                                                 slot.retry_at = Some(now + chrono::Duration::minutes(15));
                                                 slot.reason = format!("{}，15 分钟后重试", err_reason.as_deref().unwrap_or("执行失败"));
@@ -749,7 +802,9 @@ async fn async_main() -> ExitCode {
                                         };
                                     }
                                 }
-                                rt.record_task_outcome(kind, &uid, acc.realm, outcome, now);
+                                if !auto_skipped {
+                                    rt.record_task_outcome(kind, &uid, acc.realm, outcome, now);
+                                }
                                 rt.evaluate_task_windows(now);
                                 rt.upsert_daily_task_pinned_log(now);
                             }

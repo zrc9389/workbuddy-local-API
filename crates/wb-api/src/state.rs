@@ -1552,10 +1552,10 @@ impl ControlRuntime {
     pub fn sort_models_by_usage(&mut self) {
         let mut counts: HashMap<&str, u64> = HashMap::new();
         for b in &self.data.usage_buckets {
-            *counts.entry(b.model.as_str()).or_insert(0) += b.requests;
+            *counts.entry(normalize_model_id(&b.model)).or_insert(0) += b.requests;
         }
         for m in &mut self.data.models {
-            if let Some(&c) = counts.get(m.id.as_str()) {
+            if let Some(&c) = counts.get(normalize_model_id(&m.id)) {
                 m.request_count = c;
             }
         }
@@ -1581,6 +1581,10 @@ impl ControlRuntime {
     }
 
     pub fn record_routing_event(&mut self, mut ev: RoutingEvent, count_live: bool) {
+        let norm_m = normalize_model_id(&ev.model);
+        if norm_m != ev.model {
+            ev.model = norm_m.to_string();
+        }
         if count_live {
             self.recent_req_timestamps.push_back(ev.time);
             ev.qps = self.current_qps(ev.time);
@@ -1971,6 +1975,16 @@ impl ControlRuntime {
         }
         intent
     }
+}
+
+pub fn normalize_model_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in ["cn:", "global:", "intl:"] {
+        if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return &trimmed[prefix.len()..];
+        }
+    }
+    trimmed
 }
 
 pub fn task_key(kind: TaskKind) -> &'static str {
@@ -2935,5 +2949,14 @@ mod state_tests {
         assert_eq!(canonical_status_tone("isolated"), "s1");
         assert_eq!(canonical_status_tone("disabled"), "s4");
         assert_eq!(canonical_status_tone("no_permission"), "s4");
+    }
+
+    #[test]
+    fn normalize_model_id_strips_region_prefixes() {
+        assert_eq!(normalize_model_id("cn:deepseek-v4.1-flash"), "deepseek-v4.1-flash");
+        assert_eq!(normalize_model_id("GLOBAL:glm-5.4"), "glm-5.4");
+        assert_eq!(normalize_model_id("intl:claude-sonnet"), "claude-sonnet");
+        assert_eq!(normalize_model_id("deepseek-v4.1-flash"), "deepseek-v4.1-flash");
+        assert_eq!(normalize_model_id("  cn:minimax-m2.5  "), "minimax-m2.5");
     }
 }
