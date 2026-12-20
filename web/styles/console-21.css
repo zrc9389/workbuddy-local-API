@@ -755,31 +755,18 @@ svg.fx-svg-redraw {
 .pts-drawer-chart-wrap > .svg-box { width: 100%; height: 100%; }
 .pts-mini-chart { height: 42px; display: flex; align-items: center; justify-content: center; border-radius: var(--r-sm); background: rgba(255,255,255,0.02); border: 1px solid var(--border); padding: 4px 6px; }
 .pts-mini-chart svg { width: 100%; height: 100%; display: block; }
-.pie-refresh-bar {
-  position: absolute; left: 0; top: 0; right: 0; height: 3px; z-index: 20; pointer-events: none;
-  background: linear-gradient(90deg, var(--accent), var(--sky));
-  transform-origin: left center; transform: scaleX(0);
+.export-iso-list { display: grid; gap: 6px; max-height: 220px; overflow-y: auto; scrollbar-width: none; }
+.export-iso-list::-webkit-scrollbar { display: none; }
+.export-iso-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 11px; border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border);
+  cursor: pointer; transition: border-color 0.14s, background 0.14s;
 }
-.pie-refresh-bar.running { animation: pieBarSweep 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-@keyframes pieBarSweep {
-  0% { transform: scaleX(0); opacity: 1; }
-  88% { transform: scaleX(1); opacity: 1; }
-  100% { transform: scaleX(1); opacity: 0; }
-}
-.pie-top-sweep {
-  position: relative; overflow: hidden;
-}
-.pie-top-sweep::after {
-  content: ''; position: absolute; left: 0; right: 0; top: 0; height: 100%; pointer-events: none; z-index: 3;
-  background: linear-gradient(180deg, rgba(63, 185, 122, 0.14) 0%, rgba(63, 185, 122, 0.04) 70%, transparent 100%);
-  transform: translateY(-100%); opacity: 0;
-}
-.pie-top-sweep.sweeping::after { animation: pieTopDown 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-@keyframes pieTopDown {
-  0% { transform: translateY(-100%); opacity: 1; }
-  85% { transform: translateY(0%); opacity: 0.9; }
-  100% { transform: translateY(0%); opacity: 0; }
-}
+.export-iso-row:hover { border-color: var(--border-strong); background: var(--surface-2); }
+.export-iso-row input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; flex: none; }
+.export-iso-meta { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.export-iso-meta b { font-size: 12.5px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.export-iso-meta span { font: 10.5px var(--mono); color: var(--muted); }
 .node-card.timeout-leaving { opacity: 0; transform: scale(0.92) translateY(-6px); pointer-events: none; }
 .node-card.is-hidden-node { display: none !important; }
 .node-card.timeout-entering { animation: nodeFadeIn 0.24s var(--spring) both; }

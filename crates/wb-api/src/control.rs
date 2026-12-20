@@ -63,6 +63,7 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/accounts/import", post(import_accounts))
         .route("/panel/api/accounts/{uid}", delete(delete_account))
         .route("/panel/api/accounts/{uid}/export", get(export_account))
+        .route("/panel/api/accounts/export-zip", post(export_accounts_zip))
         .route("/panel/api/accounts/{uid}/refresh", post(refresh_account_credits))
         .route("/panel/api/meta/accounts/{uid}", patch(update_account))
         .route("/panel/api/meta/accounts/{uid}/force-enable", post(force_enable_account))
@@ -582,6 +583,147 @@ async fn export_account(
         Some(payload) => Json(payload).into_response(),
         None => json_err(StatusCode::NOT_FOUND, "账号不存在"),
     }
+}
+
+#[derive(Deserialize)]
+struct ExportZipReq {
+    #[serde(default)]
+    uids: Vec<String>,
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Pure-Rust standard ZIP archive writer (STORE method 0 + IEEE CRC-32, UTF-8 flag 0x0800).
+/// Zero extra crate dependencies; opens cleanly in Windows Explorer, macOS Archive Utility, 7-Zip, and unzip.
+fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len().min(u16::MAX as usize) as u16;
+        let data_len = data.len() as u32;
+        let crc = crc32_ieee(data);
+        let local_offset = out.len() as u32;
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&0u16.to_le_bytes()); // method STORE
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date (2022-01-01)
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&name_bytes[..name_len as usize]);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        central.extend_from_slice(&0u16.to_le_bytes()); // method STORE
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&data_len.to_le_bytes());
+        central.extend_from_slice(&data_len.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attr
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(&name_bytes[..name_len as usize]);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory record
+    let count = entries.len().min(u16::MAX as usize) as u16;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk no
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+async fn export_accounts_zip(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ExportZipReq>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    if body.uids.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "请至少选择一个需要导出的账号");
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen_uids = std::collections::HashSet::new();
+    for raw_uid in &body.uids {
+        let uid = raw_uid.trim();
+        if uid.is_empty() || !seen_uids.insert(uid.to_string()) {
+            continue;
+        }
+        let Some(payload) = state.export_account_payload(uid) else {
+            continue;
+        };
+        if let Some(files) = payload.get("files").and_then(Value::as_array) {
+            for f in files {
+                let fname = f
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("account.json")
+                    .to_string();
+                let content = f.get("content").cloned().unwrap_or(Value::Null);
+                let bytes = serde_json::to_vec_pretty(&content).unwrap_or_else(|_| b"{}".to_vec());
+                entries.push((fname, bytes));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return json_err(StatusCode::NOT_FOUND, "未找到可导出的账号快照");
+    }
+    let zip_bytes = build_zip_archive(&entries);
+    let cst_date = (Utc::now() + chrono::Duration::hours(8))
+        .format("%Y%m%d")
+        .to_string();
+    let filename = format!("isolated-accounts-{cst_date}.zip");
+    let mut resp = axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/zip")
+        .header(
+            "Content-Disposition",
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .header("Cache-Control", "no-store")
+        .body(axum::body::Body::from(zip_bytes))
+        .unwrap_or_else(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "ZIP 构建失败"));
+    let _ = &mut resp;
+    resp
 }
 
 async fn refresh_account_credits(
@@ -4120,4 +4262,25 @@ async fn routing_events_sse(
             .interval(Duration::from_secs(15))
             .text("ping"),
     ))
+}
+
+#[cfg(test)]
+mod zip_tests {
+    use super::*;
+
+    #[test]
+    fn build_zip_archive_has_valid_headers_and_crc() {
+        let entries = vec![
+            ("acc-initial.json".to_string(), b"{\"a\":1}".to_vec()),
+            ("acc-current.json".to_string(), b"{\"a\":2}".to_vec()),
+        ];
+        let z = build_zip_archive(&entries);
+        assert_eq!(&z[0..4], b"PK\x03\x04");
+        assert!(z.windows(4).any(|w| w == b"PK\x01\x02"));
+        assert!(z.windows(4).any(|w| w == b"PK\x05\x06"));
+        // Verify CRC32 matches IEEE standard test vector "123456789" -> 0xCBF43926
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert!(z.windows(16).any(|w| w == b"acc-initial.json"));
+        assert!(z.windows(16).any(|w| w == b"acc-current.json"));
+    }
 }

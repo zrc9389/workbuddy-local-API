@@ -92,6 +92,7 @@
     oauthNodeId: '',
     uploadedFileName: '',
     uploadedFileObj: null,
+    exportSelectedUids: null,
     nodeQuery: '',
     hideTimeoutNodes: false,
     modelRealm: 'ALL',
@@ -2406,6 +2407,7 @@
       </div>
     `;
     animateCountUps($('view-tasks'));
+    if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('run-all-tasks');
   }
 
   function renderPeople(gridOnly = false, silent = false) {
@@ -2468,7 +2470,7 @@
         <h1>账号池 <span class="count-chip" id="people-avail-chip">${t.available}/${state.accounts.length}</span></h1>
         <div class="head-actions">
           <span class="count-chip" id="people-credit-chip">已知积分 ${fmt(t.credit)}</span>
-          <button class="btn-primary" data-action="open-acc-add">添加账号</button>
+          <button class="btn-primary" data-action="open-acc-add">账号管理</button>
           <button class="btn btn-refresh" data-action="refresh-people">${icon('reset', 14)}<span>刷新</span></button>
         </div>
       </div>
@@ -2535,6 +2537,7 @@
     if (gridOnly && $('node-grid-host')) {
       $('node-grid-host').innerHTML = cardsHtml;
       $('view-exit').querySelectorAll('[data-node-sub]').forEach(b => b.classList.toggle('on', b.dataset.nodeSub === curSub));
+      if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('scan-nodes');
       return;
     }
 
@@ -2567,6 +2570,7 @@
     `;
     const inp = $('node-search');
     if (inp) inp.oninput = e => { state.nodeQuery = e.target.value; renderExit(true); };
+    if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('scan-nodes');
   }
 
   function renderModels(gridOnly = false, silent = false) {
@@ -2623,6 +2627,7 @@
       <div class="model-grid" id="model-grid-host">${cardsHtml}</div>
     `;
     positionSegments($('view-box'));
+    if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('pull-models');
   }
 
   function getPtsHeroData(range) {
@@ -2666,7 +2671,7 @@
         ? null
         : ((a.hist7.at(-1) - a.hist7[0]) / Math.max(1, a.hist7[0]) * 100).toFixed(1);
       return `
-        <article class="panel spotlight pts-acc-card pie-top-sweep ${gridOnly ? 'morph-item' : 'stagger'}" style="--i:${gridOnly ? idx : idx + 2}" data-pkg-acc="${a.i}" role="button" tabindex="0">
+        <article class="panel spotlight pts-acc-card ${gridOnly ? 'morph-item' : 'stagger'}" style="--i:${gridOnly ? idx : idx + 2}" data-pkg-acc="${a.i}" role="button" tabindex="0">
           <div class="pts-card-top">
             <div style="display:flex;align-items:center;gap:8px;min-width:0"><b style="font-size:15.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.name)}</b></div>
             ${minD === null ? pill('无生效包', 's4') : pill(minD + '天到期', expTone)}
@@ -2696,7 +2701,6 @@
     }
 
     $('view-pie').innerHTML = `
-      <div class="pie-refresh-bar" id="pie-refresh-bar" aria-hidden="true"></div>
       <div class="page-head">
         <div><h1>积分构成</h1></div>
         <div class="head-actions">
@@ -2709,7 +2713,7 @@
       </div>
 
       <div class="pts-hero-grid">
-        <section class="panel pie-top-sweep stagger" style="--i:0;padding:20px 22px">
+        <section class="panel stagger" style="--i:0;padding:20px 22px">
           <div class="card-head" style="margin-bottom:10px">
             <div>
               <h3>总积分余额走势</h3>
@@ -2728,7 +2732,7 @@
           <div class="chart-axis" id="pts-hero-axis">${hero.labels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
         </section>
 
-        <section class="panel pie-top-sweep stagger" style="--i:1;padding:20px 22px;display:flex;flex-direction:column;justify-content:space-between;gap:14px">
+        <section class="panel stagger" style="--i:1;padding:20px 22px;display:flex;flex-direction:column;justify-content:space-between;gap:14px">
           <div>
             <div class="card-head" style="margin-bottom:12px">
               <h3>积分包时间分布</h3>
@@ -3612,6 +3616,25 @@
         </div>
       `;
     }
+    const isoAccounts = state.accounts.filter(a => a.s === 1 && a.uid);
+    if (!Array.isArray(state.exportSelectedUids)) {
+      state.exportSelectedUids = isoAccounts.map(a => a.uid);
+    } else {
+      const validSet = new Set(isoAccounts.map(a => a.uid));
+      state.exportSelectedUids = state.exportSelectedUids.filter(u => validSet.has(u));
+    }
+    const selSet = new Set(state.exportSelectedUids);
+    const isoListHtml = isoAccounts.length ? isoAccounts.map(a => {
+      const checked = selSet.has(a.uid) ? ' checked' : '';
+      return `<label class="export-iso-row">
+        <input type="checkbox" data-export-uid="${esc(a.uid)}"${checked}>
+        <div class="export-iso-meta">
+          <b>${esc(a.name)}</b>
+          <span>${esc(a.uid.slice(0, 8))}</span>
+        </div>
+        ${pill('令牌隔离', 's1')}
+      </label>`;
+    }).join('') : '<div class="d-notice" style="margin:0">当前没有令牌隔离的账号</div>';
     return `${tabsHtml}
       <div class="d-card" style="display:grid;gap:14px">
         <div class="d-card-head" style="margin-bottom:0"><span>本地文件导入</span></div>
@@ -3621,6 +3644,22 @@
           <b>${state.uploadedFileName ? esc(state.uploadedFileName) : '点击选择或拖拽本地 JSON 文件'}</b>
         </div>
       </div>
+      <div class="d-card" style="display:grid;gap:12px">
+        <div class="d-card-head" style="margin-bottom:0">
+          <span>文件导出 · 令牌隔离账号</span>
+          <span class="count-chip" id="export-iso-count">已选 ${selSet.size}/${isoAccounts.length}</span>
+        </div>
+        ${isoAccounts.length ? `
+          <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px">
+            <button type="button" class="btn btn-sm" data-action="export-iso-all">全选</button>
+            <button type="button" class="btn btn-sm" data-action="export-iso-none">全不选</button>
+          </div>
+        ` : ''}
+        <div class="export-iso-list">${isoListHtml}</div>
+        ${isoAccounts.length ? `
+          <button type="button" class="btn-primary btn-sm" id="export-iso-zip-btn" data-action="export-isolated-zip"${selSet.size ? '' : ' disabled'}>${icon('download', 13)}打包导出 ZIP</button>
+        ` : ''}
+      </div>
     `;
   }
 
@@ -3629,9 +3668,9 @@
     const foot = tab === 'oauth'
       ? ''
       : `<button class="btn-primary btn-sm" data-action="submit-acc-file">确认导入文件</button>`;
-    openDrawer('添加账号', renderAccAddBody(), {
+    openDrawer('账号管理', renderAccAddBody(), {
       avatar: icon('people', 16),
-      pill: pill(tab === 'oauth' ? '授权登录' : '文件导入', 's5'),
+      pill: pill(tab === 'oauth' ? '授权登录' : '导入 / 导出', 's5'),
       foot,
       replace
     });
@@ -4595,14 +4634,6 @@
       }
       else if (act === 'refresh-points') {
         sonarPing(e.clientX, e.clientY);
-        const bar = $('pie-refresh-bar');
-        const panels = document.querySelectorAll('#view-pie .pie-top-sweep');
-        if (bar) { bar.classList.remove('running'); void bar.offsetWidth; bar.classList.add('running'); }
-        panels.forEach(p => { p.classList.remove('sweeping'); void p.offsetWidth; p.classList.add('sweeping'); });
-        setTimeout(() => {
-          if (bar) bar.classList.remove('running');
-          panels.forEach(p => p.classList.remove('sweeping'));
-        }, 760);
         if (window.WB_BRIDGE?.isLive) {
           window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => {
             if (state.page === 'pie') renderPoints(true);
@@ -4907,7 +4938,50 @@
         }
       }
       else if (act === 'acc-sort') { state.accDir = state.accSort === 'credit' ? -state.accDir : -1; state.accSort = 'credit'; persistPreferences(); renderPeople(true); }
-      else if (act === 'open-acc-add') { stopOAuthPolling(); state.oauthLink = ''; state.oauthSessionId = ''; state.oauthStatus = ''; state.uploadedFileName = ''; openAccountAddDrawer(false); }
+      else if (act === 'open-acc-add') { stopOAuthPolling(); state.oauthLink = ''; state.oauthSessionId = ''; state.oauthStatus = ''; state.uploadedFileName = ''; state.exportSelectedUids = null; openAccountAddDrawer(false); }
+      else if (act === 'export-iso-all') {
+        const all = state.accounts.filter(a => a.s === 1 && a.uid).map(a => a.uid);
+        state.exportSelectedUids = all;
+        document.querySelectorAll('[data-export-uid]').forEach(cb => { cb.checked = true; });
+        const chip = $('export-iso-count'); if (chip) chip.textContent = `已选 ${all.length}/${all.length}`;
+        const btn = $('export-iso-zip-btn'); if (btn) btn.disabled = all.length === 0;
+      }
+      else if (act === 'export-iso-none') {
+        const total = state.accounts.filter(a => a.s === 1 && a.uid).length;
+        state.exportSelectedUids = [];
+        document.querySelectorAll('[data-export-uid]').forEach(cb => { cb.checked = false; });
+        const chip = $('export-iso-count'); if (chip) chip.textContent = `已选 0/${total}`;
+        const btn = $('export-iso-zip-btn'); if (btn) btn.disabled = true;
+      }
+      else if (act === 'export-isolated-zip') {
+        if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
+        const uids = Array.isArray(state.exportSelectedUids) ? state.exportSelectedUids.slice() : [];
+        if (!uids.length) { sonner('请先勾选至少一个令牌隔离账号', 'error'); return; }
+        if (actEl.dataset.busy === '1') return;
+        const origHtml = actEl.innerHTML;
+        actEl.dataset.busy = '1';
+        actEl.disabled = true;
+        actEl.innerHTML = '<span class="spin-ring"></span>打包中…';
+        window.WB_BRIDGE.exportAccountsZip(uids).then(({ blob, filename }) => {
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = filename;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
+          sonner(`已打包下载 ${uids.length} 个隔离账号：${filename}`);
+        }).catch(err => {
+          sonner(err.message || '导出 ZIP 失败', 'error');
+        }).finally(() => {
+          delete actEl.dataset.busy;
+          if (actEl.isConnected) {
+            actEl.disabled = !(state.exportSelectedUids?.length);
+            actEl.innerHTML = origHtml;
+          }
+        });
+      }
       else if (act === 'gen-oauth-link') {
         if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
         const realm = state.oauthRealm || 'cn_personal';
@@ -5270,10 +5344,22 @@
     }
   });
 
-  // Hold-to-Confirm tactile progress (clean button feedback only — no extra boxes)
+  // Hold-to-Confirm tactile progress with cross-tab state persistence
   let holdTimer = null;
   let holdActiveBtn = null;
   let holdStartedAt = 0;
+  let holdSeq = 0;
+  const holdStates = new Map();
+
+  function ensureHoldCheckIcon(btn) {
+    const ring = btn?.querySelector('.hold-ring');
+    if (ring && !ring.querySelector('.hold-check')) {
+      const chk = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      chk.setAttribute('d', 'M5.5 9.2 L7.9 11.6 L12.6 6.8');
+      chk.setAttribute('class', 'hold-check');
+      ring.appendChild(chk);
+    }
+  }
 
   function restoreHoldBtn(btn) {
     if (!btn) return;
@@ -5282,34 +5368,62 @@
     if (lbl && btn.dataset.origLabel) lbl.textContent = btn.dataset.origLabel;
   }
 
-  function markHoldDone(act, viewId) {
+  function syncHoldBtnUi(act) {
     const btn = document.querySelector(`[data-hold-action="${act}"]`);
-    if (btn) {
-      const ring = btn.querySelector('.hold-ring');
-      if (ring && !ring.querySelector('.hold-check')) {
-        const chk = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        chk.setAttribute('d', 'M5.5 9.2 L7.9 11.6 L12.6 6.8');
-        chk.setAttribute('class', 'hold-check');
-        ring.appendChild(chk);
-      }
-      const lbl = btn.querySelector('span');
-      if (lbl) {
-        if (!btn.dataset.origLabel) btn.dataset.origLabel = lbl.textContent;
-        lbl.textContent = '已完成';
-      }
-      btn.classList.remove('holding', 'is-busy', 'hold-cancel', 'done');
-      void btn.offsetWidth;
-      btn.classList.add('done');
-      setTimeout(() => restoreHoldBtn(btn), 1500);
+    if (!btn) return;
+    const lbl = btn.querySelector('span');
+    if (lbl && !btn.dataset.origLabel) btn.dataset.origLabel = lbl.textContent;
+    const st = holdStates.get(act);
+    if (!st) {
+      if (!btn.classList.contains('holding')) restoreHoldBtn(btn);
+      return;
     }
+    if (st.phase === 'busy') {
+      btn.classList.remove('holding', 'done', 'hold-cancel');
+      btn.classList.add('is-busy');
+      if (lbl) lbl.textContent = st.label || '处理中…';
+    } else if (st.phase === 'done') {
+      ensureHoldCheckIcon(btn);
+      btn.classList.remove('holding', 'is-busy', 'hold-cancel');
+      btn.classList.add('done');
+      if (lbl) lbl.textContent = st.label || '已完成';
+    }
+  }
+
+  function markHoldDone(act, viewId, seq) {
+    if (seq != null && holdStates.get(act)?.seq !== seq) return;
+    const curSeq = seq ?? ++holdSeq;
+    holdStates.set(act, { phase: 'done', label: '已完成', seq: curSeq });
+    syncHoldBtnUi(act);
+    setTimeout(() => {
+      if (holdStates.get(act)?.seq === curSeq) {
+        holdStates.delete(act);
+        const btn = document.querySelector(`[data-hold-action="${act}"]`);
+        if (btn) restoreHoldBtn(btn);
+      }
+    }, 1500);
     if (viewId && $(viewId) && act !== 'pull-models' && act !== 'reset-basic') {
       triggerComponentRefreshFx($(viewId));
     }
   }
 
+  document.addEventListener('change', e => {
+    const cb = e.target.closest('[data-export-uid]');
+    if (!cb) return;
+    const uid = cb.dataset.exportUid;
+    const total = state.accounts.filter(a => a.s === 1 && a.uid).length;
+    const cur = new Set(Array.isArray(state.exportSelectedUids) ? state.exportSelectedUids : []);
+    if (cb.checked) cur.add(uid); else cur.delete(uid);
+    state.exportSelectedUids = [...cur];
+    const chip = $('export-iso-count'); if (chip) chip.textContent = `已选 ${cur.size}/${total}`;
+    const btn = $('export-iso-zip-btn'); if (btn) btn.disabled = cur.size === 0;
+  });
+
   document.addEventListener('pointerdown', e => {
     const hb = e.target.closest('[data-hold-action]');
     if (!hb || hb.classList.contains('done') || hb.classList.contains('is-busy')) return;
+    const actCheck = hb.dataset.holdAction;
+    if (holdStates.get(actCheck)?.phase === 'busy') return;
     const lbl = hb.querySelector('span');
     if (lbl && !hb.dataset.origLabel) hb.dataset.origLabel = lbl.textContent;
     if (lbl) lbl.textContent = '保持按住…';
@@ -5320,55 +5434,51 @@
     clearTimeout(holdTimer);
     holdTimer = setTimeout(() => {
       holdActiveBtn = null;
-      hb.classList.remove('holding');
-      hb.classList.add('is-busy');
       const act = hb.dataset.holdAction;
-      if (lbl) {
-        lbl.textContent = act === 'scan-nodes' ? '扫描中…' : act === 'run-all-tasks' ? '执行中…' : act === 'pull-models' ? '同步中…' : '处理中…';
-      }
+      const busyLabel = act === 'scan-nodes' ? '扫描中…' : act === 'run-all-tasks' ? '执行中…' : act === 'pull-models' ? '同步中…' : '处理中…';
+      const seq = ++holdSeq;
+      holdStates.set(act, { phase: 'busy', label: busyLabel, seq });
+      syncHoldBtnUi(act);
       const rect = hb.getBoundingClientRect();
       burstSparks(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      const failHold = (errMsg) => {
+        if (holdStates.get(act)?.seq === seq) holdStates.delete(act);
+        const curBtn = document.querySelector(`[data-hold-action="${act}"]`);
+        if (curBtn) restoreHoldBtn(curBtn);
+        sonner(errMsg, 'error');
+      };
       if (act === 'run-all-tasks') {
-        if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
+        if (!window.WB_BRIDGE?.isLive) { failHold('未连接实时核心'); return; }
         window.WB_BRIDGE.runAllTasks().then(res => {
           hydrateFromRust({ rerender: false }).then(() => {
-            updateTasksLiveInPlace();
-            markHoldDone(act, 'view-tasks');
+            if (state.page === 'tasks') updateTasksLiveInPlace();
+            markHoldDone(act, 'view-tasks', seq);
           });
           const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0), sc = Number(res.skipped_count || 0);
           const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
           const skipTxt = sc > 0 ? ` / 跳 ${sc}` : '';
           sonner(`全量维护完成 · 成 ${dc}${skipTxt} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
-        }).catch(err => {
-          restoreHoldBtn(hb);
-          sonner(err.message || '全量巡检触发失败', 'error');
-        });
+        }).catch(err => failHold(err.message || '全量巡检触发失败'));
       } else if (act === 'scan-nodes') {
-        if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
+        if (!window.WB_BRIDGE?.isLive) { failHold('未连接实时核心'); return; }
         const curSub = state.nodeSub && state.nodeSub !== 'all' ? state.nodeSub : undefined;
         window.WB_BRIDGE.testAllNodes({ subId: curSub }).then(res => {
           hydrateFromRust({ rerender: false }).then(() => {
-            renderExit(true, true);
-            markHoldDone(act, 'view-exit');
+            if (state.page === 'exit') renderExit(true, true);
+            markHoldDone(act, 'view-exit', seq);
           });
           const extra = res.skipped_readonly ? ` · 保留脱敏快照 ${res.skipped_readonly}` : '';
           sonner(`探测完成 · 正常 ${res.ok ?? 0} / 超时 ${res.timeout ?? 0}${extra}`);
-        }).catch(err => {
-          restoreHoldBtn(hb);
-          sonner(err.message || '节点延迟扫描失败', 'error');
-        });
+        }).catch(err => failHold(err.message || '节点延迟扫描失败'));
       } else if (act === 'pull-models') {
-        if (!window.WB_BRIDGE?.isLive) { restoreHoldBtn(hb); sonner('未连接实时核心', 'error'); return; }
+        if (!window.WB_BRIDGE?.isLive) { failHold('未连接实时核心'); return; }
         window.WB_BRIDGE.refreshModels().then(res => {
           hydrateFromRust({ rerender: false }).then(() => {
-            if (computeModelSig() !== lastModelSig) renderModels(true, true);
-            markHoldDone(act, 'view-box');
+            if (state.page === 'box' && computeModelSig() !== lastModelSig) renderModels(true, true);
+            markHoldDone(act, 'view-box', seq);
           });
           sonner(`模型目录已同步 · ${MODELS.length} 个模型${res.fetched_live ? ` (拉取 ${res.fetched_live})` : ''}`);
-        }).catch(err => {
-          restoreHoldBtn(hb);
-          sonner(err.message || '模型目录刷新受限', 'error');
-        });
+        }).catch(err => failHold(err.message || '模型目录刷新受限'));
       } else if (act === 'reset-basic') {
         state.settings.threshold = 100; state.settings.refreshHours = 12; state.settings.dailyTasks = true;
         state.settings.maxBodyMb = 16; state.settings.maxConcurrent = 4; state.settings.minDiskFreeGb = 1; state.settings.queueTimeoutSec = 60;
@@ -5380,7 +5490,7 @@
           }).catch(err => sonner(err.message || '恢复默认落盘失败', 'error'));
         }
         renderSettings();
-        markHoldDone(act, 'view-settings');
+        markHoldDone(act, 'view-settings', seq);
         sonner('设置已恢复默认并持久化');
       }
     }, 400);

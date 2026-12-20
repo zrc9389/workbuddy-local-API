@@ -263,6 +263,30 @@
     async exportAccount(uid) {
       return api(`/panel/api/accounts/${encodeURIComponent(uid)}/export`);
     },
+    async exportAccountsZip(uids) {
+      const headers = { 'Content-Type': 'application/json', Accept: 'application/zip' };
+      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      const resp = await fetch('/panel/api/accounts/export-zip', {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers,
+        body: JSON.stringify({ uids }),
+      });
+      if (!resp.ok) {
+        let msg = `导出 ZIP 失败 (${resp.status})`;
+        const ct = resp.headers.get('content-type') || '';
+        if (ct.includes('json')) {
+          const d = await resp.json().catch(() => null);
+          if (d && (d.message || d.error)) msg = d.message || (typeof d.error === 'string' ? d.error : d.error.message);
+        }
+        throw new Error(msg);
+      }
+      const disp = resp.headers.get('content-disposition') || '';
+      const m = disp.match(/filename="?([^";]+)"?/i);
+      const blob = await resp.blob();
+      return { blob, filename: m ? m[1] : 'isolated-accounts.zip' };
+    },
     async deleteAccount(uid) {
       return api(`/panel/api/accounts/${encodeURIComponent(uid)}`, {
         method: 'DELETE',
