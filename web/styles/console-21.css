@@ -1408,7 +1408,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.72); }
 .d-avatar { width: 34px; height: 34px; border-radius: var(--r-md); background: var(--primary-bg); color: var(--primary-ink); display: grid; place-items: center; font: 700 13px var(--mono); flex: none; }
 .drawer-head h2 { font-size: 15.5px; font-weight: 600; line-height: 1.25; }
 .drawer-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
-.drawer-scroll { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 18px 20px; display: grid; gap: 12px; align-content: start; }
+.drawer-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 18px 20px; display: grid; grid-auto-rows: max-content; gap: 12px; align-content: start; }
 .drawer-scroll.push-in { animation: slideFromRight 0.34s var(--spring) both; }
 .drawer-scroll.pop-in { animation: slideFromLeft 0.34s var(--spring) both; }
 .drawer-scroll.tab-morph { animation: morphCardIn 0.32s var(--spring) both; }

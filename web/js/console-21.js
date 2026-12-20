@@ -3820,19 +3820,7 @@
       const tb = (b.time && b.time !== '--:--') ? b.time : '99:99';
       return ta.localeCompare(tb) || a.rank - b.rank || (a.acc.name || '').localeCompare(b.acc.name || '');
     });
-    const doneCnt = allRows.filter(r => r.cat === 'done').length;
-    const runCnt = allRows.filter(r => r.cat === 'running').length;
-    const waitCnt = allRows.filter(r => r.cat === 'waiting').length;
-    const pendCnt = allRows.filter(r => r.cat === 'pending').length;
-    const issCnt = allRows.filter(r => r.cat === 'fail' || r.cat === 'isolated' || r.cat === 'skip').length;
-    const disCnt = allRows.filter(r => r.cat === 'disabled').length;
     openDrawer(`${t.name} · 今日排程`, `
-      <div class="drawer-stats">
-        <div class="d-stat"><span>今日账号</span><b>${allRows.length} 个</b></div>
-        <div class="d-stat"><span>执行中 / 待办</span><b>${runCnt} / ${pendCnt}</b></div>
-        <div class="d-stat"><span>成功${t.key === 'travel' ? ' / 待回收' : ''}</span><b class="green">${doneCnt}${t.key === 'travel' ? ` / ${waitCnt}` : ''}</b></div>
-        <div class="d-stat"><span>异常 / 停用</span><b class="${issCnt ? 'red' : ''}">${issCnt} / ${disCnt}</b></div>
-      </div>
       <div class="d-card">
         <div class="d-card-head" style="margin-bottom:10px">
           <span>今日全账号任务时间表</span>
