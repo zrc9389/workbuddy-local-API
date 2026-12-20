@@ -3137,7 +3137,12 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         for b in &data.usage_buckets {
             let ok = b.requests.saturating_sub(b.errors);
             let mut h_idx: Option<usize> = None;
-            let norm_m = crate::state::normalize_model_id(&b.model);
+            let canon_m = crate::state::resolve_bucket_model_id(
+                &b.model,
+                &b.uid,
+                &data.accounts,
+                &data.models,
+            );
             if let Some(h_str) = b.slot.rsplit('T').next() {
                 if let Ok(h) = h_str.parse::<usize>() {
                     if h < 24 {
@@ -3153,11 +3158,11 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 today_tokens_only = today_tokens_only.saturating_add(b.total_tokens);
             }
             if let Some(h) = h_idx {
-                per_model_hours.entry(norm_m.to_string()).or_insert([0u64; 24])[h] += b.requests;
+                per_model_hours.entry(canon_m.clone()).or_insert([0u64; 24])[h] += b.requests;
             }
             let in_selected_range = !is_6h || h_idx.is_some_and(|h| six_hour_set.contains(&h));
             if in_selected_range {
-                let entry = per_model.entry(norm_m.to_string()).or_default();
+                let entry = per_model.entry(canon_m).or_default();
                 entry.0 += b.requests;
                 entry.1 += b.errors;
                 entry.2 += b.total_tokens;
@@ -3266,12 +3271,13 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     let mut model_rows: Vec<(u64, u64, Value)> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     for (idx, m) in data.models.iter().enumerate() {
-        let norm_id = crate::state::normalize_model_id(&m.id).to_string();
-        if !seen_ids.insert(norm_id.clone()) {
+        let (realm_upper, base_id) = crate::state::canonical_model_key(&m.id, &m.realm);
+        let canon_id = format!("{}:{base_id}", realm_upper.to_ascii_lowercase());
+        if !seen_ids.insert(canon_id.clone()) {
             continue;
         }
         let (req, err, toks, lat_s, lat_n, pts) =
-            per_model.get(&norm_id).copied().unwrap_or((0, 0, 0, 0, 0, 0.0));
+            per_model.get(&canon_id).copied().unwrap_or((0, 0, 0, 0, 0, 0.0));
         if req == 0 {
             continue;
         }
@@ -3281,13 +3287,22 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             100.0
         };
         let ttft = if lat_n > 0 { lat_s / lat_n } else { m.ttft };
-        let (h24, h6) = build_model_hours(&norm_id);
+        let (h24, h6) = build_model_hours(&canon_id);
+        let display_name = if m.name.trim().is_empty() {
+            format!("{realm_upper} · {base_id}")
+        } else if m.name.to_ascii_uppercase().starts_with(&format!("{realm_upper} ")) {
+            m.name.clone()
+        } else {
+            format!("{realm_upper} · {}", m.name)
+        };
         model_rows.push((
             toks,
             req,
             json!({
-                "name": m.name,
-                "id": norm_id,
+                "name": display_name,
+                "id": canon_id,
+                "base_id": base_id,
+                "realm": realm_upper,
                 "req": req,
                 "rate": rate,
                 "tokens_raw": toks,
@@ -3304,6 +3319,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         if mid.is_empty() || seen_ids.contains(mid) || *req == 0 {
             continue;
         }
+        let (realm_upper, base_id) = crate::state::canonical_model_key(mid, "CN");
         let rate = (((req.saturating_sub(*err)) as f64 / *req as f64) * 1000.0).round() / 10.0;
         let ttft = if *lat_n > 0 { lat_s / lat_n } else { 0 };
         let (h24, h6) = build_model_hours(mid);
@@ -3312,8 +3328,10 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             *toks,
             *req,
             json!({
-                "name": mid,
+                "name": format!("{realm_upper} · {base_id}"),
                 "id": mid,
+                "base_id": base_id,
+                "realm": realm_upper,
                 "req": req,
                 "rate": rate,
                 "tokens_raw": toks,

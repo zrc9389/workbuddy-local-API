@@ -1154,14 +1154,22 @@ fn record_gateway_success(
     if rt.data.hourly_requests_24h.len() == 24 {
         rt.data.hourly_requests_24h[cst_hour] += 1;
     }
-    let norm_model = crate::state::normalize_model_id(model_id);
+    let acc_realm = rt
+        .data
+        .accounts
+        .iter()
+        .find(|a| a.uid == uid)
+        .map(|a| if a.realm == wb_domain::account::AccountRealm::Global { "GLOBAL" } else { "CN" })
+        .unwrap_or("CN");
+    let (realm_upper, base_model) = crate::state::canonical_model_key(model_id, acc_realm);
+    let canon_model = format!("{}:{base_model}", realm_upper.to_ascii_lowercase());
     if let Some(bucket) = rt
         .data
         .usage_buckets
         .iter_mut()
-        .find(|b| b.slot == slot_key && crate::state::normalize_model_id(&b.model) == norm_model && b.uid == uid)
+        .find(|b| b.slot == slot_key && crate::state::canonical_model_bucket_id(&b.model, acc_realm) == canon_model && b.uid == uid)
     {
-        bucket.model = norm_model.to_string();
+        bucket.model = canon_model.clone();
         bucket.requests += 1;
         bucket.latency_sum_ms += ttft_ms;
         bucket.latency_count += 1;
@@ -1172,7 +1180,7 @@ fn record_gateway_success(
     } else {
         rt.data.usage_buckets.push(UsageBucketRecord {
             slot: slot_key,
-            model: norm_model.to_string(),
+            model: canon_model.clone(),
             uid: uid.to_string(),
             requests: 1,
             errors: 0,
@@ -1209,8 +1217,8 @@ fn record_gateway_success(
     } else {
         0.0
     };
-    rt.pool.note_model_cost(uid, norm_model, cost_per_1k, now);
-    if let Some(model) = rt.data.models.iter_mut().find(|m| crate::state::normalize_model_id(&m.id) == norm_model) {
+    rt.pool.note_model_cost(uid, &canon_model, cost_per_1k, now);
+    if let Some(model) = rt.data.models.iter_mut().find(|m| crate::state::canonical_model_bucket_id(&m.id, &m.realm) == canon_model) {
         model.request_count += 1;
         model.record_ttft(cst_hour, ttft_ms, now);
     }
@@ -1219,7 +1227,7 @@ fn record_gateway_success(
     let ev = RoutingEvent {
         time: Utc::now(),
         protocol: protocol.display_name().into(),
-        model: norm_model.to_string(),
+        model: canon_model,
         uid: uid.to_string(),
         account: account_name,
         node_id,

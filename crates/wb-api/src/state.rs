@@ -1547,12 +1547,14 @@ impl ControlRuntime {
     }
 
     pub fn sort_models_by_usage(&mut self) {
-        let mut counts: HashMap<&str, u64> = HashMap::new();
+        let mut counts: HashMap<String, u64> = HashMap::new();
         for b in &self.data.usage_buckets {
-            *counts.entry(normalize_model_id(&b.model)).or_insert(0) += b.requests;
+            let key = resolve_bucket_model_id(&b.model, &b.uid, &self.data.accounts, &self.data.models);
+            *counts.entry(key).or_insert(0) += b.requests;
         }
         for m in &mut self.data.models {
-            if let Some(&c) = counts.get(normalize_model_id(&m.id)) {
+            let key = canonical_model_bucket_id(&m.id, &m.realm);
+            if let Some(&c) = counts.get(&key) {
                 m.request_count = c;
             }
         }
@@ -1578,10 +1580,14 @@ impl ControlRuntime {
     }
 
     pub fn record_routing_event(&mut self, mut ev: RoutingEvent, count_live: bool) {
-        let norm_m = normalize_model_id(&ev.model);
-        if norm_m != ev.model {
-            ev.model = norm_m.to_string();
-        }
+        let def_r = self
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.uid == ev.uid)
+            .map(|a| if a.realm == AccountRealm::Global { "GLOBAL" } else { "CN" })
+            .unwrap_or("CN");
+        ev.model = canonical_model_bucket_id(&ev.model, def_r);
         if count_live {
             self.recent_req_timestamps.push_back(ev.time);
             ev.qps = self.current_qps(ev.time);
@@ -1982,6 +1988,77 @@ pub fn normalize_model_id(raw: &str) -> &str {
         }
     }
     trimmed
+}
+
+/// Canonical `(REALM_UPPER, base_model_id)` preserving CN vs GLOBAL distinction
+/// while preventing intra-realm duplicates (`deepseek-v4.1-flash` and `cn:deepseek-v4.1-flash`).
+pub fn canonical_model_key(raw: &str, default_realm: &str) -> (&'static str, String) {
+    let trimmed = raw.trim();
+    for (prefix, realm) in [("global:", "GLOBAL"), ("intl:", "GLOBAL"), ("cn:", "CN")] {
+        if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return (realm, trimmed[prefix.len()..].trim().to_string());
+        }
+    }
+    let realm = if default_realm.trim().eq_ignore_ascii_case("global")
+        || default_realm.trim().eq_ignore_ascii_case("intl")
+    {
+        "GLOBAL"
+    } else {
+        "CN"
+    };
+    (realm, trimmed.to_string())
+}
+
+pub fn canonical_model_bucket_id(raw: &str, default_realm: &str) -> String {
+    let (realm, base) = canonical_model_key(raw, default_realm);
+    format!("{}:{base}", realm.to_ascii_lowercase())
+}
+
+/// Resolves a historical UsageBucketRecord's model into its canonical `cn:<id>` / `global:<id>` key.
+/// Explicit prefixes always win; bare IDs check exact account-realm model match, then unique catalog realm, then account realm.
+pub fn resolve_bucket_model_id(
+    raw_model: &str,
+    uid: &str,
+    accounts: &[ManagedAccount],
+    models: &[ManagedModel],
+) -> String {
+    let trimmed = raw_model.trim();
+    for (prefix, realm) in [("global:", "global"), ("intl:", "global"), ("cn:", "cn")] {
+        if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return format!("{realm}:{}", trimmed[prefix.len()..].trim());
+        }
+    }
+    let acc_realm = accounts
+        .iter()
+        .find(|a| a.uid == uid)
+        .map(|a| if a.realm == AccountRealm::Global { "GLOBAL" } else { "CN" });
+    let mut has_cn = false;
+    let mut has_global = false;
+    for m in models {
+        if normalize_model_id(&m.id) == trimmed {
+            if m.realm.trim().eq_ignore_ascii_case("global") || m.realm.trim().eq_ignore_ascii_case("intl") {
+                has_global = true;
+            } else {
+                has_cn = true;
+            }
+        }
+    }
+    let resolved = if let Some(ar) = acc_realm {
+        if (ar == "GLOBAL" && has_global) || (ar == "CN" && has_cn) {
+            ar
+        } else if has_cn && !has_global {
+            "CN"
+        } else if has_global && !has_cn {
+            "GLOBAL"
+        } else {
+            ar
+        }
+    } else if has_global && !has_cn {
+        "GLOBAL"
+    } else {
+        "CN"
+    };
+    format!("{}:{trimmed}", resolved.to_ascii_lowercase())
 }
 
 pub fn task_key(kind: TaskKind) -> &'static str {
@@ -2956,5 +3033,9 @@ mod state_tests {
         assert_eq!(normalize_model_id("intl:claude-sonnet"), "claude-sonnet");
         assert_eq!(normalize_model_id("deepseek-v4.1-flash"), "deepseek-v4.1-flash");
         assert_eq!(normalize_model_id("  cn:minimax-m2.5  "), "minimax-m2.5");
+        assert_eq!(canonical_model_bucket_id("deepseek-v4.1-flash", "CN"), "cn:deepseek-v4.1-flash");
+        assert_eq!(canonical_model_bucket_id("cn:deepseek-v4.1-flash", "CN"), "cn:deepseek-v4.1-flash");
+        assert_eq!(canonical_model_bucket_id("deepseek-v4.1-flash", "GLOBAL"), "global:deepseek-v4.1-flash");
+        assert_eq!(canonical_model_bucket_id("intl:claude-sonnet", "CN"), "global:claude-sonnet");
     }
 }
