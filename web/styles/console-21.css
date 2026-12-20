@@ -1087,10 +1087,6 @@ svg.fx-svg-redraw {
 .input-wrap:focus-within { border-color: var(--border-strong); }
 .input-wrap input { border: 0; outline: none; background: none; color: var(--ink); width: 100%; font-size: 13px; min-width: 0; }
 .input-wrap b { font-size: 11px; color: var(--muted); font-weight: 500; margin-left: 8px; }
-.input-wrap.input-readonly { color: var(--ink-2); background: rgba(255, 255, 255, 0.02); border-style: dashed; border-color: rgba(255, 255, 255, 0.11); cursor: default; user-select: text; }
-.input-wrap.input-readonly span { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.range-slider:disabled { opacity: 0.5; cursor: not-allowed; }
-.range-slider:disabled:hover::-webkit-slider-thumb { transform: none; }
 input[type="number"]::-webkit-outer-spin-button,
 input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 input[type="number"] { -moz-appearance: textfield; appearance: textfield; }

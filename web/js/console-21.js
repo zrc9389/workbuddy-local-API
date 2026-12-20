@@ -126,7 +126,7 @@
     settingsTab: 'basic',
     settingsDirty: false,
     settingsBaseline: null,
-    lockSettingsInputs: false,
+    lockSearchInputs: false,
     verTimer: null,
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true,
@@ -175,7 +175,7 @@
         usageRange: state.usageRange,
         ptsHeroRange: state.ptsHeroRange,
         ptsDrawerRange: state.ptsDrawerRange,
-        lockSettingsInputs: !!state.lockSettingsInputs,
+        lockSearchInputs: !!state.lockSearchInputs,
         sidebarFold: document.body.classList.contains('fold')
       }).catch(() => {});
     }, 300);
@@ -381,7 +381,7 @@
         if (pf.usageRange === '6H' || pf.usageRange === '24H') state.usageRange = pf.usageRange;
         if (pf.ptsHeroRange === '7D' || pf.ptsHeroRange === '30D') state.ptsHeroRange = pf.ptsHeroRange;
         if (pf.ptsDrawerRange === '7D' || pf.ptsDrawerRange === '30D') state.ptsDrawerRange = pf.ptsDrawerRange;
-        if (typeof pf.lockSettingsInputs === 'boolean') state.lockSettingsInputs = pf.lockSettingsInputs;
+        if (typeof pf.lockSearchInputs === 'boolean') state.lockSearchInputs = pf.lockSearchInputs;
         if (typeof pf.sidebarFold === 'boolean') document.body.classList.toggle('fold', pf.sidebarFold);
       }
 
@@ -2883,7 +2883,7 @@
           <button type="button" class="${state.accFilter === 'ok' ? 'on' : ''}" data-acc-filter="ok" id="people-ok-btn">正常 ${t.available}</button>
         </div>
         <div class="toolbar-right">
-          <label class="search-box">${icon('find', 14)}<input id="acc-search" type="search" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(state.accQuery)}" placeholder="搜索账号或节点"></label>
+          ${state.lockSearchInputs ? '' : `<label class="search-box">${icon('find', 14)}<input id="acc-search" type="search" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(state.accQuery)}" placeholder="搜索账号或节点"></label>`}
           <button class="btn${state.accSort === 'credit' && state.accDir === 1 ? ' sort-ico-rev' : ''}" id="acc-sort-btn" data-action="acc-sort">${icon('sort', 14)}<span id="acc-sort-label">${state.accSort === 'credit' ? (state.accDir === 1 ? '积分升序' : '积分降序') : '按积分'}</span></button>
         </div>
       </div>
@@ -2965,7 +2965,7 @@
         <div class="sub-link-pills">
           ${SUB_LINKS.map(s => `<button type="button" class="s-chip ${curSub === s.id ? 'on' : ''}" data-node-sub="${s.id}">${icon('link', 13)}${esc(s.name)}</button>`).join('')}
         </div>
-        <label class="search-box">${icon('find', 14)}<input id="node-search" type="search" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(state.nodeQuery)}" placeholder="搜索节点或账号"></label>
+        ${state.lockSearchInputs ? '' : `<label class="search-box">${icon('find', 14)}<input id="node-search" type="search" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(state.nodeQuery)}" placeholder="搜索节点或账号"></label>`}
       </div>
 
       <div class="node-grid" id="node-grid-host">${cardsHtml}</div>
@@ -3374,7 +3374,7 @@
 
   function renderSettings(dir = '') {
     const s = state.settings;
-    const locked = !!state.lockSettingsInputs;
+    const hideSearch = !!state.lockSearchInputs;
     const root = $('view-settings');
     if (!root.querySelector('.settings-subnav')) {
       root.innerHTML = `
@@ -3414,8 +3414,8 @@
             <section class="panel set-card stagger" style="--i:0">
               <div class="set-card-head"><div><h3>配额保护与订阅</h3></div></div>
               <div class="form-grid">
-                <label class="field"><div class="field-label"><span class="tip-label" data-tip="当账号已知余额低于该阈值时自动标记为低额保护，优先暂停普通推理消耗。">低额退池阈值</span></div>${locked ? `<div class="input-wrap input-readonly"><span class="mono">${esc(String(s.threshold))}</span></div>` : `<div class="input-wrap"><input id="s-threshold" data-set-input="1" type="number" min="0" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.threshold}"></div>`}</label>
-                <label class="field"><div class="field-label"><span class="tip-label" data-tip="后台自动拉取并同步所有已配置代理订阅节点列表的间隔小时数。">订阅刷新周期（小时）</span><small class="muted">自动同步</small></div>${locked ? `<div class="input-wrap input-readonly"><span class="mono">${esc(String(s.refreshHours))}</span></div>` : `<div class="input-wrap"><input id="s-refresh" data-set-input="1" type="number" min="1" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.refreshHours}"></div>`}</label>
+                <label class="field"><div class="field-label"><span class="tip-label" data-tip="当账号已知余额低于该阈值时自动标记为低额保护，优先暂停普通推理消耗。">低额退池阈值</span></div><div class="input-wrap"><input id="s-threshold" data-set-input="1" type="number" min="0" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.threshold}"></div></label>
+                <label class="field"><div class="field-label"><span class="tip-label" data-tip="后台自动拉取并同步所有已配置代理订阅节点列表的间隔小时数。">订阅刷新周期（小时）</span><small class="muted">自动同步</small></div><div class="input-wrap"><input id="s-refresh" data-set-input="1" type="number" min="1" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.refreshHours}"></div></label>
               </div>
             </section>
             <section class="panel set-card stagger" style="--i:1">
@@ -3425,8 +3425,8 @@
                 <button type="button" role="switch" aria-checked="${s.dailyTasks}" class="switch-ui" data-action="toggle-daily"><i></i></button>
               </div>
               <div class="toggle-row" style="margin-top:8px">
-                <div><b class="tip-label" style="font-size:13.5px" data-tip="开启后隐藏并移除设置页内全部可编辑输入框，防止 Chrome 等浏览器自动填充；需要修改参数时再关闭此开关。">禁用输入框（防自动填充）</b></div>
-                <button type="button" role="switch" aria-checked="${locked}" class="switch-ui" data-action="toggle-lock-inputs"><i></i></button>
+                <div><b class="tip-label" style="font-size:13.5px" data-tip="开启后隐藏并移除账号池与账号出口处的搜索栏（防止 Chrome 等浏览器误自动填充），并清空当前搜索词；关闭后恢复。">禁用搜索栏（防自动填充）</b></div>
+                <button type="button" role="switch" aria-checked="${hideSearch}" class="switch-ui" data-action="toggle-lock-search"><i></i></button>
               </div>
             </section>
           </div>
@@ -3452,12 +3452,12 @@
                   </div>
                   <div class="limit-big-wrap">
                     <div class="limit-big-val" id="${c.id}-disp">${isInf ? INF_SVG : `${sliderVal} <small>${c.unit}</small>`}</div>
-                    ${locked ? '' : `<div class="limit-num-box">
+                    <div class="limit-num-box">
                       <input id="${c.id}" type="number" min="${c.min}" max="${c.max}" step="${c.step}" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${sliderVal}" data-limit-input="${c.id}" aria-label="${c.label}">
-                    </div>`}
+                    </div>
                   </div>
                   <div class="ruler-slider-wrap">
-                    <input class="range-slider" id="${c.id}-rng" style="--pct:${pct}%" type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${sliderVal}" data-limit-range="${c.id}"${locked ? ' disabled' : ''}>
+                    <input class="range-slider" id="${c.id}-rng" style="--pct:${pct}%" type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${sliderVal}" data-limit-range="${c.id}">
                     <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(11)}</div>
                   </div>
                 </article>
@@ -3465,18 +3465,14 @@
             }).join('')}
           </div>
           <section class="panel set-card stagger" style="--i:6">
-            <div class="set-card-head"><div><h3>面板访问密钥修改</h3></div>${locked ? pill('已锁定', 's4') : ''}</div>
-            ${locked ? `
-              <div class="input-wrap input-readonly"><span class="muted">已隐藏访问密钥输入框 · 关闭顶部「禁用输入框」开关后可修改</span></div>
-            ` : `
-              <div class="form-grid">
-                <label class="field"><div class="field-label"><span class="tip-label" data-tip="用于校验身份的现有控制台访问密钥。">当前访问密钥</span></div><div class="input-wrap"><input id="s-cur-pwd" type="password" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="输入当前密钥"></div></label>
-                <label class="field"><div class="field-label"><span class="tip-label" data-tip="新的控制台访问密钥（至少 6 位），修改后立即生效。">新访问密钥（至少 6 位）</span></div><div class="input-wrap"><input id="s-new-pwd" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" placeholder="输入新密钥"></div></label>
-              </div>
-              <div style="display:flex;justify-content:flex-end;margin-top:12px">
-                <button type="button" class="btn btn-sm" data-action="change-admin-password">更新访问密钥</button>
-              </div>
-            `}
+            <div class="set-card-head"><div><h3>面板访问密钥修改</h3></div></div>
+            <div class="form-grid">
+              <label class="field"><div class="field-label"><span class="tip-label" data-tip="用于校验身份的现有控制台访问密钥。">当前访问密钥</span></div><div class="input-wrap"><input id="s-cur-pwd" type="password" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="输入当前密钥"></div></label>
+              <label class="field"><div class="field-label"><span class="tip-label" data-tip="新的控制台访问密钥（至少 6 位），修改后立即生效。">新访问密钥（至少 6 位）</span></div><div class="input-wrap"><input id="s-new-pwd" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" placeholder="输入新密钥"></div></label>
+            </div>
+            <div style="display:flex;justify-content:flex-end;margin-top:12px">
+              <button type="button" class="btn btn-sm" data-action="change-admin-password">更新访问密钥</button>
+            </div>
           </section>
           <div class="set-foot-bar">
             <div class="hold-group">
@@ -3503,9 +3499,9 @@
             <section class="panel set-card stagger" style="--i:1">
               <div class="set-card-head">
                 <div><h3><span class="tip-label" data-tip="安卓客户端连接的 TLS 1.3 公网监听地址（默认 27864 端口）。">安卓端接入地址</span></h3></div>
-                ${!( !locked && s.endpointEditing ) ? `<div style="display:flex;gap:6px"><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(effEndpoint)}">复制</button>${locked ? '' : '<button type="button" class="btn btn-sm" data-action="edit-mobile-endpoint">修改</button>'}</div>` : ''}
+                ${!s.endpointEditing ? `<div style="display:flex;gap:6px"><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(effEndpoint)}">复制</button><button type="button" class="btn btn-sm" data-action="edit-mobile-endpoint">修改</button></div>` : ''}
               </div>
-              ${!locked && s.endpointEditing ? `
+              ${s.endpointEditing ? `
                 <div style="display:grid;gap:10px">
                   <div class="input-wrap"><input id="mobile-public-endpoint" type="url" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(effEndpoint)}" placeholder="https://45.135.162.53:27864"></div>
                   <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
@@ -5795,16 +5791,15 @@
         if (ph) ph.innerHTML = pill(state.settings.dailyTasks ? '已开启' : '已暂停', state.settings.dailyTasks ? 's0' : 's4');
         syncSettingsDirtyUi();
       }
-      else if (act === 'toggle-lock-inputs') {
-        if (!state.lockSettingsInputs) {
-          Object.assign(state.settings, computeSettingsFormNormalized());
+      else if (act === 'toggle-lock-search') {
+        state.lockSearchInputs = !state.lockSearchInputs;
+        if (state.lockSearchInputs) {
+          state.accQuery = '';
+          state.nodeQuery = '';
         }
-        state.lockSettingsInputs = !state.lockSettingsInputs;
-        if (state.lockSettingsInputs) state.settings.endpointEditing = false;
+        actEl.setAttribute('aria-checked', String(state.lockSearchInputs));
         persistPreferences();
-        renderSettings();
-        syncSettingsDirtyUi();
-        sonner(state.lockSettingsInputs ? '已禁用并隐藏设置页输入框（防止自动填充）' : '已恢复设置页输入框');
+        sonner(state.lockSearchInputs ? '已隐藏账号池与账号出口搜索栏' : '已恢复账号池与账号出口搜索栏');
       }
       else if (act === 'save-all-settings') {
         const norm = computeSettingsFormNormalized();
@@ -5867,7 +5862,6 @@
         }).catch(err => sonner(err.message, 'error'));
       }
       else if (act === 'edit-mobile-endpoint') {
-        if (state.lockSettingsInputs) { sonner('请先关闭「禁用输入框」开关', 'error'); return; }
         state.settings.endpointEditing = true;
         renderSettings();
         setTimeout(() => $('mobile-public-endpoint')?.focus(), 40);
