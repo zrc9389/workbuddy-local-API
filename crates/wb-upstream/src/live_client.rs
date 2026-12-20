@@ -1405,7 +1405,9 @@ impl LiveUpstreamClient {
         self.run_night_chat_for(base, token, "", proxy).await
     }
 
-    /// 夜猫子任务（1:1 对齐 Go `blackcat.go`）：使用 `glm-5.2` 发起流式真对话并读完流，随后上报 `glm-5.2` 活跃事件链。
+    /// 夜猫子任务（1:1 对齐 Go `blackcat.go`）：先查询 `black_cat` 剩余差额，
+    /// 已达标/已领取/缺失/未解锁时返回 `skipped: true`；未达标时按差额执行 `glm-5.2` 流式真对话并上报活跃事件链。
+    /// 注：上游 `black_cat` 本身不直接发分，达标后由「成长任务」领奖，后置刷新仍会在 5 秒后校准余额。
     pub async fn run_night_chat_for(
         &self,
         base: &str,
@@ -1413,29 +1415,101 @@ impl LiveUpstreamClient {
         uid: &str,
         proxy: Option<&str>,
     ) -> Result<LiveTaskResult, LiveClientError> {
+        let (status, raw) = self
+            .send_billing_json(
+                "GET",
+                base,
+                "/v2/activity/growth/tasks",
+                token,
+                uid,
+                None,
+                false,
+                None,
+                proxy,
+            )
+            .await?;
+        let _ = parse_task_response(status, &raw)?;
+        let v: Value = serde_json::from_slice(&raw)?;
+        let need = match parse_blackcat_need(&v) {
+            BlackcatNeed::Missing => {
+                return Ok(LiveTaskResult {
+                    succeeded: true,
+                    verified: false,
+                    already_done: false,
+                    skipped: true,
+                    credits_delta: 0,
+                    message: "当前无夜猫子任务，已跳过".into(),
+                    raw_status: status,
+                });
+            }
+            BlackcatNeed::Locked => {
+                return Ok(LiveTaskResult {
+                    succeeded: true,
+                    verified: false,
+                    already_done: false,
+                    skipped: true,
+                    credits_delta: 0,
+                    message: "夜猫子任务未解锁，已跳过".into(),
+                    raw_status: status,
+                });
+            }
+            BlackcatNeed::AlreadyDone => {
+                return Ok(LiveTaskResult {
+                    succeeded: true,
+                    verified: false,
+                    already_done: true,
+                    skipped: true,
+                    credits_delta: 0,
+                    message: "夜间对话已达标，已跳过".into(),
+                    raw_status: status,
+                });
+            }
+            BlackcatNeed::Need(n) => n,
+        };
+
         let body = serde_json::to_vec(&serde_json::json!({
             "model": "glm-5.2",
             "stream": true,
             "messages": [{"role": "user", "content": "1+1等于几？直接回答。"}]
         }))?;
-        let mut st = self
-            .chat_completions_stream_with_identity(base, token, uid, None, false, body, proxy)
-            .await?;
-        let mut saw_any = false;
-        while let Some(ev) = st.next().await {
-            ev?;
-            saw_any = true;
+        let mut ok_cnt = 0usize;
+        for i in 0..need {
+            let mut st = self
+                .chat_completions_stream_with_identity(
+                    base,
+                    token,
+                    uid,
+                    None,
+                    false,
+                    body.clone(),
+                    proxy,
+                )
+                .await?;
+            let mut saw_any = false;
+            while let Some(ev) = st.next().await {
+                ev?;
+                saw_any = true;
+            }
+            if !saw_any {
+                return Err(LiveClientError::Transport(format!(
+                    "第 {} 次夜间对话上游未返回有效流",
+                    i + 1
+                )));
+            }
+            self.run_activity_report_for(base, token, uid, "glm-5.2", "GLM-5.2", proxy)
+                .await?;
+            ok_cnt += 1;
+            if i + 1 < need {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
         }
-        let _ = self
-            .run_activity_report_for(base, token, uid, "glm-5.2", "GLM-5.2", proxy)
-            .await;
         Ok(LiveTaskResult {
-            succeeded: saw_any,
-            verified: saw_any,
+            succeeded: true,
+            verified: true,
             already_done: false,
             skipped: false,
             credits_delta: 0,
-            message: if saw_any { "glm-5.2 夜间对话与活跃上报完成".into() } else { "上游未返回有效流".into() },
+            message: format!("完成 {ok_cnt} 次 glm-5.2 夜间对话与活跃上报"),
             raw_status: 200,
         })
     }
@@ -3043,4 +3117,80 @@ mod tests {
         assert!(is_browser_web_headers(&[RawHeader::new("x-client-platform", "web")]));
         assert!(!is_browser_web_headers(&[RawHeader::new("X-Client-Platform", "windows")]));
     }
+
+    #[test]
+    fn blackcat_need_detects_missing_done_locked_and_remaining() {
+        assert_eq!(parse_blackcat_need(&serde_json::json!({"data":{"tasks":[]}})), BlackcatNeed::Missing);
+        assert_eq!(
+            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","claimed":true,"progress":{"current":3,"target":3}}]}})),
+            BlackcatNeed::AlreadyDone
+        );
+        assert_eq!(
+            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","accept_status":"claimed","progress":{"current":0,"target":3}}]}})),
+            BlackcatNeed::AlreadyDone
+        );
+        assert_eq!(
+            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","progress":{"current":3,"target":3}}]}})),
+            BlackcatNeed::AlreadyDone
+        );
+        assert_eq!(
+            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","locked":true,"progress":{"current":0,"target":3}}]}})),
+            BlackcatNeed::Locked
+        );
+        assert_eq!(
+            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","progress":{"current":1,"target":3}}]}})),
+            BlackcatNeed::Need(2)
+        );
+        assert_eq!(
+            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","progress":{"current":0,"target":9}}]}})),
+            BlackcatNeed::Need(5)
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlackcatNeed {
+    Missing,
+    Locked,
+    AlreadyDone,
+    Need(usize),
+}
+
+fn parse_blackcat_need(v: &Value) -> BlackcatNeed {
+    let tasks = v
+        .pointer("/data/tasks")
+        .or_else(|| v.get("tasks"))
+        .and_then(Value::as_array);
+    let Some(list) = tasks else {
+        return BlackcatNeed::Missing;
+    };
+    let Some(t) = list
+        .iter()
+        .find(|t| t.get("task_code").and_then(Value::as_str) == Some("black_cat"))
+    else {
+        return BlackcatNeed::Missing;
+    };
+    let accept_st = t.get("accept_status").and_then(Value::as_str).unwrap_or("");
+    let claimed = t.get("claimed").and_then(Value::as_bool).unwrap_or(false)
+        || accept_st.eq_ignore_ascii_case("claimed");
+    let target = t
+        .pointer("/progress/target")
+        .or_else(|| t.get("target"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let current = t
+        .pointer("/progress/current")
+        .or_else(|| t.get("current"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if claimed || (target > 0 && current >= target) {
+        return BlackcatNeed::AlreadyDone;
+    }
+    if t.get("locked").and_then(Value::as_bool).unwrap_or(false) {
+        return BlackcatNeed::Locked;
+    }
+    if target <= 0 {
+        return BlackcatNeed::AlreadyDone;
+    }
+    BlackcatNeed::Need((target - current).clamp(1, 5) as usize)
 }

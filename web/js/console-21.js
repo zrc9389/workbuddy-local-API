@@ -2292,9 +2292,34 @@
     return { values, labels, axisLabels, hasHist, color };
   }
 
-  /* 可中断 WAAPI FLIP：快速连续切换筛选/排序时直接读取当前合成位置并取消旧动画，杜绝定时器竞争与动画丢失 */
+  /* 统一的筛选 Tab 水平空间切换动画（无透明度闪烁、无 FLIP/进入动画混杂、可中断防连点） */
+  function animateFilterGridSwap(hostEl, nextHtml, slideDir = 'right') {
+    if (!hostEl) return;
+    if (hostEl._slideAnim) { try { hostEl._slideAnim.cancel(); } catch {} hostEl._slideAnim = null; }
+    [...hostEl.children].forEach(el => {
+      if (el._flipAnim) { try { el._flipAnim.cancel(); } catch {} el._flipAnim = null; }
+    });
+    const parentView = hostEl.closest('.view');
+    if (parentView) parentView.classList.remove('entering');
+    hostEl.innerHTML = nextHtml;
+    [...hostEl.children].forEach(el => el.classList.remove('stagger', 'morph-item'));
+    if (reducedMotion() || typeof hostEl.animate !== 'function') return;
+    const dx = slideDir === 'left' ? -20 : 20;
+    hostEl._slideAnim = hostEl.animate(
+      [
+        { transform: `translate3d(${dx}px, 0, 0)` },
+        { transform: 'translate3d(0, 0, 0)' }
+      ],
+      { duration: 260, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+    );
+    hostEl._slideAnim.onfinish = () => { hostEl._slideAnim = null; };
+    hostEl._slideAnim.oncancel = () => { hostEl._slideAnim = null; };
+  }
+
+  /* 可中断 WAAPI FLIP：快速连续切换排序时直接读取当前合成位置并取消旧动画，杜绝定时器竞争与动画丢失 */
   function flipReorderGrid(hostEl, itemSelector, keyAttr, nextHtml, silent = false) {
     if (!hostEl) return;
+    if (!silent && hostEl._slideAnim) { try { hostEl._slideAnim.cancel(); } catch {} hostEl._slideAnim = null; }
     const oldEls = [...hostEl.querySelectorAll(itemSelector)];
     const firstRects = new Map();
     oldEls.forEach(el => {
@@ -3003,7 +3028,7 @@
     if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('run-all-tasks');
   }
 
-  function renderPeople(gridOnly = false, silent = false) {
+  function renderPeople(gridOnly = false, silent = false, slideDir = '') {
     lastAccSig = computeAccSig();
     const t = totals();
     const list = state.accounts
@@ -3051,7 +3076,11 @@
     }).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:44px;text-align:center;color:var(--muted)">没有匹配的账号</div>';
 
     if (gridOnly && $('acc-grid-host')) {
-      flipReorderGrid($('acc-grid-host'), '.acc-card[data-acc-card]', 'data-acc-card', cardsHtml, silent);
+      if (slideDir && !silent) {
+        animateFilterGridSwap($('acc-grid-host'), cardsHtml, slideDir);
+      } else {
+        flipReorderGrid($('acc-grid-host'), '.acc-card[data-acc-card]', 'data-acc-card', cardsHtml, silent);
+      }
       const sortBtn = $('acc-sort-btn');
       if (sortBtn) {
         const lbl = $('acc-sort-label');
@@ -4588,7 +4617,9 @@
       count: allRows.length,
       html: allRows.map((r, k) => {
         const bVal = Math.round(Number(r.acc?.today_bonus ?? r.acc?.bonus ?? 0));
-        const bonusText = bVal > 0 ? `+${fmt(bVal)}` : '0';
+        const isDone = r.cat === 'done';
+        const bonusText = isDone ? (bVal > 0 ? `+${fmt(bVal)}` : '0') : '—';
+        const bonusCls = !isDone ? ' is-dash' : (bVal > 0 ? ' is-pos' : '');
         const tipAttr = r.reason ? ` title="${esc(r.reason)}"` : '';
         const showTime = (isTravel && effMode === 'rec') ? (r.recTime || '—') : r.time;
         return `
@@ -4599,7 +4630,7 @@
           <div class="sched-acc">
             <b class="fade-trunc">${esc(r.acc.name)}</b>
           </div>
-          <span class="sched-bonus${bVal > 0 ? ' is-pos' : ''}">${esc(bonusText)}</span>
+          <span class="sched-bonus${bonusCls}">${esc(bonusText)}</span>
           ${pill(r.st, r.tone)}
         </button>`;
       }).join('') || '<div class="d-notice">当前暂无账号排程</div>'
@@ -5138,7 +5169,15 @@
     }
 
     const accF = e.target.closest('[data-acc-filter]');
-    if (accF) { if (state.accFilter === accF.dataset.accFilter) return; state.accFilter = accF.dataset.accFilter; renderPeople(true); return; }
+    if (accF) {
+      const nextF = accF.dataset.accFilter;
+      if (state.accFilter === nextF) return;
+      const order = { all: 0, issue: 1, ok: 2 };
+      const slideDir = (order[nextF] ?? 0) >= (order[state.accFilter] ?? 0) ? 'right' : 'left';
+      state.accFilter = nextF;
+      renderPeople(true, false, slideDir);
+      return;
+    }
     const accDetail = e.target.closest('[data-acc-detail]');
     if (accDetail) { openAccountDrawer(+accDetail.dataset.accDetail); return; }
     const accSwap = e.target.closest('[data-acc-swap]');
