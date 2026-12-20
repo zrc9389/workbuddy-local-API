@@ -50,7 +50,7 @@ pub const DELETION_JOURNAL_KV_KEY: &str = "deletion_journal/pending";
 
 pub const RUNTIME_KV_KEY: &str = "control/runtime_v4";
 pub const MOBILE_DEVICES_KV_KEY: &str = "mobile/devices_v4";
-pub const MAX_LOGS: usize = 1000;
+pub const MAX_LOGS: usize = 5000;
 pub const LOG_RETENTION_HOURS: i64 = 24;
 pub const MAX_ROUTING_RECENT: usize = 30;
 pub const MODEL_REFRESH_COOLDOWN_SECS: i64 = 120;
@@ -303,7 +303,7 @@ pub fn task_official_window_open(key: &str, now: DateTime<Utc>) -> bool {
     match key {
         "checkin" | "growth" => true,
         "activity" | "travel" => mins >= 6 * 60 && mins <= 23 * 60 + 30,
-        "night" | "blackcat" => mins >= 22 * 60 || mins < 7 * 60,
+        "night" | "blackcat" => mins >= 23 * 60 || mins < 8 * 60,
         "token" => mins >= 8 * 60,
         _ => false,
     }
@@ -322,7 +322,7 @@ pub fn task_window_state(key: &str, now: DateTime<Utc>) -> (bool, bool) {
             (sys, rec)
         }
         "growth" => (mins >= 90 && mins <= 23 * 60 + 59, false),
-        "night" | "blackcat" => (mins >= 23 * 60 + 15 || mins < 6 * 60 + 30, false),
+        "night" | "blackcat" => (mins >= 23 * 60 + 15 || mins < 7 * 60 + 30, false),
         "token" => (mins >= 9 * 60 && mins <= 23 * 60, false),
         _ => (false, false),
     }
@@ -964,6 +964,10 @@ pub struct SettingsRecord {
     pub auto_repair_context: bool,
     #[serde(rename = "starvedRescue", default = "default_true")]
     pub starved_rescue: bool,
+    #[serde(rename = "logRetentionDays", default = "default_log_retention_days")]
+    pub log_retention_days: u32,
+    #[serde(rename = "lockSearchInputs", default)]
+    pub lock_search_inputs: bool,
     pub default_node_id: Option<String>,
     pub soft_cooldown: bool,
     pub sanitize_fingerprints: bool,
@@ -987,6 +991,8 @@ impl SettingsRecord {
             auto_failover_retries: 2,
             auto_repair_context: true,
             starved_rescue: true,
+            log_retention_days: ((app.retention_window_hours / 24).clamp(1, 7)).max(default_log_retention_days()),
+            lock_search_inputs: false,
             default_node_id: None,
             soft_cooldown: app.soft_cooldown,
             sanitize_fingerprints: app.sanitize_fingerprints,
@@ -1006,6 +1012,9 @@ impl SettingsRecord {
 
 fn default_sticky_session_hours() -> u32 {
     12
+}
+fn default_log_retention_days() -> u32 {
+    1
 }
 
 fn default_auto_failover_retries() -> u8 {
@@ -1296,8 +1305,9 @@ impl ControlRuntime {
     }
 
     pub fn sort_logs(&mut self, now: DateTime<Utc>) {
-        let cutoff = now - chrono::Duration::hours(LOG_RETENTION_HOURS);
-        // 严格仅保留 24 小时内日志（有效置顶汇总日志除外），同时移除历史遗留噪音日志
+        let retention_days = self.data.settings.log_retention_days.clamp(1, 7) as i64;
+        let cutoff = now - chrono::Duration::hours(retention_days * 24);
+        // 按设置保留 1~7 天内日志（有效置顶汇总日志除外），同时移除历史遗留噪音日志
         self.data.logs.retain(|e| {
             let m = e.msg.as_str();
             let keep_time = e.created_at >= cutoff || is_active_pinned(e, now);
@@ -1319,6 +1329,34 @@ impl ControlRuntime {
             pb.cmp(&pa).then_with(|| b.created_at.cmp(&a.created_at))
         });
         self.data.logs = VecDeque::from(items);
+    }
+
+    /// 磁盘可用空间低于 `minDiskFreeGb` 阈值时，自动删除早期非置顶日志（保留置顶与最近 20 条）。
+    /// 返回本次裁剪删除的日志条数。
+    pub fn enforce_log_disk_guard(&mut self, disk_free_bytes: u64, now: DateTime<Utc>) -> usize {
+        let min_bytes = (self.data.settings.min_disk_free_gb.max(0.0)
+            * 1024.0
+            * 1024.0
+            * 1024.0)
+            .round() as u64;
+        if min_bytes == 0 || disk_free_bytes >= min_bytes {
+            return 0;
+        }
+        const KEEP_RECENT_NON_PINNED: usize = 20;
+        let before = self.data.logs.len();
+        let mut kept_recent = 0usize;
+        let mut out = VecDeque::with_capacity(before.min(KEEP_RECENT_NON_PINNED + 4));
+        for entry in self.data.logs.drain(..) {
+            if is_active_pinned(&entry, now) {
+                out.push_back(entry);
+            } else if kept_recent < KEEP_RECENT_NON_PINNED {
+                kept_recent += 1;
+                out.push_back(entry);
+            }
+        }
+        let deleted = before.saturating_sub(out.len());
+        self.data.logs = out;
+        deleted
     }
 
     pub fn upsert_daily_task_pinned_log(&mut self, now: DateTime<Utc>) {
@@ -1577,13 +1615,13 @@ impl ControlRuntime {
                 }
                 "night" | "blackcat" => {
                     t.name = "夜猫子对话".into();
-                    t.off_win = "22:00–次日 07:00".into();
+                    t.off_win = "23:00–次日 08:00".into();
                     t.owl = 0.0;
-                    t.oww = 29.2;
-                    t.owl2 = Some(91.7);
-                    t.sys_win = "23:15–次日 06:30".into();
+                    t.oww = 33.3;
+                    t.owl2 = Some(95.8);
+                    t.sys_win = "23:15–次日 07:30".into();
                     t.wl = 0.0;
-                    t.ww = 27.1;
+                    t.ww = 31.25;
                     t.wl2 = Some(96.9);
                     t.ww2 = Some(3.1);
                     t.rec_win = None;
@@ -2136,13 +2174,13 @@ impl ControlRuntime {
             let (start_min, end_min, rec_offset_min) = match t.key.as_str() {
                 "token" => (9 * 60i64, 22 * 60, 0i64),
                 "checkin" | "activity" => (7 * 60 + 30, 22 * 60, 0),
-                "travel" => (6 * 60 + 30, 12 * 60 + 20, 8 * 60),
+                "travel" => (6 * 60 + 30, 12 * 60 + 20, 4 * 60),
                 "growth" => (90, 23 * 60 + 40, 0),
                 "night" | "blackcat" => {
-                    if cst_hour < 7 {
-                        (-45, 6 * 60 + 30, 0)
+                    if cst_hour < 8 {
+                        (-45, 7 * 60 + 30, 0)
                     } else {
-                        (23 * 60 + 15, 24 * 60 + 6 * 60 + 30, 0)
+                        (23 * 60 + 15, 24 * 60 + 7 * 60 + 30, 0)
                     }
                 }
                 _ => (8 * 60, 22 * 60, 0),
@@ -3329,11 +3367,15 @@ mod state_tests {
             }
         }
         let night = rt.data.tasks.iter().find(|t| t.key == "night").unwrap();
-        assert_eq!(night.sys_win, "23:15–次日 06:30");
-        assert!((night.ww - 27.1).abs() < 0.01);
+        assert_eq!(night.off_win, "23:00–次日 08:00");
+        assert_eq!(night.sys_win, "23:15–次日 07:30");
+        assert!((night.ww - 31.25).abs() < 0.01);
         assert!(task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 19, 15, 30, 0).unwrap()).0); // 23:30 CST
         assert!(!task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 19, 15, 5, 0).unwrap()).0); // 23:05 CST
-        assert!(!task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 18, 22, 45, 0).unwrap()).0); // 06:45 CST
+        assert!(task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 18, 22, 45, 0).unwrap()).0); // 06:45 CST (inside 23:15-07:30)
+        assert!(!task_window_state("night", Utc.with_ymd_and_hms(2026, 12, 18, 23, 45, 0).unwrap()).0); // 07:45 CST
+        assert!(!task_official_window_open("night", Utc.with_ymd_and_hms(2026, 12, 19, 14, 30, 0).unwrap())); // 22:30 CST
+        assert!(task_official_window_open("night", Utc.with_ymd_and_hms(2026, 12, 18, 23, 45, 0).unwrap())); // 07:45 CST
 
         // Travel sys window lit at 09:30 CST (widened 06:30-12:30 / rec 14:00-23:15)
         let travel_m = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
@@ -3460,5 +3502,61 @@ mod state_tests {
         let cds = &rt.pool.accounts.get("u_cd").unwrap().model_cooldowns;
         assert!(!cds.contains_key("expired-model"));
         assert!(cds.contains_key("active-model"));
+    }
+
+    #[test]
+    fn log_retention_days_and_disk_guard_prune_oldest_non_pinned() {
+        let mut rt = ControlRuntime {
+            data: PersistedRuntime::default_with_config(AppConfig::default(), 27864),
+            pool: AccountPool::default(),
+            restrict_gate: RestrictGate::default(),
+            waf_gate: WafIpGate::default(),
+            starved_rescue: StarvedRescue::default(),
+            refresh_queue: RefreshQueue::default(),
+            daily_plan: None,
+            deletion_plans: HashMap::new(),
+            oauth_sessions: HashMap::new(),
+            host_history: HostHistory::default(),
+            recent_req_timestamps: VecDeque::new(),
+            last_cst_day: cst_date(Utc::now()),
+            active_streams: 0,
+            log_seq: 1,
+            local_node_proxies: HashMap::new(),
+        };
+        let now = Utc::now();
+        rt.data.settings.log_retention_days = 3;
+        rt.data.settings.min_disk_free_gb = 2.0;
+        let mk = |id: &str, age_h: i64, pinned: bool| LogEntry {
+            id: id.into(),
+            time: "00:00:00".into(),
+            created_at: now - chrono::Duration::hours(age_h),
+            level: "INFO".into(),
+            pinned,
+            category: "系统".into(),
+            log_type: "系统".into(),
+            kind: "system".into(),
+            msg: format!("msg {id}"),
+            message: format!("msg {id}"),
+            status: "完成".into(),
+            tone: "s0".into(),
+            detail: String::new(),
+            extra: Vec::new(),
+        };
+        rt.data.logs.push_back(mk("old_5d", 120, false));
+        rt.data.logs.push_back(mk("keep_2d", 48, false));
+        rt.data.logs.push_back(mk("pin_now", 0, true));
+        rt.sort_logs(now);
+        assert!(rt.data.logs.iter().any(|e| e.id == "keep_2d"));
+        assert!(!rt.data.logs.iter().any(|e| e.id == "old_5d"));
+
+        rt.data.logs.clear();
+        rt.data.logs.push_back(mk("pin_guard", 0, true));
+        for i in 0..35 {
+            rt.data.logs.push_back(mk(&format!("l{i}"), i, false));
+        }
+        let pruned = rt.enforce_log_disk_guard(512 * 1024 * 1024, now);
+        assert_eq!(pruned, 15);
+        assert_eq!(rt.data.logs.len(), 21);
+        assert!(rt.data.logs.iter().any(|e| e.id == "pin_guard"));
     }
 }

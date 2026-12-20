@@ -1,5 +1,5 @@
 //! Linux-optimized system resource monitor (host /proc/stat CPU, /proc/meminfo RAM,
-//! /proc/net/dev NIC throughput, /proc/loadavg, process RSS, and statvfs disk guard).
+//! process-scoped network KB/s via `wb_domain::net_meter`, /proc/loadavg, process RSS, and statvfs disk guard).
 //! Non-Linux builds compile clean fallback stubs so host checks never fail.
 
 use parking_lot::Mutex;
@@ -188,33 +188,30 @@ impl SystemMonitor {
         0.0
     }
 
-    /// 1-second throttled host NIC throughput sampler (KB/s up & down) from `/proc/net/dev`.
-    pub fn host_net_kbps(&self) -> (f64, f64) {
+    /// 1-second throttled **process-only** network throughput sampler (KB/s up & down)
+    /// sourced from `wb_domain::net_meter` (never reads host `/proc/net/dev`).
+    pub fn project_net_kbps(&self) -> (f64, f64) {
         let mut st = self.host_net.lock();
         let now = Instant::now();
+        let (rx, tx) = wb_domain::net_meter::snapshot();
         if let Some(last) = st.last_wall {
             let elapsed = now.duration_since(last);
             if elapsed < Duration::from_secs(1) {
                 return (st.last_up_kbps, st.last_down_kbps);
             }
-            if let Some((rx, tx)) = read_host_net_bytes() {
-                let secs = elapsed.as_secs_f64().max(0.05);
-                let up = ((tx.saturating_sub(st.last_tx_bytes)) as f64 / 1024.0) / secs;
-                let dn = ((rx.saturating_sub(st.last_rx_bytes)) as f64 / 1024.0) / secs;
-                st.last_wall = Some(now);
-                st.last_rx_bytes = rx;
-                st.last_tx_bytes = tx;
-                st.last_up_kbps = (up * 10.0).round() / 10.0;
-                st.last_down_kbps = (dn * 10.0).round() / 10.0;
-                return (st.last_up_kbps, st.last_down_kbps);
-            }
-            return (st.last_up_kbps, st.last_down_kbps);
-        }
-        if let Some((rx, tx)) = read_host_net_bytes() {
+            let secs = elapsed.as_secs_f64().max(0.05);
+            let up = ((tx.saturating_sub(st.last_tx_bytes)) as f64 / 1024.0) / secs;
+            let dn = ((rx.saturating_sub(st.last_rx_bytes)) as f64 / 1024.0) / secs;
             st.last_wall = Some(now);
             st.last_rx_bytes = rx;
             st.last_tx_bytes = tx;
+            st.last_up_kbps = (up * 10.0).round() / 10.0;
+            st.last_down_kbps = (dn * 10.0).round() / 10.0;
+            return (st.last_up_kbps, st.last_down_kbps);
         }
+        st.last_wall = Some(now);
+        st.last_rx_bytes = rx;
+        st.last_tx_bytes = tx;
         (0.0, 0.0)
     }
 
@@ -227,7 +224,7 @@ impl SystemMonitor {
         let (disk_free, disk_total) = self.disk_usage_bytes();
         let min_req = *self.min_disk_free_bytes.lock();
         let (host_mem_used_mb, host_mem_total_mb) = read_host_mem_mb();
-        let (net_up_kbps, net_down_kbps) = self.host_net_kbps();
+        let (net_up_kbps, net_down_kbps) = self.project_net_kbps();
         SystemTelemetry {
             cpu_percent: self.cpu_percent(),
             host_cpu_percent: self.host_cpu_percent(),
@@ -250,7 +247,7 @@ impl SystemMonitor {
     pub fn prime_baselines(&self) {
         let _ = self.cpu_percent();
         let _ = self.host_cpu_percent();
-        let _ = self.host_net_kbps();
+        let _ = self.project_net_kbps();
     }
 }
 
@@ -315,36 +312,6 @@ fn read_host_mem_mb() -> (f64, f64) {
 #[cfg(not(target_os = "linux"))]
 fn read_host_mem_mb() -> (f64, f64) {
     (0.0, 0.0)
-}
-
-#[cfg(target_os = "linux")]
-fn read_host_net_bytes() -> Option<(u64, u64)> {
-    let content = std::fs::read_to_string("/proc/net/dev").ok()?;
-    let mut rx_total = 0u64;
-    let mut tx_total = 0u64;
-    for line in content.lines().skip(2) {
-        let Some((iface, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let iface = iface.trim();
-        if iface == "lo" || iface.is_empty() {
-            continue;
-        }
-        let cols: Vec<u64> = rest
-            .split_whitespace()
-            .filter_map(|s| s.parse::<u64>().ok())
-            .collect();
-        if cols.len() >= 9 {
-            rx_total = rx_total.saturating_add(cols[0]);
-            tx_total = tx_total.saturating_add(cols[8]);
-        }
-    }
-    Some((rx_total, tx_total))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_host_net_bytes() -> Option<(u64, u64)> {
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -462,5 +429,17 @@ mod tests {
         assert!(t.host_cpu_percent >= 0.0 && t.host_cpu_percent <= 100.0);
         assert!(t.disk_total_bytes >= t.disk_free_bytes);
         assert!(t.net_up_kbps >= 0.0 && t.net_down_kbps >= 0.0);
+    }
+
+    #[test]
+    fn project_net_meter_reflects_only_recorded_bytes() {
+        let mon = SystemMonitor::new(".", 0);
+        mon.prime_baselines();
+        wb_domain::net_meter::record_rx(2048);
+        wb_domain::net_meter::record_tx(4096);
+        std::thread::sleep(Duration::from_millis(1050));
+        let (up, down) = mon.project_net_kbps();
+        assert!(up > 0.0, "expected tx KB/s > 0, got {up}");
+        assert!(down > 0.0, "expected rx KB/s > 0, got {down}");
     }
 }

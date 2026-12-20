@@ -1,5 +1,5 @@
 /**
- * WorkBuddy V4.0.0-beta.1 — 运维控制台主脚本（无构建依赖，原生 ESM/IIFE）。
+ * WorkBuddy V4.0.0-beta.2 — 运维控制台主脚本（无构建依赖，原生 ESM/IIFE）。
  * 覆盖：登录门禁、运行概览与实时路由、每日任务排程、账号池与 2s 同步模型冷却、
  * 出口节点/订阅测速、模型目录、积分与 Token 用量、24h 日志、系统设置、移动端配对与版本管理。
  */
@@ -93,7 +93,7 @@
     accSort: 'id',
     accDir: 1,
     nodeSub: 'all',
-    selVer: 'V4.0.0-beta.1',
+    selVer: 'V4.0.0-beta.2',
     accAddTab: 'oauth',
     oauthLink: '',
     oauthSessionId: '',
@@ -126,6 +126,8 @@
     logFilter: 'all',
     logCat: 'all',
     logQuery: '',
+    logPage: 1,
+    logMeta: { retentionDays: 1, minDiskFreeGb: 1, diskFreeBytes: 0, diskGuardOk: true },
     rtFeedSig: '',
     travelWinMode: 'auto',
     settingsTab: 'basic',
@@ -136,7 +138,8 @@
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true,
       maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
-      autoFailoverRetries: 2, soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
+      autoFailoverRetries: 2, logRetentionDays: 1, lockSearchInputs: false,
+      soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
       autoEndpointUrl: '',
       endpoint: '',
       endpointEditing: false,
@@ -201,7 +204,7 @@
   const computeHostSig = () => `${state.host.cpu.join(',')}|${state.host.mem.join(',')}|${state.host.up.join(',')}|${state.host.down.join(',')}`;
   const computeExitSig = () => `${state.nodeSub}|${state.hideTimeoutNodes}|${ALL_NODES.map(n => `${n[3]}:${n[0]}:${n[1]}:${n[4]}`).join(',')}|${state.accounts.map(a => `${a.uid}:${a.nodeId}:${a.ping}`).join(',')}`;
   const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${m.id}:${m.request_count}:${m.ttft}:${m.synced}`).join(',')}`;
-  const computeLogSig = () => `${state.logFilter}|${state.logCat}|${state.logQuery}|${LOGS.slice(0, 120).map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
+  const computeLogSig = () => `${state.logFilter}|${state.logPage}|${state.logCat}|${state.logQuery}|${LOGS.length}|${LOGS.slice(0, 120).map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
 
   function buildAccountHeatmapHtml(a, withDelay = false) {
     const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
@@ -583,6 +586,13 @@
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
         if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
+        if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));
+        if (typeof st.lockSearchInputs === 'boolean') {
+          state.settings.lockSearchInputs = st.lockSearchInputs;
+          state.lockSearchInputs = st.lockSearchInputs;
+        } else {
+          state.settings.lockSearchInputs = !!state.lockSearchInputs;
+        }
         if (st.soft_cooldown != null) state.settings.soft_cooldown = !!st.soft_cooldown;
         if (st.autoRepairContext != null) state.settings.autoRepairContext = !!st.autoRepairContext;
         if (st.starvedRescue != null) state.settings.starvedRescue = !!st.starvedRescue;
@@ -608,6 +618,12 @@
       }
 
       if (Array.isArray(snap.logs?.logs)) {
+        if (snap.logs.retention_days != null) {
+          state.logMeta.retentionDays = Math.min(7, Math.max(1, Math.round(Number(snap.logs.retention_days) || 1)));
+        }
+        if (snap.logs.min_disk_free_gb != null) state.logMeta.minDiskFreeGb = Number(snap.logs.min_disk_free_gb || 1);
+        if (snap.logs.disk_free_bytes != null) state.logMeta.diskFreeBytes = Number(snap.logs.disk_free_bytes || 0);
+        if (typeof snap.logs.disk_guard_ok === 'boolean') state.logMeta.diskGuardOk = snap.logs.disk_guard_ok;
         const rustLogs = snap.logs.logs.map(l => ({
           id: l.id,
           time: l.time || '—',
@@ -640,7 +656,7 @@
 
       const fmtVerLabel = v => {
         const s = String(v || '').trim();
-        if (!s) return 'V4.0.0-beta.1';
+        if (!s) return 'V4.0.0-beta.2';
         return /^[vV]/.test(s) ? s : `V${s}`;
       };
       if ($('side-ver-label')) $('side-ver-label').textContent = fmtVerLabel(state.versionInfo?.version);
@@ -789,6 +805,8 @@
     const stickySessionHours = Number.isFinite(rawSticky) ? Math.min(24, Math.max(0, Math.round(rawSticky))) : 12;
     const rawRetry = Number(s.autoFailoverRetries);
     const autoFailoverRetries = Number.isFinite(rawRetry) ? Math.min(3, Math.max(0, Math.round(rawRetry))) : 2;
+    const rawRetDays = Number(s.logRetentionDays);
+    const logRetentionDays = Number.isFinite(rawRetDays) ? Math.min(7, Math.max(1, Math.round(rawRetDays))) : 1;
     return {
       threshold: thr,
       refreshHours: ref,
@@ -799,6 +817,8 @@
       queueTimeoutSec,
       stickySessionHours,
       autoFailoverRetries,
+      logRetentionDays,
+      lockSearchInputs: !!s.lockSearchInputs,
       soft_cooldown: s.soft_cooldown !== false,
       autoRepairContext: s.autoRepairContext !== false,
       starvedRescue: s.starvedRescue !== false,
@@ -828,6 +848,8 @@
       queueTimeoutSec: readNum('s-queue', state.settings.queueTimeoutSec),
       stickySessionHours: readNum('s-sticky', state.settings.stickySessionHours),
       autoFailoverRetries: readNum('s-retry', state.settings.autoFailoverRetries),
+      logRetentionDays: readNum('s-log-days', state.settings.logRetentionDays),
+      lockSearchInputs: !!state.settings.lockSearchInputs,
       soft_cooldown: state.settings.soft_cooldown,
       autoRepairContext: state.settings.autoRepairContext,
       starvedRescue: state.settings.starvedRescue,
@@ -914,7 +936,7 @@
       let thumb = seg.querySelector('.seg-thumb');
       if (!thumb) { thumb = document.createElement('span'); thumb.className = 'seg-thumb'; seg.prepend(thumb); }
       thumb.style.width = active.offsetWidth + 'px';
-      thumb.style.transform = `translateX(${active.offsetLeft - 3}px)`;
+      thumb.style.transform = `translateX(${active.offsetLeft - 2}px)`;
     });
   }
 
@@ -2046,7 +2068,7 @@
         </article>
         <article class="panel spotlight chart-card stagger" style="--i:8">
           <div class="card-head">
-            <h3>网络速率</h3>
+            <div style="display:flex;align-items:center;gap:8px;min-width:0"><h3>网络速率</h3><span class="mono muted" style="font-size:11px">仅限本项目</span></div>
             <div class="chart-legend">
               <span><i style="background:var(--accent)"></i>上行 <b id="h-up">${state.host.up.length ? fmtRate(state.host.up.at(-1)) : '—'}</b></span>
               <span><i style="background:var(--violet)"></i>下行 <b id="h-down">${state.host.down.length ? fmtRate(state.host.down.at(-1)) : '—'}</b></span>
@@ -2190,6 +2212,7 @@
     return { values, labels, axisLabels, hasHist, color };
   }
 
+  /* 可中断 WAAPI FLIP：快速连续切换筛选/排序时直接读取当前合成位置并取消旧动画，杜绝定时器竞争与动画丢失 */
   function flipReorderGrid(hostEl, itemSelector, keyAttr, nextHtml, silent = false) {
     if (!hostEl) return;
     const oldEls = [...hostEl.querySelectorAll(itemSelector)];
@@ -2197,12 +2220,15 @@
     oldEls.forEach(el => {
       const k = el.getAttribute(keyAttr);
       if (k != null) firstRects.set(k, el.getBoundingClientRect());
+      if (el._flipAnim) { try { el._flipAnim.cancel(); } catch {} el._flipAnim = null; }
+      el.style.transition = '';
+      el.style.transform = '';
     });
     const tpl = document.createElement('div');
     tpl.innerHTML = nextHtml;
     const nextNodes = [...tpl.children];
     const hasKeyedNext = nextNodes.some(el => el.getAttribute(keyAttr) != null);
-    if (!hasKeyedNext || !oldEls.length || silent || reducedMotion()) {
+    if (!hasKeyedNext || silent || reducedMotion()) {
       hostEl.innerHTML = nextHtml;
       return;
     }
@@ -2210,7 +2236,7 @@
     if (parentView) parentView.classList.remove('entering');
     const oldMap = new Map(oldEls.map(el => [el.getAttribute(keyAttr), el]));
     const nextSet = new Set();
-    const enteringEls = [];
+    const enteringSet = new Set();
     nextNodes.forEach(nEl => {
       nEl.classList.remove('stagger', 'morph-item');
       const k = nEl.getAttribute(keyAttr);
@@ -2223,41 +2249,50 @@
         if (prev.innerHTML !== nEl.innerHTML) prev.innerHTML = nEl.innerHTML;
         hostEl.appendChild(prev);
       } else {
-        nEl.style.transition = 'none';
-        nEl.style.transform = 'translate3d(0, 14px, 0) scale(0.965)';
-        enteringEls.push(nEl);
+        enteringSet.add(k);
         hostEl.appendChild(nEl);
       }
     });
     oldEls.forEach(el => {
       const k = el.getAttribute(keyAttr);
-      if (!nextSet.has(k)) el.remove();
+      if (!nextSet.has(k)) {
+        if (el._flipAnim) { try { el._flipAnim.cancel(); } catch {} el._flipAnim = null; }
+        el.remove();
+      }
     });
     const liveEls = [...hostEl.querySelectorAll(itemSelector)];
-    liveEls.forEach(el => {
+    liveEls.forEach((el, idx) => {
+      if (typeof el.animate !== 'function') return;
       const k = el.getAttribute(keyAttr);
+      if (enteringSet.has(k)) {
+        const delay = Math.min(idx, 8) * 16;
+        el._flipAnim = el.animate(
+          [
+            { transform: 'translate3d(0, 12px, 0) scale(0.975)', opacity: 0.72 },
+            { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 }
+          ],
+          { duration: 320, delay, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }
+        );
+        el._flipAnim.onfinish = () => { el._flipAnim = null; };
+        el._flipAnim.oncancel = () => { el._flipAnim = null; };
+        return;
+      }
       const f = firstRects.get(k);
       if (!f) return;
       const l = el.getBoundingClientRect();
       const dx = f.left - l.left;
       const dy = f.top - l.top;
       if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-        el.style.transition = 'none';
-        el.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+        el._flipAnim = el.animate(
+          [
+            { transform: `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)` },
+            { transform: 'translate3d(0, 0, 0)' }
+          ],
+          { duration: 360, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+        );
+        el._flipAnim.onfinish = () => { el._flipAnim = null; };
+        el._flipAnim.oncancel = () => { el._flipAnim = null; };
       }
-    });
-    void hostEl.offsetHeight;
-    requestAnimationFrame(() => {
-      liveEls.forEach((el, idx) => {
-        if (!el.style.transform) return;
-        const isEnter = enteringEls.includes(el);
-        const delay = isEnter ? Math.min(idx, 8) * 18 : 0;
-        el.style.transition = `transform 0.44s cubic-bezier(0.22, 1, 0.36, 1) ${delay}ms`;
-        el.style.transform = 'translate3d(0, 0, 0) scale(1)';
-        const clean = () => { el.style.transition = ''; el.style.transform = ''; el.removeEventListener('transitionend', clean); };
-        el.addEventListener('transitionend', clean);
-        setTimeout(clean, 500 + delay);
-      });
     });
   }
 
@@ -2268,7 +2303,13 @@
       tbodyEl.innerHTML = nextHtml;
       return;
     }
-    const firstTops = new Map(oldRows.map(r => [r.getAttribute(keyAttr), r.getBoundingClientRect().top]));
+    const firstTops = new Map();
+    oldRows.forEach(r => {
+      firstTops.set(r.getAttribute(keyAttr), r.getBoundingClientRect().top);
+      if (r._flipAnim) { try { r._flipAnim.cancel(); } catch {} r._flipAnim = null; }
+      r.style.transition = '';
+      r.style.transform = '';
+    });
     const tmp = document.createElement('tbody');
     tmp.innerHTML = nextHtml;
     const nextRows = [...tmp.children];
@@ -2278,6 +2319,7 @@
     }
     const oldMap = new Map(oldRows.map(r => [r.getAttribute(keyAttr), r]));
     const seen = new Set();
+    const entering = new Set();
     nextRows.forEach(nr => {
       const k = nr.getAttribute(keyAttr);
       if (k == null) { tbodyEl.appendChild(nr); return; }
@@ -2287,31 +2329,46 @@
         if (prev.innerHTML !== nr.innerHTML) prev.innerHTML = nr.innerHTML;
         tbodyEl.appendChild(prev);
       } else {
-        nr.style.transition = 'none';
-        nr.style.transform = 'translate3d(0, 10px, 0)';
+        entering.add(k);
         tbodyEl.appendChild(nr);
       }
     });
-    oldRows.forEach(r => { if (!seen.has(r.getAttribute(keyAttr))) r.remove(); });
+    oldRows.forEach(r => {
+      if (!seen.has(r.getAttribute(keyAttr))) {
+        if (r._flipAnim) { try { r._flipAnim.cancel(); } catch {} r._flipAnim = null; }
+        r.remove();
+      }
+    });
     const liveRows = [...tbodyEl.querySelectorAll(`tr[${keyAttr}]`)];
-    liveRows.forEach(r => {
+    liveRows.forEach((r, idx) => {
+      if (typeof r.animate !== 'function') return;
       const k = r.getAttribute(keyAttr);
+      if (entering.has(k)) {
+        r._flipAnim = r.animate(
+          [
+            { transform: 'translate3d(0, 10px, 0)', opacity: 0.72 },
+            { transform: 'translate3d(0, 0, 0)', opacity: 1 }
+          ],
+          { duration: 280, delay: Math.min(idx, 6) * 14, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }
+        );
+        r._flipAnim.onfinish = () => { r._flipAnim = null; };
+        r._flipAnim.oncancel = () => { r._flipAnim = null; };
+        return;
+      }
       const ft = firstTops.get(k);
       if (ft == null) return;
       const dy = ft - r.getBoundingClientRect().top;
       if (Math.abs(dy) > 0.5) {
-        r.style.transition = 'none';
-        r.style.transform = `translate3d(0, ${dy.toFixed(1)}px, 0)`;
+        r._flipAnim = r.animate(
+          [
+            { transform: `translate3d(0, ${dy.toFixed(1)}px, 0)` },
+            { transform: 'translate3d(0, 0, 0)' }
+          ],
+          { duration: 340, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+        );
+        r._flipAnim.onfinish = () => { r._flipAnim = null; };
+        r._flipAnim.oncancel = () => { r._flipAnim = null; };
       }
-    });
-    void tbodyEl.offsetHeight;
-    requestAnimationFrame(() => {
-      liveRows.forEach(r => {
-        if (!r.style.transform) return;
-        r.style.transition = 'transform 0.38s cubic-bezier(0.22, 1, 0.36, 1)';
-        r.style.transform = 'translate3d(0, 0, 0)';
-        setTimeout(() => { r.style.transition = ''; r.style.transform = ''; }, 420);
-      });
     });
   }
 
@@ -2325,7 +2382,7 @@
     const memMax = niceCeiling(memPeak, 64, [64, 128, 256, 512, 1024, 2048]);
     const netAll = [...state.host.up, ...state.host.down].map(v => Math.max(0, Number(v) || 0));
     const netPeak = netAll.length ? Math.max(...netAll, 0) : 0;
-    const netMax = niceCeiling(netPeak, 128, [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]);
+    const netMax = niceCeiling(netPeak, 16, [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]);
     const sysSeries = [
       { values: state.host.cpu, color: '#3fb97a', max: cpuMax },
       { values: state.host.mem, color: '#6b9bd2', max: memMax }
@@ -3323,7 +3380,9 @@
     animateCountUps($('view-bar'));
   }
 
-  function renderLogs(listOnly = false, silent = false) {
+  const LOG_PAGE_SIZE = 50;
+
+  function renderLogs(listOnly = false, silent = false, slideDir = '') {
     lastLogSig = computeLogSig();
     const shown = LOGS.map((e, idx) => ({ e, idx })).filter(({ e }) => {
       if (state.logFilter === 'ok' && e.tone !== 's0') return false;
@@ -3331,7 +3390,11 @@
       if (state.logFilter === 'err' && e.tone !== 's1') return false;
       return true;
     });
-    const rowsHtml = shown.map(({ e, idx }) => {
+    const totalPages = Math.max(1, Math.ceil(shown.length / LOG_PAGE_SIZE));
+    state.logPage = Math.max(1, Math.min(totalPages, Number(state.logPage || 1)));
+    const pageStart = (state.logPage - 1) * LOG_PAGE_SIZE;
+    const pageSlice = shown.slice(pageStart, pageStart + LOG_PAGE_SIZE);
+    const rowsHtml = pageSlice.map(({ e, idx }) => {
       if (e.pinned) {
         const subLine = String(e.detail || '').split('\n').filter(Boolean).slice(0, 3).join(' · ');
         return `
@@ -3356,12 +3419,40 @@
       `;
     }).join('') || `<div style="padding:40px;text-align:center;color:var(--muted)">暂无日志记录</div>`;
 
+    const pagerHtml = `
+      <span class="mono">每页 ${LOG_PAGE_SIZE} 条</span>
+      <button type="button" class="pager-btn" data-log-page="prev"${state.logPage <= 1 ? ' disabled' : ''}>上一页</button>
+      <span class="mono" style="color:var(--ink)">${state.logPage} / ${totalPages}</span>
+      <button type="button" class="pager-btn" data-log-page="next"${state.logPage >= totalPages ? ' disabled' : ''}>下一页</button>
+    `;
+
     if (listOnly && $('logs-list-host')) {
-      flipReorderGrid($('logs-list-host'), '.log-row[data-log-idx]', 'data-log-idx', rowsHtml, silent);
+      const host = $('logs-list-host');
+      if (slideDir && !silent && !reducedMotion() && typeof host.animate === 'function') {
+        host.innerHTML = rowsHtml;
+        if (host._slideAnim) { try { host._slideAnim.cancel(); } catch {} }
+        const dx = slideDir === 'right' ? 18 : -18;
+        host._slideAnim = host.animate(
+          [
+            { transform: `translate3d(${dx}px, 0, 0)`, opacity: 0.72 },
+            { transform: 'translate3d(0, 0, 0)', opacity: 1 }
+          ],
+          { duration: 240, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+        );
+        host._slideAnim.onfinish = () => { host._slideAnim = null; };
+        host._slideAnim.oncancel = () => { host._slideAnim = null; };
+      } else {
+        flipReorderGrid(host, '.log-row[data-log-idx]', 'data-log-idx', rowsHtml, silent);
+      }
       if ($('logs-count-chip')) $('logs-count-chip').textContent = `${shown.length} 条`;
+      if ($('logs-pager')) $('logs-pager').innerHTML = pagerHtml;
       $('view-logs').querySelectorAll('[data-log-filter]').forEach(b => b.classList.toggle('on', b.dataset.logFilter === state.logFilter));
+      positionSegments($('view-logs'));
       return;
     }
+    const retDays = state.logMeta?.retentionDays || state.settings.logRetentionDays || 1;
+    const minGb = state.logMeta?.minDiskFreeGb ?? state.settings.minDiskFreeGb ?? 1;
+    const diskWarn = state.logMeta?.diskGuardOk === false;
     $('view-logs').innerHTML = `
       <div class="page-head">
         <h1>日志记录 <span class="count-chip" id="logs-count-chip">${shown.length} 条</span></h1>
@@ -3370,21 +3461,28 @@
           <button class="btn btn-refresh" data-action="refresh-logs">${icon('reset', 14)}<span>刷新</span></button>
         </div>
       </div>
-      <div class="exit-chips" style="margin-bottom:12px">
-        <button type="button" class="s-chip ${state.logFilter === 'all' ? 'on' : ''}" data-log-filter="all">全部</button>
-        <button type="button" class="s-chip ${state.logFilter === 'ok' ? 'on' : ''}" data-log-filter="ok">正常</button>
-        <button type="button" class="s-chip ${state.logFilter === 'warn' ? 'on' : ''}" data-log-filter="warn">告警</button>
-        <button type="button" class="s-chip ${state.logFilter === 'err' ? 'on' : ''}" data-log-filter="err">异常</button>
+      <div class="logs-toolbar">
+        <div class="seg" id="logs-filter-seg">
+          <button type="button" class="${state.logFilter === 'all' ? 'on' : ''}" data-log-filter="all">全部</button>
+          <button type="button" class="${state.logFilter === 'ok' ? 'on' : ''}" data-log-filter="ok">正常</button>
+          <button type="button" class="${state.logFilter === 'warn' ? 'on' : ''}" data-log-filter="warn">告警</button>
+          <button type="button" class="${state.logFilter === 'err' ? 'on' : ''}" data-log-filter="err">异常</button>
+        </div>
+        <div class="logs-pager" id="logs-pager">${pagerHtml}</div>
+      </div>
+      <div class="storage-guard-note${diskWarn ? ' is-warn' : ''}" style="margin-bottom:12px">
+        ${diskWarn ? '⚠️ 当前磁盘可用空间已低于预留阈值，系统正在自动清理早期非置顶日志以保护运行稳定性。' : `存储保护声明：日志按设置留存 ${retDays} 天；当日志所在磁盘剩余空间低于 ${minGb} GB 时，系统将自动删除早期非置顶日志（保留置顶汇总与最近 20 条）并回收存储空间。`}
       </div>
       <section class="panel" id="logs-list-host">${rowsHtml}</section>
     `;
+    positionSegments($('view-logs'));
   }
 
   const INF_SVG = '<svg class="inf-svg" viewBox="0 0 46 22" aria-label="无限"><path d="M13 5C8 5 5 8 5 11C5 14 8 17 13 17C19 17 25 5 33 5C38 5 41 8 41 11C41 14 38 17 33 17C27 17 21 5 13 5Z"/></svg>';
 
   function renderSettings(dir = '') {
     const s = state.settings;
-    const hideSearch = !!state.lockSearchInputs;
+    const hideSearch = !!state.settings.lockSearchInputs;
     const root = $('view-settings');
     if (!root.querySelector('.settings-subnav')) {
       root.innerHTML = `
@@ -3413,7 +3511,7 @@
       const tiles = [
         { id: 's-body', key: 'maxBodyMb', label: '请求体上限', tip: '单次推理请求允许的最大 HTTP 请求体体积，拉至最右端表示不限制。', unit: 'MB', min: 1, max: 128, step: 1, noInf: false },
         { id: 's-con', key: 'maxConcurrent', label: '最大并发流', tip: '网关同时转发至上游的流式推理连接上限，防止瞬时高并发触发限流。', unit: '个', min: 1, max: 64, step: 1, noInf: false },
-        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '磁盘可用空间低于该阈值时触发写入保护与告警，防止写满系统盘。', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
+        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当日志所在磁盘可用空间低于该值时，系统自动删除早期非置顶日志并回收空间，防止写满系统盘。', note: '可用空间低于此值时自动删除早期日志（保留置顶与最近 20 条）', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
         { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '当并发已满或临时无空闲账号时，新请求在队列中等待的最大秒数。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
         { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
         { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true }
@@ -3446,7 +3544,7 @@
               <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="遇到 429 限流或 403 WAF 拦截时对账号施加有界软冷却，到期后自动恢复健康。">限流软冷却</b></div><button type="button" role="switch" aria-checked="${s.soft_cooldown !== false}" class="switch-ui" data-toggle-setting="soft_cooldown"><i></i></button></div>
               <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="自动补全并修复多轮对话中孤立或缺失配对的工具调用消息结构，降低上游 400 报错。">上下文工具链自愈</b></div><button type="button" role="switch" aria-checked="${s.autoRepairContext !== false}" class="switch-ui" data-toggle-setting="autoRepairContext"><i></i></button></div>
               <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
-              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="控制是否记录常规系统运行日志（日志固定滚动保留最近 24 小时）。">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
+              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="控制是否记录常规系统运行日志（按下方日志保存时间 1~7 天滚动留存，磁盘低余量时自动清理早期日志）。">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
             </div>
           </section>
           <div class="limit-tile-grid">
@@ -3470,10 +3568,25 @@
                     <input class="range-slider" id="${c.id}-rng" style="--pct:${pct}%" type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${sliderVal}" data-limit-range="${c.id}">
                     <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(11)}</div>
                   </div>
+                  ${c.note ? `<div class="tile-note">${esc(c.note)}</div>` : ''}
                 </article>
               `;
             }).join('')}
           </div>
+          <section class="panel set-card stagger" style="--i:5" data-limit-tile="s-log-days" data-unit="天" data-min="1" data-max="7" data-no-inf="1">
+            <div class="set-card-head"><div><h3><span class="tip-label" data-tip="配置系统运行日志自动保留天数（1~7 天），超出期限的非置顶日志将自动清理。">日志保存时间与存储保护</span></h3></div><span class="count-chip">1–7 天</span></div>
+            <div class="limit-big-wrap">
+              <div class="limit-big-val" id="s-log-days-disp">${Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)))} <small>天</small></div>
+              <div class="limit-num-box">
+                <input id="s-log-days" type="number" min="1" max="7" step="1" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)))}" data-limit-input="s-log-days" aria-label="日志保存时间">
+              </div>
+            </div>
+            <div class="ruler-slider-wrap">
+              <input class="range-slider" id="s-log-days-rng" style="--pct:${(((Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1))) - 1) / 6) * 100).toFixed(1)}%" type="range" min="1" max="7" step="1" value="${Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)))}" data-limit-range="s-log-days">
+              <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(7)}</div>
+            </div>
+            <div class="storage-guard-note" style="margin-top:8px">声明：当日志所在磁盘剩余空间低于「磁盘最低预留」（默认 1 GB）时，系统将自动删除早期非置顶日志（保留置顶汇总与最近 20 条），并执行 SQLite WAL 检查点与压缩以回收磁盘空间。</div>
+          </section>
           <section class="panel set-card stagger" style="--i:6">
             <div class="set-card-head"><div><h3>面板访问密钥修改</h3></div></div>
             <div class="form-grid">
@@ -3608,7 +3721,7 @@
 
   function renderVersionActionBarHtml() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'V4.0.0-beta.1';
+    const ver = vi.version || 'V4.0.0-beta.2';
     const phase = state.verCheckPhase || 'idle';
     if (phase === 'updating' || phase === 'done' || phase === 'update-err') {
       const pct = Math.max(0, Math.min(100, Math.round(state.verUpdatePct || 0)));
@@ -3665,7 +3778,7 @@
 
   function renderVersion() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'V4.0.0-beta.1';
+    const ver = vi.version || 'V4.0.0-beta.2';
     const sha = vi.binary_sha256 || '';
     const releases = Array.isArray(vi.releases) ? vi.releases : [];
     const components = Array.isArray(vi.components) ? vi.components : [];
@@ -5219,7 +5332,25 @@
     const ur = e.target.closest('[data-usage-range]');
     if (ur) { if (state.usageRange === ur.dataset.usageRange) return; state.usageRange = ur.dataset.usageRange; persistPreferences(); renderUsage(true); return; }
     const lf = e.target.closest('[data-log-filter]');
-    if (lf) { if (state.logFilter === lf.dataset.logFilter) return; state.logFilter = lf.dataset.logFilter; renderLogs(true, true); return; }
+    if (lf) {
+      const next = lf.dataset.logFilter;
+      if (state.logFilter === next) return;
+      const order = ['all', 'ok', 'warn', 'err'];
+      const dir = order.indexOf(next) > order.indexOf(state.logFilter) ? 'right' : 'left';
+      state.logFilter = next;
+      state.logPage = 1;
+      renderLogs(true, false, dir);
+      return;
+    }
+    const lp = e.target.closest('[data-log-page]');
+    if (lp) {
+      const act = lp.dataset.logPage;
+      const prevPage = state.logPage;
+      if (act === 'prev') state.logPage = Math.max(1, state.logPage - 1);
+      else if (act === 'next') state.logPage = state.logPage + 1;
+      if (state.logPage !== prevPage) renderLogs(true, false, state.logPage > prevPage ? 'right' : 'left');
+      return;
+    }
     const lc = e.target.closest('[data-log-cat]');
     if (lc) { if (state.logCat === lc.dataset.logCat) return; state.logCat = lc.dataset.logCat; renderLogs(true, true); return; }
     const lr = e.target.closest('[data-log-idx]');
@@ -5802,26 +5933,29 @@
         syncSettingsDirtyUi();
       }
       else if (act === 'toggle-lock-search') {
-        state.lockSearchInputs = !state.lockSearchInputs;
-        if (state.lockSearchInputs) {
-          state.accQuery = '';
-          state.nodeQuery = '';
-        }
-        actEl.setAttribute('aria-checked', String(state.lockSearchInputs));
-        persistPreferences();
-        sonner(state.lockSearchInputs ? '已隐藏账号池与账号出口搜索栏' : '已恢复账号池与账号出口搜索栏');
+        state.settings.lockSearchInputs = !state.settings.lockSearchInputs;
+        actEl.setAttribute('aria-checked', String(state.settings.lockSearchInputs));
+        syncSettingsDirtyUi();
       }
       else if (act === 'save-all-settings') {
         const norm = computeSettingsFormNormalized();
         Object.assign(state.settings, norm);
+        state.lockSearchInputs = !!norm.lockSearchInputs;
+        if (state.lockSearchInputs) {
+          state.accQuery = '';
+          state.nodeQuery = '';
+        }
         const payload = { ...norm };
         if (window.WB_BRIDGE?.isLive) {
           actEl.disabled = true;
           window.WB_BRIDGE.saveSettings(payload).then(() => {
             captureSettingsBaseline();
+            persistPreferences();
             const sb = $('save-settings-btn');
             if (sb) sb.textContent = '保存设置';
             state.maintMeta.paused = !state.settings.dailyTasks;
+            state.logMeta.retentionDays = norm.logRetentionDays;
+            state.logMeta.minDiskFreeGb = norm.minDiskFreeGb;
             burstSparks(e.clientX, e.clientY);
             hydrateFromRust({ rerender: false });
             sonner('系统设置已持久化至 SQLite WAL 并热生效');
@@ -6182,13 +6316,15 @@
       } else if (act === 'reset-basic') {
         state.settings.threshold = 100; state.settings.refreshHours = 12; state.settings.dailyTasks = true;
         state.settings.maxBodyMb = 16; state.settings.maxConcurrent = 4; state.settings.minDiskFreeGb = 1; state.settings.queueTimeoutSec = 60; state.settings.stickySessionHours = 12;
-        state.settings.autoFailoverRetries = 2; state.settings.soft_cooldown = true; state.settings.autoRepairContext = true; state.settings.starvedRescue = true; state.settings.logging_enabled = true;
+        state.settings.autoFailoverRetries = 2; state.settings.logRetentionDays = 1; state.settings.lockSearchInputs = false; state.lockSearchInputs = false;
+        state.settings.soft_cooldown = true; state.settings.autoRepairContext = true; state.settings.starvedRescue = true; state.settings.logging_enabled = true;
         captureSettingsBaseline();
         if (window.WB_BRIDGE?.isLive) {
           window.WB_BRIDGE.saveSettings({
             threshold: 100, refreshHours: 12, dailyTasks: true,
             maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
-            autoFailoverRetries: 2, soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
+            autoFailoverRetries: 2, logRetentionDays: 1, lockSearchInputs: false,
+            soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
           }).catch(err => sonner(err.message || '恢复默认落盘失败', 'error'));
         }
         renderSettings();
@@ -6614,6 +6750,10 @@
         MODELS.sort((a, b) => (b.request_count - a.request_count) || ((b.ttft > 0) - (a.ttft > 0)));
       }
       if (snap.logs?.logs && Array.isArray(snap.logs.logs)) {
+        if (snap.logs.retention_days != null) state.logMeta.retentionDays = Math.min(7, Math.max(1, Math.round(Number(snap.logs.retention_days) || 1)));
+        if (snap.logs.min_disk_free_gb != null) state.logMeta.minDiskFreeGb = Number(snap.logs.min_disk_free_gb || 1);
+        if (snap.logs.disk_free_bytes != null) state.logMeta.diskFreeBytes = Number(snap.logs.disk_free_bytes || 0);
+        if (typeof snap.logs.disk_guard_ok === 'boolean') state.logMeta.diskGuardOk = snap.logs.disk_guard_ok;
         const rustLogs = snap.logs.logs.map(l => ({ id: l.id, time: l.time || '—', level: l.level || 'INFO', pinned: !!l.pinned, type: l.type || l.category || '系统', msg: l.msg || l.message || '', status: l.status || '完成', tone: l.tone || 's0', detail: l.detail || l.msg || '', extra: Array.isArray(l.extra) ? l.extra : [] }));
         LOGS.splice(0, LOGS.length, ...rustLogs);
       }

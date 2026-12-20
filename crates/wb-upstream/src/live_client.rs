@@ -247,6 +247,51 @@ trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
 type BoxedIo = Pin<Box<dyn AsyncIo>>;
 
+/// 进程级流字节统计包装器：仅累计 WorkBuddy 出站代理/直连连接的收发字节。
+struct CountingIo<S> {
+    inner: S,
+}
+impl<S: AsyncRead + Unpin> AsyncRead for CountingIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &res {
+            let delta = buf.filled().len().saturating_sub(before);
+            wb_domain::net_meter::record_rx(delta as u64);
+        }
+        res
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &res {
+            wb_domain::net_meter::record_tx(*n as u64);
+        }
+        res
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[derive(Clone)]
 pub struct LiveUpstreamClient {
     tls_config: Arc<ClientConfig>,
@@ -363,6 +408,7 @@ impl LiveUpstreamClient {
                 Box::pin(tcp)
             }
         };
+        let transport: BoxedIo = Box::pin(CountingIo { inner: transport });
 
         if url.scheme() == "https" {
             let force_chrome = std::env::var("WB_TLS_PROFILE")
@@ -1561,7 +1607,7 @@ impl LiveUpstreamClient {
                 None => current.host_str().unwrap_or("").to_string(),
             };
             let req = format!(
-                "GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WorkBuddy/4.0.0-beta.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+                "GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WorkBuddy/4.0.0-beta.2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
             );
             timeout(Duration::from_secs(10), io.write_all(req.as_bytes()))
                 .await

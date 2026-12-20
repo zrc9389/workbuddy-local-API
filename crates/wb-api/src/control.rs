@@ -1,4 +1,4 @@
-//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.0-beta.1）。
+//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.0-beta.2）。
 
 use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -125,7 +125,49 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         router = router.fallback_service(serve);
     }
 
-    router.layer(axum::middleware::from_fn(security_headers_middleware))
+    router
+        .layer(axum::middleware::from_fn(security_headers_middleware))
+        .layer(axum::middleware::from_fn(meter_http_bytes_middleware))
+}
+
+/// 进程级 HTTP 字节计量中间件：按流式块精确累加本进程入站（RX）与出站（TX）字节，不缓冲 SSE/流式正文。
+pub(crate) async fn meter_http_bytes_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use futures::StreamExt as _;
+    let req_hdr_bytes: u64 = (req.method().as_str().len() + req.uri().to_string().len() + 12) as u64
+        + req
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().len() + v.as_bytes().len() + 4) as u64)
+            .sum::<u64>();
+    wb_domain::net_meter::record_rx(req_hdr_bytes);
+    let (parts, body) = req.into_parts();
+    let rx_stream = body.into_data_stream().map(|chunk| {
+        if let Ok(ref b) = chunk {
+            wb_domain::net_meter::record_rx(b.len() as u64);
+        }
+        chunk
+    });
+    let metered_req =
+        axum::extract::Request::from_parts(parts, axum::body::Body::from_stream(rx_stream));
+    let resp = next.run(metered_req).await;
+    let resp_hdr_bytes: u64 = 16
+        + resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().len() + v.as_bytes().len() + 4) as u64)
+            .sum::<u64>();
+    wb_domain::net_meter::record_tx(resp_hdr_bytes);
+    let (rparts, rbody) = resp.into_parts();
+    let tx_stream = rbody.into_data_stream().map(|chunk| {
+        if let Ok(ref b) = chunk {
+            wb_domain::net_meter::record_tx(b.len() as u64);
+        }
+        chunk
+    });
+    axum::response::Response::from_parts(rparts, axum::body::Body::from_stream(tx_stream))
 }
 
 async fn security_headers_middleware(
@@ -248,7 +290,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
     let snap = state.sysmon.sample(Utc::now().timestamp());
     Json(json!({
         "ok": true,
-        "version": "V4.0.0-beta.1",
+        "version": "V4.0.0-beta.2",
         "rss_bytes": snap.memory_rss_bytes,
         "disk_guard_ok": snap.disk_guard_ok,
         "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
@@ -3478,13 +3520,33 @@ async fn get_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
         return e;
     }
     let now = Utc::now();
-    let mut rt = state.runtime.write();
-    rt.evaluate_task_windows(now);
-    rt.refresh_daily_pinned_if_stale(now);
-    rt.sort_logs(now);
+    let snap = state.sysmon.sample(now.timestamp());
+    let (rev, logs, retention_days, min_disk_free_gb, pruned) = {
+        let mut rt = state.runtime.write();
+        rt.evaluate_task_windows(now);
+        rt.refresh_daily_pinned_if_stale(now);
+        rt.sort_logs(now);
+        let pruned = rt.enforce_log_disk_guard(snap.disk_free_bytes, now);
+        (
+            rt.data.revision,
+            rt.data.logs.clone(),
+            rt.data.settings.log_retention_days.clamp(1, 7),
+            rt.data.settings.min_disk_free_gb,
+            pruned,
+        )
+    };
+    if pruned > 0 {
+        let _ = state.persist_runtime();
+        let _ = state.store.compact();
+    }
     Json(json!({
-        "revision": rt.data.revision,
-        "logs": rt.data.logs,
+        "revision": rev,
+        "logs": logs,
+        "retention_days": retention_days,
+        "min_disk_free_gb": min_disk_free_gb,
+        "disk_free_bytes": snap.disk_free_bytes,
+        "disk_guard_ok": snap.disk_guard_ok,
+        "disk_guard_active": !snap.disk_guard_ok,
     }))
     .into_response()
 }
@@ -3607,6 +3669,10 @@ struct UpdateSettingsReq {
     auto_repair_context: Option<bool>,
     #[serde(rename = "starvedRescue")]
     starved_rescue: Option<bool>,
+    #[serde(rename = "logRetentionDays")]
+    log_retention_days: Option<u32>,
+    #[serde(rename = "lockSearchInputs")]
+    lock_search_inputs: Option<bool>,
     default_node_id: Option<Option<String>>,
     soft_cooldown: Option<bool>,
     sanitize_fingerprints: Option<bool>,
@@ -3716,6 +3782,20 @@ async fn update_settings(
                     changed_labels.push(format!("思考截断救援 {}", if v { "开" } else { "关" }));
                 }
             }
+            if let Some(v) = body.log_retention_days {
+                let nv = v.clamp(1, 7);
+                if s.log_retention_days != nv {
+                    s.log_retention_days = nv;
+                    s.app.retention_window_hours = nv * 24;
+                    changed_labels.push(format!("日志留存 {nv}天"));
+                }
+            }
+            if let Some(v) = body.lock_search_inputs {
+                if s.lock_search_inputs != v {
+                    s.lock_search_inputs = v;
+                    changed_labels.push(format!("禁用搜索栏 {}", if v { "开" } else { "关" }));
+                }
+            }
             if let Some(v) = body.default_node_id {
                 if s.default_node_id != v {
                     s.default_node_id = v;
@@ -3802,6 +3882,13 @@ async fn update_settings(
     if let Some(bytes) = hot_disk_bytes {
         state.sysmon.set_min_disk_free_bytes(bytes);
     }
+    let now_upd = Utc::now();
+    let free_now = state.sysmon.sample(now_upd.timestamp()).disk_free_bytes;
+    let pruned_logs = {
+        let mut rt = state.runtime.write();
+        rt.sort_logs(now_upd);
+        rt.enforce_log_disk_guard(free_now, now_upd)
+    };
     if let Some(mc) = hot_max_conc {
         *state.gateway_sem.write() = if mc == 0 {
             None
@@ -3810,6 +3897,9 @@ async fn update_settings(
         };
     }
     let _ = state.persist_runtime();
+    if pruned_logs > 0 {
+        let _ = state.store.compact();
+    }
     let mut val = serde_json::to_value(updated).unwrap_or_default();
     if let Some(obj) = val.as_object_mut() {
         obj.insert("restart_required_fields".into(), json!(restart_fields));
@@ -4045,10 +4135,23 @@ async fn revoke_device(
 pub(crate) fn build_changelog_json(current_date: &str) -> Value {
     json!([
         {
-            "ver": "V4.0.0-beta.1",
+            "ver": "V4.0.0-beta.2",
             "date": current_date,
             "badge": "当前运行",
             "tone": "s0",
+            "items": [
+                ["优化", "网络速率改为仅统计 WorkBuddy 本进程入站/出站与上游隧道流量，不再混入宿主机整机网卡。"],
+                ["新增", "设置页支持 1~7 天日志留存周期与磁盘最低预留自动清理早期日志，日志页新增每页 50 条分页。"],
+                ["优化", "修正夜猫子官方执行窗为 23:00–次日 08:00 CST（系统窗 23:15–07:30），猫猫旅行机默认到站预估调至 4h。"],
+                ["优化", "重构账号池/出口/积分/用量/日志切换动画为可中断 WAAPI FLIP，快速连点无闪烁无错位；移除置顶日志额外背景色。"],
+                ["BUG 修复", "修复禁用搜索栏开关切换时未触发「保存设置 · 未保存」状态变化的问题，并统一落盘至设置表。"]
+            ]
+        },
+        {
+            "ver": "V4.0.0-beta.1",
+            "date": "2026-12-20",
+            "badge": "测试版",
+            "tone": "s4",
             "items": [
                 ["新增", "双栈 TLS 指纹：CLI/Chat/API/Billing 走 Electron Node Official HTTP/1.1，Web 走 Chrome 133 H2，请求头顺序严格对齐官方。"],
                 ["新增", "多 CLI 兼容脱敏、协议自愈、11128 零损耗回退、0–24h 热重载粘性会话及账号详情 2s 同步模型冷却面板。"],
@@ -4168,7 +4271,7 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let proxy_engine = format!("BuiltInRustProxyCore · {node_count} 节点");
     let build_date = state.started_at.format("%Y.%m.%d").to_string();
     Json(json!({
-        "version": "V4.0.0-beta.1",
+        "version": "V4.0.0-beta.2",
         "build": format!("Build {build_date}"),
         "build_date": build_date,
         "commit": if state.binary_sha256.len() >= 12 { &state.binary_sha256[..12] } else { "local" },
@@ -4229,7 +4332,7 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     }
     use sha2::{Digest, Sha256};
     use wb_storage::Repository;
-    const CURRENT_VER: &str = "V4.0.0-beta.1";
+    const CURRENT_VER: &str = "V4.0.0-beta.2";
 
     let disk_sha = std::env::current_exe()
         .ok()
@@ -4538,9 +4641,9 @@ mod zip_tests {
     fn changelog_contains_complete_github_history() {
         let cl = build_changelog_json("2026-12-20");
         let arr = cl.as_array().unwrap();
-        assert_eq!(arr.len(), 10);
-        assert_eq!(arr[0]["ver"], "V4.0.0-beta.1");
-        assert_eq!(arr[2]["ver"], "v3.2.1");
-        assert_eq!(arr[9]["ver"], "v3.0.1-preview");
+        assert_eq!(arr.len(), 11);
+        assert_eq!(arr[0]["ver"], "V4.0.0-beta.2");
+        assert_eq!(arr[3]["ver"], "v3.2.1");
+        assert_eq!(arr[10]["ver"], "v3.0.1-preview");
     }
 }

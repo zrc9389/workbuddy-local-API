@@ -5,6 +5,7 @@ pub mod config;
 pub mod credit;
 pub mod error;
 pub mod model;
+pub mod net_meter;
 pub mod task;
 
 pub use account::{AccountIdentity, AccountRealm, DeviceProfile, HardwarePreset};

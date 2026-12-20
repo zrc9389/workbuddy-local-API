@@ -288,6 +288,9 @@ pub fn build_mobile_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/events", get(mobile_events))
         .route("/api/v2/stream", get(mobile_events))
         .with_state(state)
+        .layer(axum::middleware::from_fn(
+            crate::control::meter_http_bytes_middleware,
+        ))
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
@@ -345,7 +348,7 @@ async fn mobile_ping(State(state): State<Arc<AppState>>) -> Json<Value> {
         "ok": true,
         "service": "wb2api-go",
         "protocol": "WBS2",
-        "version": "V4.0.0-beta.1",
+        "version": "V4.0.0-beta.2",
         "tls": "1.3",
         "uptime_sec": (now - state.started_at).num_seconds().max(0),
         "timestamp": now.timestamp(),

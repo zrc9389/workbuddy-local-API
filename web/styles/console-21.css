@@ -1039,9 +1039,17 @@ svg.fx-svg-redraw {
 .log-row { position: relative; width: 100%; display: grid; grid-template-columns: 118px 64px 1fr auto; align-items: center; gap: 12px; padding: 12px 18px 12px 20px; border-bottom: 1px solid var(--border); text-align: left; font-size: 12.5px; transition: background 0.14s; }
 .log-row::before { content: ''; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px; background: var(--tone, var(--accent)); }
 .log-row time { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.log-row.is-pinned { background: rgba(63, 185, 122, 0.055); border-bottom-color: rgba(63, 185, 122, 0.24); padding: 14px 18px 14px 20px; }
+.log-row.is-pinned { background: transparent; border-bottom-color: var(--border); padding: 14px 18px 14px 20px; }
 .log-row.is-pinned::before { width: 3px; background: var(--accent); }
-.log-pin-tag { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; font: 600 10.5px var(--mono); color: var(--accent); padding: 2px 7px; border-radius: var(--r-sm); background: rgba(63, 185, 122, 0.14); border: 1px solid rgba(63, 185, 122, 0.34); text-align: center; }
+.log-pin-tag { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; font: 600 10.5px var(--mono); color: var(--ink); padding: 2px 7px; border-radius: var(--r-sm); background: transparent; border: 1px solid var(--border-strong); text-align: center; }
+.logs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.logs-pager { display: inline-flex; align-items: center; gap: 8px; flex: none; white-space: nowrap; font-size: 12px; color: var(--muted); }
+.logs-pager .pager-btn { height: 28px; padding: 0 10px; border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border); color: var(--ink-2); font-size: 12px; transition: border-color 0.16s, color 0.16s; }
+.logs-pager .pager-btn:hover:not(:disabled) { border-color: var(--border-strong); color: var(--ink); }
+.logs-pager .pager-btn:disabled { opacity: 0.38; cursor: not-allowed; }
+.tile-note { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
+.storage-guard-note { padding: 10px 12px; border-radius: var(--r-sm); background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border); font-size: 12px; color: var(--ink-2); line-height: 1.6; }
+.storage-guard-note.is-warn { border-color: rgba(214, 90, 98, 0.42); color: #f2a2a7; background: rgba(214, 90, 98, 0.06); }
 .log-pin-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .log-pin-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .log-row:last-child { border-bottom: 0; }

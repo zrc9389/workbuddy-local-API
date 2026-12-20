@@ -1,4 +1,4 @@
-//! WorkBuddy V4.0.0-beta.1 单二进制服务端入口。
+//! WorkBuddy V4.0.0-beta.2 单二进制服务端入口。
 //! 负责参数解析、存储与凭证初始化、内置纯 Rust 代理内核启动、定时维护调度器及 HTTP / Mobile TLS 监听托管。
 
 use std::{
@@ -25,8 +25,8 @@ const RESTART_EXIT_CODE: u8 = 75;
 #[derive(Debug, Parser)]
 #[command(
     name = "workbuddy",
-    version = "V4.0.0-beta.1",
-    about = "WorkBuddy V4.0.0-beta.1 single-binary VPS backend"
+    version = "V4.0.0-beta.2",
+    about = "WorkBuddy V4.0.0-beta.2 single-binary VPS backend"
 )]
 struct Cli {
     /// Path to optional JSON config file.
@@ -297,7 +297,7 @@ async fn async_main() -> ExitCode {
         }
     }
 
-    // Background 1-minute retention + 7-day quarantine pruner + RSS trim
+    // Background 1-minute retention (1-7d dynamic logs + disk-guard auto-prune) + 7-day quarantine pruner + RSS trim
     let bg_state = state.clone();
     let retention_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
@@ -305,15 +305,28 @@ async fn async_main() -> ExitCode {
         loop {
             ticker.tick().await;
             let now = Utc::now();
-            if let Err(e) = bg_state.store.retain(now) {
+            let retention_hours = {
+                let rt = bg_state.runtime.read();
+                (rt.data.settings.log_retention_days.clamp(1, 7) as i64) * 24
+            };
+            if let Err(e) = bg_state.store.retain_with_window(now, retention_hours) {
                 warn!(error = %e, "sqlite retention sweep error");
             }
             if let Err(e) = bg_state.creds.prune_quarantine(now) {
                 warn!(error = %e, "credential quarantine prune error");
             }
-            {
+            let disk_free = bg_state.sysmon.sample(now.timestamp()).disk_free_bytes;
+            let pruned_for_disk = {
                 let mut rt = bg_state.runtime.write();
                 rt.prune_ephemeral_memory(now);
+                rt.sort_logs(now);
+                rt.enforce_log_disk_guard(disk_free, now)
+            };
+            if pruned_for_disk > 0 {
+                let _ = bg_state.persist_runtime();
+                if let Err(e) = bg_state.store.compact() {
+                    warn!(error = %e, "sqlite compact after disk-guard prune error");
+                }
             }
             trim_heap_memory();
         }
@@ -800,7 +813,8 @@ async fn async_main() -> ExitCode {
                                             "failed".into()
                                         } else if kind == wb_domain::task::TaskKind::Travel && !outcome.verified {
                                             if slot.second_at.is_none() {
-                                                slot.second_at = Some(now + chrono::Duration::hours(8));
+                                                // 社区实测单趟时长约 1–4h，默认按 4h 预估到站回收（非固定“第二趟”公式）
+                                                slot.second_at = Some(now + chrono::Duration::hours(4));
                                             }
                                             "waiting_claim".into()
                                         } else {
@@ -912,7 +926,7 @@ async fn async_main() -> ExitCode {
         listen = %local_http,
         data_dir = %cli.data_dir.display(),
         web_dir = ?cli.web_dir,
-        "WorkBuddy V4.0.0-beta.1 HTTP control & inference server started"
+        "WorkBuddy V4.0.0-beta.2 HTTP control & inference server started"
     );
     trim_heap_memory();
 
@@ -926,7 +940,7 @@ async fn async_main() -> ExitCode {
                 info!(
                     mobile_listen = %bound,
                     spki_sha256 = %state.mobile_tls.spki_base64url(),
-                    "WorkBuddy V4.0.0-beta.1 Mobile TLS 1.3 (WBS2 P-256 SPAKE2) server started"
+                    "WorkBuddy V4.0.0-beta.2 Mobile TLS 1.3 (WBS2 P-256 SPAKE2) server started"
                 );
                 let mobile_router = build_mobile_router(state.clone())
                     .into_make_service_with_connect_info::<MobilePeerAddr>();
@@ -967,7 +981,7 @@ async fn async_main() -> ExitCode {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
     }
     let _ = state.persist_runtime();
-    info!("WorkBuddy V4.0.0-beta.1 graceful shutdown complete");
+    info!("WorkBuddy V4.0.0-beta.2 graceful shutdown complete");
 
     if state.restart_requested.load(Ordering::Relaxed) {
         // 无 systemd 托管时默认使用 Unix exec 原地替换进程镜像，保证“更新并重启”真实恢复在线；

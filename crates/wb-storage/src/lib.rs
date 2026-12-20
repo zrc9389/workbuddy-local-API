@@ -112,9 +112,18 @@ impl SqliteWalStore {
         ]
     }
     pub fn retain(&self, now: DateTime<Utc>) -> Result<RetentionReport> {
+        self.retain_with_window(now, 24)
+    }
+    pub fn retain_with_window(
+        &self,
+        now: DateTime<Utc>,
+        log_retention_hours: i64,
+    ) -> Result<RetentionReport> {
         let conn = Connection::open(&self.path)?;
         configure(&conn)?;
+        let log_hours = log_retention_hours.clamp(24, 168);
         let cut24 = (now - Duration::hours(24)).timestamp();
+        let cut_logs = (now - Duration::hours(log_hours)).timestamp();
         let cut48 = (now - Duration::hours(48)).timestamp();
         let cut3 = (now - Duration::days(3)).timestamp();
         let cut14 = (now - Duration::days(14)).timestamp();
@@ -124,10 +133,10 @@ impl SqliteWalStore {
             params![cut24],
         )?;
         r.ops_deleted =
-            conn.execute("DELETE FROM ops_logs WHERE created_at < ?1", params![cut24])?;
+            conn.execute("DELETE FROM ops_logs WHERE created_at < ?1", params![cut_logs])?;
         r.req_deleted = conn.execute(
             "DELETE FROM req_error_logs WHERE created_at < ?1",
-            params![cut24],
+            params![cut_logs],
         )?;
         r.maintenance_deleted = conn.execute(
             "DELETE FROM maintenance_status WHERE created_at < ?1",
@@ -143,6 +152,13 @@ impl SqliteWalStore {
         )?;
         trim_logs(&conn, &mut r)?;
         Ok(r)
+    }
+    /// 磁盘低余量触发日志裁剪后，执行 WAL 检查点与 VACUUM 以实际回收磁盘空间。
+    pub fn compact(&self) -> Result<()> {
+        let conn = Connection::open(&self.path)?;
+        configure(&conn)?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
     }
 }
 fn configure(c: &Connection) -> rusqlite::Result<()> {
