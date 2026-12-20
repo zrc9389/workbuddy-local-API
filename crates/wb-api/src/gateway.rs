@@ -673,7 +673,7 @@ async fn handle_inference(
         tokio::spawn(async move {
             let mut encoder = SseStreamEncoder::new(protocol, req_id, model_bg.clone());
             let mut guarded = GuardedStream::new(StreamLimits::default());
-            let mut usage_acc: Option<(u64, u64, u64, f64)> = None;
+            let mut usage_acc: Option<(u64, u64, u64, Option<f64>)> = None;
             let mut reply_acc = String::new();
 
             async fn emit(
@@ -708,7 +708,7 @@ async fn handle_inference(
                         (*prompt_tokens).max(1),
                         *completion_tokens,
                         *cache_read,
-                        credit.unwrap_or(0.0).max(0.0),
+                        credit.filter(|c| *c >= 0.0 && c.is_finite()),
                     ));
                 }
                 if let CanonicalEvent::TextDelta { ref text } = first_ev {
@@ -739,7 +739,7 @@ async fn handle_inference(
                                 (*prompt_tokens).max(1),
                                 *completion_tokens,
                                 *cache_read,
-                                credit.unwrap_or(0.0).max(0.0),
+                                credit.filter(|c| *c >= 0.0 && c.is_finite()),
                             ));
                         }
                         client_alive = emit(encoder.encode_event(&ev), &mut guarded, &tx).await;
@@ -760,8 +760,8 @@ async fn handle_inference(
                 state_bg.conversations.save(&req_id_bg, &model_bg, conv_msgs, now);
             }
 
-            let (prompt_tok, completion_tok, cached_tok, credit_cost) =
-                usage_acc.unwrap_or(((total_bytes / 4).max(16), 24, 0, 0.0));
+            let (prompt_tok, completion_tok, cached_tok, credit_opt) =
+                usage_acc.unwrap_or(((total_bytes / 4).max(16), 24, 0, None));
             let routing_ev = record_gateway_success(
                 &state_bg,
                 now,
@@ -777,7 +777,7 @@ async fn handle_inference(
                 prompt_tok,
                 completion_tok,
                 cached_tok,
-                credit_cost,
+                credit_opt,
             );
             if state_bg.routing_tx.receiver_count() > 0 {
                 let _ = state_bg.routing_tx.send(routing_ev);
@@ -1100,7 +1100,7 @@ async fn handle_inference(
     };
     let ttft_ms = started.elapsed().as_millis().max(1) as u64;
 
-    let (prompt_tok, completion_tok, cached_tok, credit_cost) = extract_usage_metrics(&events, ingested.total_bytes);
+    let (prompt_tok, completion_tok, cached_tok, credit_opt) = extract_usage_metrics(&events, ingested.total_bytes);
 
     let routing_ev = record_gateway_success(
         &state,
@@ -1117,7 +1117,7 @@ async fn handle_inference(
         prompt_tok,
         completion_tok,
         cached_tok,
-        credit_cost,
+        credit_opt,
     );
 
     if state.routing_tx.receiver_count() > 0 {
@@ -1363,7 +1363,7 @@ fn record_gateway_success(
     prompt_tok: u64,
     completion_tok: u64,
     cached_tok: u64,
-    credit_cost: f64,
+    credit_opt: Option<f64>,
 ) -> RoutingEvent {
     let mut rt = state.runtime.write();
     let cst_now = now + chrono::Duration::hours(8);
@@ -1385,6 +1385,49 @@ fn record_gateway_success(
         .unwrap_or("CN");
     let (realm_upper, base_model) = crate::state::canonical_model_key(model_id, acc_realm);
     let canon_model = format!("{}:{base_model}", realm_upper.to_ascii_lowercase());
+    let total_tok = prompt_tok.saturating_add(completion_tok);
+
+    // 优先使用同模型实测单价（仅取 total_tokens >= 200 避开 0.01 最低扣费档），其次退回全局样本单价
+    let mut model_cr = 0.0f64;
+    let mut model_tok = 0u64;
+    let mut global_cr = 0.0f64;
+    let mut global_tok = 0u64;
+    for b in &rt.data.usage_buckets {
+        if b.credits_cost > 0.0 && b.total_tokens >= 200 && !b.credits_estimated {
+            if crate::state::canonical_model_bucket_id(&b.model, acc_realm) == canon_model {
+                model_cr += b.credits_cost;
+                model_tok = model_tok.saturating_add(b.total_tokens);
+            }
+            global_cr += b.credits_cost;
+            global_tok = global_tok.saturating_add(b.total_tokens);
+        }
+    }
+    let fallback_rate_per_tok = if model_tok >= 500 && model_cr > 0.0 {
+        Some(model_cr / (model_tok as f64))
+    } else if global_tok >= 500 && global_cr > 0.0 {
+        Some(global_cr / (global_tok as f64))
+    } else {
+        None
+    };
+
+    let (effective_credit, used_estimate) = if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
+        acc.ok += 1;
+        acc.last_seen = "刚刚".into();
+        let res = acc.record_credit_spend(credit_opt, total_tok, fallback_rate_per_tok, now);
+        if let Some(bucket) = acc.hourly_24h.get_mut(cst_hour) {
+            bucket.ok += 1;
+        }
+        res
+    } else {
+        match credit_opt {
+            Some(c) if c > 0.0 && c.is_finite() => (c, false),
+            _ if total_tok > 0 => fallback_rate_per_tok
+                .map(|r| (((r * (total_tok as f64)) * 100.0).round() / 100.0, true))
+                .unwrap_or((0.0, true)),
+            _ => (0.0, true),
+        }
+    };
+    let bucket_estimated = used_estimate || (effective_credit <= 0.0 && total_tok > 0);
     if let Some(bucket) = rt
         .data
         .usage_buckets
@@ -1397,8 +1440,12 @@ fn record_gateway_success(
         bucket.latency_count += 1;
         bucket.prompt_tokens += prompt_tok;
         bucket.completion_tokens += completion_tok;
-        bucket.total_tokens += prompt_tok + completion_tok;
-        bucket.credits_cost += credit_cost;
+        bucket.total_tokens += total_tok;
+        bucket.cached_tokens = bucket.cached_tokens.saturating_add(cached_tok);
+        bucket.credits_cost += effective_credit;
+        if bucket_estimated {
+            bucket.credits_estimated = true;
+        }
     } else {
         rt.data.usage_buckets.push(UsageBucketRecord {
             slot: slot_key,
@@ -1410,32 +1457,20 @@ fn record_gateway_success(
             latency_count: 1,
             prompt_tokens: prompt_tok,
             completion_tokens: completion_tok,
-            total_tokens: prompt_tok + completion_tok,
-            credits_cost: credit_cost,
+            total_tokens: total_tok,
+            credits_cost: effective_credit,
+            cached_tokens: cached_tok,
+            credits_estimated: bucket_estimated,
         });
     }
-    if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
-        acc.ok += 1;
-        acc.last_seen = "刚刚".into();
-        if credit_cost > 0.0 {
-            acc.credit_state
-                .deduct_packages(credit_cost.round() as i64, now);
-            acc.credit_state.recompute();
-            if let Some(c) = acc.credits.as_mut() {
-                *c = (*c - credit_cost).max(0.0);
-                acc.source = "估算".into();
-            }
-        }
-        if let Some(bucket) = acc.hourly_24h.get_mut(cst_hour) {
-            bucket.ok += 1;
-        }
+    if effective_credit > 0.0 {
+        rt.reevaluate_low_quota();
     }
     if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
         acc_rt.peak_ewma_ms = (acc_rt.peak_ewma_ms * 0.75) + (ttft_ms as f64 * 0.25);
     }
-    let total_tok = prompt_tok.saturating_add(completion_tok);
     let cost_per_1k = if total_tok > 0 {
-        (credit_cost * 1000.0) / (total_tok as f64)
+        (effective_credit * 1000.0) / (total_tok as f64)
     } else {
         0.0
     };
@@ -2162,7 +2197,7 @@ fn prepare_upstream_body(
     }
 }
 
-fn extract_usage_metrics(events: &[CanonicalEvent], total_bytes: u64) -> (u64, u64, u64, f64) {
+fn extract_usage_metrics(events: &[CanonicalEvent], total_bytes: u64) -> (u64, u64, u64, Option<f64>) {
     for ev in events.iter().rev() {
         if let CanonicalEvent::Usage {
             prompt_tokens,
@@ -2176,11 +2211,11 @@ fn extract_usage_metrics(events: &[CanonicalEvent], total_bytes: u64) -> (u64, u
                 (*prompt_tokens).max(1),
                 *completion_tokens,
                 *cache_read,
-                credit.unwrap_or(0.0),
+                credit.filter(|c| *c >= 0.0 && c.is_finite()),
             );
         }
     }
-    ((total_bytes / 4).max(16), 24, 0, 0.0)
+    ((total_bytes / 4).max(16), 24, 0, None)
 }
 
 fn pick_failover_account(
@@ -2262,6 +2297,8 @@ fn record_gateway_failure(
             completion_tokens: 0,
             total_tokens: 0,
             credits_cost: 0.0,
+            cached_tokens: 0,
+            credits_estimated: false,
         });
     }
     // 客户端请求体/内容策略/参数错误（HTTP 400）不属于账号故障，严禁误罚账号或触发 WAF 熔断
@@ -3061,7 +3098,7 @@ mod tests {
             100,
             20,
             0,
-            0.42,
+            Some(0.42),
         );
         record_gateway_failure(
             &state,
@@ -3088,6 +3125,100 @@ mod tests {
         assert_eq!(view["models"][0]["rate"], 50.0);
         assert_eq!(view["models"][0]["points"], 0.42);
         drop(rt);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn record_credit_spend_estimates_deducts_packages_and_triggers_low_quota() {
+        let tmp = std::env::temp_dir().join(format!("wb_gw_r39_{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::open(tmp.clone(), None, wb_domain::config::AppConfig::default(), 0).unwrap();
+        let now = Utc::now();
+        {
+            let mut rt = state.runtime.write();
+            rt.data.settings.threshold = 100.0;
+            let mut acc = crate::state::ManagedAccount::new(
+                "u-est".into(),
+                "est-acc".into(),
+                wb_domain::account::AccountRealm::CnPersonal,
+                "healthy",
+            );
+            acc.credits = Some(102.0);
+            acc.credits_known = true;
+            acc.source = "已确认".into();
+            acc.packages = vec![
+                crate::state::AccountPackageView {
+                    id: "p1".into(),
+                    name: "近包".into(),
+                    remaining: 2.0,
+                    total: 100.0,
+                    days: 1,
+                    expires_at: now + chrono::Duration::days(1),
+                },
+                crate::state::AccountPackageView {
+                    id: "p2".into(),
+                    name: "远包".into(),
+                    remaining: 100.0,
+                    total: 100.0,
+                    days: 20,
+                    expires_at: now + chrono::Duration::days(20),
+                },
+            ];
+            rt.data.accounts.push(acc);
+            rt.sync_account_pool();
+        }
+        // First call with explicit credit seeds priced_tokens/priced_credits (>= 200 tok)
+        record_gateway_success(
+            &state,
+            now,
+            GatewayProtocol::Chat,
+            "cn:deepseek-v4.1-flash",
+            "u-est",
+            "est-acc".into(),
+            None,
+            "n1".into(),
+            100,
+            1,
+            None,
+            1000,
+            0,
+            0,
+            Some(2.0),
+        );
+        // Second call without credit uses the account's learned rate (~0.002/tok => 1.0 credit for 500 tok)
+        record_gateway_success(
+            &state,
+            now,
+            GatewayProtocol::Chat,
+            "cn:deepseek-v4.1-flash",
+            "u-est",
+            "est-acc".into(),
+            None,
+            "n1".into(),
+            100,
+            1,
+            None,
+            500,
+            0,
+            0,
+            None,
+        );
+        {
+            let rt = state.runtime.read();
+            let acc = rt.data.accounts.iter().find(|a| a.uid == "u-est").unwrap();
+            assert!(acc.credits_estimated);
+            assert_eq!(acc.source, "估算");
+            assert_eq!(acc.status, "low_quota");
+            assert!((acc.credits.unwrap() - 99.0).abs() < 0.01);
+            assert_eq!(acc.packages[0].remaining, 0.0);
+            assert!((acc.packages[1].remaining - 99.0).abs() < 0.01);
+        }
+        let ov = crate::control::build_overview_json(&state);
+        assert_eq!(ov["requests_24h"], 2);
+        assert_eq!(ov["success_24h"], 2);
+        assert_eq!(ov["credits_estimated"], true);
+        assert_eq!(ov["cache"]["points_estimated"], true);
+        assert!((ov["cache"]["points"].as_f64().unwrap() - 3.0).abs() < 0.01);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

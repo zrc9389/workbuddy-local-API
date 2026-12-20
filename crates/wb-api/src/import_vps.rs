@@ -639,6 +639,8 @@ pub fn import_vps_snapshot(
                         completion_tokens: c,
                         total_tokens: t,
                         credits_cost: cost,
+                        cached_tokens: 0,
+                        credits_estimated: false,
                     });
                 }
             }

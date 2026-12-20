@@ -858,6 +858,7 @@ async fn async_main() -> ExitCode {
                                         a.apply_user_resource(res, now);
                                     }
                                     rt.sync_account_pool();
+                                    rt.reevaluate_low_quota();
                                     rt.refresh_queue.succeeded(ticket, now);
                                     rt.evaluate_task_windows(now);
                                     rt.upsert_daily_task_pinned_log(now);

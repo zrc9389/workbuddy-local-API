@@ -454,34 +454,36 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .filter(|a| a.status == "healthy" || a.force_enabled)
         .count();
     let credits: f64 = accounts.iter().filter_map(|a| a.credits).sum();
-    let today_bonus: f64 = accounts.iter().map(|a| a.today_bonus).sum();
-    let cache_points: f64 = ((rt
-        .data
-        .usage_buckets
+    let credits_estimated = accounts
         .iter()
-        .map(|b| b.credits_cost)
-        .sum::<f64>()
-        * 100.0)
-        .round())
-        / 100.0;
+        .any(|a| a.credits.is_some() && (a.credits_estimated || a.source == "估算"));
+    let today_bonus: f64 = accounts.iter().map(|a| a.today_bonus).sum();
     let usage_24h = build_usage_view(&rt.data, "24H");
     let usage_6h = build_usage_view(&rt.data, "6H");
+    let req_24h = usage_24h["req"].as_u64().unwrap_or(0);
+    let ok_24h = usage_24h["ok"].as_u64().unwrap_or(0);
+    let cache_points = usage_24h["points"].as_f64().unwrap_or(0.0);
+    let cache_points_estimated = usage_24h["points_estimated"].as_bool().unwrap_or(false)
+        || (cache_points <= 0.0 && rt.data.input_tokens_24h > 0)
+        || credits_estimated;
 
     json!({
         "revision": rt.data.revision,
         "accounts": accounts,
         "total_accounts": total_accounts,
         "available_accounts": available_accounts,
-        "requests_24h": rt.data.requests_24h,
-        "success_24h": rt.data.success_24h,
+        "requests_24h": req_24h,
+        "success_24h": ok_24h,
         "uptime_seconds": (now - state.started_at).num_seconds().max(0),
         "started_at": state.started_at,
         "credits": credits,
+        "credits_estimated": credits_estimated,
         "today_bonus": today_bonus,
         "cache": {
             "input_tokens": rt.data.input_tokens_24h,
             "cached_tokens": rt.data.cached_tokens_24h,
-            "points": (cache_points * 100.0).round() / 100.0
+            "points": (cache_points * 100.0).round() / 100.0,
+            "points_estimated": cache_points_estimated
         },
         "host": {
             "cpu": rt.host_history.cpu,
@@ -3134,15 +3136,23 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     let mut total_tokens_all = 0u64;
 
     let now_cst = Utc::now() + chrono::Duration::hours(8);
-    let now_h = (now_cst.format("%H").to_string().parse::<usize>().unwrap_or(0)) % 24;
     let today_prefix = format!("h:{}", now_cst.format("%Y-%m-%d"));
-    let six_hour_set: std::collections::HashSet<usize> =
-        (0..6).map(|off| (now_h + 24 - off) % 24).collect();
+    let valid_24h_slots: std::collections::HashSet<String> = (0..24)
+        .map(|off| format!("h:{}", (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")))
+        .collect();
+    let valid_6h_slots: std::collections::HashSet<String> = (0..6)
+        .map(|off| format!("h:{}", (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")))
+        .collect();
     let is_6h = range == "6H";
     let mut today_tokens_only = 0u64;
+    let mut range_points = 0.0f64;
+    let mut range_points_estimated = false;
 
     if !data.usage_buckets.is_empty() {
         for b in &data.usage_buckets {
+            if !valid_24h_slots.contains(&b.slot) {
+                continue;
+            }
             let ok = b.requests.saturating_sub(b.errors);
             let mut h_idx: Option<usize> = None;
             let canon_m = crate::state::resolve_bucket_model_id(
@@ -3168,8 +3178,12 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             if let Some(h) = h_idx {
                 per_model_hours.entry(canon_m.clone()).or_insert([0u64; 24])[h] += b.requests;
             }
-            let in_selected_range = !is_6h || h_idx.is_some_and(|h| six_hour_set.contains(&h));
+            let in_selected_range = !is_6h || valid_6h_slots.contains(&b.slot);
             if in_selected_range {
+                range_points += b.credits_cost;
+                if b.credits_estimated || (b.credits_cost <= 0.0 && b.total_tokens > 0) {
+                    range_points_estimated = true;
+                }
                 let entry = per_model.entry(canon_m).or_default();
                 entry.0 += b.requests;
                 entry.1 += b.errors;
@@ -3362,6 +3376,8 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         "ok": range_ok,
         "fail": range_fail,
         "bonus": bonus,
+        "points": (range_points * 100.0).round() / 100.0,
+        "points_estimated": range_points_estimated,
         "today_tokens_raw": total_tokens_all,
         "today_tokens": format_tokens_short(total_tokens_all),
         "labels": labels,
@@ -3929,6 +3945,118 @@ async fn revoke_device(
     Json(build_pairing_json(&state)).into_response()
 }
 
+pub(crate) fn build_changelog_json(current_date: &str) -> Value {
+    json!([
+        {
+            "ver": "v4.0.0",
+            "date": current_date,
+            "badge": "当前运行",
+            "tone": "s0",
+            "items": [
+                ["新增", "双栈 TLS 指纹：CLI/Chat/API/Billing 走 Electron Node Official HTTP/1.1，Web 走 Chrome 133 H2，请求头顺序严格对齐官方。"],
+                ["新增", "多 CLI 兼容脱敏、协议自愈、11128 零损耗回退与 0–24h 热重载粘性会话。"],
+                ["新增", "全量 11 类 VPS 数据结构映射至 SQLite WAL 与独立凭据隔离存储。"],
+                ["优化", "Rust 单文件异步引擎，常驻内存控制在 ~20 MB，按需实时路由引擎仅在真实推理时绘制连线。"],
+                ["BUG 修复", "修正概览 24h 请求与消耗积分口径、本地积分估算与 ≈ 标识、低额保护变黄、单账号积分包到期时间分布与历史版本补全。"]
+            ]
+        },
+        {
+            "ver": "v3.2.2",
+            "date": "2026-12-15",
+            "badge": "历史归档",
+            "tone": "s4",
+            "items": [
+                ["优化", "完善服务端代理出口、任务窗口门控与账号低额保护联动逻辑。"],
+                ["BUG 修复", "修复部分账号状态同步、积分包到期排序与统计口径不一致问题。"]
+            ]
+        },
+        {
+            "ver": "v3.2.1",
+            "date": "2026-12-13",
+            "badge": "历史归档",
+            "tone": "s4",
+            "items": [
+                ["优化", "任务全面打散并引入随机性按需刷新，避免多账号并发集中触发风控。"],
+                ["BUG 修复", "修复每 5 分钟持续向上游拉取积分导致的封号隐患，改为本地估算与单号按需刷新。"],
+                ["新增", "支持本地积分估算机制：消耗后优先按实测单价/历史速率本地扣减并标记 ≈。"],
+                ["优化", "统一刷新入口仅拉取本地状态，杜绝页面轮询引发上游额外请求。"],
+                ["新增", "服务重启后自动恢复每日任务队列，重复登录同一账号不重复执行已完成任务。"],
+                ["新增", "禁用无代理直连并引入新导入账号冷却保护期，降低批量导入风控。"],
+                ["新增", "支持限流冷却与单模型 6004 豁免，避免单一模型限流拖垮整号。"],
+                ["新增", "成长任务执行状态可视化，区分成功、跳过、失败、待回收与令牌隔离。"],
+                ["优化", "明确区分令牌隔离与封号状态，支持单独查看与批量导出隔离账号。"],
+                ["新增", "每日任务置顶汇总日志，实时记录排程进度与积分收益。"]
+            ]
+        },
+        {
+            "ver": "v3.2.0",
+            "date": "2026-12-11",
+            "badge": "历史归档",
+            "tone": "s4",
+            "items": [
+                ["新增", "支持移动端 APK 查看 VPS 运行信息与执行安全控制操作。"],
+                ["BUG 修复", "修复若干已知稳定性与面板显示问题。"]
+            ]
+        },
+        {
+            "ver": "v3.1.1",
+            "date": "2026-11-30",
+            "badge": "历史归档",
+            "tone": "s4",
+            "items": [
+                ["BUG 修复", "修复已知问题并提升服务运行稳定性，建议升级。"]
+            ]
+        },
+        {
+            "ver": "v3.1.0",
+            "date": "2026-11-28",
+            "badge": "历史归档",
+            "tone": "s4",
+            "items": [
+                ["新增", "扩展多项可自定义配置项与安全策略开关，提升部署灵活性。"],
+                ["BUG 修复", "修复上一版本遗留问题，达到可安全长期运行标准。"]
+            ]
+        },
+        {
+            "ver": "v3.0.2",
+            "date": "2026-11-18",
+            "badge": "历史归档",
+            "tone": "s4",
+            "items": [
+                ["BUG 修复", "修复若干已知缺陷，优化接口兼容性。"]
+            ]
+        },
+        {
+            "ver": "v3.0.1",
+            "date": "2026-11-13",
+            "badge": "历史归档",
+            "tone": "s4",
+            "items": [
+                ["新增", "WorkBuddy Local API v3.0.1 正式版发布。"],
+                ["BUG 修复", "修复测试阶段发现的已知 BUG。"]
+            ]
+        },
+        {
+            "ver": "v3.0.1-beta",
+            "date": "2026-11-03",
+            "badge": "测试版",
+            "tone": "s4",
+            "items": [
+                ["新增", "V3.0.1 测试版上线，开放核心功能联调与问题收集。"]
+            ]
+        },
+        {
+            "ver": "v3.0.1-preview",
+            "date": "2026-10-29",
+            "badge": "预览版",
+            "tone": "s4",
+            "items": [
+                ["新增", "预览版首发：账号池与额度管理、订阅与节点出口、OpenAI 兼容接口、任务调度与用量统计基础架构。"]
+            ]
+        }
+    ])
+}
+
 async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_session(&state, &headers) {
         return e;
@@ -3938,20 +4066,7 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let account_count = rt.data.accounts.len();
     let sub_count = rt.data.subscriptions.len();
     let model_count = rt.data.models.len();
-    let changelog = json!([
-        {
-            "ver": "v4.0.0",
-            "date": state.started_at.format("%Y-%m-%d").to_string(),
-            "badge": "当前运行",
-            "tone": "s0",
-            "items": [
-                ["新增", "按需实时路由引擎：仅在真实推理交换发生时绘制光纤连线与状态回退。"],
-                ["新增", "全量 11 类 VPS 数据结构映射至 SQLite WAL 与独立凭据隔离存储。"],
-                ["优化", "Rust 单文件异步引擎，限制 glibc 线程竞技场并定期回收闲置堆内存。"],
-                ["BUG 修复", "统一任务执行窗门控、每日任务置顶日志与账号导出快照机制。"]
-            ]
-        }
-    ]);
+    let changelog = build_changelog_json(&state.started_at.format("%Y-%m-%d").to_string());
     let platform = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
     let proxy_engine = format!("BuiltInRustProxyCore · {node_count} 节点");
     let build_date = state.started_at.format("%Y.%m.%d").to_string();
@@ -4320,5 +4435,15 @@ mod zip_tests {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
         assert!(z.windows(16).any(|w| w == b"acc-initial.json"));
         assert!(z.windows(16).any(|w| w == b"acc-current.json"));
+    }
+
+    #[test]
+    fn changelog_contains_complete_github_history() {
+        let cl = build_changelog_json("2026-12-20");
+        let arr = cl.as_array().unwrap();
+        assert_eq!(arr.len(), 10);
+        assert_eq!(arr[0]["ver"], "v4.0.0");
+        assert_eq!(arr[2]["ver"], "v3.2.1");
+        assert_eq!(arr[9]["ver"], "v3.0.1-preview");
     }
 }

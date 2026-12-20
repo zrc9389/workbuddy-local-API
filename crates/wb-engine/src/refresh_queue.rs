@@ -35,6 +35,15 @@ impl RefreshQueue {
         if step.is_some_and(|t| self.completed.contains(&(uid.into(), t, day))) {
             return;
         }
+        // Prevent frequent repeat refreshes for UncappedAfterTask within a 120s window.
+        if step.is_none()
+            && self
+                .success_at
+                .get(uid)
+                .is_some_and(|last| now - *last < Duration::seconds(120))
+        {
+            return;
+        }
         let due = now + delay;
         let ticket = self
             .tickets
@@ -123,5 +132,33 @@ mod tests {
             Duration::seconds(1),
         );
         assert!(q.pending("u").is_none());
+    }
+
+    #[test]
+    fn uncapped_after_task_respects_120s_cooldown() {
+        let n = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let mut q = RefreshQueue::default();
+        q.schedule(
+            "u",
+            RefreshIntent::UncappedAfterTask,
+            n,
+            Duration::seconds(1),
+        );
+        let t = q.take_due(n + Duration::seconds(1)).pop().unwrap();
+        q.succeeded(t, n + Duration::seconds(1));
+        q.schedule(
+            "u",
+            RefreshIntent::UncappedAfterTask,
+            n + Duration::seconds(60),
+            Duration::seconds(1),
+        );
+        assert!(q.pending("u").is_none());
+        q.schedule(
+            "u",
+            RefreshIntent::UncappedAfterTask,
+            n + Duration::seconds(125),
+            Duration::seconds(1),
+        );
+        assert!(q.pending("u").is_some());
     }
 }

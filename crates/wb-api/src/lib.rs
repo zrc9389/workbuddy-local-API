@@ -559,6 +559,8 @@ mod integration_tests {
                     completion_tokens: 20,
                     total_tokens: 120,
                     credits_cost: 1.0,
+                    cached_tokens: 0,
+                    credits_estimated: false,
                 },
                 state::UsageBucketRecord {
                     slot: "h:2026-12-18T10".into(),
@@ -572,6 +574,8 @@ mod integration_tests {
                     completion_tokens: 100,
                     total_tokens: 1000,
                     credits_cost: 5.0,
+                    cached_tokens: 0,
+                    credits_estimated: false,
                 },
             ];
             rt.upsert_daily_task_pinned_log(now);

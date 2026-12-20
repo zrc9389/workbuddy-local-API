@@ -111,7 +111,8 @@
     verLatestTag: '',
     verUpdatePct: 0,
     verUpdateMsg: '',
-    cache: { input_tokens: 0, cached_tokens: 0, points: 0 },
+    cache: { input_tokens: 0, cached_tokens: 0, points: 0, points_estimated: false },
+    creditsEstimated: false,
     taskFilter: 'all',
     usageRange: '24H',
     usageSort: 'tokens',
@@ -243,6 +244,76 @@
     return 0;
   }
 
+  function isAccEstimated(a) {
+    return Boolean(a && (a.creditsEstimated || a.source === '估算'));
+  }
+
+  function isAccLowQuota(a) {
+    if (!a) return false;
+    if (a.s === 5) return true;
+    const th = Number(state.settings?.threshold ?? 0);
+    return a.credit !== null && a.credit !== undefined && th > 0 && Number(a.credit) < th;
+  }
+
+  function fmtAccCredit(a) {
+    if (!a || a.credit === null || a.credit === undefined) return '—';
+    return `${isAccEstimated(a) ? '≈' : ''}${fmt(Math.round(Number(a.credit)))}`;
+  }
+
+  function anyAccEstimated() {
+    return Boolean(state.creditsEstimated || state.accounts.some(a => a.credit !== null && a.credit !== undefined && isAccEstimated(a)));
+  }
+
+  function fmtTotalCredit(val) {
+    return `${anyAccEstimated() ? '≈' : ''}${fmt(Math.round(Number(val || 0)))}`;
+  }
+
+  function fmtOverviewSpentPts() {
+    const pts = Number(state.cache.points || 0);
+    const est = Boolean(state.cache.points_estimated || anyAccEstimated() || (pts <= 0 && Number(state.cache.input_tokens || 0) > 0));
+    return `${est ? '≈' : ''}${fmtPts(pts)}`;
+  }
+
+  function getOverview24hStats() {
+    const u24 = USAGE_SETS['24H'] || {};
+    const req = Number(u24.req || 0);
+    const ok = Number(u24.ok || 0);
+    const fail = Number(u24.fail || 0);
+    const rate = req > 0 ? (ok / req) * 100 : 0;
+    return { req, ok, fail, rate };
+  }
+
+  function buildAccountPackageExpirySeries(idx) {
+    const rawPacks = (PACKAGES[idx] || []).filter(p => Number(p.remain || 0) > 0);
+    const buckets = [
+      { label: '1天内', axis: '1D', match: p => p.days != null && p.days <= 1 },
+      { label: '2-3天', axis: '3D', match: p => p.days != null && p.days > 1 && p.days <= 3 },
+      { label: '4-5天', axis: '5D', match: p => p.days != null && p.days > 3 && p.days <= 5 },
+      { label: '6-10天', axis: '10D', match: p => p.days != null && p.days > 5 && p.days <= 10 },
+      { label: '11-20天', axis: '20D', match: p => p.days != null && p.days > 10 && p.days <= 20 },
+      { label: '21-30天+', axis: '30D+', match: p => p.days == null || p.days > 20 }
+    ];
+    const values = buckets.map(b => Math.round(rawPacks.filter(b.match).reduce((s, p) => s + Number(p.remain || 0), 0)));
+    const counts = buckets.map(b => rawPacks.filter(b.match).length);
+    return {
+      labels: buckets.map(b => b.label),
+      axes: buckets.map(b => b.axis),
+      values,
+      counts,
+      hasData: rawPacks.length > 0,
+      packs: rawPacks.slice().sort((x, y) => (x.days ?? 9999) - (y.days ?? 9999))
+    };
+  }
+
+  function refreshOverflowFades(root = document) {
+    if (!root || !root.querySelectorAll) return;
+    requestAnimationFrame(() => {
+      root.querySelectorAll('.fade-trunc').forEach(el => {
+        el.classList.toggle('is-overflowing', el.scrollWidth > el.clientWidth + 1);
+      });
+    });
+  }
+
   function latencyColor(ping) {
     if (ping === null || ping === undefined) return 'var(--err)';
     return ping < 800 ? 'var(--accent)' : 'var(--warn)';
@@ -269,8 +340,12 @@
         state.cache = {
           input_tokens: Number(ov.cache.input_tokens || 0),
           cached_tokens: Number(ov.cache.cached_tokens || 0),
-          points: Number(ov.cache.points || 0)
+          points: Number(ov.cache.points || 0),
+          points_estimated: !!ov.cache.points_estimated
         };
+      }
+      if (ov.credits_estimated != null) {
+        state.creditsEstimated = !!ov.credits_estimated;
       }
       if (snap.version) {
         state.versionInfo = snap.version;
@@ -359,6 +434,7 @@
             time: a.last_seen || '',
             ping: a.latency_ms,
             source: a.source || '',
+            creditsEstimated: Boolean(a.credits_estimated || a.source === '估算'),
             hist7,
             hist30,
             hourly_24h: Array.isArray(a.hourly_24h) ? a.hourly_24h : [],
@@ -758,12 +834,13 @@
     root.querySelectorAll('[data-count-to]').forEach(el => {
       const target = Number(el.dataset.countTo);
       const dec = Number(el.dataset.countDec || 0);
+      const pfx = el.dataset.countPrefix || '';
       const start = performance.now(), dur = 420;
       const step = now => {
         const t = Math.min(1, (now - start) / dur);
         const ease = 1 - Math.pow(1 - t, 3);
         const val = target * ease;
-        el.textContent = dec ? val.toFixed(dec) : fmt(Math.round(val));
+        el.textContent = pfx + (dec ? val.toFixed(dec) : fmt(Math.round(val)));
         if (t < 1) requestAnimationFrame(step);
       };
       requestAnimationFrame(step);
@@ -874,7 +951,7 @@
         <div class="drawer-head-left">
           ${avatarHtml}
           <div style="min-width:0">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><h2 id="drawer-title">${esc(title)}</h2>${pillHtml}</div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:nowrap;min-width:0"><h2 id="drawer-title" class="fade-trunc">${esc(title)}</h2>${pillHtml}</div>
             ${subHtml}
           </div>
         </div>
@@ -891,6 +968,7 @@
     $('drawer-close').onclick = isSub ? popDrawer : closeDrawer;
     positionSegments(d);
     bindInteractiveCharts(d);
+    refreshOverflowFades(d);
   }
   function openDrawer(title, bodyHtml, opts = {}) {
     const d = $('drawer');
@@ -1781,10 +1859,12 @@
     const buckets = Array.isArray(vol.buckets) ? vol.buckets : [];
     const maxB = Math.max(1, ...buckets.map(b => b[1] || 0));
     const availPct = state.accounts.length ? Math.round((t.available / state.accounts.length) * 100) : 0;
+    const ov24 = getOverview24hStats();
     const reqSpark = Array.isArray(USAGE_SETS['24H']?.trend) && USAGE_SETS['24H'].trend.length >= 2
       ? USAGE_SETS['24H'].trend.slice(-8)
-      : [t.req || 0];
-    const rateTone = t.rate >= 95 ? 's0' : t.rate >= 80 ? 's2' : 's1';
+      : [ov24.req || 0];
+    const rateTone = ov24.rate >= 95 ? 's0' : ov24.rate >= 80 ? 's2' : 's1';
+    const totCreditPrefix = anyAccEstimated() ? '≈' : '';
 
     $('view-overview').innerHTML = `
       <div class="page-head">
@@ -1801,11 +1881,11 @@
         </article>
         <article class="panel spotlight kpi-card stagger" style="--i:1">
           <div class="kpi-top"><span class="kpi-label">处理请求 24h</span>${sparkSvg(reqSpark, '#6b9bd2')}</div>
-          <div class="kpi-val"><span id="ov-req-num" data-count-to="${t.req}">${fmt(t.req)}</span></div>
+          <div class="kpi-val"><span id="ov-req-num" data-count-to="${ov24.req}">${fmt(ov24.req)}</span></div>
         </article>
         <article class="panel spotlight kpi-card stagger" style="--i:2">
-          <div class="kpi-top"><span class="kpi-label">成功率 24h</span><span id="ov-rate-pill" data-sig="${fmt(t.ok)}/${fmt(t.req)}:${rateTone}">${pill(`${fmt(t.ok)}/${fmt(t.req)}`, rateTone)}</span></div>
-          <div class="kpi-val"><span id="ov-rate-num" data-count-to="${t.rate.toFixed(1)}" data-count-dec="1">${t.rate.toFixed(1)}</span><small>%</small></div>
+          <div class="kpi-top"><span class="kpi-label">成功率 24h</span><span id="ov-rate-pill" data-sig="${fmt(ov24.ok)}/${fmt(ov24.req)}:${rateTone}">${pill(`${fmt(ov24.ok)}/${fmt(ov24.req)}`, rateTone)}</span></div>
+          <div class="kpi-val"><span id="ov-rate-num" data-count-to="${ov24.rate.toFixed(1)}" data-count-dec="1">${ov24.rate.toFixed(1)}</span><small>%</small></div>
         </article>
         <article class="panel spotlight kpi-card stagger" style="--i:3">
           <div class="kpi-top"><span class="kpi-label">运行时间</span>${pill('正常', 's0')}</div>
@@ -1838,7 +1918,7 @@
             <button class="btn btn-sm" data-nav="pie">积分构成 ${icon('chev', 13)}</button>
           </div>
           <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:14px">
-            <b class="mono" id="ov-credit-num" style="font-size:28px" data-count-to="${t.credit}">${fmt(t.credit)}</b>
+            <b class="mono" id="ov-credit-num" style="font-size:28px" data-count-to="${Math.round(t.credit)}" data-count-prefix="${totCreditPrefix}">${fmtTotalCredit(t.credit)}</b>
             <span class="trend-chip up" id="ov-bonus-chip">今日 +${fmt(t.bonus)}</span>
           </div>
           <div class="kv-inline"><span>已确认 / 估算</span><b id="ov-src-pair">${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}</b></div>
@@ -1857,7 +1937,7 @@
             <div style="flex:1">
               <div class="kv-inline"><span>今日消耗</span><b id="ov-inp-tok">${fmtTok(inpTok)}</b></div>
               <div class="kv-inline"><span>缓存命中</span><b id="ov-hit-tok" style="color:var(--sky)">${fmtTok(hitTok)}</b></div>
-              <div class="kv-inline"><span>消耗积分</span><b id="ov-cache-pts" class="green">${fmtPts(state.cache.points || 0)}</b></div>
+              <div class="kv-inline"><span>消耗积分</span><b id="ov-cache-pts" class="green">${fmtOverviewSpentPts()}</b></div>
             </div>
           </div>
         </article>
@@ -2097,7 +2177,7 @@
       return `<div class="tq-row is-last-empty" data-slot-uid="${esc(row.acc.uid)}"><time>${esc(row.time)}</time><span>${esc(row.acc.name)}</span></div>`;
     }
     const timeText = row.recTime && row.cat === 'waiting' ? row.recTime : row.time;
-    return `<button type="button" class="tq-row${row.cls ? ' ' + row.cls : ''}" data-slot-uid="${esc(row.acc.uid || '')}" data-task-sched="${i}:${row.acc.i}"><time>${esc(timeText)}</time><span>${esc(row.acc.name || '—')}</span></button>`;
+    return `<button type="button" class="tq-row${row.cls ? ' ' + row.cls : ''}" data-slot-uid="${esc(row.acc.uid || '')}" data-task-sched="${i}:${row.acc.i}"><time>${esc(timeText)}</time><span class="fade-trunc">${esc(row.acc.name || '—')}</span></button>`;
   }
 
   function renderTaskQueueRows(t, i) {
@@ -2434,12 +2514,13 @@
     const cardsHtml = list.map((a, idx) => {
       const hm = buildAccountHeatmapHtml(a, true);
       const pct = Math.min(100, Math.round((a.credit || 0) / 100));
+      const lowQ = isAccLowQuota(a);
       const animCls = silent ? '' : (gridOnly ? 'morph-item' : 'stagger');
       return `
         <article class="panel spotlight acc-card ${animCls} ${a.s === 4 ? 'is-off' : ''}" data-acc-card="${a.i}" data-status="${a.s}" style="--i:${idx}">
           <div class="acc-head">
-            <button type="button" class="acc-name" data-acc-detail="${a.i}"><b>${esc(a.name)}</b></button>
-            <span data-acc-pill="${a.i}">${pill(STATES[a.s], 's' + a.s)}</span>
+            <button type="button" class="acc-name" data-acc-detail="${a.i}"><b class="fade-trunc">${esc(a.name)}</b></button>
+            <span data-acc-pill="${a.i}" style="flex:none">${pill(STATES[a.s], 's' + a.s)}</span>
           </div>
           <div class="acc-counts">
             <span>成功 <b>${a.ok}</b> · 失败 <b class="${a.bad ? 'red' : ''}">${a.bad}</b></span>
@@ -2447,12 +2528,12 @@
           </div>
           <div class="heatmap" aria-label="24小时请求成功方块进度条">${hm}</div>
           <div class="acc-node-row">
-            <span style="display:inline-flex;align-items:center;gap:6px">${icon('node', 14)}${esc(a.node || '未绑定')}</span>
-            <span class="mono" style="font-size:12px;color:${latencyColor(a.ping)}">${a.ping === null ? '超时' : a.ping + ' ms'}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1;overflow:hidden">${icon('node', 14)}<span class="fade-trunc">${esc(a.node || '未绑定')}</span></span>
+            <span class="mono" style="font-size:12px;flex:none;white-space:nowrap;color:${latencyColor(a.ping)}">${a.ping === null ? '超时' : a.ping + ' ms'}</span>
           </div>
           <div class="acc-balance">
-            <div class="acc-bal-top"><small class="muted">剩余积分</small><b>${a.credit === null ? '—' : fmt(a.credit)}</b></div>
-            <div class="meter"><i style="width:${pct}%"></i></div>
+            <div class="acc-bal-top"><small class="muted">剩余积分</small><b class="${lowQ ? 'amber' : ''}">${fmtAccCredit(a)}</b></div>
+            <div class="meter"><i class="${lowQ ? 'is-low' : ''}" style="width:${pct}%"></i></div>
             <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted)">
               <span>今日奖励</span>
               <span class="${a.bonus ? 'green mono' : ''}">${a.bonus ? '+' + a.bonus : '—'}</span>
@@ -2472,6 +2553,7 @@
       if (sortBtn) sortBtn.innerHTML = `${icon('sort', 14)}${state.accSort === 'credit' ? (state.accDir === 1 ? '积分升序' : '积分降序') : '按积分'}`;
       $('view-people').querySelectorAll('[data-acc-filter]').forEach(b => b.classList.toggle('on', b.dataset.accFilter === state.accFilter));
       positionSegments($('view-people'));
+      refreshOverflowFades($('view-people'));
       return;
     }
 
@@ -2479,7 +2561,7 @@
       <div class="page-head">
         <h1>账号池 <span class="count-chip" id="people-avail-chip">${t.available}/${state.accounts.length}</span></h1>
         <div class="head-actions">
-          <span class="count-chip" id="people-credit-chip">已知积分 ${fmt(t.credit)}</span>
+          <span class="count-chip" id="people-credit-chip">已知积分 ${fmtTotalCredit(t.credit)}</span>
           <button class="btn-primary" data-action="open-acc-add">账号管理</button>
           <button class="btn btn-refresh" data-action="refresh-people">${icon('reset', 14)}<span>刷新</span></button>
         </div>
@@ -2531,14 +2613,14 @@
         <article class="panel spotlight node-card ${enterCls} ${n.st === 'free' ? 'is-free' : ''} ${isTimeout ? 'is-timeout' : ''} ${hiddenCls}" style="--i:${Math.min(i, 24)}" data-node-idx="${n.idx}" tabindex="0">
           <div style="display:flex;align-items:center;gap:10px;min-width:0">
             <div class="node-flag">${icon('node', 16)}</div>
-            <div style="min-width:0;flex:1"><h3 style="font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(n.name)}</h3></div>
+            <div style="min-width:0;flex:1"><h3 class="fade-trunc" style="font-size:14.5px">${esc(n.name)}</h3></div>
           </div>
           <div style="display:grid;gap:6px">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px"><span class="muted">延迟</span><b class="mono" style="color:${latColor};min-width:56px;text-align:right">${isTimeout ? '超时' : n.ping + ' ms'}</b></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px"><span class="muted">延迟</span><b class="mono" style="color:${latColor};min-width:56px;text-align:right;white-space:nowrap">${isTimeout ? '超时' : n.ping + ' ms'}</b></div>
             <div class="node-meter-slot">${isTimeout ? '' : `<div class="stacked-meter thin" style="width:100%"><span class="sm-seg" style="width:${latPct}%;background:${latColor}"></span></div>`}</div>
           </div>
           <div class="node-owner-bar">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${n.bound ? 'var(--ink)' : 'var(--dim)'};font-weight:${n.bound ? '560' : '400'}">${n.bound ? esc(n.bound.name) : '未分配'}</span>
+            <span class="fade-trunc" style="color:${n.bound ? 'var(--ink)' : 'var(--dim)'};font-weight:${n.bound ? '560' : '400'}">${n.bound ? esc(n.bound.name) : '未分配'}</span>
           </div>
         </article>
       `;
@@ -2595,7 +2677,7 @@
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
           <div style="display:flex;align-items:center;gap:10px;min-width:0">
             <div class="model-mark" style="color:${m.color}">${esc((m.name || m.id || 'M')[0])}</div>
-            <div style="min-width:0"><h3 style="font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.name)}</h3></div>
+            <div style="min-width:0"><h3 class="fade-trunc" style="font-size:15px">${esc(m.name)}</h3></div>
           </div>
           <span class="tier-tag">${esc(m.tier)}</span>
         </div>
@@ -2680,15 +2762,16 @@
       const delta = (a.credit === null || !a.hist7 || a.hist7.length < 2)
         ? null
         : ((a.hist7.at(-1) - a.hist7[0]) / Math.max(1, a.hist7[0]) * 100).toFixed(1);
+      const lowQ = isAccLowQuota(a);
       return `
         <article class="panel spotlight pts-acc-card ${gridOnly ? 'morph-item' : 'stagger'}" style="--i:${gridOnly ? idx : idx + 2}" data-pkg-acc="${a.i}" role="button" tabindex="0">
           <div class="pts-card-top">
-            <div style="display:flex;align-items:center;gap:8px;min-width:0"><b style="font-size:15.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.name)}</b></div>
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1"><b class="fade-trunc" style="font-size:15.5px">${esc(a.name)}</b></div>
             ${minD === null ? pill('无生效包', 's4') : pill(minD + '天到期', expTone)}
           </div>
           <div class="pts-card-val-row">
-            <div class="pts-card-val">${a.credit === null ? '—' : fmt(a.credit)}</div>
-            <div>${delta === null ? '<span class="trend-chip flat">今日基准</span>' : `<span class="trend-chip ${Number(delta) >= 0 ? 'up' : 'down'}">${Number(delta) >= 0 ? '+' : ''}${delta}% 7日</span>`}</div>
+            <div class="pts-card-val${lowQ ? ' amber' : ''}">${fmtAccCredit(a)}</div>
+            <div style="flex:none">${delta === null ? '<span class="trend-chip flat">今日基准</span>' : `<span class="trend-chip ${Number(delta) >= 0 ? 'up' : 'down'}">${Number(delta) >= 0 ? '+' : ''}${delta}% 7日</span>`}</div>
           </div>
           <div class="stacked-meter thin">
             ${u ? `<span class="sm-seg" style="width:${(u / tot * 100).toFixed(1)}%;background:var(--err)"></span>` : ''}
@@ -2727,8 +2810,8 @@
           <div class="card-head" style="margin-bottom:10px">
             <div>
               <h3>总积分余额走势</h3>
-              <div style="display:flex;align-items:baseline;gap:10px;margin-top:6px;flex-wrap:wrap">
-                <strong class="mono" style="font-size:26px;font-weight:750;letter-spacing:-0.02em" data-count-to="${t.credit}">${fmt(t.credit)}</strong>
+              <div style="display:flex;align-items:baseline;gap:10px;margin-top:6px;flex-wrap:nowrap;overflow:hidden;white-space:nowrap">
+                <strong class="mono" style="font-size:26px;font-weight:750;letter-spacing:-0.02em" data-count-to="${Math.round(t.credit)}" data-count-prefix="${anyAccEstimated() ? '≈' : ''}">${fmtTotalCredit(t.credit)}</strong>
                 <span id="pts-hero-delta" class="trend-chip ${Number(hero.delta) >= 0 ? 'up' : 'down'}">${Number(hero.delta) >= 0 ? '+' : ''}${hero.delta}%</span>
                 <span class="muted" style="font-size:12px">今日奖励 +${fmt(t.bonus)}</span>
               </div>
@@ -2818,7 +2901,7 @@
             ${top5Models.map(m => {
               const pct = (Number(m.req || 0) / top5Denom * 100).toFixed(1);
               return `<button type="button" class="rank-item" data-usage-model="${esc(m.id)}">
-                <div style="display:flex;justify-content:space-between;font-size:12.5px"><span><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};margin-right:7px"></i>${esc(m.name)}</span><span class="mono muted">${pct}%</span></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12.5px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
               </button>`;
             }).join('') || '<div class="muted" style="padding:18px 0;text-align:center;font-size:12px">暂无模型请求</div>'}
           </div>
@@ -2826,7 +2909,7 @@
       </div>
 
       <section class="panel ${inPlace ? 'morph-item' : 'stagger'}" style="--i:6">
-        <table class="data-table">
+        <div class="data-table-wrap"><table class="data-table">
           <thead>
             <tr>
               <th>模型</th>
@@ -2840,7 +2923,7 @@
           <tbody>
             ${sortedModels.length ? sortedModels.map(m => `
               <tr data-usage-model="${esc(m.id)}">
-                <td><b>${esc(m.name)}</b></td>
+                <td><b class="fade-trunc">${esc(m.name)}</b></td>
                 <td class="mono ${sortKey === 'tokens' ? 'sort-col-active' : 'muted'}">${esc(fmtTok(m.tokens_raw || 0))}</td>
                 <td class="mono green">${Number(m.rate || 0).toFixed(1)}%</td>
                 <td class="mono ${sortKey === 'req' ? 'sort-col-active' : 'muted'}">${m.req}</td>
@@ -2849,7 +2932,7 @@
               </tr>
             `).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px 0">暂无模型用量记录</td></tr>'}
           </tbody>
-        </table>
+        </table></div>
       </section>
     `;
     if (inPlace && $('usage-body-host')) {
@@ -3525,13 +3608,14 @@
     const packs = (PACKAGES[a.i] || []).filter(p => Number(p.remain || 0) > 0).slice().sort((x, y) => x.days - y.days);
     const hm = buildAccountHeatmapHtml(a, false);
     const showForceBtn = a.s === 5 || a.forceEnabled;
-    const miniVals = Array.isArray(a.hist7) && a.hist7.length >= 2 ? a.hist7 : [];
-    const miniChartHtml = miniVals.length >= 2
-      ? sparkSvg(miniVals, miniVals.at(-1) >= miniVals[0] ? '#3fb97a' : '#e09145', 160, 32)
+    const lowQ = isAccLowQuota(a);
+    const pkgSeries = buildAccountPackageExpirySeries(a.i);
+    const miniChartHtml = pkgSeries.hasData
+      ? sparkSvg(pkgSeries.values, '#3fb97a', 160, 32)
       : '<span class="muted" style="font-size:11.5px">暂无</span>';
     openDrawer(a.name, `
       <div class="drawer-stats">
-        <div class="d-stat"><span>剩余积分</span><b>${a.credit === null ? '—' : fmt(a.credit)}</b></div>
+        <div class="d-stat"><span>剩余积分</span><b class="${lowQ ? 'amber' : ''}">${fmtAccCredit(a)}</b></div>
         <div class="d-stat"><span>今日奖励</span><b class="green">${a.bonus ? '+' + a.bonus : '—'}</b></div>
         <div class="d-stat"><span>出口延迟</span><b style="color:${latencyColor(a.ping)}">${a.ping === null ? '超时' : a.ping + 'ms'}</b></div>
         <div class="d-stat"><span>24h 成功率</span><b>${succRate}</b></div>
@@ -3719,39 +3803,28 @@
   function openPackageDrawer(idx) {
     const a = getAcc(idx);
     if (!a) return;
-    const packs = (PACKAGES[idx] || []).slice().sort((x, y) => x.days - y.days);
-    const is30 = state.ptsDrawerRange === '30D';
-    const rawVals = is30
-      ? (Array.isArray(a.hist30) && a.hist30.length >= 2 ? a.hist30 : a.hist7)
-      : a.hist7;
-    const hasHist = Array.isArray(rawVals) && rawVals.length >= 2;
-    const vals = hasHist ? rawVals : (a.credit !== null ? [a.credit] : []);
-    const lbls = hasHist
-      ? rawVals.map((_, k) => k === rawVals.length - 1 ? '今日' : `D-${rawVals.length - 1 - k}`)
-      : ['今日'];
-    const lineColor = a.credit === null ? '#7a8396' : (!hasHist || vals.at(-1) >= vals[0]) ? '#3fb97a' : '#e09145';
-    const deltaVal = hasHist ? vals.at(-1) - vals[0] : 0;
-    const peakVal = vals.length ? Math.max(...vals) : 0;
+    const exp = buildAccountPackageExpirySeries(idx);
+    const packs = exp.packs;
+    const lowQ = isAccLowQuota(a);
+    const urgent3 = packs.filter(p => p.days != null && p.days <= 3).reduce((s, p) => s + Number(p.remain || 0), 0);
+    const soon7 = packs.filter(p => p.days != null && p.days <= 7).reduce((s, p) => s + Number(p.remain || 0), 0);
 
-    openDrawer(`积分趋势 · ${a.name}`, `
+    openDrawer(`积分包到期分布 · ${a.name}`, `
       <div class="drawer-stats">
-        <div class="d-stat"><span>当前余额</span><b>${a.credit === null ? '—' : fmt(a.credit)}</b></div>
-        <div class="d-stat"><span>周期净变化</span><b id="pts-d-delta" class="${deltaVal >= 0 ? 'green' : 'amber'}">${hasHist ? (deltaVal >= 0 ? '+' : '') + fmt(deltaVal) : '—'}</b></div>
-        <div class="d-stat"><span>周期峰值</span><b id="pts-d-peak">${vals.length ? fmt(peakVal) : '—'}</b></div>
+        <div class="d-stat"><span>当前余额</span><b class="${lowQ ? 'amber' : ''}">${fmtAccCredit(a)}</b></div>
+        <div class="d-stat"><span>3天内到期</span><b class="${urgent3 > 0 ? 'red' : ''}">${fmt(Math.round(urgent3))}</b></div>
+        <div class="d-stat"><span>7天内到期</span><b class="${soon7 > 0 ? 'amber' : ''}">${fmt(Math.round(soon7))}</b></div>
         <div class="d-stat"><span>生效包</span><b>${packs.length} 个</b></div>
       </div>
       <div class="d-card">
         <div class="d-card-head">
-          <span>单账号余额轨迹</span>
-          <div class="seg" id="pts-drawer-seg">
-            <button type="button" class="${!is30 ? 'on' : ''}" data-pts-drange="7D:${idx}">近 7 天</button>
-            <button type="button" class="${is30 ? 'on' : ''}" data-pts-drange="30D:${idx}">近 30 天</button>
-          </div>
+          <span>积分包到期时间分布</span>
+          <span class="mono muted" style="font-size:11px;white-space:nowrap">横轴：到期时间 · 纵轴：积分数</span>
         </div>
-        <div id="pts-drawer-chart-box" class="pts-drawer-chart-wrap">${hasHist
-          ? interactiveLineChart({ values: vals, labels: lbls, color: lineColor, unit: ' 积分', dashedTail: a.credit === null, w: 460, h: 170 })
+        <div id="pts-drawer-chart-box" class="pts-drawer-chart-wrap">${exp.hasData
+          ? interactiveLineChart({ values: exp.values, labels: exp.labels, color: '#3fb97a', unit: ' 积分', yMinZero: true, w: 460, h: 170 })
           : '<div class="muted" style="text-align:center;font-size:12px">暂无</div>'}</div>
-        <div class="chart-axis" id="pts-d-axis">${hasHist ? (is30 ? '<span>30天</span><span>20天</span><span>14天</span><span>7天</span><span>3天</span><span>1天</span>' : `<span>${lbls[0]}</span><span>${lbls[Math.floor(lbls.length / 2)]}</span><span>${lbls.at(-1)}</span>`) : ''}</div>
+        <div class="chart-axis" id="pts-d-axis">${exp.labels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>积分包到期明细</span></div>
@@ -3760,15 +3833,15 @@
           const tone = p.days <= 3 ? 's1' : p.days <= 7 ? 's2' : 's0';
           const col = p.days <= 3 ? 'var(--err)' : p.days <= 7 ? 'var(--task-skip)' : 'var(--accent)';
           return `<div style="padding:11px 0;border-top:1px solid var(--border)">
-            <div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:13px">${esc(p.name)}</b>${pill('剩 ' + p.days + ' 天', tone)}</div>
-            <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin:5px 0 6px"><span class="mono">${fmt(p.remain)} / ${fmt(p.total)}</span><span class="mono">${pct}%</span></div>
+            <div class="pkg-row-head"><b class="fade-trunc">${esc(p.name)}</b>${pill('剩 ' + p.days + ' 天', tone)}</div>
+            <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin:5px 0 6px;white-space:nowrap"><span class="mono">${fmt(Math.round(p.remain))} / ${fmt(Math.round(p.total))}</span><span class="mono">${pct}%</span></div>
             <div class="stacked-meter thin"><span class="sm-seg" style="width:${pct}%;background:${col}"></span></div>
           </div>`;
         }).join('') || '<div class="d-notice">暂无生效积分包</div>'}
       </div>
     `, {
       avatar: icon('pie', 16),
-      pill: pill(a.source, a.credit === null ? 's4' : 's0')
+      pill: pill(isAccEstimated(a) ? '估算' : (a.source || '待校准'), a.credit === null ? 's4' : isAccEstimated(a) ? 's2' : 's0')
     });
   }
 
@@ -3855,7 +3928,7 @@
                 ${r.recTime ? `<small>回收 ${esc(r.recTime)}</small>` : ''}
               </div>
               <div class="sched-acc">
-                <b>${esc(r.acc.name)}</b>
+                <b class="fade-trunc">${esc(r.acc.name)}</b>
               </div>
               <span class="sched-bonus${bVal > 0 ? ' is-pos' : ''}">${esc(bonusText)}</span>
               ${pill(r.st, r.tone)}
@@ -4204,6 +4277,7 @@
     $('crumb-page').textContent = META[key][1];
     drawMenu(changed);
     RENDERERS[key]();
+    refreshOverflowFades($('view-' + key));
     if (changed) {
       triggerChartSweepLTR($('view-' + key));
       window.scrollTo({ top: 0, behavior: 'instant' });
@@ -5800,8 +5874,12 @@
         state.cache = {
           input_tokens: Number(ov.cache.input_tokens || 0),
           cached_tokens: Number(ov.cache.cached_tokens || 0),
-          points: Number(ov.cache.points || 0)
+          points: Number(ov.cache.points || 0),
+          points_estimated: !!ov.cache.points_estimated
         };
+      }
+      if (ov.credits_estimated != null) {
+        state.creditsEstimated = !!ov.credits_estimated;
       }
       if (ov.usage && ov.usage['24H'] && ov.usage['6H']) {
         USAGE_SETS['24H'] = ov.usage['24H'];
@@ -5820,6 +5898,7 @@
             disabled: !!a.disabled, forceEnabled: !!a.force_enabled,
             credit: a.credits, bonus: a.today_bonus || 0, ok: a.ok || 0, bad: a.failed || 0,
             time: a.last_seen || '', ping: a.latency_ms, source: a.source || '',
+            creditsEstimated: Boolean(a.credits_estimated || a.source === '估算'),
             hist7, hist30, hourly_24h: Array.isArray(a.hourly_24h) ? a.hourly_24h : [], history: a.notes || ''
           };
         });
@@ -5915,8 +5994,9 @@
         const s = String(val);
         if (el.textContent !== s) {
           // 仅对实际发生变化的数值触发轻量微滚动反馈，未变化数值保持绝对静止
-          const oldClean = parseFloat(String(el.textContent || '').replace(/,/g, ''));
+          const oldClean = parseFloat(String(el.textContent || '').replace(/[≈,]/g, ''));
           const newClean = rawNum != null ? Number(rawNum) : NaN;
+          const pfx = s.startsWith('≈') ? '≈' : '';
           if (Number.isFinite(oldClean) && Number.isFinite(newClean) && Math.abs(newClean - oldClean) > 0 && !reducedMotion()) {
             const dec = String(val).includes('.') ? (String(val).split('.')[1]?.length || 0) : 0;
             const t0 = performance.now();
@@ -5925,7 +6005,7 @@
               const p = Math.min(1, (now - t0) / dur);
               const e = 1 - Math.pow(1 - p, 3);
               const cur = oldClean + (newClean - oldClean) * e;
-              el.textContent = dec > 0 ? cur.toFixed(dec) : fmt(Math.round(cur));
+              el.textContent = pfx + (dec > 0 ? cur.toFixed(dec) : fmt(Math.round(cur)));
               if (p < 1) requestAnimationFrame(tick);
               else el.textContent = s;
             };
@@ -5948,21 +6028,22 @@
       if (state.page === 'overview') {
         renderHostCharts(false, true);
         const t = totals();
+        const ov24 = getOverview24hStats();
         const availPct = state.accounts.length ? Math.round((t.available / state.accounts.length) * 100) : 0;
         setTxtDiff('ov-avail-pct', `${availPct}% 在线`);
         setTxtDiff('ov-avail-num', t.available, t.available);
         setTxtDiff('ov-avail-tot', `/ ${state.accounts.length}`);
-        setTxtDiff('ov-req-num', fmt(t.req), t.req);
-        setTxtDiff('ov-rate-num', t.rate.toFixed(1), t.rate.toFixed(1));
+        setTxtDiff('ov-req-num', fmt(ov24.req), ov24.req);
+        setTxtDiff('ov-rate-num', ov24.rate.toFixed(1), ov24.rate.toFixed(1));
         const rateEl = $('ov-rate-pill');
         if (rateEl) {
-          const nextRateSig = `${fmt(t.ok)}/${fmt(t.req)}:${t.rate >= 95 ? 's0' : t.rate >= 80 ? 's2' : 's1'}`;
+          const nextRateSig = `${fmt(ov24.ok)}/${fmt(ov24.req)}:${ov24.rate >= 95 ? 's0' : ov24.rate >= 80 ? 's2' : 's1'}`;
           if (rateEl.dataset.sig !== nextRateSig) {
             rateEl.dataset.sig = nextRateSig;
-            rateEl.innerHTML = pill(`${fmt(t.ok)}/${fmt(t.req)}`, t.rate >= 95 ? 's0' : t.rate >= 80 ? 's2' : 's1');
+            rateEl.innerHTML = pill(`${fmt(ov24.ok)}/${fmt(ov24.req)}`, ov24.rate >= 95 ? 's0' : ov24.rate >= 80 ? 's2' : 's1');
           }
         }
-        setTxtDiff('ov-credit-num', fmt(t.credit), t.credit);
+        setTxtDiff('ov-credit-num', fmtTotalCredit(t.credit), Math.round(t.credit));
         setTxtDiff('ov-bonus-chip', `今日 +${fmt(t.bonus)}`);
         setTxtDiff('ov-src-pair', `${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}`);
         setTxtDiff('ov-unknown-num', t.unknown);
@@ -5978,13 +6059,13 @@
         }
         setTxtDiff('ov-inp-tok', fmtTok(inpTok));
         setTxtDiff('ov-hit-tok', fmtTok(hitTok));
-        setTxtDiff('ov-cache-pts', fmtPts(state.cache.points || 0));
+        setTxtDiff('ov-cache-pts', fmtOverviewSpentPts());
       } else if (state.page === 'tasks') {
         updateTasksLiveInPlace(true);
       } else if (state.page === 'people' && !isTyping) {
         const t = totals();
         setTxtDiff('people-avail-chip', `${t.available}/${state.accounts.length}`);
-        setTxtDiff('people-credit-chip', `已知积分 ${fmt(t.credit)}`);
+        setTxtDiff('people-credit-chip', `已知积分 ${fmtTotalCredit(t.credit)}`);
         const nextSig = computeAccSig();
         if (nextSig !== lastAccSig) {
           renderPeople(true, true);
@@ -6008,7 +6089,7 @@
   }
   setInterval(runGlobalSyncTick, 2000);
 
-  window.addEventListener('resize', () => { positionSegments(); positionSubnav(); });
+  window.addEventListener('resize', () => { positionSegments(); positionSubnav(); refreshOverflowFades(); });
   (async () => {
     if (window.WB_BRIDGE) {
       const s = await window.WB_BRIDGE.getSession();

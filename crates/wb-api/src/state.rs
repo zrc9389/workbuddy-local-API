@@ -291,6 +291,10 @@ pub struct UsageBucketRecord {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub credits_cost: f64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub credits_estimated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +316,14 @@ pub struct ManagedAccount {
     #[serde(default)]
     pub credits_expiring: f64,
     pub credits_known: bool,
+    #[serde(default)]
+    pub credits_estimated: bool,
+    #[serde(default)]
+    pub credits_spent: f64,
+    #[serde(default)]
+    pub priced_tokens: u64,
+    #[serde(default)]
+    pub priced_credits: f64,
     pub today_bonus: f64,
     pub ok: u64,
     pub failed: u64,
@@ -358,6 +370,10 @@ impl ManagedAccount {
             credits_total: 0.0,
             credits_expiring: 0.0,
             credits_known: false,
+            credits_estimated: false,
+            credits_spent: 0.0,
+            priced_tokens: 0,
+            priced_credits: 0.0,
             today_bonus: 0.0,
             ok: 0,
             failed: 0,
@@ -416,6 +432,8 @@ impl ManagedAccount {
             self.credits_total = res.credits_total;
         }
         self.credits_known = true;
+        self.credits_estimated = false;
+        self.credits_spent = 0.0;
         self.source = "已确认".into();
         self.last_seen = "刚刚".into();
         self.credit_state.calibrate(res.credits.round() as i64);
@@ -482,6 +500,79 @@ impl ManagedAccount {
                 }
             })
             .collect();
+    }
+
+    /// 记录一次推理消耗（优先实测 credit，缺失时按账号或全局 token 单价估算），
+    /// 并同步标记估算态、按到期顺序扣减生效包。返回 `(effective_credit, used_estimate)`。
+    pub fn record_credit_spend(
+        &mut self,
+        credit: Option<f64>,
+        total_tokens: u64,
+        fallback_rate_per_tok: Option<f64>,
+        now: DateTime<Utc>,
+    ) -> (f64, bool) {
+        self.credits_estimated = true;
+        if self.credits_known {
+            self.source = "估算".into();
+        }
+        let (effective, used_estimate) = match credit {
+            Some(c) if c > 0.0 && c.is_finite() => {
+                if total_tokens >= 200 {
+                    self.priced_tokens = self.priced_tokens.saturating_add(total_tokens);
+                    self.priced_credits += c;
+                }
+                (c, false)
+            }
+            _ if total_tokens > 0 => {
+                let acc_rate = if self.priced_tokens >= 500 && self.priced_credits > 0.0 {
+                    Some(self.priced_credits / (self.priced_tokens as f64))
+                } else {
+                    None
+                };
+                if let Some(rate) = acc_rate.or(fallback_rate_per_tok).filter(|r| *r > 0.0 && r.is_finite()) {
+                    let est = ((rate * (total_tokens as f64)) * 100.0).round() / 100.0;
+                    (est, true)
+                } else {
+                    (0.0, true)
+                }
+            }
+            _ => (0.0, true),
+        };
+        if effective > 0.0 {
+            let before_floor = self.credits.map(|c| c.floor() as i64);
+            self.credits_spent = ((self.credits_spent + effective) * 100.0).round() / 100.0;
+            if let Some(c) = self.credits.as_mut() {
+                *c = ((*c - effective).max(0.0) * 100.0).round() / 100.0;
+            }
+            let after_floor = self.credits.map(|c| c.floor() as i64);
+            if let (Some(bf), Some(af)) = (before_floor, after_floor) {
+                let drop_int = bf - af;
+                if drop_int > 0 {
+                    let mut rem = drop_int as f64;
+                    let mut order: Vec<usize> = (0..self.packages.len()).collect();
+                    order.sort_by_key(|&i| self.packages[i].days);
+                    for i in order {
+                        if rem <= 0.0 {
+                            break;
+                        }
+                        if self.packages[i].remaining > 0.0 {
+                            let take = self.packages[i].remaining.min(rem);
+                            self.packages[i].remaining = ((self.packages[i].remaining - take).max(0.0) * 100.0).round() / 100.0;
+                            rem -= take;
+                        }
+                    }
+                    self.credits_expiring = self
+                        .packages
+                        .iter()
+                        .filter(|p| p.days <= 7 && p.remaining > 0.0)
+                        .map(|p| p.remaining)
+                        .sum();
+                    self.credit_state.deduct_packages(drop_int, now);
+                    self.credit_state.recompute();
+                }
+            }
+        }
+        (effective, used_estimate)
     }
 }
 
@@ -1613,6 +1704,9 @@ impl ControlRuntime {
         let threshold = self.data.settings.threshold;
         for acc in &mut self.data.accounts {
             active_uids.insert(acc.uid.clone());
+            if acc.source == "估算" {
+                acc.credits_estimated = true;
+            }
             let low_balance = threshold > 0.0
                 && acc.credits_known
                 && acc.credits.is_some_and(|c| c < threshold);
