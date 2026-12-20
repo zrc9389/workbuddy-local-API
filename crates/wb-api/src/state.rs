@@ -1448,8 +1448,7 @@ impl ControlRuntime {
 
             if t.key == "token" {
                 // 访问令牌续期置顶展示；默认无手动执行权限（灰色“无权限”），
-                // 预隔离账号不额外执行；到达 09:00–23:00 系统窗时进度条正常点亮
-                let has_token_work = running_slots > 0 || planned_pending_slots > 0 || (!has_slots && pending > 0);
+                // 预隔离账号不额外执行；到达 09:00–23:00 系统窗时进度条保持白色点亮
                 if running_slots > 0 {
                     t.display_state = "running".into();
                     t.state = "系统执行中".into();
@@ -1461,14 +1460,14 @@ impl ControlRuntime {
                     t.display_state = "error".into();
                     t.state = "报错".into();
                     t.tone = canonical_status_tone("error").into();
-                    t.sys_lit = !paused && in_sys && has_token_work;
+                    t.sys_lit = !paused && in_sys;
                     t.rec_lit = false;
                     t.is_active = t.sys_lit;
                 } else {
                     t.display_state = "no_permission".into();
                     t.state = "无权限".into();
                     t.tone = canonical_status_tone("no_permission").into();
-                    t.sys_lit = !paused && in_sys && has_token_work;
+                    t.sys_lit = !paused && in_sys;
                     t.rec_lit = false;
                     t.is_active = t.sys_lit;
                 }
@@ -1480,11 +1479,9 @@ impl ControlRuntime {
             } else {
                 pending > 0
             };
-            let sys_lit = in_off && (running_slots > 0 || (in_sys && has_planned_work));
-            let rec_lit = in_off
-                && is_travel
-                && in_rec
-                && (waiting_claim_slots > 0 || planned_pending_slots > 0 || running_slots > 0);
+            // 系统执行窗与回收窗严格由当前时间窗驱动：到点即亮（系统白 / 回收蓝），不因账号提前完成而变暗
+            let sys_lit = in_off && (running_slots > 0 || in_sys);
+            let rec_lit = in_off && is_travel && in_rec;
 
             let all_non_disabled_isolated = total > 0
                 && isolated_slots > 0
@@ -1501,10 +1498,6 @@ impl ControlRuntime {
                 ("disabled", "停用")
             } else if total > 0 && cooldown_slots == total {
                 ("cooldown", "冷却")
-            } else if is_travel && in_rec && rec_lit {
-                ("waiting_claim", "待回收")
-            } else if sys_lit {
-                ("scheduled_running", "执行中")
             } else if total > 0 && (failed_slots > 0 || all_non_disabled_isolated) {
                 // 仅实际运行时失败/节点超时（或全部可用账号均为隔离态）才把任务窗标记为红色报错；
                 // 预隔离账号不额外执行，不应在未到时间窗前就把后续任务误标为“报错”。
@@ -1517,6 +1510,10 @@ impl ControlRuntime {
                 }
             } else if total > 0 && eff_skip == total {
                 ("skipped", "跳过")
+            } else if is_travel && in_rec && (waiting_claim_slots > 0 || planned_pending_slots > 0) {
+                ("waiting_claim", "待回收")
+            } else if sys_lit && has_planned_work {
+                ("scheduled_running", "执行中")
             } else if (t.key == "night" || t.key == "blackcat") && !in_sys {
                 ("dormant", "休眠")
             } else if due_pending_slots > 0 && has_planned_work {
@@ -2916,7 +2913,7 @@ mod state_tests {
         assert!(travel_r.rec_lit);
         assert_eq!(travel_r.waiting_claim, 1);
 
-        // Travel all done at 16:30 CST -> rec_lit false, sys_lit false
+        // Travel all done at 16:30 CST -> recovery bar stays lit blue inside window while status shows done
         {
             let tr = rt.data.tasks.iter_mut().find(|t| t.key == "travel").unwrap();
             for s in &mut tr.schedule_slots {
@@ -2927,9 +2924,10 @@ mod state_tests {
         }
         rt.evaluate_task_windows(now_rec);
         let travel_done = rt.data.tasks.iter().find(|t| t.key == "travel").unwrap();
-        assert!(!travel_done.rec_lit);
+        assert!(travel_done.rec_lit);
         assert!(!travel_done.sys_lit);
-        assert!(!travel_done.is_active);
+        assert!(travel_done.is_active);
+        assert_eq!(travel_done.display_state, "done");
 
         // Non-travel task must never expose waiting_claim
         {

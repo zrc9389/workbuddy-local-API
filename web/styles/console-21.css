@@ -927,7 +927,7 @@ svg.fx-svg-redraw {
 .tq-row.is-last-fail { background: transparent; border-color: transparent; }
 .tq-row.is-last-fail time, .tq-row.is-last-fail span { color: var(--err); }
 .tq-row.is-last-skip { background: transparent; border-color: transparent; }
-.tq-row.is-last-skip time { color: var(--task-skip); }
+.tq-row.is-last-skip time { color: var(--dim); }
 .tq-row.is-last-empty { background: transparent; border-color: transparent; opacity: 0.62; pointer-events: none; }
 .tq-row.is-last-empty::after { display: none; }
 .tq-row.is-cur-running {

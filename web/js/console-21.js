@@ -2349,7 +2349,7 @@
           const offEnd = Math.min(100, +(t.owl + t.oww).toFixed(1));
           const nowAcc = getTaskNowAcc(t);
           const { segs, metaTags } = buildTaskSegsAndMeta(t);
-          const liveDesc = !t.in_off_window ? '非官方执行窗' : (t.rec_lit && !t.sys_lit ? '回收窗已点亮' : t.sys_lit ? '执行窗已点亮' : t.display_state === 'done' ? '今日已完成' : '未到时间窗');
+          const liveDesc = !t.in_off_window ? '非官方执行窗' : (t.display_state === 'done' ? '今日已完成' : (t.rec_lit && !t.sys_lit ? '回收窗已点亮' : t.sys_lit ? '执行窗已点亮' : '未到时间窗'));
           const offTitle = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
           return `
             <div class="task-row-unit stagger" data-task-unit="${i}" style="--i:${i + 2}">
