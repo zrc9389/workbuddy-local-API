@@ -1,7 +1,7 @@
 # WorkBuddy Rust 4.0 本地 Linux 编译验证与内存基准报告
 
 > 测试日期：2026-12-18  
-> 测试环境：本地 VMware Ubuntu 24.04 LTS 虚拟机（`ubuntu-local` / `192.168.189.128`，Linux `6.8.0-155-generic`，4 vCPU，8 GB RAM）  
+> 测试环境：本地 VMware Ubuntu 24.04 LTS 虚拟机（`ubuntu-local` / `<local-vm-ip>`，Linux `6.8.0-155-generic`，4 vCPU，8 GB RAM）  
 > 严格遵守本地执行原则：**未触碰、未部署任何云端 VPS**。
 
 ---

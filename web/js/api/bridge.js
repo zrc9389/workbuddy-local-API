@@ -1,3 +1,6 @@
+/**
+ * WorkBuddy V4.0.0-beta.1 — 控制台 HTTP/SSE API 桥接层（CSRF + 乐观锁修订号管理）。
+ */
 (() => {
   'use strict';
 
@@ -127,9 +130,6 @@
     async refreshSnapshot() {
       return api('/panel/api/refresh', { method: 'POST', body: {} });
     },
-    async getTelemetry() {
-      return api('/panel/api/telemetry');
-    },
     async pollLive(page) {
       const jobs = [
         ['telemetry', api('/panel/api/telemetry')],
@@ -154,9 +154,6 @@
       );
       if (authExpired) return { __authExpired: true };
       return Object.fromEntries(entries);
-    },
-    async importAccount(item) {
-      return api('/panel/api/accounts/import', { method: 'POST', body: { accounts: [item] } });
     },
     async importAccountsBatch(items) {
       return api('/panel/api/accounts/import', { method: 'POST', body: { accounts: items } });
@@ -200,14 +197,6 @@
     async refreshSubscription(id) {
       return api(`/panel/api/egress/subscriptions/${encodeURIComponent(id)}/refresh`, { method: 'POST', body: {} });
     },
-    async togglePauseMaintenance() {
-      return api('/panel/api/maintenance/pause', { method: 'POST', body: {} });
-    },
-    async getPreferences() {
-      const res = await api('/panel/api/preferences');
-      if (res && res.revision != null) preferencesRevision = res.revision;
-      return res;
-    },
     async savePreferences(prefs) {
       const res = await api('/panel/api/preferences', {
         method: 'POST',
@@ -219,9 +208,6 @@
     },
     async getCreditHistory(range = '7D') {
       return api(`/panel/api/credits/history?range=${encodeURIComponent(range)}`);
-    },
-    async getUsage(range = '24H') {
-      return api(`/panel/api/usage?range=${encodeURIComponent(range)}`);
     },
     async getVersion() {
       return api('/panel/api/version');

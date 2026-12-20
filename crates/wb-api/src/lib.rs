@@ -1431,7 +1431,7 @@ mod integration_tests {
                     .header(header::COOKIE, &cookie)
                     .header("x-csrf-token", &csrf)
                     .body(Body::from(
-                        r#"{"endpoint":"https://45.135.162.53:27864/","expected_revision":1}"#,
+                        r#"{"endpoint":"https://203.0.113.10:27864/","expected_revision":1}"#,
                     ))
                     .unwrap(),
             ),
@@ -1441,7 +1441,7 @@ mod integration_tests {
         .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
         let j = json_body(ok_resp).await;
-        assert_eq!(j["endpoint"], "https://45.135.162.53:27864");
+        assert_eq!(j["endpoint"], "https://203.0.113.10:27864");
         assert_eq!(j["revision"], 2);
 
         // Stale revision -> 409 Conflict (no RwLock deadlock!)

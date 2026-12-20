@@ -1,3 +1,5 @@
+//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.0-beta.1）。
+
 use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
@@ -113,8 +115,6 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/version", get(get_version))
         .route("/panel/api/version/check", get(check_version).post(check_version))
         .route("/panel/api/version/update", post(apply_version_update))
-        .route("/panel/api/update/check", post(check_version))
-        .route("/panel/api/update/apply", post(apply_version_update))
         .route("/panel/api/routing/recent", get(get_routing_recent))
         .route("/panel/api/events/routing", get(routing_events_sse))
         .route("/healthz", get(healthz))
@@ -248,7 +248,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
     let snap = state.sysmon.sample(Utc::now().timestamp());
     Json(json!({
         "ok": true,
-        "version": "4.0.0",
+        "version": "V4.0.0-beta.1",
         "rss_bytes": snap.memory_rss_bytes,
         "disk_guard_ok": snap.disk_guard_ok,
         "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
@@ -4045,16 +4045,16 @@ async fn revoke_device(
 pub(crate) fn build_changelog_json(current_date: &str) -> Value {
     json!([
         {
-            "ver": "v4.0.0",
+            "ver": "V4.0.0-beta.1",
             "date": current_date,
             "badge": "当前运行",
             "tone": "s0",
             "items": [
                 ["新增", "双栈 TLS 指纹：CLI/Chat/API/Billing 走 Electron Node Official HTTP/1.1，Web 走 Chrome 133 H2，请求头顺序严格对齐官方。"],
-                ["新增", "多 CLI 兼容脱敏、协议自愈、11128 零损耗回退与 0–24h 热重载粘性会话。"],
-                ["新增", "全量 11 类 VPS 数据结构映射至 SQLite WAL 与独立凭据隔离存储。"],
-                ["优化", "Rust 单文件异步引擎，常驻内存控制在 ~20 MB，按需实时路由引擎仅在真实推理时绘制连线。"],
-                ["BUG 修复", "修正概览 24h 请求与消耗积分口径、本地积分估算与 ≈ 标识、低额保护变黄、单账号积分包到期时间分布与历史版本补全。"]
+                ["新增", "多 CLI 兼容脱敏、协议自愈、11128 零损耗回退、0–24h 热重载粘性会话及账号详情 2s 同步模型冷却面板。"],
+                ["新增", "全量 11 类数据映射至 SQLite WAL 与独立凭据隔离存储；内置纯 Rust 多协议单出口代理内核。"],
+                ["优化", "加长猫猫旅行机执行窗（06:30–12:30）与二段回收窗（14:00–23:15），新增账号池/出口搜索栏防自动填充开关。"],
+                ["优化", "清理遗留 V1 前端静态文件与冗余路由，统一版本标识为 V4.0.0-beta.1 并完善使用文档。"]
             ]
         },
         {
@@ -4168,7 +4168,7 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let proxy_engine = format!("BuiltInRustProxyCore · {node_count} 节点");
     let build_date = state.started_at.format("%Y.%m.%d").to_string();
     Json(json!({
-        "version": "v4.0.0",
+        "version": "V4.0.0-beta.1",
         "build": format!("Build {build_date}"),
         "build_date": build_date,
         "commit": if state.binary_sha256.len() >= 12 { &state.binary_sha256[..12] } else { "local" },
@@ -4229,7 +4229,7 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     }
     use sha2::{Digest, Sha256};
     use wb_storage::Repository;
-    const CURRENT_VER: &str = "v4.0.0";
+    const CURRENT_VER: &str = "V4.0.0-beta.1";
 
     let disk_sha = std::env::current_exe()
         .ok()
@@ -4539,7 +4539,7 @@ mod zip_tests {
         let cl = build_changelog_json("2026-12-20");
         let arr = cl.as_array().unwrap();
         assert_eq!(arr.len(), 10);
-        assert_eq!(arr[0]["ver"], "v4.0.0");
+        assert_eq!(arr[0]["ver"], "V4.0.0-beta.1");
         assert_eq!(arr[2]["ver"], "v3.2.1");
         assert_eq!(arr[9]["ver"], "v3.0.1-preview");
     }

@@ -86,7 +86,11 @@ pub struct SemVer {
 }
 
 pub fn parse_semver(raw: &str) -> Result<SemVer, &'static str> {
-    let s = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let trimmed = raw.trim();
+    let s = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
     let s = s.split('+').next().unwrap_or("");
     let (core_str, pre_str) = match s.split_once('-') {
         Some((c, p)) => (c, Some(p)),
@@ -979,9 +983,11 @@ mod tests {
         let b = parse_semver("v4.0.1").unwrap();
         let c = parse_semver("4.1.0").unwrap();
         let pre = parse_semver("v4.0.1-beta.1").unwrap();
+        let beta = parse_semver("V4.0.0-beta.1").unwrap();
         assert_eq!(compare_semver(&b, &a), Ordering::Greater);
         assert_eq!(compare_semver(&c, &b), Ordering::Greater);
         assert_eq!(compare_semver(&b, &pre), Ordering::Greater);
+        assert_eq!(compare_semver(&a, &beta), Ordering::Greater);
         assert!(parse_semver("v04.0.0").is_err());
     }
 

@@ -373,7 +373,7 @@ pub fn canonical_log_meta(tone: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// 清理日志文本中混入的国际区号（如 +85265041046 -> 65041046）。
+/// 清理日志文本中混入的国际区号（如 +85291234567 -> 91234567）。
 pub fn sanitize_log_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
@@ -3266,8 +3266,8 @@ mod state_tests {
         assert_eq!(canonical_log_meta("s5"), ("等待中", "INFO"));
 
         assert_eq!(
-            sanitize_log_text("账号自动隔离停用: +85265041046"),
-            "账号自动隔离停用: 65041046"
+            sanitize_log_text("账号自动隔离停用: +85291234567"),
+            "账号自动隔离停用: 91234567"
         );
     }
 

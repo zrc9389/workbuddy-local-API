@@ -15,6 +15,7 @@ run/
 
 # Archives & temporary files
 *.tar.gz
+*.zip
 .agy-tmp-*
 .DS_Store
 Thumbs.db

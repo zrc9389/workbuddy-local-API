@@ -345,7 +345,7 @@ async fn mobile_ping(State(state): State<Arc<AppState>>) -> Json<Value> {
         "ok": true,
         "service": "wb2api-go",
         "protocol": "WBS2",
-        "version": "4.0.0",
+        "version": "V4.0.0-beta.1",
         "tls": "1.3",
         "uptime_sec": (now - state.started_at).num_seconds().max(0),
         "timestamp": now.timestamp(),

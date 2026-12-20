@@ -1,3 +1,8 @@
+/**
+ * WorkBuddy V4.0.0-beta.1 — 运维控制台主脚本（无构建依赖，原生 ESM/IIFE）。
+ * 覆盖：登录门禁、运行概览与实时路由、每日任务排程、账号池与 2s 同步模型冷却、
+ * 出口节点/订阅测速、模型目录、积分与 Token 用量、24h 日志、系统设置、移动端配对与版本管理。
+ */
 (() => {
   'use strict';
 
@@ -88,7 +93,7 @@
     accSort: 'id',
     accDir: 1,
     nodeSub: 'all',
-    selVer: 'v4.0.0',
+    selVer: 'V4.0.0-beta.1',
     accAddTab: 'oauth',
     oauthLink: '',
     oauthSessionId: '',
@@ -633,7 +638,12 @@
         state.host.down = [Number(tel.net_down_kbps || 0)];
       }
 
-      if ($('side-ver-label')) $('side-ver-label').textContent = state.versionInfo?.version ? (String(state.versionInfo.version).startsWith('v') ? state.versionInfo.version : `v${state.versionInfo.version}`) : 'v4.0.0';
+      const fmtVerLabel = v => {
+        const s = String(v || '').trim();
+        if (!s) return 'V4.0.0-beta.1';
+        return /^[vV]/.test(s) ? s : `V${s}`;
+      };
+      if ($('side-ver-label')) $('side-ver-label').textContent = fmtVerLabel(state.versionInfo?.version);
       drawMenu(false);
       if (rerender) navTo(state.page);
       return true;
@@ -3503,7 +3513,7 @@
               </div>
               ${s.endpointEditing ? `
                 <div style="display:grid;gap:10px">
-                  <div class="input-wrap"><input id="mobile-public-endpoint" type="url" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(effEndpoint)}" placeholder="https://45.135.162.53:27864"></div>
+                  <div class="input-wrap"><input id="mobile-public-endpoint" type="url" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(effEndpoint)}" placeholder="https://203.0.113.10:27864"></div>
                   <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
                     <button type="button" class="btn btn-sm" data-action="cancel-mobile-endpoint">取消</button>
                     <button type="button" class="btn btn-sm" data-action="restore-mobile-endpoint">恢复自动</button>
@@ -3598,7 +3608,7 @@
 
   function renderVersionActionBarHtml() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'v4.0.0';
+    const ver = vi.version || 'V4.0.0-beta.1';
     const phase = state.verCheckPhase || 'idle';
     if (phase === 'updating' || phase === 'done' || phase === 'update-err') {
       const pct = Math.max(0, Math.min(100, Math.round(state.verUpdatePct || 0)));
@@ -3655,7 +3665,7 @@
 
   function renderVersion() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'v4.0.0';
+    const ver = vi.version || 'V4.0.0-beta.1';
     const sha = vi.binary_sha256 || '';
     const releases = Array.isArray(vi.releases) ? vi.releases : [];
     const components = Array.isArray(vi.components) ? vi.components : [];
@@ -6488,7 +6498,8 @@
         if (state.host.down.length > 24) state.host.down.shift();
       }
       if (state.versionInfo?.version && $('side-ver-label')) {
-        $('side-ver-label').textContent = String(state.versionInfo.version).startsWith('v') ? state.versionInfo.version : `v${state.versionInfo.version}`;
+        const vStr = String(state.versionInfo.version).trim();
+        $('side-ver-label').textContent = /^[vV]/.test(vStr) ? vStr : `V${vStr}`;
       }
 
       // Overview accounts, cache, usage, routing
