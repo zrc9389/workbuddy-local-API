@@ -1327,37 +1327,26 @@ async fn ingest_streaming_body(
         let _ = f.flush().await;
     }
 
-    let (model, stream_flag, tools_flag) = if spill_path.is_none() {
-        if let Ok(v) = serde_json::from_slice::<Value>(&inline_buf) {
-            let m = v
-                .get("model")
-                .and_then(|x| x.as_str())
-                .unwrap_or("claude-sonnet-4-5")
-                .to_string();
-            let s = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
-            let t = v
-                .get("tools")
-                .and_then(|x| x.as_array())
-                .is_some_and(|a| !a.is_empty());
-            (m, s, t || has_tools)
-        } else {
-            extract_preview_fields(&preview_buf, has_tools)
-        }
-    } else {
-        extract_preview_fields(&preview_buf, has_tools)
-    };
-
     let mut durable_spool_id: Option<Uuid> = None;
     let mut final_temp_path = spill_path;
-    if let Some(ref p) = final_temp_path {
-        if let Ok(bytes) = tokio::fs::read(p).await {
-            if let Ok(id) = state.spool.enqueue(&bytes) {
-                durable_spool_id = Some(id);
-                let _ = std::fs::remove_file(p);
-                final_temp_path = None;
+    let (model, stream_flag, tools_flag) = if final_temp_path.is_none() {
+        parse_request_meta_from_bytes(&inline_buf, &preview_buf, has_tools)
+    } else {
+        let mut parsed_meta = None;
+        if let Some(ref p) = final_temp_path {
+            if let Ok(bytes) = tokio::fs::read(p).await {
+                // 大请求（> 256KB）必须从完整 JSON 解析 model/stream/tools，
+                // 绝不能仅扫前 16KB preview_buf（否则末尾 "stream":true 丢失会退化为整包缓冲并导致上游 502）
+                parsed_meta = Some(parse_request_meta_from_bytes(&bytes, &preview_buf, has_tools));
+                if let Ok(id) = state.spool.enqueue(&bytes) {
+                    durable_spool_id = Some(id);
+                    let _ = std::fs::remove_file(p);
+                    final_temp_path = None;
+                }
             }
         }
-    }
+        parsed_meta.unwrap_or_else(|| extract_preview_fields(&preview_buf, has_tools))
+    };
     let spilled = durable_spool_id.is_some() || final_temp_path.is_some();
 
     Ok(IngestedRequest {
@@ -2485,6 +2474,24 @@ fn record_gateway_failure(
     rt.sync_account_pool();
 }
 
+fn parse_request_meta_from_bytes(full: &[u8], preview: &[u8], has_tools: bool) -> (String, bool, bool) {
+    if let Ok(v) = serde_json::from_slice::<Value>(full) {
+        let m = v
+            .get("model")
+            .and_then(|x| x.as_str())
+            .unwrap_or("claude-sonnet-4-5")
+            .to_string();
+        let s = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+        let t = v
+            .get("tools")
+            .and_then(|x| x.as_array())
+            .is_some_and(|a| !a.is_empty());
+        (m, s, t || has_tools)
+    } else {
+        extract_preview_fields(preview, has_tools)
+    }
+}
+
 fn extract_preview_fields(preview: &[u8], has_tools: bool) -> (String, bool, bool) {
     let text = String::from_utf8_lossy(preview);
     let model = extract_json_string_field(&text, "model")
@@ -3098,6 +3105,32 @@ mod tests {
         let cont = enc.encode_event(&events[2]);
         assert!(!cont[0].1.contains("\"id\":null"));
         assert!(!cont[0].1.contains("\"name\":null"));
+    }
+
+    #[tokio::test]
+    async fn spilled_request_parses_stream_and_model_past_16kb_preview() {
+        let dir = std::env::temp_dir().join(format!("wb-spill-meta-{}", Uuid::new_v4()));
+        let state = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        let big_tools = "t".repeat(300 * 1024);
+        let payload = format!(
+            r#"{{"tools":[{{"type":"function","description":"{big_tools}"}}],"messages":[{{"role":"user","content":"ping"}}],"model":"cn:deepseek-v4.1-flash","stream":true}}"#
+        );
+        assert!(payload.len() > INLINE_BODY_LIMIT);
+        let ingested = ingest_streaming_body(&state, Body::from(payload), 0)
+            .await
+            .expect("ingest spilled");
+        assert!(ingested.spilled_to_disk);
+        assert!(ingested.stream, "stream=true past 16KB preview must NOT be dropped");
+        assert_eq!(ingested.model, "cn:deepseek-v4.1-flash");
+        assert!(ingested.has_tools);
+        drop(ingested);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
