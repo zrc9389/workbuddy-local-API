@@ -16,8 +16,10 @@ pub use chrome133::{
     CHROME133_SESSION_CACHE_SIZE, Chrome133TlsEngine,
 };
 pub use compat::{
-    ExplicitRealm, mirror_upstream_reasoning, reads_upstream_reasoning, split_realm_prefix,
-    validate_strict_history,
+    ExplicitRealm, clamp_gpt_min_max_tokens, convert_anthropic_request_to_chat,
+    convert_responses_request_to_chat, ensure_leading_system_message, guard_empty_text_parts,
+    mirror_upstream_reasoning, normalize_deepseek_thinking_and_backfill, normalize_tool_choice,
+    reads_upstream_reasoning, repair_tool_pairing, split_realm_prefix, validate_strict_history,
 };
 
 pub use fingerprint::{
@@ -34,7 +36,8 @@ pub use payload::{
     DeidentificationRule, PayloadPolicy, SessionKey, derive_session_key, normalize_payload,
 };
 pub use sanitize::{
-    BodySanitizer, PromptOverride, ReplacementRule, has_fingerprint, sanitize_messages,
+    BodySanitizer, PromptOverride, ReplacementRule, has_fingerprint,
+    relocate_system_to_user_fallback, replace_workspace_root_phrase, sanitize_messages,
     sanitize_metadata, sanitize_metadata_and_inject_cache_key, sanitize_text, sanitize_tools,
     sanitize_value, sanitize_workbuddy_body,
 };

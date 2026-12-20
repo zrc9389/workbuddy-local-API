@@ -1231,7 +1231,7 @@ mod integration_tests {
             "enabled model glm-5.2 must appear in /v1/models"
         );
 
-        // 1. Orphan tool history rejected with 400 BEFORE hitting upstream
+        // 1. Orphan tool history is auto-repaired by default (matching Go StrictContext=false)
         let resp = app
             .clone()
             .oneshot(
@@ -1246,7 +1246,7 @@ mod integration_tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::OK);
 
         // 2. /v1/responses turn 1 -> returns id & persists conversation; turn 2 chains previous_response_id
         let resp1 = app

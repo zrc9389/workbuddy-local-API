@@ -22,7 +22,10 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use wb_engine::pool::RequestProfile;
 use wb_upstream::{
-    CanonicalEvent, FinishReason, GuardedStream, LiveClientError,
+    CanonicalEvent, FinishReason, GuardedStream, LiveClientError, clamp_gpt_min_max_tokens,
+    convert_anthropic_request_to_chat, convert_responses_request_to_chat, derive_session_key,
+    ensure_leading_system_message, guard_empty_text_parts, normalize_deepseek_thinking_and_backfill,
+    normalize_tool_choice, relocate_system_to_user_fallback, repair_tool_pairing,
     sanitize_metadata_and_inject_cache_key, sanitize_value, sanitize_workbuddy_body,
     sse::StreamLimits,
 };
@@ -218,17 +221,29 @@ async fn handle_inference(
         }
     }
 
-    let session_hint = req
+    let explicit_session_hint = req
         .headers()
         .get("x-session-id")
         .or_else(|| req.headers().get("x-workbuddy-session"))
+        .or_else(|| req.headers().get("x-conversation-id"))
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
     let ingested = match ingest_streaming_body(&state, req.into_body(), max_body_bytes).await {
         Ok(v) => v,
         Err((code, kind, msg)) => return error_resp(code, kind, &msg),
     };
+    let derived_session = if explicit_session_hint.is_none() {
+        ingested
+            .inline_body
+            .as_deref()
+            .and_then(derive_conversation_seed)
+    } else {
+        None
+    };
+    let session_hint = explicit_session_hint.or(derived_session);
 
     // FIFO fair concurrency queue via hot-swappable Tokio Semaphore (None = unlimited).
     let sem_opt = state.gateway_sem.read().clone();
@@ -289,14 +304,7 @@ async fn handle_inference(
         );
     }
 
-    // 2. 严格工具调用历史完整性前置校验（对齐 Go strict_history.go）
-    if let Some(ref inline_bytes) = ingested.inline_body {
-        if let Ok(v) = serde_json::from_slice::<Value>(inline_bytes) {
-            if let Err(msg) = wb_upstream::validate_strict_history(&v) {
-                return error_resp(StatusCode::BAD_REQUEST, "invalid_history", &msg);
-            }
-        }
-    }
+    // 工具配对历史由 prepare_upstream_body 内的 repair_tool_pairing 自动修复（对齐 Go 默认 StrictContext=false）
 
     let is_global_model = match explicit_realm {
         Some(wb_upstream::ExplicitRealm::Global) => true,
@@ -409,18 +417,24 @@ async fn handle_inference(
             CanonicalEvent,
             std::pin::Pin<Box<dyn futures::Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
         )> = None;
+        let conv_seed = session_hint.as_deref().unwrap_or(&req_id);
+        let mut fallback_11128_used = false;
+        let mut refreshed_on_401 = false;
+        let mut failover_used = false;
 
-        for attempt in 0..2 {
+        for attempt in 0..4 {
             let cred = match state.creds.load(&active_acc.uid) {
                 Ok(Some(c)) if !c.access_token.is_empty() => c,
                 _ => {
                     last_err = Some((None, format!("账号 {} 缺少有效访问令牌", active_acc.uid)));
-                    if attempt == 0 {
+                    if !failover_used {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
+                            failover_used = true;
+                            refreshed_on_401 = false;
                             continue;
                         }
                     }
@@ -432,8 +446,9 @@ async fn handle_inference(
                 protocol,
                 &raw_payload,
                 sanitize_fp,
+                fallback_11128_used,
                 &active_acc.uid,
-                &req_id,
+                conv_seed,
                 now,
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
@@ -463,7 +478,7 @@ async fn handle_inference(
                         Some(Err(err)) => {
                             record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, None, &err.to_string());
                             last_err = Some((Some(502), format!("上游流式首帧异常: {err}")));
-                            if attempt == 0 {
+                            if !failover_used {
                                 if let Some(next_acc) = pick_failover_account(
                                     &state,
                                     &active_acc.uid,
@@ -472,6 +487,8 @@ async fn handle_inference(
                                 ) {
                                     failover_from = Some(active_acc.name.clone());
                                     active_acc = next_acc;
+                                    failover_used = true;
+                                    refreshed_on_401 = false;
                                     continue;
                                 }
                             }
@@ -494,7 +511,57 @@ async fn handle_inference(
                         LiveClientError::Status { status, .. } => Some(*status),
                         _ => None,
                     };
-                    record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err.to_string());
+                    let err_str = err.to_string();
+                    // 11128 / 渠道指纹或首条非 system：同号零丢失搬迁自愈重试一次，不罚号
+                    if is_content_or_channel_blocked(status_opt, &err_str) && !fallback_11128_used {
+                        tracing::warn!(
+                            protocol = %protocol.display_name(),
+                            uid = %active_acc.uid,
+                            model = %ingested.model,
+                            attempt,
+                            shape = %shape_summary,
+                            error = %err_str,
+                            "upstream 11128/channel block triggered system-to-user fallback retry"
+                        );
+                        fallback_11128_used = true;
+                        continue;
+                    }
+                    // 401 按需续期重放：持有 refresh_token 时先刷新一次并立即重发当前账号
+                    if status_opt == Some(401) && !refreshed_on_401 {
+                        if let Some(rt_tok) = cred.refresh_token.clone().filter(|s| !s.is_empty()) {
+                            refreshed_on_401 = true;
+                            if let Ok(tr) = state
+                                .upstream
+                                .refresh_token_for(
+                                    &base,
+                                    &rt_tok,
+                                    &active_acc.uid,
+                                    active_acc.enterprise_id.as_deref(),
+                                    active_acc.realm == wb_domain::account::AccountRealm::Global,
+                                    eff_proxy.as_deref(),
+                                )
+                                .await
+                            {
+                                if !tr.access_token.is_empty() {
+                                    let new_cred = wb_storage::Credential {
+                                        uid: active_acc.uid.clone(),
+                                        access_token: tr.access_token,
+                                        refresh_token: if tr.refresh_token.is_empty() {
+                                            Some(rt_tok)
+                                        } else {
+                                            Some(tr.refresh_token)
+                                        },
+                                        expires_at: tr.expires_at,
+                                        device_profile: cred.device_profile.clone(),
+                                    };
+                                    let _ = state.creds.save(&new_cred);
+                                    tracing::info!(uid = %active_acc.uid, "refreshed token on 401 and replaying streaming request");
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err_str);
                     tracing::warn!(
                         protocol = %protocol.display_name(),
                         uid = %active_acc.uid,
@@ -502,17 +569,19 @@ async fn handle_inference(
                         status = ?status_opt,
                         attempt,
                         shape = %shape_summary,
-                        error = %err,
+                        error = %err_str,
                         "upstream streaming request failed"
                     );
-                    last_err = Some((status_opt, format!("上游推理请求失败: {err}")));
-                    let retryable = matches!(status_opt, None | Some(429) | Some(500..=599));
-                    if attempt == 0 && retryable {
+                    last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
+                    let retryable = matches!(status_opt, None | Some(401) | Some(429) | Some(500..=599));
+                    if !failover_used && retryable {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
+                            failover_used = true;
+                            refreshed_on_401 = false;
                             continue;
                         }
                     }
@@ -745,8 +814,12 @@ async fn handle_inference(
         let mut active_acc = first_acc.clone();
         let mut final_events: Option<Vec<CanonicalEvent>> = None;
         let mut last_err: Option<(Option<u16>, String)> = None;
+        let conv_seed = session_hint.as_deref().unwrap_or(&req_id);
+        let mut fallback_11128_used = false;
+        let mut refreshed_on_401 = false;
+        let mut failover_used = false;
 
-        for attempt in 0..2 {
+        for attempt in 0..4 {
             let cred = match state.creds.load(&active_acc.uid) {
                 Ok(Some(c)) if !c.access_token.is_empty() => c,
                 _ => {
@@ -754,12 +827,14 @@ async fn handle_inference(
                         None,
                         format!("账号 {} 缺少有效访问令牌", active_acc.uid),
                     ));
-                    if attempt == 0 {
+                    if !failover_used {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
+                            failover_used = true;
+                            refreshed_on_401 = false;
                             continue;
                         }
                     }
@@ -771,8 +846,9 @@ async fn handle_inference(
                 protocol,
                 &raw_payload,
                 sanitize_fp,
+                fallback_11128_used,
                 &active_acc.uid,
-                &req_id,
+                conv_seed,
                 now,
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
@@ -807,12 +883,14 @@ async fn handle_inference(
                     if let Some(err_msg) = stream_err {
                         record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, None, &err_msg);
                         last_err = Some((Some(502), format!("上游流式读取异常: {err_msg}")));
-                        if attempt == 0 {
+                        if !failover_used {
                             if let Some(next_acc) =
                                 pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                             {
                                 failover_from = Some(active_acc.name.clone());
                                 active_acc = next_acc;
+                                failover_used = true;
+                                refreshed_on_401 = false;
                                 continue;
                             }
                         }
@@ -831,7 +909,55 @@ async fn handle_inference(
                         LiveClientError::Status { status, .. } => Some(*status),
                         _ => None,
                     };
-                    record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err.to_string());
+                    let err_str = err.to_string();
+                    if is_content_or_channel_blocked(status_opt, &err_str) && !fallback_11128_used {
+                        tracing::warn!(
+                            protocol = %protocol.display_name(),
+                            uid = %active_acc.uid,
+                            model = %ingested.model,
+                            attempt,
+                            shape = %shape_summary,
+                            error = %err_str,
+                            "upstream 11128/channel block triggered system-to-user fallback retry"
+                        );
+                        fallback_11128_used = true;
+                        continue;
+                    }
+                    if status_opt == Some(401) && !refreshed_on_401 {
+                        if let Some(rt_tok) = cred.refresh_token.clone().filter(|s| !s.is_empty()) {
+                            refreshed_on_401 = true;
+                            if let Ok(tr) = state
+                                .upstream
+                                .refresh_token_for(
+                                    &base,
+                                    &rt_tok,
+                                    &active_acc.uid,
+                                    active_acc.enterprise_id.as_deref(),
+                                    active_acc.realm == wb_domain::account::AccountRealm::Global,
+                                    eff_proxy.as_deref(),
+                                )
+                                .await
+                            {
+                                if !tr.access_token.is_empty() {
+                                    let new_cred = wb_storage::Credential {
+                                        uid: active_acc.uid.clone(),
+                                        access_token: tr.access_token,
+                                        refresh_token: if tr.refresh_token.is_empty() {
+                                            Some(rt_tok)
+                                        } else {
+                                            Some(tr.refresh_token)
+                                        },
+                                        expires_at: tr.expires_at,
+                                        device_profile: cred.device_profile.clone(),
+                                    };
+                                    let _ = state.creds.save(&new_cred);
+                                    tracing::info!(uid = %active_acc.uid, "refreshed token on 401 and replaying non-stream request");
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err_str);
                     tracing::warn!(
                         protocol = %protocol.display_name(),
                         uid = %active_acc.uid,
@@ -839,17 +965,19 @@ async fn handle_inference(
                         status = ?status_opt,
                         attempt,
                         shape = %shape_summary,
-                        error = %err,
+                        error = %err_str,
                         "upstream non-stream request failed"
                     );
-                    last_err = Some((status_opt, format!("上游推理请求失败: {err}")));
-                    let retryable = matches!(status_opt, None | Some(429) | Some(500..=599));
-                    if attempt == 0 && retryable {
+                    last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
+                    let retryable = matches!(status_opt, None | Some(401) | Some(429) | Some(500..=599));
+                    if !failover_used && retryable {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
+                            failover_used = true;
+                            refreshed_on_401 = false;
                             continue;
                         }
                     }
@@ -1778,11 +1906,82 @@ fn summarize_request_value(v: &Value) -> String {
     )
 }
 
+fn extract_text_snippet(content: Option<&Value>, max_bytes: usize) -> String {
+    let raw = match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    let mut end = raw.len().min(max_bytes);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
+}
+
+/// 当客户端未传 `X-Session-ID`/`X-Conversation-ID` 时，从首条 `system` 与首条 `user`
+/// 派生稳定的 `d-...` 会话键（自动忽略 `cwd`/`git status`/`current date` 等易变行），
+/// 让 12h 账号粘性与 `prompt_cache_key` 在多轮对话间保持一致。
+fn derive_conversation_seed(raw: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(raw).ok()?;
+    let mut sys_part = String::new();
+    let mut user_part = String::new();
+    if let Some(sys) = v.get("system") {
+        sys_part = extract_text_snippet(Some(sys), 2048);
+    } else if let Some(instr) = v.get("instructions") {
+        sys_part = extract_text_snippet(Some(instr), 2048);
+    }
+    if let Some(msgs) = v.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            if sys_part.is_empty() && (role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")) {
+                sys_part = extract_text_snippet(m.get("content"), 2048);
+            } else if user_part.is_empty() && role.eq_ignore_ascii_case("user") {
+                user_part = extract_text_snippet(m.get("content"), 512);
+            }
+            if !sys_part.is_empty() && !user_part.is_empty() {
+                break;
+            }
+        }
+    } else if let Some(input) = v.get("input") {
+        user_part = extract_text_snippet(Some(input), 512);
+    }
+    let material = format!("{sys_part}\n---\n{user_part}");
+    if material.trim() == "---" {
+        return None;
+    }
+    Some(derive_session_key(&material, "conv").as_str().to_string())
+}
+
+fn is_content_or_channel_blocked(status: Option<u16>, err_msg: &str) -> bool {
+    if status != Some(400) {
+        return false;
+    }
+    if err_msg.contains("11128") {
+        return true;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("unapproved channel")
+        || lower.contains("first message is not system")
+        || lower.contains("request illegal")
+        || lower.contains("content_blocked")
+}
+
+fn is_client_request_error(status: Option<u16>, _err_msg: &str) -> bool {
+    status == Some(400)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_upstream_body(
     state: &AppState,
     protocol: GatewayProtocol,
     raw: &[u8],
     sanitize: bool,
+    relocate_system_fallback: bool,
     uid: &str,
     conv_seed: &str,
     now: chrono::DateTime<Utc>,
@@ -1798,27 +1997,7 @@ fn prepare_upstream_body(
             }
         }
         if protocol == GatewayProtocol::Anthropic {
-            if let Some(obj) = v.as_object_mut() {
-                if let Some(sys) = obj.remove("system") {
-                    let sys_text = sys
-                        .as_str()
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            sys.as_array().map(|arr| {
-                                arr.iter()
-                                    .filter_map(|x| x.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                        })
-                        .unwrap_or_default();
-                    if !sys_text.is_empty() {
-                        if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
-                            msgs.insert(0, json!({"role": "system", "content": sys_text}));
-                        }
-                    }
-                }
-            }
+            convert_anthropic_request_to_chat(&mut v);
         } else if protocol == GatewayProtocol::Responses {
             let stitched = build_responses_messages(state, &v, now);
             if let Some(obj) = v.as_object_mut() {
@@ -1828,6 +2007,7 @@ fn prepare_upstream_body(
                     obj.insert("messages".into(), Value::Array(stitched));
                 }
             }
+            convert_responses_request_to_chat(&mut v);
         }
         // workbuddy.cn 上游仅接受 stream=true（stream=false 返回 HTTP 400 code 11101）；网关对非流式客户端自动聚合 SSE
         if let Some(obj) = v.as_object_mut() {
@@ -1844,12 +2024,26 @@ fn prepare_upstream_body(
                 }
             }
         }
+        clamp_gpt_min_max_tokens(&mut v);
+        normalize_tool_choice(&mut v);
         // 上游 role 白名单不含 developer（会返回 HTTP 400 code 11128），统一归一为 system
         normalize_upstream_messages(&mut v);
+        // 工具调用配对三步自愈（合并相邻/重排打断块/裁剪孤儿，防 11148）
+        repair_tool_pairing(&mut v);
+        // DeepSeek 思考开关归一化与多轮 reasoning_content/reasoning 回填
+        normalize_deepseek_thinking_and_backfill(&mut v);
         // 按 JSON 字段语义安全脱敏（仅改写字符串值，避免破坏数值与键名）
         if sanitize {
             sanitize_value(&mut v);
         }
+        // 11128 自愈重试时：把 system/developer 清洗后无损搬迁进首条 user 的 <instructions>
+        if relocate_system_fallback {
+            relocate_system_to_user_fallback(&mut v);
+        }
+        // 国际版 workbuddy.ai 强制首条为 system，否则 11128
+        ensure_leading_system_message(&mut v);
+        // 修补空 text 段（防 11151）
+        guard_empty_text_parts(&mut v);
         // 多模型家族（Kimi/GLM/MiniMax/MiMo/Step/Space-Bunny）历史思考字段镜像：reasoning_content -> reasoning
         wb_upstream::mirror_upstream_reasoning(&mut v);
         // 剥离客户端 metadata 设备指纹并注入账号隔离的稳定 prompt_cache_key
@@ -1929,6 +2123,10 @@ fn record_gateway_failure(
 ) {
     let mut rt = state.runtime.write();
     rt.data.requests_24h += 1;
+    // 客户端请求体/内容策略/参数错误（HTTP 400）不属于账号故障，严禁误罚账号或触发 WAF 熔断
+    if is_client_request_error(status, err_msg) {
+        return;
+    }
     let soft_cd = rt.data.settings.soft_cooldown;
     let cst_hour = ((now + chrono::Duration::hours(8)).hour() as usize) % 24;
     let is_model_6004 = err_msg.contains("6004") || err_msg.contains("model_rate_limit");
@@ -2567,5 +2765,97 @@ mod tests {
         let cont = enc.encode_event(&events[2]);
         assert!(!cont[0].1.contains("\"id\":null"));
         assert!(!cont[0].1.contains("\"name\":null"));
+    }
+
+    #[test]
+    fn channel_block_classifier_and_client_error_gate() {
+        assert!(is_content_or_channel_blocked(Some(400), r#"HTTP 400: {"code":11128,"msg":"Illegal API invocation from an unapproved channel"}"#));
+        assert!(is_content_or_channel_blocked(Some(400), "first message is not system prompt"));
+        assert!(is_content_or_channel_blocked(Some(400), "request illegal"));
+        assert!(is_content_or_channel_blocked(Some(400), "content_blocked"));
+        assert!(!is_content_or_channel_blocked(Some(500), "11128"));
+        assert!(!is_content_or_channel_blocked(Some(400), "invalid json syntax"));
+        assert!(is_client_request_error(Some(400), "any 400"));
+        assert!(!is_client_request_error(Some(429), "rate limited"));
+    }
+
+    #[test]
+    fn derive_conversation_seed_is_stable_across_turns_and_ignores_volatile_lines() {
+        let turn1 = br#"{"messages":[{"role":"system","content":"You are a helper.\ncwd: /tmp/a\ngit status: dirty"},{"role":"user","content":"start task"}]}"#;
+        let turn2 = br#"{"messages":[{"role":"system","content":"You are a helper.\ncwd: /tmp/b\ngit status: clean"},{"role":"user","content":"start task"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}"#;
+        let s1 = derive_conversation_seed(turn1).unwrap();
+        let s2 = derive_conversation_seed(turn2).unwrap();
+        assert!(s1.starts_with("d-"));
+        assert_eq!(s1, s2);
+    }
+
+    #[tokio::test]
+    async fn prepare_upstream_body_handles_fallback_anthropic_and_responses() {
+        let tmp = std::env::temp_dir().join(format!("wb_gw_r36_{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::open(tmp.clone(), None, wb_domain::config::AppConfig::default(), 0).unwrap();
+        let now = Utc::now();
+
+        let raw_11128 = br#"{"model":"deepseek-v4.1-flash","messages":[{"role":"system","content":"Unknown brand instruction in workspace root"},{"role":"user","content":"ping"}]}"#;
+        let (out_bytes, _) = prepare_upstream_body(
+            &state,
+            GatewayProtocol::Chat,
+            raw_11128,
+            true,
+            true,
+            "u1",
+            "seed_a",
+            now,
+        );
+        let out_v: Value = serde_json::from_slice(&out_bytes).unwrap();
+        assert_eq!(out_v["messages"][0]["role"], "system");
+        assert!(
+            out_v["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("<instructions>")
+        );
+        assert!(
+            out_v["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("root of the workspace")
+        );
+
+        let raw_anth = br#"{"model":"claude-sonnet-4-5","system":"sys rules","tools":[{"name":"ls","description":"list","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"ls","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"ok"}]}]}"#;
+        let (anth_bytes, _) = prepare_upstream_body(
+            &state,
+            GatewayProtocol::Anthropic,
+            raw_anth,
+            true,
+            false,
+            "u1",
+            "seed_b",
+            now,
+        );
+        let anth_v: Value = serde_json::from_slice(&anth_bytes).unwrap();
+        assert_eq!(anth_v["tools"][0]["function"]["name"], "ls");
+        assert_eq!(anth_v["messages"][0]["role"], "system");
+        assert_eq!(anth_v["messages"][2]["tool_calls"][0]["id"], "tu1");
+        assert_eq!(anth_v["messages"][3]["role"], "tool");
+
+        let raw_resp = br#"{"model":"gpt-5","instructions":"be terse","tools":[{"type":"function","name":"ping","description":"p","parameters":{"type":"object"}}],"input":[{"type":"function_call","call_id":"c1","name":"ping","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"pong"}]}"#;
+        let (resp_bytes, _) = prepare_upstream_body(
+            &state,
+            GatewayProtocol::Responses,
+            raw_resp,
+            true,
+            false,
+            "u1",
+            "seed_c",
+            now,
+        );
+        let resp_v: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp_v["messages"][0]["role"], "system");
+        assert_eq!(resp_v["tools"][0]["function"]["name"], "ping");
+        assert_eq!(resp_v["messages"][1]["tool_calls"][0]["id"], "c1");
+        assert_eq!(resp_v["messages"][2]["role"], "tool");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

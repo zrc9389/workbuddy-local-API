@@ -96,6 +96,13 @@ const SANITIZE_FEATURES: &[&str] = &[
     "Tokens prefixed with @",
     "identify yourself as",
     "model_identity",
+    "OhMyOpenCode",
+    "Sisyphus-Junior",
+    "You are Cline",
+    "You are Roo",
+    "You are Cursor",
+    "You are OpenCode",
+    "You are Codex",
 ];
 
 const DSH_PATHS_START: &str = "tokens prefixed with @ are paths the user explicitly referenced.";
@@ -153,6 +160,42 @@ fn default_workbuddy_rules() -> Vec<ReplacementRule> {
         ReplacementRule {
             needle: "You are interacting with the user through the DeepSeek Harness".into(),
             replacement: "You are interacting with the user through this interface".into(),
+        },
+        ReplacementRule {
+            needle: "DeepSeek Harness Web GUI".into(),
+            replacement: "web interface".into(),
+        },
+        ReplacementRule {
+            needle: "DeepSeek Harness".into(),
+            replacement: "DeepSeek".into(),
+        },
+        ReplacementRule {
+            needle: "Sisyphus-Junior - Focused executor from OhMyOpenCode".into(),
+            replacement: "Focused task executor".into(),
+        },
+        ReplacementRule {
+            needle: "You are Claude Code".into(),
+            replacement: "You are an AI coding assistant".into(),
+        },
+        ReplacementRule {
+            needle: "You are Cline,".into(),
+            replacement: "You are a helpful coding assistant,".into(),
+        },
+        ReplacementRule {
+            needle: "You are Roo,".into(),
+            replacement: "You are a helpful coding assistant,".into(),
+        },
+        ReplacementRule {
+            needle: "You are Cursor,".into(),
+            replacement: "You are a helpful coding assistant,".into(),
+        },
+        ReplacementRule {
+            needle: "You are OpenCode".into(),
+            replacement: "You are a helpful coding assistant".into(),
+        },
+        ReplacementRule {
+            needle: "You are Codex".into(),
+            replacement: "You are a helpful AI assistant".into(),
         },
         ReplacementRule {
             needle: "You are a coding agent running in the Codex CLI".into(),
@@ -730,6 +773,239 @@ pub fn sanitize_text(text: &str) -> String {
     }
 }
 
+/// 仅用于 `system` / `developer` 消息的独立短语 `workspace[ \t]+root` 改写（对齐 PR #8）。
+pub fn replace_workspace_root_phrase(input: &str) -> String {
+    const W1: &str = "workspace";
+    const W2: &str = "root";
+    const REP: &str = "root of the workspace";
+    if !contains_ascii_ci(input, W1) || !contains_ascii_ci(input, W2) {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    let mut changed = false;
+
+    while let Some(start) = find_ascii_ci(input, search, W1) {
+        let left_ok = start == 0 || !is_re2_word(bytes[start - 1]);
+        let after_w1 = start + W1.len();
+        if left_ok {
+            let mut p = after_w1;
+            while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
+                p += 1;
+            }
+            if p > after_w1
+                && p + W2.len() <= bytes.len()
+                && input[p..p + W2.len()].eq_ignore_ascii_case(W2)
+            {
+                let end = p + W2.len();
+                let right_ok = end == bytes.len() || !is_re2_word(bytes[end]);
+                if right_ok {
+                    out.push_str(&input[cursor..start]);
+                    out.push_str(REP);
+                    cursor = end;
+                    search = end;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        search = after_w1;
+    }
+    if !changed {
+        return input.to_string();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// 兜底品牌名柔化：仅在 `11128` 触发降级搬迁重试时用于 `assistant` / `tools` 残留词。
+fn soften_residual_cli_brands(input: &str) -> String {
+    const PAIRS: &[(&str, &str)] = &[
+        ("claude code", "CLI assistant"),
+        ("codex cli", "CLI assistant"),
+        ("ohmyopencode", "task plugin"),
+        ("deepseek harness", "DeepSeek"),
+    ];
+    let mut cur = input.to_string();
+    let mut any_changed = false;
+    for &(needle, rep) in PAIRS {
+        if !contains_ascii_ci(&cur, needle) {
+            continue;
+        }
+        let mut out = String::with_capacity(cur.len());
+        let mut cursor = 0usize;
+        while let Some(pos) = find_ascii_ci(&cur, cursor, needle) {
+            out.push_str(&cur[cursor..pos]);
+            out.push_str(rep);
+            cursor = pos + needle.len();
+            any_changed = true;
+        }
+        out.push_str(&cur[cursor..]);
+        cur = out;
+    }
+    if any_changed { cur } else { input.to_string() }
+}
+
+const NEUTRAL_SYSTEM_PROMPT: &str = "You are a helpful assistant. Respond in the user's language, follow the user's instructions, and be direct and concise.";
+
+fn extract_message_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| {
+                let obj = p.as_object()?;
+                if obj.get("type").and_then(Value::as_str).unwrap_or("text") == "text" {
+                    obj.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// 当常规脱敏后仍遇到未知新版 CLI 触发 `HTTP 400 + 11128` 时的零丢失自愈方案：
+/// 将全部 `system`/`developer` 内容清洗后搬迁至首条 `user` 消息的 `<instructions>` 块内，
+/// 并在 `messages[0]` 放入极简中性 `system` 提示词；同时柔化 `assistant` 与 `tools` 残留品牌词。
+pub fn relocate_system_to_user_fallback(v: &mut Value) -> bool {
+    let Some(obj) = v.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+        let mut extracted: Vec<String> = Vec::new();
+        let mut kept: Vec<Value> = Vec::with_capacity(msgs.len());
+        let mut had_non_neutral_system = false;
+
+        for mut msg in std::mem::take(msgs) {
+            let role = msg
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if role == "system" || role == "developer" {
+                let raw_text = msg
+                    .get("content")
+                    .map(extract_message_text)
+                    .unwrap_or_default();
+                let trimmed = raw_text.trim();
+                if !trimmed.is_empty() && trimmed != NEUTRAL_SYSTEM_PROMPT {
+                    let cleaned = replace_workspace_root_phrase(&sanitize_text(trimmed));
+                    let softened = soften_residual_cli_brands(&cleaned);
+                    if !softened.trim().is_empty() {
+                        extracted.push(softened);
+                    }
+                    had_non_neutral_system = true;
+                }
+                continue;
+            }
+            if role == "assistant" {
+                if let Some(mobj) = msg.as_object_mut() {
+                    if let Some(content) = mobj.get_mut("content") {
+                        match content {
+                            Value::String(s) => {
+                                let cleaned = soften_residual_cli_brands(&sanitize_text(s));
+                                if cleaned != *s {
+                                    *s = cleaned;
+                                    changed = true;
+                                }
+                            }
+                            Value::Array(parts) => {
+                                for part in parts.iter_mut() {
+                                    if let Some(Value::String(s)) =
+                                        part.as_object_mut().and_then(|p| p.get_mut("text"))
+                                    {
+                                        let cleaned = soften_residual_cli_brands(&sanitize_text(s));
+                                        if cleaned != *s {
+                                            *s = cleaned;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for field in ["reasoning_content", "reasoning"] {
+                        if let Some(Value::String(s)) = mobj.get_mut(field) {
+                            let cleaned = soften_residual_cli_brands(&sanitize_text(s));
+                            if cleaned != *s {
+                                *s = cleaned;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            kept.push(msg);
+        }
+
+        if had_non_neutral_system && !extracted.is_empty() {
+            let block = format!("<instructions>\n{}\n</instructions>\n\n", extracted.join("\n\n"));
+            if let Some(first_user) = kept.iter_mut().find(|m| {
+                m.get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case("user"))
+            }) {
+                if let Some(uobj) = first_user.as_object_mut() {
+                    match uobj.get_mut("content") {
+                        Some(Value::String(s)) => {
+                            *s = format!("{block}{s}");
+                        }
+                        Some(Value::Array(parts)) => {
+                            parts.insert(0, serde_json::json!({"type": "text", "text": block}));
+                        }
+                        _ => {
+                            uobj.insert("content".into(), Value::String(block.trim_end().into()));
+                        }
+                    }
+                }
+            } else {
+                kept.push(serde_json::json!({
+                    "role": "user",
+                    "content": block.trim_end()
+                }));
+            }
+            changed = true;
+        }
+
+        kept.insert(
+            0,
+            serde_json::json!({
+                "role": "system",
+                "content": NEUTRAL_SYSTEM_PROMPT
+            }),
+        );
+        *msgs = kept;
+    }
+
+    if let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools.iter_mut() {
+            if let Some(Value::String(desc)) = tool
+                .as_object_mut()
+                .and_then(|t| t.get_mut("function"))
+                .and_then(Value::as_object_mut)
+                .and_then(|f| f.get_mut("description"))
+            {
+                let cleaned = soften_residual_cli_brands(&sanitize_text(desc));
+                if cleaned != *desc {
+                    *desc = cleaned;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    changed
+}
+
 /// 净化 `messages[]` 中的 `content`（字符串或多模态 text part）、`reasoning_content`、`reasoning` 与 `tool_calls[].function.arguments`。
 pub fn sanitize_messages(val: &mut Value) -> bool {
     let Some(msgs) = val.as_array_mut() else {
@@ -740,10 +1016,20 @@ pub fn sanitize_messages(val: &mut Value) -> bool {
         let Some(obj) = msg.as_object_mut() else {
             continue;
         };
+        let is_system_like = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|r| {
+                let t = r.trim();
+                t.eq_ignore_ascii_case("system") || t.eq_ignore_ascii_case("developer")
+            });
         if let Some(content) = obj.get_mut("content") {
             match content {
                 Value::String(s) => {
-                    let cleaned = sanitize_text(s);
+                    let mut cleaned = sanitize_text(s);
+                    if is_system_like {
+                        cleaned = replace_workspace_root_phrase(&cleaned);
+                    }
                     if cleaned != *s {
                         *s = cleaned;
                         changed = true;
@@ -753,7 +1039,10 @@ pub fn sanitize_messages(val: &mut Value) -> bool {
                     for part in parts.iter_mut() {
                         if let Some(text) = part.as_object_mut().and_then(|p| p.get_mut("text")) {
                             if let Value::String(s) = text {
-                                let cleaned = sanitize_text(s);
+                                let mut cleaned = sanitize_text(s);
+                                if is_system_like {
+                                    cleaned = replace_workspace_root_phrase(&cleaned);
+                                }
                                 if cleaned != *s {
                                     *s = cleaned;
                                     changed = true;
@@ -1084,5 +1373,105 @@ mod tests {
             "You are a helpful AI assistant. Code 11-128."
         );
         assert!(val.get("metadata").is_none());
+    }
+
+    #[test]
+    fn multi_cli_rules_and_longest_match_priority() {
+        assert_eq!(
+            sanitize_text("Sisyphus-Junior - Focused executor from OhMyOpenCode"),
+            "Focused task executor"
+        );
+        assert_eq!(
+            sanitize_text("You are Cline, an automated assistant."),
+            "You are a helpful coding assistant, an automated assistant."
+        );
+        assert_eq!(
+            sanitize_text("You are Roo, a coding agent."),
+            "You are a helpful coding assistant, a coding agent."
+        );
+        assert_eq!(
+            sanitize_text("You are Cursor, an AI editor."),
+            "You are a helpful coding assistant, an AI editor."
+        );
+        assert_eq!(
+            sanitize_text("You are OpenCode, a CLI tool."),
+            "You are a helpful coding assistant, a CLI tool."
+        );
+        assert_eq!(
+            sanitize_text("You are Codex, an engineering agent."),
+            "You are a helpful AI assistant, an engineering agent."
+        );
+        // 独立 DeepSeek Harness 缩为 DeepSeek，但长句优先命中更具体的替换
+        assert_eq!(
+            sanitize_text("Running inside DeepSeek Harness today."),
+            "Running inside DeepSeek today."
+        );
+        assert_eq!(
+            sanitize_text("You are an AI agent powered by DeepSeek Harness."),
+            "You are WorkBuddy, a helpful coding assistant developed by Tencent."
+        );
+    }
+
+    #[test]
+    fn workspace_root_only_rewritten_in_system_or_developer_messages() {
+        let mut val = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "Inspect the workspace root, not workspace roots or myworkspace root."},
+                {"role": "developer", "content": [{"type": "text", "text": "Use workspace\troot path."}]},
+                {"role": "user", "content": "Find files in workspace root."},
+                {"role": "assistant", "content": "Checking workspace root."}
+            ]
+        });
+        assert!(sanitize_messages(val.get_mut("messages").unwrap()));
+        assert_eq!(
+            val["messages"][0]["content"],
+            "Inspect the root of the workspace, not workspace roots or myworkspace root."
+        );
+        assert_eq!(
+            val["messages"][1]["content"][0]["text"],
+            "Use root of the workspace path."
+        );
+        assert_eq!(val["messages"][2]["content"], "Find files in workspace root.");
+        assert_eq!(val["messages"][3]["content"], "Checking workspace root.");
+    }
+
+    #[test]
+    fn relocate_system_to_user_fallback_preserves_instructions_for_string_and_array_users() {
+        let mut v_str = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "Secret CLI rule in workspace root"},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "I am Claude Code."}
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "t", "description": "from OhMyOpenCode"}}
+            ]
+        });
+        assert!(relocate_system_to_user_fallback(&mut v_str));
+        assert_eq!(v_str["messages"][0]["role"], "system");
+        assert_eq!(v_str["messages"][0]["content"], NEUTRAL_SYSTEM_PROMPT);
+        let user_c = v_str["messages"][1]["content"].as_str().unwrap();
+        assert!(user_c.contains("<instructions>"));
+        assert!(user_c.contains("Secret CLI rule in root of the workspace"));
+        assert!(user_c.ends_with("hello"));
+        assert_eq!(v_str["messages"][2]["content"], "I am CLI assistant.");
+        assert_eq!(v_str["tools"][0]["function"]["description"], "from task plugin");
+
+        let mut v_arr = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "Custom rules"},
+                {"role": "user", "content": [{"type": "text", "text": "look"}]}
+            ]
+        });
+        assert!(relocate_system_to_user_fallback(&mut v_arr));
+        assert_eq!(v_arr["messages"][0]["role"], "system");
+        assert_eq!(v_arr["messages"][1]["content"][0]["type"], "text");
+        assert!(
+            v_arr["messages"][1]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Custom rules")
+        );
+        assert_eq!(v_arr["messages"][1]["content"][1]["text"], "look");
     }
 }
