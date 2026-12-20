@@ -1002,6 +1002,117 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
     }
 }
 
+/// 解析模型目录中的上限字符串（如 `"64K"`、`"128k"`、`"1M"`、`"65536"`）为正整数 token 数。
+pub fn parse_catalog_token_limit(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() || s == "-" || s == "--" {
+        return None;
+    }
+    let clean = s.replace([',', ' ', '_'], "").to_ascii_lowercase();
+    if let Some(num) = clean.strip_suffix('m') {
+        let f: f64 = num.parse().ok()?;
+        let val = (f * 1_000_000.0).round() as i64;
+        return (val > 0).then_some(val);
+    }
+    if let Some(num) = clean.strip_suffix('k') {
+        let f: f64 = num.parse().ok()?;
+        let val = (f * 1024.0).round() as i64;
+        return (val > 0).then_some(val);
+    }
+    let val: i64 = clean.parse().ok()?;
+    (val > 0).then_some(val)
+}
+
+fn effort_min_output_budget(effort: &str) -> Option<i64> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => Some(4096),
+        "medium" => Some(6144),
+        "high" => Some(8192),
+        "xhigh" => Some(12288),
+        "max" => Some(16384),
+        _ => None,
+    }
+}
+
+/// 1:1 对齐 Go v3.2.2 `output_budget.go`：补全缺失的目录 `max_tokens` 上限，并在思考开启时按档位抬升过小的 `max_tokens`（不碰 `<16` 探活请求）。
+pub fn ensure_min_output_budget(payload: &mut Value, catalog_max_out: Option<i64>) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let cap = catalog_max_out.filter(|&c| c > 0);
+    if !obj.contains_key("max_tokens") {
+        if let Some(c) = cap {
+            obj.insert("max_tokens".into(), Value::from(c));
+        }
+        return;
+    }
+    let Some(cur) = obj.get("max_tokens").and_then(Value::as_i64) else {
+        return;
+    };
+    if cur < 16 {
+        return;
+    }
+    let thinking_disabled = obj
+        .get("thinking")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"))
+        || obj.get("enable_thinking").and_then(Value::as_bool) == Some(false)
+        || obj
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"));
+    if thinking_disabled {
+        return;
+    }
+    let effort = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(mut floor) = effort_min_output_budget(effort) else {
+        return;
+    };
+    if let Some(c) = cap {
+        if floor > c {
+            floor = c;
+        }
+    }
+    if cur < floor {
+        obj.insert("max_tokens".into(), Value::from(floor));
+    }
+}
+
+/// 对齐 Go v3.2.2 `starved.go`：非流式思考饿死自救时强制关闭 DeepSeek 思考并确保输出预算 >= 4096。
+pub fn force_disable_thinking_for_starved_rescue(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let model = obj.get("model").and_then(Value::as_str).unwrap_or("");
+    let (_, bare) = split_realm_prefix(model);
+    if !bare.trim().to_ascii_lowercase().starts_with("deepseek") {
+        return false;
+    }
+    let already_disabled = obj
+        .get("thinking")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"));
+    if already_disabled {
+        return false;
+    }
+    obj.insert("thinking".into(), json!({"type": "disabled"}));
+    obj.remove("reasoning_effort");
+    obj.remove("reasoningEffort");
+    if let Some(cur) = obj.get("max_tokens").and_then(Value::as_i64) {
+        if (16..4096).contains(&cur) {
+            obj.insert("max_tokens".into(), Value::from(4096));
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1195,5 +1306,35 @@ mod tests {
         assert_eq!(resp["messages"][1]["role"], "assistant");
         assert_eq!(resp["messages"][2]["role"], "tool");
         assert_eq!(resp["messages"][3]["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn output_budget_and_starved_rescue_match_go_semantics() {
+        assert_eq!(parse_catalog_token_limit("64K"), Some(65536));
+        assert_eq!(parse_catalog_token_limit("1M"), Some(1_000_000));
+        assert_eq!(parse_catalog_token_limit("8192"), Some(8192));
+        assert_eq!(parse_catalog_token_limit("-"), None);
+
+        let mut missing = json!({"model": "deepseek-v4.1-flash"});
+        ensure_min_output_budget(&mut missing, Some(32768));
+        assert_eq!(missing["max_tokens"], 32768);
+
+        let mut low_budget = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "high", "max_tokens": 256});
+        ensure_min_output_budget(&mut low_budget, Some(65536));
+        assert_eq!(low_budget["max_tokens"], 8192);
+
+        let mut capped = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "max", "max_tokens": 256});
+        ensure_min_output_budget(&mut capped, Some(10000));
+        assert_eq!(capped["max_tokens"], 10000);
+
+        let mut probe = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "high", "max_tokens": 8});
+        ensure_min_output_budget(&mut probe, Some(65536));
+        assert_eq!(probe["max_tokens"], 8);
+
+        let mut rescue = json!({"model": "deepseek-v4.1-flash", "thinking": {"type": "enabled"}, "reasoning_effort": "high", "max_tokens": 512});
+        assert!(force_disable_thinking_for_starved_rescue(&mut rescue));
+        assert_eq!(rescue["thinking"]["type"], "disabled");
+        assert!(rescue.get("reasoning_effort").is_none());
+        assert_eq!(rescue["max_tokens"], 4096);
     }
 }

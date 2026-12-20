@@ -17,8 +17,9 @@ pub use chrome133::{
 };
 pub use compat::{
     ExplicitRealm, clamp_gpt_min_max_tokens, convert_anthropic_request_to_chat,
-    convert_responses_request_to_chat, ensure_leading_system_message, guard_empty_text_parts,
-    mirror_upstream_reasoning, normalize_deepseek_thinking_and_backfill, normalize_tool_choice,
+    convert_responses_request_to_chat, ensure_leading_system_message, ensure_min_output_budget,
+    force_disable_thinking_for_starved_rescue, guard_empty_text_parts, mirror_upstream_reasoning,
+    normalize_deepseek_thinking_and_backfill, normalize_tool_choice, parse_catalog_token_limit,
     reads_upstream_reasoning, repair_tool_pairing, split_realm_prefix, validate_strict_history,
 };
 
@@ -28,9 +29,9 @@ pub use fingerprint::{
 };
 pub use jsonscan::{JsonFrame, JsonScanner, ScanError, Span, copy_span};
 pub use live_client::{
-    CreditPackage as UpstreamCreditPackage, DEFAULT_CN_BASE, DEFAULT_GLOBAL_BASE,
-    LiveClientError, LiveTaskResult, LiveUpstreamClient, OAuthAccountResult, OAuthStartResult,
-    OAuthTokenResult, TokenResponse, UpstreamModel, UserResource,
+    ChatSessionMeta, CreditPackage as UpstreamCreditPackage, DEFAULT_CN_BASE, DEFAULT_GLOBAL_BASE,
+    HarnessStepTracker, LiveClientError, LiveTaskResult, LiveUpstreamClient, OAuthAccountResult,
+    OAuthStartResult, OAuthTokenResult, TokenResponse, UpstreamModel, UserResource,
 };
 pub use payload::{
     DeidentificationRule, PayloadPolicy, SessionKey, derive_session_key, normalize_payload,

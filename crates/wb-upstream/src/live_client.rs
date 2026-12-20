@@ -53,6 +53,103 @@ pub enum LiveClientError {
     Json(#[from] serde_json::Error),
 }
 
+/// 单次出站 Chat 请求的会话关联元数据（对齐 Go v3.2.2 `ChatMeta`）。
+#[derive(Debug, Clone, Default)]
+pub struct ChatSessionMeta {
+    pub conv_seed: Option<String>,
+    pub suppress_conv_id: bool,
+    pub message_id: String,
+    pub previous_message_id: Option<String>,
+    pub step_index: usize,
+}
+
+const HARNESS_STEP_TTL: Duration = Duration::from_secs(10 * 60);
+const HARNESS_STEP_MAX_ENTRIES: usize = 1024;
+
+#[derive(Debug)]
+struct HarnessStepState {
+    step: usize,
+    last_id: String,
+    at: std::time::Instant,
+}
+
+/// 轮内步序追踪器（对齐 Go v3.2.2 `internal/session/harness.go`：10 分钟 TTL + 1024 容量上限）。
+pub struct HarnessStepTracker {
+    inner: parking_lot::Mutex<(HashMap<String, HarnessStepState>, std::time::Instant)>,
+}
+
+impl Default for HarnessStepTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HarnessStepTracker {
+    pub fn new() -> Self {
+        Self {
+            inner: parking_lot::Mutex::new((HashMap::new(), std::time::Instant::now())),
+        }
+    }
+
+    pub fn next_step(&self, key: &str) -> (usize, Option<String>, String) {
+        let message_id = Uuid::new_v4().simple().to_string();
+        if key.is_empty() {
+            return (0, None, message_id);
+        }
+        let now = std::time::Instant::now();
+        let mut guard = self.inner.lock();
+        let (entries, last_sweep) = &mut *guard;
+        if now.duration_since(*last_sweep) >= Duration::from_secs(60)
+            || entries.len() >= HARNESS_STEP_MAX_ENTRIES
+        {
+            entries.retain(|_, st| now.duration_since(st.at) <= HARNESS_STEP_TTL);
+            if entries.len() >= HARNESS_STEP_MAX_ENTRIES {
+                let target = HARNESS_STEP_MAX_ENTRIES * 3 / 4;
+                let excess = entries.len().saturating_sub(target);
+                if excess > 0 {
+                    let mut oldest: Vec<(String, std::time::Instant)> = entries
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.at))
+                        .collect();
+                    oldest.sort_by_key(|(_, at)| *at);
+                    for (k, _) in oldest.into_iter().take(excess) {
+                        entries.remove(&k);
+                    }
+                }
+            }
+            *last_sweep = now;
+        }
+        let (step, prev_id) = match entries.get(key) {
+            Some(prev) if now.duration_since(prev.at) <= HARNESS_STEP_TTL => {
+                (prev.step + 1, Some(prev.last_id.clone()))
+            }
+            _ => (0, None),
+        };
+        entries.insert(
+            key.to_string(),
+            HarnessStepState {
+                step,
+                last_id: message_id.clone(),
+                at: now,
+            },
+        );
+        (step, prev_id, message_id)
+    }
+}
+
+fn seeded_uuid_v4_like(seed: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(seed.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&h.finalize()[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TokenResponse {
     #[serde(default, alias = "accessToken", alias = "access_token")]
@@ -454,6 +551,34 @@ impl LiveUpstreamClient {
         Pin<Box<dyn Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
         LiveClientError,
     > {
+        self.chat_completions_stream_with_session(
+            base,
+            token,
+            uid,
+            enterprise_id,
+            is_global,
+            body,
+            proxy,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_completions_stream_with_session(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        is_global: bool,
+        body: Vec<u8>,
+        proxy: Option<&str>,
+        session_meta: Option<&ChatSessionMeta>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
+        LiveClientError,
+    > {
         let full = format!("{}/v2/chat/completions", base.trim_end_matches('/'));
         let url = validate_base(&full)?;
         require_proxy_if_remote(&url, proxy)?;
@@ -462,7 +587,7 @@ impl LiveUpstreamClient {
         let host_hdr = host_header_for_url(&url);
         let domain = url.host_str().unwrap_or("www.workbuddy.cn");
         let dp = self.device_profile_for(uid);
-        let headers = build_chat_headers(
+        let headers = build_chat_headers_with_meta(
             &host_hdr,
             domain,
             token,
@@ -471,6 +596,7 @@ impl LiveUpstreamClient {
             is_global,
             body.len(),
             dp.as_ref(),
+            session_meta,
         );
 
         if is_h2 {
@@ -2137,6 +2263,7 @@ fn hex_sha256_prefix(seed: &str, bytes_len: usize) -> String {
 }
 
 /// 1:1 对齐 Go v3.2.2 `nodeChatHeaderOrder` + `officialHeaderSpelling` 构建推理请求头。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_chat_headers(
     host_hdr: &str,
@@ -2148,13 +2275,58 @@ fn build_chat_headers(
     body_len: usize,
     device_profile: Option<&DeviceProfile>,
 ) -> Vec<RawHeader> {
-    let conv_id = Uuid::new_v4().to_string();
-    let msg_id = Uuid::new_v4().simple().to_string();
+    build_chat_headers_with_meta(
+        host_hdr,
+        domain,
+        token,
+        uid,
+        enterprise_id,
+        is_global,
+        body_len,
+        device_profile,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_chat_headers_with_meta(
+    host_hdr: &str,
+    domain: &str,
+    token: &str,
+    uid: &str,
+    enterprise_id: Option<&str>,
+    is_global: bool,
+    body_len: usize,
+    device_profile: Option<&DeviceProfile>,
+    session_meta: Option<&ChatSessionMeta>,
+) -> Vec<RawHeader> {
+    let suppress_conv = session_meta.is_some_and(|m| m.suppress_conv_id);
+    let seed_opt = session_meta
+        .and_then(|m| m.conv_seed.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let conv_id = if suppress_conv {
+        String::new()
+    } else if let Some(seed) = seed_opt {
+        seeded_uuid_v4_like(&format!("{uid}|{seed}"))
+    } else {
+        Uuid::new_v4().to_string()
+    };
+    let msg_id = session_meta
+        .map(|m| m.message_id.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
     let req_id = Uuid::new_v4().simple().to_string();
-    let acp_id = Uuid::new_v4().to_string();
-    let trace_id = hex_sha256_prefix(&format!("wb4:trace:{uid}:{conv_id}"), 16);
+    let acp_id = if let Some(seed) = seed_opt {
+        seeded_uuid_v4_like(&format!("acp|{uid}|{seed}"))
+    } else {
+        Uuid::new_v4().to_string()
+    };
+    let trace_seed = seed_opt.unwrap_or(&conv_id);
+    let trace_id = hex_sha256_prefix(&format!("wb4:trace:{uid}:{trace_seed}"), 16);
     let span_id = hex_sha256_prefix(&format!("wb4:span:{msg_id}"), 8);
-    let parent_span = hex_sha256_prefix(&format!("wb4:pspan:{uid}:{conv_id}"), 8);
+    let parent_span = hex_sha256_prefix(&format!("wb4:pspan:{uid}:{trace_seed}"), 8);
     let priv_data = if is_global || enterprise_id.is_some_and(|s| !s.is_empty()) {
         "true"
     } else {
@@ -2175,7 +2347,11 @@ fn build_chat_headers(
         RawHeader::new("x-stainless-retry-count", "0"),
         RawHeader::new("x-stainless-runtime", "node"),
         RawHeader::new("x-stainless-runtime-version", "v22.21.1"),
-        RawHeader::new("X-Conversation-ID", conv_id.clone()),
+    ];
+    if !suppress_conv {
+        headers.push(RawHeader::new("X-Conversation-ID", conv_id.clone()));
+    }
+    headers.extend([
         RawHeader::new("X-Agent-Purpose", "conversation"),
         RawHeader::new("X-IDE-Type", "WorkBuddy"),
         RawHeader::new("X-IDE-Name", "WorkBuddy"),
@@ -2203,13 +2379,22 @@ fn build_chat_headers(
         RawHeader::new("X-Trace-ID", trace_id),
         RawHeader::new("X-Product", "SaaS"),
         RawHeader::new("User-Agent", wb_client_ua(is_global)),
-    ];
+    ]);
     if let Some(dp) = device_profile {
         headers.push(RawHeader::new("X-Machine-ID", dp.machine_id.clone()));
         headers.push(RawHeader::new("X-Session-ID", dp.session_id.clone()));
     }
+    if let Ok(dev_tok) = std::env::var("WB_DEVICE_TOKEN") {
+        let trimmed = dev_tok.trim();
+        if !trimmed.is_empty() {
+            headers.push(RawHeader::new("X-Device-Token", trimmed.to_string()));
+        }
+    }
     if !token.is_empty() {
         headers.push(RawHeader::new("Authorization", format!("Bearer {token}")));
+        if token.starts_with("ck_") || token.starts_with("pt_") {
+            headers.push(RawHeader::new("X-API-Key", token.to_string()));
+        }
     } else {
         headers.push(RawHeader::new("X-No-Authorization", "true"));
     }
@@ -2218,9 +2403,17 @@ fn build_chat_headers(
     } else {
         headers.push(RawHeader::new("X-No-User-Id", "true"));
     }
-    if !is_global {
-        if let Some(eid) = enterprise_id.filter(|s| !s.is_empty()) {
+    if let Some(eid) = enterprise_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_global {
             headers.push(RawHeader::new("X-Enterprise-Id", eid.to_string()));
+        }
+        if !uid.is_empty() {
+            use base64::Engine as _;
+            let payload = serde_json::json!({"uin": uid, "owner_uin": eid});
+            if let Ok(raw) = serde_json::to_vec(&payload) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+                headers.push(RawHeader::new("X-Userinfo", b64));
+            }
         }
     }
     headers.push(RawHeader::new("X-Client-Version", "5.12.3"));
@@ -2644,5 +2837,52 @@ mod tests {
             evs_done.as_slice(),
             [CanonicalEvent::Finish { reason: FinishReason::Stop }]
         ));
+    }
+
+    #[test]
+    fn session_headers_step_tracker_suppression_and_enterprise_userinfo() {
+        let tracker = HarnessStepTracker::new();
+        let (s0, p0, m0) = tracker.next_step("u1|seed_x");
+        let (s1, p1, m1) = tracker.next_step("u1|seed_x");
+        assert_eq!(s0, 0);
+        assert!(p0.is_none());
+        assert_eq!(s1, 1);
+        assert_eq!(p1.as_deref(), Some(m0.as_str()));
+        assert_ne!(m0, m1);
+
+        let meta1 = ChatSessionMeta {
+            conv_seed: Some("seed_x".into()),
+            suppress_conv_id: false,
+            message_id: m0.clone(),
+            previous_message_id: None,
+            step_index: s0,
+        };
+        let meta2 = ChatSessionMeta {
+            conv_seed: Some("seed_x".into()),
+            suppress_conv_id: false,
+            message_id: m1.clone(),
+            previous_message_id: p1,
+            step_index: s1,
+        };
+        let h1 = build_chat_headers_with_meta("www.workbuddy.cn", "www.workbuddy.cn", "ck_test", "u1", Some("ent99"), false, 10, None, Some(&meta1));
+        let h2 = build_chat_headers_with_meta("www.workbuddy.cn", "www.workbuddy.cn", "ck_test", "u1", Some("ent99"), false, 10, None, Some(&meta2));
+        let get = |hs: &[RawHeader], k: &str| hs.iter().find(|h| h.name == k).map(|h| std::str::from_utf8(&h.value).unwrap().to_string());
+        assert_eq!(get(&h1, "X-Conversation-ID"), get(&h2, "X-Conversation-ID"));
+        assert_eq!(get(&h1, "X-Trace-ID"), get(&h2, "X-Trace-ID"));
+        assert_eq!(get(&h1, "X-Request-ID").as_deref(), Some(m0.as_str()));
+        assert_eq!(get(&h2, "X-Conversation-Message-ID").as_deref(), Some(m1.as_str()));
+        assert_eq!(get(&h1, "X-API-Key").as_deref(), Some("ck_test"));
+        assert!(get(&h1, "X-Userinfo").is_some());
+
+        let meta_sup = ChatSessionMeta {
+            conv_seed: Some("seed_x".into()),
+            suppress_conv_id: true,
+            message_id: "m_sup".into(),
+            previous_message_id: None,
+            step_index: 0,
+        };
+        let hs = build_chat_headers_with_meta("www.workbuddy.cn", "www.workbuddy.cn", "tok", "u1", None, false, 10, None, Some(&meta_sup));
+        assert!(get(&hs, "X-Conversation-ID").is_none());
+        assert!(get(&hs, "baggage").unwrap().contains("codebuddy.session_id=,"));
     }
 }

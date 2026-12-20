@@ -22,12 +22,13 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use wb_engine::pool::RequestProfile;
 use wb_upstream::{
-    CanonicalEvent, FinishReason, GuardedStream, LiveClientError, clamp_gpt_min_max_tokens,
-    convert_anthropic_request_to_chat, convert_responses_request_to_chat, derive_session_key,
-    ensure_leading_system_message, guard_empty_text_parts, normalize_deepseek_thinking_and_backfill,
-    normalize_tool_choice, relocate_system_to_user_fallback, repair_tool_pairing,
-    sanitize_metadata_and_inject_cache_key, sanitize_value, sanitize_workbuddy_body,
-    sse::StreamLimits,
+    CanonicalEvent, ChatSessionMeta, FinishReason, GuardedStream, LiveClientError,
+    clamp_gpt_min_max_tokens, convert_anthropic_request_to_chat,
+    convert_responses_request_to_chat, derive_session_key, ensure_leading_system_message,
+    ensure_min_output_budget, force_disable_thinking_for_starved_rescue, guard_empty_text_parts,
+    normalize_deepseek_thinking_and_backfill, normalize_tool_choice, parse_catalog_token_limit,
+    relocate_system_to_user_fallback, repair_tool_pairing, sanitize_metadata_and_inject_cache_key,
+    sanitize_value, sanitize_workbuddy_body, sse::StreamLimits,
 };
 
 use crate::state::{AppState, RoutingEvent, UsageBucketRecord};
@@ -287,14 +288,20 @@ async fn handle_inference(
     let bare_model = bare_model_ref.to_string();
 
     // 1. 模型策略门禁（model_policy）：禁用模型立即返回 403，不消耗任何账号额度
-    let (model_disabled, catalog_is_global) = {
+    let (model_disabled, catalog_is_global, catalog_max_out) = {
         let rt = state.runtime.read();
         rt.data
             .models
             .iter()
             .find(|m| m.id == bare_model)
-            .map(|m| (m.disabled, m.realm.eq_ignore_ascii_case("Global")))
-            .unwrap_or((false, false))
+            .map(|m| {
+                (
+                    m.disabled,
+                    m.realm.eq_ignore_ascii_case("Global"),
+                    parse_catalog_token_limit(&m.out),
+                )
+            })
+            .unwrap_or((false, false, None))
     };
     if model_disabled {
         return error_resp(
@@ -441,6 +448,19 @@ async fn handle_inference(
                     break;
                 }
             };
+            let step_key = if failover_used {
+                String::new()
+            } else {
+                format!("{}|{conv_seed}", active_acc.uid)
+            };
+            let (step_index, prev_msg_id, msg_id) = state.harness_steps.next_step(&step_key);
+            let session_meta = ChatSessionMeta {
+                conv_seed: (!failover_used).then(|| conv_seed.to_string()),
+                suppress_conv_id: failover_used,
+                message_id: msg_id,
+                previous_message_id: prev_msg_id.clone(),
+                step_index,
+            };
             let (upstream_body, shape_summary) = prepare_upstream_body(
                 &state,
                 protocol,
@@ -449,6 +469,10 @@ async fn handle_inference(
                 fallback_11128_used,
                 &active_acc.uid,
                 conv_seed,
+                step_index,
+                prev_msg_id.as_deref(),
+                catalog_max_out,
+                false,
                 now,
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
@@ -457,7 +481,7 @@ async fn handle_inference(
             ingested.spool_guard.begin_dispatch();
             match state
                 .upstream
-                .chat_completions_stream_with_identity(
+                .chat_completions_stream_with_session(
                     &base,
                     &cred.access_token,
                     &active_acc.uid,
@@ -465,6 +489,7 @@ async fn handle_inference(
                     active_acc.realm == wb_domain::account::AccountRealm::Global,
                     upstream_body,
                     eff_proxy.as_deref(),
+                    Some(&session_meta),
                 )
                 .await
             {
@@ -818,6 +843,7 @@ async fn handle_inference(
         let mut fallback_11128_used = false;
         let mut refreshed_on_401 = false;
         let mut failover_used = false;
+        let mut starved_rescue_used = false;
 
         for attempt in 0..4 {
             let cred = match state.creds.load(&active_acc.uid) {
@@ -841,6 +867,19 @@ async fn handle_inference(
                     break;
                 }
             };
+            let step_key = if failover_used {
+                String::new()
+            } else {
+                format!("{}|{conv_seed}", active_acc.uid)
+            };
+            let (step_index, prev_msg_id, msg_id) = state.harness_steps.next_step(&step_key);
+            let session_meta = ChatSessionMeta {
+                conv_seed: (!failover_used).then(|| conv_seed.to_string()),
+                suppress_conv_id: failover_used,
+                message_id: msg_id,
+                previous_message_id: prev_msg_id.clone(),
+                step_index,
+            };
             let (upstream_body, shape_summary) = prepare_upstream_body(
                 &state,
                 protocol,
@@ -849,6 +888,10 @@ async fn handle_inference(
                 fallback_11128_used,
                 &active_acc.uid,
                 conv_seed,
+                step_index,
+                prev_msg_id.as_deref(),
+                catalog_max_out,
+                starved_rescue_used,
                 now,
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
@@ -857,7 +900,7 @@ async fn handle_inference(
             ingested.spool_guard.begin_dispatch();
             match state
                 .upstream
-                .chat_completions_stream_with_identity(
+                .chat_completions_stream_with_session(
                     &base,
                     &cred.access_token,
                     &active_acc.uid,
@@ -865,6 +908,7 @@ async fn handle_inference(
                     active_acc.realm == wb_domain::account::AccountRealm::Global,
                     upstream_body,
                     eff_proxy.as_deref(),
+                    Some(&session_meta),
                 )
                 .await
             {
@@ -900,6 +944,27 @@ async fn handle_inference(
                         collected.push(CanonicalEvent::Finish {
                             reason: FinishReason::Stop,
                         });
+                    }
+                    // 非流式思考饿死自救（对齐 Go starved.go：每账号每日最多触发 1 次）
+                    if !starved_rescue_used
+                        && bare_model.to_ascii_lowercase().starts_with("deepseek")
+                        && is_non_stream_starved(&collected)
+                    {
+                        let allow_rescue = state.runtime.write().starved_rescue.rescue(
+                            &active_acc.uid,
+                            wb_domain::cst_date(now),
+                            false,
+                            true,
+                        );
+                        if allow_rescue {
+                            tracing::warn!(
+                                uid = %active_acc.uid,
+                                model = %ingested.model,
+                                "non-stream thinking starved (empty content); retrying with thinking disabled"
+                            );
+                            starved_rescue_used = true;
+                            continue;
+                        }
                     }
                     final_events = Some(collected);
                     break;
@@ -1975,6 +2040,31 @@ fn is_client_request_error(status: Option<u16>, _err_msg: &str) -> bool {
     status == Some(400)
 }
 
+fn is_non_stream_starved(events: &[CanonicalEvent]) -> bool {
+    let mut has_text = false;
+    let mut has_tools = false;
+    let mut has_reasoning = false;
+    let mut finish = FinishReason::Stop;
+    for ev in events {
+        match ev {
+            CanonicalEvent::TextDelta { text } if !text.trim().is_empty() => has_text = true,
+            CanonicalEvent::ToolCallDelta { .. } => has_tools = true,
+            CanonicalEvent::ReasoningDelta { text } if !text.trim().is_empty() => has_reasoning = true,
+            CanonicalEvent::Finish { reason } => {
+                if !matches!(reason, FinishReason::Stop) || matches!(finish, FinishReason::Stop) {
+                    finish = reason.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_text || has_tools {
+        return false;
+    }
+    matches!(finish, FinishReason::Length)
+        || (matches!(finish, FinishReason::Stop) && has_reasoning)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_upstream_body(
     state: &AppState,
@@ -1984,6 +2074,10 @@ fn prepare_upstream_body(
     relocate_system_fallback: bool,
     uid: &str,
     conv_seed: &str,
+    step_index: usize,
+    previous_message_id: Option<&str>,
+    catalog_max_out: Option<i64>,
+    starved_rescue_disable_thinking: bool,
     now: chrono::DateTime<Utc>,
 ) -> (Vec<u8>, String) {
     if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
@@ -2032,6 +2126,11 @@ fn prepare_upstream_body(
         repair_tool_pairing(&mut v);
         // DeepSeek 思考开关归一化与多轮 reasoning_content/reasoning 回填
         normalize_deepseek_thinking_and_backfill(&mut v);
+        // 动态目录输出预算补全与高档位下限保护（对齐 Go output_budget.go）
+        ensure_min_output_budget(&mut v, catalog_max_out);
+        if starved_rescue_disable_thinking {
+            let _ = force_disable_thinking_for_starved_rescue(&mut v);
+        }
         // 按 JSON 字段语义安全脱敏（仅改写字符串值，避免破坏数值与键名）
         if sanitize {
             sanitize_value(&mut v);
@@ -2049,7 +2148,7 @@ fn prepare_upstream_body(
         // 剥离客户端 metadata 设备指纹并注入账号隔离的稳定 prompt_cache_key
         sanitize_metadata_and_inject_cache_key(&mut v, uid, conv_seed);
         // 补齐官方 CLI 2.181.0 出站字段（cache_retention / reasoning_summary / extra_vars）
-        apply_official_chat_fields(&mut v, DEFAULT_CLI_VERSION_CN, 0, None);
+        apply_official_chat_fields(&mut v, DEFAULT_CLI_VERSION_CN, step_index, previous_message_id);
         let summary = summarize_request_value(&v);
         let bytes = serde_json::to_vec(&v).unwrap_or_else(|_| raw.to_vec());
         (bytes, summary)
@@ -2805,6 +2904,10 @@ mod tests {
             true,
             "u1",
             "seed_a",
+            1,
+            Some("prev_m"),
+            Some(32768),
+            false,
             now,
         );
         let out_v: Value = serde_json::from_slice(&out_bytes).unwrap();
@@ -2821,6 +2924,13 @@ mod tests {
                 .unwrap()
                 .contains("root of the workspace")
         );
+        assert!(
+            out_v["extra_vars"]["harnessMetadata"]
+                .as_str()
+                .unwrap()
+                .contains("\"stepIndex\":1")
+        );
+        assert_eq!(out_v["max_tokens"], 32768);
 
         let raw_anth = br#"{"model":"claude-sonnet-4-5","system":"sys rules","tools":[{"name":"ls","description":"list","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"ls","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"ok"}]}]}"#;
         let (anth_bytes, _) = prepare_upstream_body(
@@ -2831,6 +2941,10 @@ mod tests {
             false,
             "u1",
             "seed_b",
+            0,
+            None,
+            None,
+            false,
             now,
         );
         let anth_v: Value = serde_json::from_slice(&anth_bytes).unwrap();
@@ -2848,6 +2962,10 @@ mod tests {
             false,
             "u1",
             "seed_c",
+            0,
+            None,
+            None,
+            false,
             now,
         );
         let resp_v: Value = serde_json::from_slice(&resp_bytes).unwrap();
@@ -2857,5 +2975,27 @@ mod tests {
         assert_eq!(resp_v["messages"][2]["role"], "tool");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_non_stream_thinking_starved() {
+        let starved_len = vec![CanonicalEvent::Finish { reason: FinishReason::Length }];
+        assert!(is_non_stream_starved(&starved_len));
+        let starved_stop = vec![
+            CanonicalEvent::ReasoningDelta { text: "thinking...".into() },
+            CanonicalEvent::Finish { reason: FinishReason::Stop },
+        ];
+        assert!(is_non_stream_starved(&starved_stop));
+        let ok_text = vec![
+            CanonicalEvent::ReasoningDelta { text: "thinking...".into() },
+            CanonicalEvent::TextDelta { text: "done".into() },
+            CanonicalEvent::Finish { reason: FinishReason::Stop },
+        ];
+        assert!(!is_non_stream_starved(&ok_text));
+        let ok_tool = vec![
+            CanonicalEvent::ToolCallDelta { index: 0, id: Some("c".into()), name: Some("f".into()), arguments_delta: "{}".into() },
+            CanonicalEvent::Finish { reason: FinishReason::ToolCalls },
+        ];
+        assert!(!is_non_stream_starved(&ok_tool));
     }
 }

@@ -112,20 +112,46 @@ pub struct RequestProfile {
     pub global: bool,
     pub now: DateTime<Utc>,
 }
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AccountPool {
     pub accounts: HashMap<String, AccountRuntime>,
     pub sticky: HashMap<String, (String, DateTime<Utc>)>,
+    /// 粘性会话有效时长（小时），范围 0..=24，0 表示禁用粘性会话。
+    pub sticky_ttl_hours: u32,
     pub free_probe_at: HashMap<String, DateTime<Utc>>,
     /// 条件探索时间戳：key = "{realm}\x1f{model}"，对齐 Go pick.go exploreLast。
     pub explore_last: HashMap<String, DateTime<Utc>>,
     pub cost_explore_events: u64,
 }
+impl Default for AccountPool {
+    fn default() -> Self {
+        Self {
+            accounts: HashMap::new(),
+            sticky: HashMap::new(),
+            sticky_ttl_hours: 12,
+            free_probe_at: HashMap::new(),
+            explore_last: HashMap::new(),
+            cost_explore_events: 0,
+        }
+    }
+}
 impl AccountPool {
+    pub fn set_sticky_ttl_hours(&mut self, hours: u32) {
+        let clamped = hours.min(24);
+        self.sticky_ttl_hours = clamped;
+        if clamped == 0 {
+            self.sticky.clear();
+        }
+    }
+
     pub fn sticky_uid(&self, session: &str, now: DateTime<Utc>) -> Option<&str> {
+        if self.sticky_ttl_hours == 0 {
+            return None;
+        }
+        let ttl = Duration::hours(self.sticky_ttl_hours as i64);
         self.sticky
             .get(session)
-            .filter(|(_, at)| now - *at < Duration::hours(12))
+            .filter(|(_, at)| now - *at < ttl)
             .map(|(u, _)| u.as_str())
     }
 
@@ -284,10 +310,12 @@ impl AccountPool {
         if probe && chosen.free_tier {
             self.free_probe_at.insert(uid.clone(), req.now);
         }
-        if let Some(session) = session {
-            self.sticky
-                .entry(session.to_owned())
-                .or_insert((uid.clone(), req.now));
+        if self.sticky_ttl_hours > 0 {
+            if let Some(session) = session {
+                self.sticky
+                    .entry(session.to_owned())
+                    .or_insert((uid.clone(), req.now));
+            }
         }
         Some(uid)
     }
@@ -415,5 +443,30 @@ mod tests {
         p.accounts.get_mut("paid_acc").unwrap().low_balance_floor = true;
         assert!(!p.accounts["paid_acc"].eligible_for_model(false, "claude-sonnet", t0 + Duration::minutes(3)));
         assert!(p.accounts["paid_acc"].eligible_for_model(false, "gpt-5", t0 + Duration::minutes(3)));
+    }
+
+    #[test]
+    fn sticky_ttl_respects_zero_and_24h_cap() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        assert_eq!(p.sticky_ttl_hours, 12);
+        p.accounts.insert("a".into(), acct("a"));
+        p.sticky.insert("s1".into(), ("a".into(), t0));
+
+        // 24h TTL capped at 24 even if higher value passed
+        p.set_sticky_ttl_hours(48);
+        assert_eq!(p.sticky_ttl_hours, 24);
+        assert_eq!(p.sticky_uid("s1", t0 + Duration::hours(23)), Some("a"));
+        assert_eq!(p.sticky_uid("s1", t0 + Duration::hours(25)), None);
+
+        // 0 disables and clears bindings
+        p.set_sticky_ttl_hours(0);
+        assert!(p.sticky.is_empty());
+        assert_eq!(p.sticky_uid("s1", t0), None);
+        let _ = p.choose(
+            Some("s2"),
+            RequestProfile { bytes: 1, global: false, now: t0 },
+        );
+        assert!(p.sticky.is_empty());
     }
 }

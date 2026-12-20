@@ -392,6 +392,7 @@ mod integration_tests {
             verified_update: base.verified_update.clone(),
             egress_probe: base.egress_probe.clone(),
             conversations: base.conversations.clone(),
+            harness_steps: base.harness_steps.clone(),
         });
         let app = build_main_router(state);
 
@@ -1185,6 +1186,7 @@ mod integration_tests {
             verified_update: base.verified_update.clone(),
             egress_probe: base.egress_probe.clone(),
             conversations: base.conversations.clone(),
+            harness_steps: base.harness_steps.clone(),
         });
         {
             let mut rt = state.runtime.write();

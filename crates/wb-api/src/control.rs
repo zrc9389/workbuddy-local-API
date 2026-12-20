@@ -3503,6 +3503,8 @@ struct UpdateSettingsReq {
     min_disk_free_gb: Option<f64>,
     #[serde(rename = "queueTimeoutSec")]
     queue_timeout_sec: Option<i64>,
+    #[serde(rename = "stickySessionHours")]
+    sticky_session_hours: Option<i64>,
     default_node_id: Option<Option<String>>,
     soft_cooldown: Option<bool>,
     sanitize_fingerprints: Option<bool>,
@@ -3585,6 +3587,14 @@ async fn update_settings(
                     changed_labels.push(format!("排队超时 {}", if nv == 0 { "不限".into() } else { format!("{nv}s") }));
                 }
             }
+            if let Some(v) = body.sticky_session_hours {
+                let nv = v.clamp(0, 24) as u32;
+                if s.sticky_session_hours != nv {
+                    s.sticky_session_hours = nv;
+                    s.app.sticky_session_hours = nv;
+                    changed_labels.push(format!("粘性会话 {}", if nv == 0 { "关闭".into() } else { format!("{nv}h") }));
+                }
+            }
             if let Some(v) = body.default_node_id {
                 if s.default_node_id != v {
                     s.default_node_id = v;
@@ -3648,6 +3658,8 @@ async fn update_settings(
         if threshold_changed {
             rt.reevaluate_low_quota();
         }
+        let eff_sticky_hours = rt.data.settings.sticky_session_hours;
+        rt.pool.set_sticky_ttl_hours(eff_sticky_hours);
         let restart_fields = rt
             .data
             .settings

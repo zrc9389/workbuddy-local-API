@@ -22,7 +22,7 @@ use wb_domain::{
 use wb_egress::{EgressGuard, GuardConfig, InProcessEgress};
 use wb_engine::{
     deletion::DeletionPlan,
-    guards::{RestrictGate, WafIpGate},
+    guards::{RestrictGate, StarvedRescue, WafIpGate},
     pool::{
         AccountPool, AccountRuntime, DisplayStatus as PoolDisplayStatus,
         RoutingStatus as PoolRoutingStatus,
@@ -32,8 +32,8 @@ use wb_engine::{
 };
 use wb_storage::{CredentialFileStore, Repository, SqliteWalStore};
 use wb_upstream::{
-    DEFAULT_CN_BASE, DEFAULT_GLOBAL_BASE, DispatchSpool, LiveUpstreamClient, UserResource,
-    spool::SpoolQuota,
+    DEFAULT_CN_BASE, DEFAULT_GLOBAL_BASE, DispatchSpool, HarnessStepTracker, LiveUpstreamClient,
+    UserResource, spool::SpoolQuota,
 };
 
 use crate::{
@@ -713,6 +713,8 @@ pub struct SettingsRecord {
     pub min_disk_free_gb: f64,
     #[serde(rename = "queueTimeoutSec")]
     pub queue_timeout_sec: u64,
+    #[serde(rename = "stickySessionHours", default = "default_sticky_session_hours")]
+    pub sticky_session_hours: u32,
     pub default_node_id: Option<String>,
     pub soft_cooldown: bool,
     pub sanitize_fingerprints: bool,
@@ -732,6 +734,7 @@ impl SettingsRecord {
             max_concurrent: app.max_concurrent.max(1),
             min_disk_free_gb: 1.0,
             queue_timeout_sec: (app.queue_timeout_ms / 1000).max(1),
+            sticky_session_hours: app.sticky_session_hours.min(24),
             default_node_id: None,
             soft_cooldown: app.soft_cooldown,
             sanitize_fingerprints: app.sanitize_fingerprints,
@@ -747,6 +750,10 @@ impl SettingsRecord {
             revision: self.revision,
         }
     }
+}
+
+fn default_sticky_session_hours() -> u32 {
+    12
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -919,6 +926,7 @@ pub struct ControlRuntime {
     pub pool: AccountPool,
     pub restrict_gate: RestrictGate,
     pub waf_gate: WafIpGate,
+    pub starved_rescue: StarvedRescue,
     pub refresh_queue: RefreshQueue,
     pub daily_plan: Option<DailyPlan>,
     pub deletion_plans: HashMap<String, DeletionPlan>,
@@ -1599,6 +1607,8 @@ impl ControlRuntime {
     }
 
     pub fn sync_account_pool(&mut self) {
+        self.pool
+            .set_sticky_ttl_hours(self.data.settings.sticky_session_hours);
         let mut active_uids = HashSet::with_capacity(self.data.accounts.len());
         let threshold = self.data.settings.threshold;
         for acc in &mut self.data.accounts {
@@ -2112,6 +2122,7 @@ pub struct AppState {
     pub verified_update: Arc<parking_lot::Mutex<Option<UpdateArtifact>>>,
     pub egress_probe: Arc<EgressProbeService>,
     pub conversations: Arc<ConversationStore>,
+    pub harness_steps: Arc<HarnessStepTracker>,
 }
 
 impl AppState {
@@ -2196,6 +2207,7 @@ impl AppState {
             pool: AccountPool::default(),
             restrict_gate: RestrictGate::new(),
             waf_gate: WafIpGate::default(),
+            starved_rescue: StarvedRescue::default(),
             refresh_queue: RefreshQueue::default(),
             daily_plan: None,
             deletion_plans: HashMap::new(),
@@ -2313,6 +2325,7 @@ impl AppState {
             verified_update: Arc::new(parking_lot::Mutex::new(None)),
             egress_probe: Arc::new(EgressProbeService::new()),
             conversations,
+            harness_steps: Arc::new(HarnessStepTracker::new()),
         });
         // 1. 崩溃恢复：继续清理任何因意外中断遗留在 deletion_journal 的待删账号，防止防复活墓碑失效
         state.recover_pending_deletions();
@@ -2902,6 +2915,7 @@ mod state_tests {
             pool: AccountPool::default(),
             restrict_gate: RestrictGate::default(),
             waf_gate: WafIpGate::default(),
+            starved_rescue: StarvedRescue::default(),
             refresh_queue: RefreshQueue::default(),
             daily_plan: None,
             deletion_plans: HashMap::new(),

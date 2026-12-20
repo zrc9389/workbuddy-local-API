@@ -121,7 +121,7 @@
     verTimer: null,
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true,
-      maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60,
+      maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
       autoEndpointUrl: '',
       endpoint: '',
       endpointEditing: false,
@@ -480,6 +480,7 @@
         state.settings.maxConcurrent = st.maxConcurrent ?? state.settings.maxConcurrent;
         state.settings.minDiskFreeGb = st.minDiskFreeGb ?? state.settings.minDiskFreeGb;
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
+        state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
         captureSettingsBaseline();
       }
       lastAccSig = computeAccSig();
@@ -673,6 +674,8 @@
     const minDiskFreeGb = Number((Math.min(50, Math.max(0.5, Number.isFinite(rawDisk) ? rawDisk : 1))).toFixed(1));
     const rawQ = Number(s.queueTimeoutSec);
     const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0 || rawQ >= 120) ? 0 : Math.max(5, Math.round(rawQ));
+    const rawSticky = Number(s.stickySessionHours);
+    const stickySessionHours = Number.isFinite(rawSticky) ? Math.min(24, Math.max(0, Math.round(rawSticky))) : 12;
     return {
       threshold: thr,
       refreshHours: ref,
@@ -680,7 +683,8 @@
       maxBodyMb,
       maxConcurrent,
       minDiskFreeGb,
-      queueTimeoutSec
+      queueTimeoutSec,
+      stickySessionHours
     };
   }
 
@@ -703,7 +707,8 @@
       maxBodyMb: readNum('s-body', state.settings.maxBodyMb),
       maxConcurrent: readNum('s-con', state.settings.maxConcurrent),
       minDiskFreeGb: readNum('s-disk', state.settings.minDiskFreeGb),
-      queueTimeoutSec: readNum('s-queue', state.settings.queueTimeoutSec)
+      queueTimeoutSec: readNum('s-queue', state.settings.queueTimeoutSec),
+      stickySessionHours: readNum('s-sticky', state.settings.stickySessionHours)
     });
   }
 
@@ -2958,7 +2963,8 @@
         { id: 's-body', key: 'maxBodyMb', label: '请求体上限', unit: 'MB', min: 1, max: 128, step: 1, noInf: false },
         { id: 's-con', key: 'maxConcurrent', label: '最大并发流', unit: '个', min: 1, max: 64, step: 1, noInf: false },
         { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
-        { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', unit: '秒', min: 5, max: 120, step: 1, noInf: false }
+        { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
+        { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', unit: '小时', min: 0, max: 24, step: 1, noInf: true, zeroOff: true, span2: true }
       ];
       content = `
         <div class="settings-stack">
@@ -2984,13 +2990,14 @@
               const isInf = !c.noInf && (raw <= 0 || raw >= c.max);
               const sliderVal = c.noInf ? Math.max(c.min, Math.min(c.max, isNaN(raw) ? c.min : raw)) : (isInf ? c.max : raw);
               const pct = (((sliderVal - c.min) / Math.max(0.001, c.max - c.min)) * 100).toFixed(1);
+              const isZeroOff = !!c.zeroOff && sliderVal === 0;
               return `
-                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-no-inf="${c.noInf ? '1' : '0'}">
+                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}${c.span2 ? ';grid-column:1/-1' : ''}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-no-inf="${c.noInf ? '1' : '0'}" data-zero-off="${c.zeroOff ? '1' : '0'}">
                   <div class="limit-tile-top">
                     <div class="limit-tile-title"><span>${c.label}</span></div>
                   </div>
                   <div class="limit-big-wrap">
-                    <div class="limit-big-val" id="${c.id}-disp">${isInf ? INF_SVG : `${sliderVal} <small>${c.unit}</small>`}</div>
+                    <div class="limit-big-val" id="${c.id}-disp">${isInf ? INF_SVG : (isZeroOff ? '已关闭' : `${sliderVal} <small>${c.unit}</small>`)}</div>
                     <div class="limit-num-box">
                       <input id="${c.id}" type="number" min="${c.min}" max="${c.max}" step="${c.step}" value="${sliderVal}" data-limit-input="${c.id}" aria-label="${c.label}">
                     </div>
@@ -5293,8 +5300,9 @@
       rng.style.setProperty('--pct', pct + '%');
     }
     if (noInf) {
-      const clamped = isNaN(num) ? 1 : Math.max(1, num);
-      disp.innerHTML = `${clamped} <small>${tile.dataset.unit}</small>`;
+      const zeroOff = tile.dataset.zeroOff === '1';
+      const clamped = isNaN(num) ? minVal : Math.min(maxVal, Math.max(minVal, num));
+      disp.innerHTML = (zeroOff && clamped === 0) ? '已关闭' : `${clamped} <small>${tile.dataset.unit}</small>`;
       return;
     }
     const isInf = !isNaN(num) && num >= maxVal;
@@ -5469,12 +5477,12 @@
         }).catch(err => failHold(err.message || '模型目录刷新受限'));
       } else if (act === 'reset-basic') {
         state.settings.threshold = 100; state.settings.refreshHours = 12; state.settings.dailyTasks = true;
-        state.settings.maxBodyMb = 16; state.settings.maxConcurrent = 4; state.settings.minDiskFreeGb = 1; state.settings.queueTimeoutSec = 60;
+        state.settings.maxBodyMb = 16; state.settings.maxConcurrent = 4; state.settings.minDiskFreeGb = 1; state.settings.queueTimeoutSec = 60; state.settings.stickySessionHours = 12;
         captureSettingsBaseline();
         if (window.WB_BRIDGE?.isLive) {
           window.WB_BRIDGE.saveSettings({
             threshold: 100, refreshHours: 12, dailyTasks: true,
-            maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60
+            maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12
           }).catch(err => sonner(err.message || '恢复默认落盘失败', 'error'));
         }
         renderSettings();

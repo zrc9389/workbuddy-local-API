@@ -60,6 +60,8 @@ pub struct AppConfig {
     pub logging_enabled: bool,
     #[serde(default)]
     pub retention_window_hours: u32,
+    #[serde(default = "default_sticky_session_hours")]
+    pub sticky_session_hours: u32,
     #[serde(default)]
     pub mobile_listen: Option<String>,
     #[serde(default)]
@@ -81,11 +83,16 @@ impl Default for AppConfig {
             queue_timeout_ms: 30000,
             logging_enabled: true,
             retention_window_hours: 24,
+            sticky_session_hours: default_sticky_session_hours(),
             mobile_listen: None,
             upstream_endpoint: None,
             update: UpdateConfig::default(),
         }
     }
+}
+
+fn default_sticky_session_hours() -> u32 {
+    12
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveConfig {
