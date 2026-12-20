@@ -90,6 +90,7 @@ const SANITIZE_FEATURES: &[&str] = &[
     "You are a coding agent running in the Codex CLI",
     "DeepSeek Harness",
     "You are an AI agent powered by",
+    "You are interacting with the user through",
     "github.com/anthropics/",
     "11128",
     "Tokens prefixed with @",
@@ -144,6 +145,14 @@ fn default_workbuddy_rules() -> Vec<ReplacementRule> {
         ReplacementRule {
             needle: "You are an AI agent powered by DeepSeek Harness".into(),
             replacement: "You are WorkBuddy, a helpful coding assistant developed by Tencent".into(),
+        },
+        ReplacementRule {
+            needle: "You are interacting with the user through the DeepSeek Harness Web GUI".into(),
+            replacement: "You are interacting with the user through the web interface".into(),
+        },
+        ReplacementRule {
+            needle: "You are interacting with the user through the DeepSeek Harness".into(),
+            replacement: "You are interacting with the user through this interface".into(),
         },
         ReplacementRule {
             needle: "You are a coding agent running in the Codex CLI".into(),
@@ -1033,6 +1042,12 @@ mod tests {
         assert_eq!(
             sanitize_text("You are WorkBuddy developed by Tencent."),
             "You are WorkBuddy developed by Tencent."
+        );
+        assert_eq!(
+            sanitize_text(
+                "You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names."
+            ),
+            "You are interacting with the user through the web interface whose URL the runtime context names."
         );
     }
 
