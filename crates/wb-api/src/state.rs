@@ -51,8 +51,148 @@ pub const DELETION_JOURNAL_KV_KEY: &str = "deletion_journal/pending";
 pub const RUNTIME_KV_KEY: &str = "control/runtime_v4";
 pub const MOBILE_DEVICES_KV_KEY: &str = "mobile/devices_v4";
 pub const MAX_LOGS: usize = 1000;
+pub const LOG_RETENTION_HOURS: i64 = 24;
 pub const MAX_ROUTING_RECENT: usize = 30;
 pub const MODEL_REFRESH_COOLDOWN_SECS: i64 = 120;
+
+/// 格式化任务执行耗时（`<1000ms` -> `Nms`，`<60s` -> `X.Ys`，`>=60s` -> `Xm Ys`）。
+pub fn format_elapsed_duration(ms: u128) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", (ms as f64) / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+/// 从 JWT access_token 第二段 payload 无验签提取可能不含星号的身份候选字段。
+pub fn extract_jwt_identity_candidates(access_token: &str) -> Vec<String> {
+    use base64::Engine as _;
+    let Some(payload_b64) = access_token.split('.').nth(1) else {
+        return Vec::new();
+    };
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .ok()
+        .or_else(|| base64::engine::general_purpose::URL_SAFE.decode(payload_b64).ok());
+    let Some(bytes) = decoded else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in [
+        "phone",
+        "mobile",
+        "phone_number",
+        "email",
+        "preferred_username",
+        "username",
+        "nickname",
+        "name",
+    ] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+/// 对仍含星号的账号名生成无星号兜底展示名（绝不返回 `*`）。
+pub fn strip_or_fallback_masked_name(clean: &str, fallback_uid: &str) -> String {
+    let trimmed = clean.trim();
+    if !trimmed.is_empty() && !trimmed.contains('*') {
+        return trimmed.to_string();
+    }
+    if let Some(pos) = trimmed.rfind('*') {
+        let tail: String = trimmed[pos + 1..]
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if tail.len() >= 4 {
+            return format!("WB-{tail}");
+        }
+    }
+    let uid_clean: String = fallback_uid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if uid_clean.is_empty() {
+        "WB-Account".to_string()
+    } else {
+        format!("acc-{uid_clean}")
+    }
+}
+
+/// 统一规范化模型展示名称大小写（保留中文名，英文品牌词与版本号统一驼峰/大写规范）。
+pub fn format_model_display_name(id: &str, raw_name: &str) -> String {
+    let candidate = if !raw_name.trim().is_empty() {
+        raw_name.trim()
+    } else {
+        id.trim()
+    };
+    let stripped = normalize_model_id(candidate);
+    if stripped.is_empty() {
+        return String::new();
+    }
+    if stripped.chars().any(|c| !c.is_ascii()) {
+        return stripped.to_string();
+    }
+    stripped
+        .split('-')
+        .map(|tok| {
+            let low = tok.to_ascii_lowercase();
+            match low.as_str() {
+                "deepseek" => "DeepSeek".to_string(),
+                "glm" => "GLM".to_string(),
+                "kimi" => "Kimi".to_string(),
+                "minimax" => "MiniMax".to_string(),
+                "step" => "Step".to_string(),
+                "claude" => "Claude".to_string(),
+                "gpt" => "GPT".to_string(),
+                "gemini" => "Gemini".to_string(),
+                "qwen" => "Qwen".to_string(),
+                "o1" => "O1".to_string(),
+                "o3" => "O3".to_string(),
+                "o4" => "O4".to_string(),
+                "auto" => "Auto".to_string(),
+                "flash" => "Flash".to_string(),
+                "pro" => "Pro".to_string(),
+                "max" => "Max".to_string(),
+                "mini" => "Mini".to_string(),
+                "lite" => "Lite".to_string(),
+                "plus" => "Plus".to_string(),
+                "turbo" => "Turbo".to_string(),
+                "lkeap" => "LKEAP".to_string(),
+                "thinking" => "Thinking".to_string(),
+                "reasoner" => "Reasoner".to_string(),
+                "coder" => "Coder".to_string(),
+                "vision" => "Vision".to_string(),
+                "sonnet" => "Sonnet".to_string(),
+                "opus" => "Opus".to_string(),
+                "haiku" => "Haiku".to_string(),
+                _ => {
+                    let bytes = low.as_bytes();
+                    if bytes.len() >= 2
+                        && matches!(bytes[0], b'v' | b'r' | b'k' | b'm')
+                        && bytes[1].is_ascii_digit()
+                    {
+                        let mut chs = low.chars();
+                        if let Some(first) = chs.next() {
+                            return format!("{}{}", first.to_ascii_uppercase(), chs.as_str());
+                        }
+                    }
+                    tok.to_string()
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
 
 /// 规范化账号展示名称：剥离国际区号前缀（如 +852/+86/+81/0086 等），完整保留星号脱敏主体。
 pub fn normalize_account_name(raw: &str) -> String {
@@ -124,7 +264,7 @@ pub fn normalize_account_name(raw: &str) -> String {
     after_plus.trim().to_string()
 }
 
-/// 从多个候选标识字段中优先挑选不含星号（`*`）的完整名称，避免导入或 OAuth 时误用上游脱敏昵称。
+/// 从多个候选标识字段中优先挑选不含星号（`*`）的完整名称；若全含星号则生成无星号兜底名。
 pub fn pick_preferred_account_name(candidates: &[Option<&str>], fallback: &str) -> String {
     let mut first_non_empty: Option<String> = None;
     for raw_opt in candidates {
@@ -142,7 +282,10 @@ pub fn pick_preferred_account_name(candidates: &[Option<&str>], fallback: &str) 
             first_non_empty = Some(clean);
         }
     }
-    first_non_empty.unwrap_or_else(|| fallback.to_string())
+    match first_non_empty {
+        Some(masked) => strip_or_fallback_masked_name(&masked, fallback),
+        None => strip_or_fallback_masked_name("", fallback),
+    }
 }
 
 pub fn cst_now_dt(now: DateTime<Utc>) -> DateTime<Utc> {
@@ -423,7 +566,7 @@ impl ManagedAccount {
         if was_known {
             if let Some(prev) = prev_credits {
                 let delta = res.credits - prev;
-                if delta > 0.01 && delta < 50_000.0 {
+                if delta >= 1.0 && delta < 50_000.0 {
                     self.today_bonus = ((self.today_bonus + delta) * 100.0).round() / 100.0;
                 }
             }
@@ -806,6 +949,12 @@ pub struct SettingsRecord {
     pub queue_timeout_sec: u64,
     #[serde(rename = "stickySessionHours", default = "default_sticky_session_hours")]
     pub sticky_session_hours: u32,
+    #[serde(rename = "autoFailoverRetries", default = "default_auto_failover_retries")]
+    pub auto_failover_retries: u8,
+    #[serde(rename = "autoRepairContext", default = "default_true")]
+    pub auto_repair_context: bool,
+    #[serde(rename = "starvedRescue", default = "default_true")]
+    pub starved_rescue: bool,
     pub default_node_id: Option<String>,
     pub soft_cooldown: bool,
     pub sanitize_fingerprints: bool,
@@ -826,6 +975,9 @@ impl SettingsRecord {
             min_disk_free_gb: 1.0,
             queue_timeout_sec: (app.queue_timeout_ms / 1000).max(1),
             sticky_session_hours: app.sticky_session_hours.min(24),
+            auto_failover_retries: 2,
+            auto_repair_context: true,
+            starved_rescue: true,
             default_node_id: None,
             soft_cooldown: app.soft_cooldown,
             sanitize_fingerprints: app.sanitize_fingerprints,
@@ -845,6 +997,14 @@ impl SettingsRecord {
 
 fn default_sticky_session_hours() -> u32 {
     12
+}
+
+fn default_auto_failover_retries() -> u8 {
+    2
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1127,10 +1287,13 @@ impl ControlRuntime {
     }
 
     pub fn sort_logs(&mut self, now: DateTime<Utc>) {
-        // 移除历史遗留噪音日志（刷新快照、完整性校验通过、空测速、模型探针），并统一归一化分类标签
+        let cutoff = now - chrono::Duration::hours(LOG_RETENTION_HOURS);
+        // 严格仅保留 24 小时内日志（有效置顶汇总日志除外），同时移除历史遗留噪音日志
         self.data.logs.retain(|e| {
             let m = e.msg.as_str();
-            !m.contains("本地快照刷新完成")
+            let keep_time = e.created_at >= cutoff || is_active_pinned(e, now);
+            keep_time
+                && !m.contains("本地快照刷新完成")
                 && !m.contains("运行完整性校验通过")
                 && !m.contains("节点并发测速完成 · 正常 0 / 超时 0")
                 && !m.contains("模型探针校验完成")
@@ -1508,7 +1671,7 @@ impl ControlRuntime {
             let has_slots = !t.schedule_slots.is_empty();
             let eff_done = if has_slots { done_slots } else { t.processed };
             let eff_fail = if has_slots {
-                failed_slots + isolated_slots
+                failed_slots
             } else {
                 t.fail
             };
@@ -1525,10 +1688,10 @@ impl ControlRuntime {
             t.disabled_count = disabled_slots;
             let total = t
                 .total
-                .max(eff_done + eff_fail + eff_skip + disabled_slots + waiting_claim_slots + planned_pending_slots)
+                .max(eff_done + eff_fail + isolated_slots + eff_skip + disabled_slots + waiting_claim_slots + planned_pending_slots)
                 .max(default_total);
             t.total = total;
-            let terminal = (eff_done + eff_fail + eff_skip + disabled_slots).min(total);
+            let terminal = (eff_done + eff_fail + isolated_slots + eff_skip + disabled_slots).min(total);
             let pending = total
                 .saturating_sub(terminal)
                 .max(planned_pending_slots + waiting_claim_slots);
@@ -2087,7 +2250,11 @@ impl ControlRuntime {
 pub fn normalize_model_id(raw: &str) -> &str {
     let trimmed = raw.trim();
     for prefix in ["cn:", "global:", "intl:"] {
-        if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if trimmed.len() > prefix.len()
+            && trimmed
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
             return &trimmed[prefix.len()..];
         }
     }
@@ -2099,7 +2266,11 @@ pub fn normalize_model_id(raw: &str) -> &str {
 pub fn canonical_model_key(raw: &str, default_realm: &str) -> (&'static str, String) {
     let trimmed = raw.trim();
     for (prefix, realm) in [("global:", "GLOBAL"), ("intl:", "GLOBAL"), ("cn:", "CN")] {
-        if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if trimmed.len() > prefix.len()
+            && trimmed
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
             return (realm, trimmed[prefix.len()..].trim().to_string());
         }
     }
@@ -2319,6 +2490,12 @@ impl AppState {
             runtime.rebuild_schedule_slots(now);
         }
         runtime.evaluate_task_windows(now);
+        for m in &mut runtime.data.models {
+            let norm = format_model_display_name(&m.id, &m.name);
+            if !norm.is_empty() {
+                m.name = norm;
+            }
+        }
         runtime.sort_models_by_usage();
         runtime.sort_logs(now);
         let missing_any_slot = runtime.data.accounts.iter().any(|a| {
@@ -2978,6 +3155,70 @@ mod state_tests {
             pick_preferred_account_name(&[Some("852****5764"), Some("user@example.com")], "uid1"),
             "user@example.com"
         );
+        // 全含星号时绝不返回星号
+        let no_star = pick_preferred_account_name(&[Some("852****5764")], "47e68d51-bd16");
+        assert!(!no_star.contains('*'));
+        assert_eq!(no_star, "WB-5764");
+        let uid_fb = pick_preferred_account_name(&[Some("****")], "47e68d51-bd16");
+        assert!(!uid_fb.contains('*'));
+        assert_eq!(uid_fb, "acc-47e68d51");
+        assert_eq!(format_model_display_name("deepseek-r1", "deepseek-r1"), "DeepSeek-R1");
+        assert_eq!(format_model_display_name("glm-5.4", "glm-5.4"), "GLM-5.4");
+        assert_eq!(format_model_display_name("balanced-model", "均衡"), "均衡");
+        assert_eq!(format_elapsed_duration(420), "420ms");
+        assert_eq!(format_elapsed_duration(2340), "2.3s");
+        assert_eq!(format_elapsed_duration(125_000), "2m 5s");
+    }
+
+    #[test]
+    fn logs_retain_only_24_hours_except_active_pinned() {
+        let now = Utc::now();
+        let mut rt = ControlRuntime {
+            data: PersistedRuntime::default_with_config(AppConfig::default(), 27864),
+            pool: AccountPool::default(),
+            restrict_gate: RestrictGate::default(),
+            waf_gate: WafIpGate::default(),
+            starved_rescue: StarvedRescue::default(),
+            refresh_queue: RefreshQueue::default(),
+            daily_plan: None,
+            deletion_plans: HashMap::new(),
+            oauth_sessions: HashMap::new(),
+            host_history: HostHistory::default(),
+            recent_req_timestamps: VecDeque::new(),
+            last_cst_day: cst_date(now),
+            active_streams: 0,
+            log_seq: 1,
+            local_node_proxies: HashMap::new(),
+        };
+        let old = LogEntry {
+            id: "OLD-1".into(),
+            time: "12-17 00:00:00".into(),
+            created_at: now - chrono::Duration::hours(25),
+            level: "INFO".into(),
+            log_type: "系统".into(),
+            category: "系统".into(),
+            kind: "system".into(),
+            pinned: false,
+            msg: "expired log".into(),
+            message: "expired log".into(),
+            status: "完成".into(),
+            tone: "s0".into(),
+            detail: String::new(),
+            extra: Vec::new(),
+        };
+        let fresh = LogEntry {
+            id: "NEW-1".into(),
+            created_at: now - chrono::Duration::hours(2),
+            msg: "fresh log".into(),
+            message: "fresh log".into(),
+            ..old.clone()
+        };
+        rt.data.logs.clear();
+        rt.data.logs.push_back(old);
+        rt.data.logs.push_back(fresh);
+        rt.sort_logs(now);
+        assert_eq!(rt.data.logs.len(), 1);
+        assert_eq!(rt.data.logs[0].id, "NEW-1");
     }
 
     #[test]

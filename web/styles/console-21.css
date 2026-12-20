@@ -56,8 +56,8 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; scrollbar-width: none; -ms-overflow-style: none; }
-html { height: 100%; overflow-y: auto; scrollbar-width: none; -ms-overflow-style: none; }
-body { height: 100%; }
+html { min-height: 100%; scrollbar-width: none; -ms-overflow-style: none; }
+body { min-height: 100%; }
 body {
   margin: 0;
   font: 13.5px/1.55 var(--sans);
@@ -804,8 +804,27 @@ svg.fx-svg-redraw {
 .task-title-line h3 { font-size: 16px; font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .task-ratio { font: 600 13px var(--mono); color: var(--ink-2); flex-shrink: 0; }
 .task-live-strip { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 10px; background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border); font-size: 12px; color: var(--ink-2); }
-.task-live-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
-.task-live-acc b { display: inline-block; color: var(--ink); }
+.task-live-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; flex: 1; }
+.task-live-acc { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; white-space: nowrap; line-height: 1.4; }
+.task-live-acc b { display: inline-block; vertical-align: middle; line-height: 1.4; color: var(--ink); min-width: 0; }
+.hold-btn.hold-btn-sm {
+  height: 28px; width: 108px; min-width: 108px; max-width: 108px; padding: 0 9px;
+  font-size: 11.5px; gap: 5px; grid-template-columns: 14px 1fr;
+}
+.hold-btn.hold-btn-sm .hold-ring { width: 13px; height: 13px; }
+.tq-win-tabs { display: inline-flex; align-items: center; gap: 4px; }
+.tq-win-tab {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border-radius: var(--r-sm);
+  font-size: 11.5px; font-weight: 500; color: var(--muted); border: 1px solid transparent;
+  transition: color 0.16s ease, background 0.16s ease, border-color 0.16s ease; white-space: nowrap;
+}
+.tq-win-tab:hover { color: var(--ink-2); background: rgba(255,255,255,0.03); }
+.tq-win-tab.on { color: var(--ink); background: var(--bg); border-color: var(--border-strong); font-weight: 600; }
+.timeline-fill.is-clickable, .timeline-recover.is-clickable { cursor: pointer; }
+.timeline-fill.is-selected { box-shadow: 0 0 0 1.5px rgba(240, 239, 233, 0.95), 0 0 12px rgba(240, 239, 233, 0.25); }
+.timeline-recover.is-selected { box-shadow: 0 0 0 1.5px rgba(107, 155, 210, 0.95), 0 0 12px rgba(107, 155, 210, 0.35); border-style: solid; }
+.ver-grid > section { min-width: 0; overflow: hidden; }
+.set-switches-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .task-live-acc b.tick-roll { animation: tickRoll 0.36s var(--spring) both; }
 @keyframes tickRoll { 0% { opacity: 0; transform: translateY(8px); } 100% { opacity: 1; transform: translateY(0); } }
 .slot-roll-wrap { display: inline-grid; vertical-align: bottom; overflow: hidden; height: 1.38em; line-height: 1.38em; position: relative; }
@@ -1064,12 +1083,12 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .limit-num-box input { border: 0; outline: none; background: none; width: 100%; text-align: right; color: var(--ink); font: 550 12.5px var(--mono); }
 .dropzone { border: 1px dashed var(--border-strong); border-radius: var(--r-card); padding: 26px 18px; text-align: center; background: var(--bg); cursor: pointer; display: grid; place-items: center; gap: 8px; transition: border-color 0.18s, background 0.18s; }
 .dropzone:hover, .dropzone.dragover { border-color: var(--ink); background: var(--surface-2); }
-.ver-tabs { display: flex; gap: 6px; flex-wrap: nowrap; overflow-x: auto; margin-bottom: 14px; scrollbar-width: none; -ms-overflow-style: none; padding-bottom: 2px; }
+.ver-tabs { display: flex; gap: 6px; flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; margin-bottom: 14px; scrollbar-width: none; -ms-overflow-style: none; padding-bottom: 2px; min-width: 0; max-width: 100%; }
 .ver-tabs::-webkit-scrollbar { display: none; }
 .ver-tab, .ver-tab-btn { flex: none; padding: 6px 12px; border-radius: var(--r-sm); font: 550 12px var(--mono); color: var(--muted); background: var(--bg); border: 1px solid var(--border); transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease; white-space: nowrap; }
 .ver-tab:hover, .ver-tab-btn:hover { color: var(--ink); border-color: var(--border-strong); }
 .ver-tab.on, .ver-tab-btn.on { color: var(--primary-ink); background: var(--primary-bg); border-color: var(--primary-bg); }
-.ver-detail-box { min-height: 240px; max-height: 288px; overflow-y: auto; scrollbar-width: none; -ms-overflow-style: none; padding: 16px; border-radius: var(--r-md); background: var(--bg); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
+.ver-detail-box { min-height: 240px; max-height: 340px; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-width: none; -ms-overflow-style: none; padding: 16px; border-radius: var(--r-md); background: var(--bg); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .ver-detail-box::-webkit-scrollbar { display: none; }
 /* 版本检查/更新操作行与整行变形进度条 */
 .ver-main-card { position: relative; overflow: hidden; }
@@ -1406,8 +1425,7 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .sub-link-bar { flex-wrap: nowrap; }
 .sub-link-pills { scrollbar-width: none; -ms-overflow-style: none; flex: 1; min-width: 0; }
 .sub-link-pills::-webkit-scrollbar { display: none; }
-.drawer-head h2 { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: clip; }
-.drawer-head-left > div { min-width: 0; flex: 1; }
+.drawer-head h2 { white-space: nowrap; flex-shrink: 0; overflow: visible; }
 .pts-drawer-chart-wrap .chart-axis { gap: 4px; }
 .pts-drawer-chart-wrap .chart-axis span { font-size: 10px; }
 .log-msg { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: clip; }
@@ -1446,11 +1464,7 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 /* ==========================================================================
    Rich Workbench Drawer, Command Palette, Login, Tooltip & Sonner Stack
    ========================================================================== */
-html.drawer-open,
-body.drawer-open,
-html:has(dialog#drawer[open]),
-body:has(dialog#drawer[open]) {
-  overflow: hidden !important;
+body.drawer-open {
   overscroll-behavior: none !important;
 }
 dialog#drawer {

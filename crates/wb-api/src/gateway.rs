@@ -402,11 +402,13 @@ async fn handle_inference(
                 "当前无可用健康账号（生产模式 fail-closed，不返回模拟结果）",
             );
         };
-        let (override_ep, sanitize_fp) = {
+        let (override_ep, sanitize_fp, auto_repair_ctx, max_failovers) = {
             let rt = state.runtime.read();
             (
                 rt.data.settings.app.upstream_endpoint.clone(),
                 rt.data.settings.sanitize_fingerprints,
+                rt.data.settings.auto_repair_context,
+                rt.data.settings.auto_failover_retries.min(3) as usize,
             )
         };
         let raw_payload = match load_ingested_payload(&ingested).await {
@@ -427,20 +429,22 @@ async fn handle_inference(
         let conv_seed = session_hint.as_deref().unwrap_or(&req_id);
         let mut fallback_11128_used = false;
         let mut refreshed_on_401 = false;
-        let mut failover_used = false;
+        let mut failover_count = 0usize;
+        let max_attempts = max_failovers + 3;
 
-        for attempt in 0..4 {
+        for attempt in 0..max_attempts {
+            let failover_used = failover_count > 0;
             let cred = match state.creds.load(&active_acc.uid) {
                 Ok(Some(c)) if !c.access_token.is_empty() => c,
                 _ => {
                     last_err = Some((None, format!("账号 {} 缺少有效访问令牌", active_acc.uid)));
-                    if !failover_used {
+                    if failover_count < max_failovers {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
-                            failover_used = true;
+                            failover_count += 1;
                             refreshed_on_401 = false;
                             continue;
                         }
@@ -473,6 +477,7 @@ async fn handle_inference(
                 prev_msg_id.as_deref(),
                 catalog_max_out,
                 false,
+                auto_repair_ctx,
                 now,
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
@@ -503,7 +508,7 @@ async fn handle_inference(
                         Some(Err(err)) => {
                             record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, None, &err.to_string());
                             last_err = Some((Some(502), format!("上游流式首帧异常: {err}")));
-                            if !failover_used {
+                            if failover_count < max_failovers {
                                 if let Some(next_acc) = pick_failover_account(
                                     &state,
                                     &active_acc.uid,
@@ -512,7 +517,7 @@ async fn handle_inference(
                                 ) {
                                     failover_from = Some(active_acc.name.clone());
                                     active_acc = next_acc;
-                                    failover_used = true;
+                                    failover_count += 1;
                                     refreshed_on_401 = false;
                                     continue;
                                 }
@@ -599,13 +604,13 @@ async fn handle_inference(
                     );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
                     let retryable = matches!(status_opt, None | Some(401) | Some(429) | Some(500..=599));
-                    if !failover_used && retryable {
+                    if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
-                            failover_used = true;
+                            failover_count += 1;
                             refreshed_on_401 = false;
                             continue;
                         }
@@ -821,11 +826,14 @@ async fn handle_inference(
                 "当前无可用健康账号（生产模式 fail-closed，不返回模拟结果）",
             );
         };
-        let (override_ep, sanitize_fp) = {
+        let (override_ep, sanitize_fp, auto_repair_ctx, starved_rescue_on, max_failovers) = {
             let rt = state.runtime.read();
             (
                 rt.data.settings.app.upstream_endpoint.clone(),
                 rt.data.settings.sanitize_fingerprints,
+                rt.data.settings.auto_repair_context,
+                rt.data.settings.starved_rescue,
+                rt.data.settings.auto_failover_retries.min(3) as usize,
             )
         };
         let raw_payload = match load_ingested_payload(&ingested).await {
@@ -842,10 +850,12 @@ async fn handle_inference(
         let conv_seed = session_hint.as_deref().unwrap_or(&req_id);
         let mut fallback_11128_used = false;
         let mut refreshed_on_401 = false;
-        let mut failover_used = false;
+        let mut failover_count = 0usize;
         let mut starved_rescue_used = false;
+        let max_attempts = max_failovers + 3;
 
-        for attempt in 0..4 {
+        for attempt in 0..max_attempts {
+            let failover_used = failover_count > 0;
             let cred = match state.creds.load(&active_acc.uid) {
                 Ok(Some(c)) if !c.access_token.is_empty() => c,
                 _ => {
@@ -853,13 +863,13 @@ async fn handle_inference(
                         None,
                         format!("账号 {} 缺少有效访问令牌", active_acc.uid),
                     ));
-                    if !failover_used {
+                    if failover_count < max_failovers {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
-                            failover_used = true;
+                            failover_count += 1;
                             refreshed_on_401 = false;
                             continue;
                         }
@@ -892,6 +902,7 @@ async fn handle_inference(
                 prev_msg_id.as_deref(),
                 catalog_max_out,
                 starved_rescue_used,
+                auto_repair_ctx,
                 now,
             );
             let base = active_acc.upstream_base(override_ep.as_deref());
@@ -927,13 +938,13 @@ async fn handle_inference(
                     if let Some(err_msg) = stream_err {
                         record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, None, &err_msg);
                         last_err = Some((Some(502), format!("上游流式读取异常: {err_msg}")));
-                        if !failover_used {
+                        if failover_count < max_failovers {
                             if let Some(next_acc) =
                                 pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                             {
                                 failover_from = Some(active_acc.name.clone());
                                 active_acc = next_acc;
-                                failover_used = true;
+                                failover_count += 1;
                                 refreshed_on_401 = false;
                                 continue;
                             }
@@ -946,7 +957,8 @@ async fn handle_inference(
                         });
                     }
                     // 非流式思考饿死自救（对齐 Go starved.go：每账号每日最多触发 1 次）
-                    if !starved_rescue_used
+                    if starved_rescue_on
+                        && !starved_rescue_used
                         && bare_model.to_ascii_lowercase().starts_with("deepseek")
                         && is_non_stream_starved(&collected)
                     {
@@ -1035,13 +1047,13 @@ async fn handle_inference(
                     );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
                     let retryable = matches!(status_opt, None | Some(401) | Some(429) | Some(500..=599));
-                    if !failover_used && retryable {
+                    if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
-                            failover_used = true;
+                            failover_count += 1;
                             refreshed_on_401 = false;
                             continue;
                         }
@@ -2113,6 +2125,7 @@ fn prepare_upstream_body(
     previous_message_id: Option<&str>,
     catalog_max_out: Option<i64>,
     starved_rescue_disable_thinking: bool,
+    auto_repair_context: bool,
     now: chrono::DateTime<Utc>,
 ) -> (Vec<u8>, String) {
     if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
@@ -2157,8 +2170,10 @@ fn prepare_upstream_body(
         normalize_tool_choice(&mut v);
         // 上游 role 白名单不含 developer（会返回 HTTP 400 code 11128），统一归一为 system
         normalize_upstream_messages(&mut v);
-        // 工具调用配对三步自愈（合并相邻/重排打断块/裁剪孤儿，防 11148）
-        repair_tool_pairing(&mut v);
+        // 工具调用配对三步自愈（受 settings.autoRepairContext 控制）
+        if auto_repair_context {
+            repair_tool_pairing(&mut v);
+        }
         // DeepSeek 思考开关归一化与多轮 reasoning_content/reasoning 回填
         normalize_deepseek_thinking_and_backfill(&mut v);
         // 动态目录输出预算补全与高档位下限保护（对齐 Go output_budget.go）
@@ -2175,7 +2190,9 @@ fn prepare_upstream_body(
             relocate_system_to_user_fallback(&mut v);
         }
         // 国际版 workbuddy.ai 强制首条为 system，否则 11128
-        ensure_leading_system_message(&mut v);
+        if auto_repair_context {
+            ensure_leading_system_message(&mut v);
+        }
         // 修补空 text 段（防 11151）
         guard_empty_text_parts(&mut v);
         // 多模型家族（Kimi/GLM/MiniMax/MiMo/Step/Space-Bunny）历史思考字段镜像：reasoning_content -> reasoning
@@ -2986,6 +3003,7 @@ mod tests {
             Some("prev_m"),
             Some(32768),
             false,
+            true,
             now,
         );
         let out_v: Value = serde_json::from_slice(&out_bytes).unwrap();
@@ -3023,6 +3041,7 @@ mod tests {
             None,
             None,
             false,
+            true,
             now,
         );
         let anth_v: Value = serde_json::from_slice(&anth_bytes).unwrap();
@@ -3044,6 +3063,7 @@ mod tests {
             None,
             None,
             false,
+            true,
             now,
         );
         let resp_v: Value = serde_json::from_slice(&resp_bytes).unwrap();

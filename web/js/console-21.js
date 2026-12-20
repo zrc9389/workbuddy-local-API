@@ -121,6 +121,7 @@
     logCat: 'all',
     logQuery: '',
     rtFeedSig: '',
+    travelWinMode: 'auto',
     settingsTab: 'basic',
     settingsDirty: false,
     settingsBaseline: null,
@@ -128,6 +129,7 @@
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true,
       maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
+      autoFailoverRetries: 2, soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
       autoEndpointUrl: '',
       endpoint: '',
       endpointEditing: false,
@@ -562,6 +564,11 @@
         state.settings.minDiskFreeGb = st.minDiskFreeGb ?? state.settings.minDiskFreeGb;
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
+        if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
+        if (st.soft_cooldown != null) state.settings.soft_cooldown = !!st.soft_cooldown;
+        if (st.autoRepairContext != null) state.settings.autoRepairContext = !!st.autoRepairContext;
+        if (st.starvedRescue != null) state.settings.starvedRescue = !!st.starvedRescue;
+        if (st.logging_enabled != null) state.settings.logging_enabled = !!st.logging_enabled;
         captureSettingsBaseline();
       }
       lastAccSig = computeAccSig();
@@ -757,6 +764,8 @@
     const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0 || rawQ >= 120) ? 0 : Math.max(5, Math.round(rawQ));
     const rawSticky = Number(s.stickySessionHours);
     const stickySessionHours = Number.isFinite(rawSticky) ? Math.min(24, Math.max(0, Math.round(rawSticky))) : 12;
+    const rawRetry = Number(s.autoFailoverRetries);
+    const autoFailoverRetries = Number.isFinite(rawRetry) ? Math.min(3, Math.max(0, Math.round(rawRetry))) : 2;
     return {
       threshold: thr,
       refreshHours: ref,
@@ -765,7 +774,12 @@
       maxConcurrent,
       minDiskFreeGb,
       queueTimeoutSec,
-      stickySessionHours
+      stickySessionHours,
+      autoFailoverRetries,
+      soft_cooldown: s.soft_cooldown !== false,
+      autoRepairContext: s.autoRepairContext !== false,
+      starvedRescue: s.starvedRescue !== false,
+      logging_enabled: s.logging_enabled !== false
     };
   }
 
@@ -789,7 +803,12 @@
       maxConcurrent: readNum('s-con', state.settings.maxConcurrent),
       minDiskFreeGb: readNum('s-disk', state.settings.minDiskFreeGb),
       queueTimeoutSec: readNum('s-queue', state.settings.queueTimeoutSec),
-      stickySessionHours: readNum('s-sticky', state.settings.stickySessionHours)
+      stickySessionHours: readNum('s-sticky', state.settings.stickySessionHours),
+      autoFailoverRetries: readNum('s-retry', state.settings.autoFailoverRetries),
+      soft_cooldown: state.settings.soft_cooldown,
+      autoRepairContext: state.settings.autoRepairContext,
+      starvedRescue: state.settings.starvedRescue,
+      logging_enabled: state.settings.logging_enabled
     });
   }
 
@@ -936,12 +955,13 @@
   });
 
   let drawerToken = 0;
+  let drawerSavedScrollY = 0;
+  let drawerScrollLocked = false;
   const drawerStack = [];
   function renderDrawerView(entry, animCls = '') {
     const d = $('drawer');
     const { title, bodyHtml, opts = {} } = entry;
     const isSub = drawerStack.length > 1;
-    const avatarHtml = opts.avatar ? `<div class="d-avatar">${opts.avatar}</div>` : '';
     const pillHtml = opts.pill || '';
     const subHtml = opts.sub ? `<div class="drawer-sub">${opts.sub}</div>` : '';
     const footHtml = opts.foot ? `<div class="drawer-foot">${opts.foot}</div>` : '';
@@ -949,9 +969,8 @@
     d.innerHTML = `
       <div class="drawer-head">
         <div class="drawer-head-left">
-          ${avatarHtml}
           <div style="min-width:0">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:nowrap;min-width:0"><h2 id="drawer-title" class="fade-trunc">${esc(title)}</h2>${pillHtml}</div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:nowrap;min-width:0"><h2 id="drawer-title">${esc(title)}</h2>${pillHtml}</div>
             ${subHtml}
           </div>
         </div>
@@ -960,8 +979,16 @@
       <div class="drawer-scroll ${animCls}">${bodyHtml}</div>
       ${footHtml}
     `;
-    if (!d.open) d.showModal();
-    document.documentElement.classList.add('drawer-open');
+    if (!d.open) {
+      drawerSavedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
+      document.body.style.position = 'fixed';
+      document.body.style.top = `-${drawerSavedScrollY}px`;
+      document.body.style.left = '0';
+      document.body.style.right = '0';
+      document.body.style.width = '100%';
+      drawerScrollLocked = true;
+      d.showModal();
+    }
     document.body.classList.add('drawer-open');
     const sc = d.querySelector('.drawer-scroll');
     if (sc) sc.scrollTop = 0;
@@ -999,8 +1026,16 @@
         if (tooltip.parentElement !== document.body) document.body.appendChild(tooltip);
         d.close();
         d.classList.remove('closing');
-        document.documentElement.classList.remove('drawer-open');
         document.body.classList.remove('drawer-open');
+        if (drawerScrollLocked) {
+          drawerScrollLocked = false;
+          document.body.style.position = '';
+          document.body.style.top = '';
+          document.body.style.left = '';
+          document.body.style.right = '';
+          document.body.style.width = '';
+          window.scrollTo({ top: drawerSavedScrollY, behavior: 'instant' });
+        }
       }
     };
     if (reducedMotion()) { done(); return; }
@@ -2126,37 +2161,49 @@
     });
   }
 
-  function getTaskHomepageQueue(t) {
+  function getEffectiveTravelWin(t) {
+    if (!t || t.key !== 'travel') return 'exec';
+    if (state.travelWinMode === 'exec' || state.travelWinMode === 'rec') return state.travelWinMode;
+    return (t.rec_lit || t.in_rec_window) ? 'rec' : 'exec';
+  }
+
+  function getTaskHomepageQueue(t, mode = null) {
     const list = getTaskScheduleList(t);
     if (!list.length) return [];
+    const effMode = (t.key === 'travel') ? (mode || getEffectiveTravelWin(t)) : 'exec';
     // 首页右侧执行窗不展示令牌隔离/封号/停用账号（点击进入全部排程抽屉可查看）
     const runnable = list.filter(x => x.cat !== 'isolated' && x.cat !== 'disabled');
     if (!runnable.length) return [];
-    const slotTimeKey = x => (t.key === 'travel' && x.cat === 'waiting' && x.recTime) ? x.recTime : (x.time || '99:99');
+    const slotTimeKey = x => (t.key === 'travel' && effMode === 'rec' && x.recTime) ? x.recTime : (x.time || '99:99');
     const byTime = (a, b) => slotTimeKey(a).localeCompare(slotTimeKey(b));
 
-    const executed = runnable.filter(x => x.cat === 'done' || x.cat === 'skip' || x.cat === 'fail').sort(byTime);
-    const upcoming = runnable.filter(x => x.cat === 'running' || x.cat === 'waiting' || x.cat === 'pending').sort(byTime);
+    let executed, upcoming;
+    if (t.key === 'travel' && effMode === 'rec') {
+      executed = runnable.filter(x => x.cat === 'done' || x.cat === 'fail' || x.cat === 'skip').sort(byTime);
+      upcoming = runnable.filter(x => x.cat === 'waiting' || x.cat === 'running' || x.cat === 'pending').sort(byTime);
+    } else {
+      executed = runnable.filter(x => x.cat === 'done' || x.cat === 'skip' || x.cat === 'fail').sort(byTime);
+      upcoming = runnable.filter(x => x.cat === 'running' || x.cat === 'waiting' || x.cat === 'pending').sort(byTime);
+    }
 
-    // 执行过的账号向上位移（失败变红并置顶）；下一个待执行账号在时间顺序中以白色方框框住
     const prevItem = executed.length ? executed[executed.length - 1] : null;
     const row1 = prevItem
       ? {
           ...prevItem,
+          _mode: effMode,
           cls: prevItem.cat === 'fail' ? 'is-last-fail' : prevItem.cat === 'skip' ? 'is-last-skip' : 'is-last-done'
         }
       : null;
 
-    // 仅当处于官方窗且系统/回收执行窗已点亮（或正在运行）时，才高亮当前待执行/执行中账号
-    const allowRowGlow = !!(t.in_off_window && (t.sys_lit || t.rec_lit || upcoming.some(x => x.cat === 'running')));
+    const allowRowGlow = !!(t.in_off_window && ((effMode === 'rec' ? t.rec_lit : t.sys_lit) || upcoming.some(x => x.cat === 'running')));
     const nextIdx = upcoming.findIndex(x => x.cat === 'running');
     const highlightIdx = nextIdx >= 0 ? nextIdx : 0;
     const upRows = upcoming.map((r, idx) => {
       if (idx === highlightIdx && allowRowGlow) {
         const curCls = r.cat === 'running' ? 'is-cur-running' : 'is-cur-waiting';
-        return { ...r, isNext: true, cls: curCls };
+        return { ...r, _mode: effMode, isNext: true, cls: curCls };
       }
-      return { ...r, cls: 'is-plain' };
+      return { ...r, _mode: effMode, cls: 'is-plain' };
     });
 
     const out = row1 ? [row1, ...upRows] : upRows;
@@ -2176,7 +2223,7 @@
     if (row.isPlaceholder) {
       return `<div class="tq-row is-last-empty" data-slot-uid="${esc(row.acc.uid)}"><time>${esc(row.time)}</time><span>${esc(row.acc.name)}</span></div>`;
     }
-    const timeText = row.recTime && row.cat === 'waiting' ? row.recTime : row.time;
+    const timeText = (row._mode === 'rec' && row.recTime) ? row.recTime : (row.recTime && row.cat === 'waiting' ? row.recTime : row.time);
     return `<button type="button" class="tq-row${row.cls ? ' ' + row.cls : ''}" data-slot-uid="${esc(row.acc.uid || '')}" data-task-sched="${i}:${row.acc.i}"><time>${esc(timeText)}</time><span class="fade-trunc">${esc(row.acc.name || '—')}</span></button>`;
   }
 
@@ -2333,10 +2380,14 @@
         const fillCls2 = `timeline-fill is-wrap ${taskTimelineFillCls(t)}`;
         if (fill2.className !== fillCls2) fill2.className = fillCls2;
       }
-      const qRunBtn = unit.querySelector('[data-quick-run]');
+      const qRunBtn = unit.querySelector(`[data-hold-action="run-task:${i}"]`);
       if (qRunBtn) {
         qRunBtn.disabled = !t.in_off_window;
         qRunBtn.title = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
+      }
+      const durEl = unit.querySelector('.task-duration');
+      if (durEl && durEl.textContent !== String(t.duration || '—')) {
+        durEl.textContent = String(t.duration || '—');
       }
       const qRetryBtn = unit.querySelector('[data-quick-retry]');
       if (qRetryBtn) {
@@ -2365,8 +2416,7 @@
           if (accTxt.firstChild.nodeValue !== nextDescPrefix) accTxt.firstChild.nodeValue = nextDescPrefix;
         }
         if (bEl && bEl.textContent !== nextName) {
-          if (!silent) rollTextSlot(bEl, nextName);
-          else bEl.textContent = nextName;
+          bEl.textContent = nextName;
         } else if (!bEl) {
           accTxt.innerHTML = `${liveDesc} · <b>${esc(nextName)}</b>`;
         }
@@ -2474,7 +2524,7 @@
                   </div>
                   <div class="task-quick-actions">
                     ${t.key !== 'token' && (t.failed?.length || 0) > 0 ? `<button type="button" class="task-quick-btn warn" data-quick-retry="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>${icon('reset', 12)}重试 ${t.failed.length}</button>` : ''}
-                    ${t.key !== 'token' ? `<button type="button" class="task-quick-btn" data-quick-run="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>${icon('play', 12)}立即执行</button>` : ''}
+                    ${t.key !== 'token' ? `<button type="button" class="hold-btn hold-btn-sm" data-hold-action="run-task:${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}><svg class="hold-ring" viewBox="0 0 18 18"><circle class="bg" cx="9" cy="9" r="6.5"/><circle class="fg" cx="9" cy="9" r="6.5"/></svg><span>长按执行</span></button>` : ''}
                   </div>
                 </div>
 
@@ -2482,13 +2532,22 @@
                   <div class="stacked-meter">${segs}</div>
                   <div class="task-foot-meta">
                     <div class="task-seg-legend">${metaTags}</div>
-                    <span class="mono" style="font-size:11.5px">${t.duration}</span>
+                    <span class="mono task-duration" style="font-size:11.5px">${t.duration}</span>
                   </div>
                 </div>
               </article>
 
               <aside class="panel task-queue-win" aria-label="${esc(t.name)}执行队列">
-                <div class="tq-head" style="cursor:pointer" data-task-sched="${i}:-1" title="查看今日全部账号排程"><div style="display:inline-flex;align-items:center;gap:6px"><span class="tq-live-dot" style="background:${(t.in_off_window && t.rec_lit && !t.sys_lit) ? 'var(--sky)' : (t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)'}"></span><b>执行窗</b></div><span>今日排程 ↗</span></div>
+                ${t.key === 'travel' ? (() => {
+                  const tw = getEffectiveTravelWin(t);
+                  return `<div class="tq-head">
+                    <div class="tq-win-tabs">
+                      <button type="button" class="tq-win-tab${tw === 'exec' ? ' on' : ''}" data-travel-win="exec"><span class="tq-live-dot" style="background:${(t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)'}"></span>执行窗</button>
+                      <button type="button" class="tq-win-tab${tw === 'rec' ? ' on' : ''}" data-travel-win="rec"><span class="tq-live-dot" style="background:${(t.in_off_window && t.rec_lit) ? 'var(--sky)' : 'var(--dim)'}"></span>回收窗</button>
+                    </div>
+                    <button type="button" class="muted" style="font-size:11.5px;white-space:nowrap" data-task-sched="${i}:-1">排程 ↗</button>
+                  </div>`;
+                })() : `<div class="tq-head" style="cursor:pointer" data-task-sched="${i}:-1" title="查看今日全部账号排程"><div style="display:inline-flex;align-items:center;gap:6px"><span class="tq-live-dot" style="background:${(t.in_off_window && t.rec_lit && !t.sys_lit) ? 'var(--sky)' : (t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)'}"></span><b>执行窗</b></div><span>今日排程 ↗</span></div>`}
                 <div class="tq-list" id="tq-list-${i}">${renderTaskQueueRows(t, i)}</div>
               </aside>
             </div>
@@ -2927,7 +2986,7 @@
                 <td class="mono ${sortKey === 'tokens' ? 'sort-col-active' : 'muted'}">${esc(fmtTok(m.tokens_raw || 0))}</td>
                 <td class="mono green">${Number(m.rate || 0).toFixed(1)}%</td>
                 <td class="mono ${sortKey === 'req' ? 'sort-col-active' : 'muted'}">${m.req}</td>
-                <td class="mono">${fmtPts(m.points)}</td>
+                <td class="mono">${(m.points_estimated || (Number(m.points || 0) <= 0 && Number(m.tokens_raw || 0) > 0)) ? '≈' : ''}${fmtPts(m.points)}</td>
                 <td class="mono muted">${m.ttft ? m.ttft + ' ms' : '—'}</td>
               </tr>
             `).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px 0">暂无模型用量记录</td></tr>'}
@@ -3052,7 +3111,8 @@
         { id: 's-con', key: 'maxConcurrent', label: '最大并发流', unit: '个', min: 1, max: 64, step: 1, noInf: false },
         { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
         { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
-        { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', unit: '小时', min: 0, max: 24, step: 1, noInf: true }
+        { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
+        { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', unit: '次', min: 0, max: 3, step: 1, noInf: true }
       ];
       content = `
         <div class="settings-stack">
@@ -3072,6 +3132,15 @@
               </div>
             </section>
           </div>
+          <section class="panel set-card stagger" style="--i:2">
+            <div class="set-card-head"><div><h3>路由与自愈策略</h3></div></div>
+            <div class="set-switches-grid">
+              <div class="toggle-row"><div><b style="font-size:13px">限流软冷却</b></div><button type="button" role="switch" aria-checked="${s.soft_cooldown !== false}" class="switch-ui" data-toggle-setting="soft_cooldown"><i></i></button></div>
+              <div class="toggle-row"><div><b style="font-size:13px">上下文工具链自愈</b></div><button type="button" role="switch" aria-checked="${s.autoRepairContext !== false}" class="switch-ui" data-toggle-setting="autoRepairContext"><i></i></button></div>
+              <div class="toggle-row"><div><b style="font-size:13px">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
+              <div class="toggle-row"><div><b style="font-size:13px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
+            </div>
+          </section>
           <div class="limit-tile-grid">
             ${tiles.map((c, idx) => {
               const raw = Number(s[c.key]);
@@ -3366,6 +3435,15 @@
         </section>
       </div>
     `;
+    const vTabs = $('ver-tabs');
+    if (vTabs) {
+      vTabs.addEventListener('wheel', ev => {
+        if (vTabs.scrollWidth > vTabs.clientWidth && Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+          ev.preventDefault();
+          vTabs.scrollLeft += ev.deltaY;
+        }
+      }, { passive: false });
+    }
   }
 
   /* ========================================================================
@@ -3845,73 +3923,57 @@
     });
   }
 
-  function openTaskDrawer(i) {
+  function openTaskDrawer(i, focusAccIdx = -1, travelMode = null, replace = false) {
     const t = TASKS[i];
     if (!t) return;
+    const isTravel = t.key === 'travel';
+    const effMode = isTravel ? (travelMode || getEffectiveTravelWin(t)) : 'exec';
     const cstNow = new Date(Date.now() + 8 * 3600000);
     const nowPct = (((cstNow.getUTCHours() * 60) + cstNow.getUTCMinutes()) / 14.4).toFixed(1);
     const fillCls = taskTimelineFillCls(t);
-    const runtimeFailCnt = Array.isArray(t.failed) ? t.failed.length : 0;
+    const runtimeFailCnt = Number(t.fail ?? (Array.isArray(t.failed) ? t.failed.length : 0));
     const offTitle = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
     const offStart = Math.max(0.8, Math.min(99.2, t.owl));
     const offEnd = Math.max(0.8, Math.min(99.2, t.owl + t.oww));
-    const rows = getTaskScheduleList(t).slice().sort((a, b) => a.rank - b.rank || a.time.localeCompare(b.time));
+    const allRows = getTaskScheduleList(t).slice().sort((a, b) => {
+      const ka = (isTravel && effMode === 'rec' && a.recTime) ? a.recTime : ((a.time && a.time !== '--:--') ? a.time : '99:99');
+      const kb = (isTravel && effMode === 'rec' && b.recTime) ? b.recTime : ((b.time && b.time !== '--:--') ? b.time : '99:99');
+      return ka.localeCompare(kb) || a.rank - b.rank || (a.acc.name || '').localeCompare(b.acc.name || '');
+    });
     openDrawer(t.name, `
       <div class="drawer-stats">
         <div class="d-stat"><span>已处理</span><b>${t.processed}/${t.total}</b></div>
-        <div class="d-stat"><span>待回收</span><b class="sky">${t.key === 'travel' ? (t.waiting_claim ?? t.waiting.length) : 0}</b></div>
+        <div class="d-stat"><span>待回收</span><b class="sky">${isTravel ? (t.waiting_claim ?? t.waiting.length) : 0}</b></div>
         <div class="d-stat"><span>跳过 / 报错</span><b class="${runtimeFailCnt ? 'red' : ''}">${t.skip} / ${runtimeFailCnt}</b></div>
-        <div class="d-stat"><span>本轮耗时</span><b>${t.duration}</b></div>
+        <div class="d-stat"><span>本轮耗时</span><b>${esc(t.duration || '—')}</b></div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>执行窗时间轴</span><span class="mono muted">官方 ${t.offWin}</span></div>
+        <div class="d-card-head">
+          <span>${isTravel ? (effMode === 'rec' ? '回收窗时间轴' : '执行窗时间轴') : '执行窗时间轴'}</span>
+          ${isTravel ? `<div class="tq-win-tabs">
+            <button type="button" class="tq-win-tab${effMode === 'exec' ? ' on' : ''}" data-travel-drawer-win="${i}:exec">执行窗</button>
+            <button type="button" class="tq-win-tab${effMode === 'rec' ? ' on' : ''}" data-travel-drawer-win="${i}:rec">回收窗</button>
+          </div>` : `<span class="mono muted">官方 ${t.offWin}</span>`}
+        </div>
         <div class="timeline-axis"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
         <div class="timeline-track" style="--wl:${t.wl}%;--ww:${t.ww}%;${t.recWin ? `--rwl:${t.recWl}%;--rww:${t.recWw}%;` : ''}--now:${nowPct}%;margin-top:6px">
           <span class="timeline-off-mark" style="left:${offStart}%"></span>
           <span class="timeline-off-mark" style="left:${offEnd}%"></span>
           ${t.owl2 != null ? `<span class="timeline-off-mark" style="left:${t.owl2}%"></span>` : ''}
-          <span class="timeline-fill ${fillCls}"></span>
+          <span class="timeline-fill ${fillCls}${isTravel ? ` is-clickable${effMode === 'exec' ? ' is-selected' : ''}` : ''}"${isTravel ? ` data-travel-drawer-win="${i}:exec" title="点击切换到执行窗"` : ''}></span>
           ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap ${fillCls}" style="left:${t.wl2}%;width:${t.ww2}%"></span>` : ''}
-          ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}"></span>` : ''}
+          ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}${isTravel ? ` is-clickable${effMode === 'rec' ? ' is-selected' : ''}` : ''}"${isTravel ? ` data-travel-drawer-win="${i}:rec" title="点击切换到回收窗"` : ''}></span>` : ''}
           <span class="timeline-now"></span>
         </div>
-        <div class="muted" style="font-size:11.5px;margin-top:8px">系统窗 ${t.sysWin}${t.recWin ? ` · 回收窗 ${t.recWin}` : ''} · ${esc(t.prev)}</div>
+        <div class="muted" style="font-size:11.5px;margin-top:8px;white-space:nowrap;overflow:hidden">官方 ${t.offWin} · 系统 ${t.sysWin}${t.recWin ? ` · 回收 ${t.recWin}` : ''}</div>
       </div>
-      <div class="d-card">
-        <div class="d-card-head"><span>逐账号执行明细</span></div>
-        ${rows.map(r => `
-          <div class="kv-row d-jump" style="padding:10px 8px;border-radius:8px" ${r.acc.i >= 0 ? `data-acc-detail="${r.acc.i}"` : ''}>
-            <span><b style="color:var(--ink)">${esc(r.acc.name)}</b> <span class="muted" style="font-size:11.5px">· ${esc(r.acc.node || '未绑定')}</span></span>
-            ${pill(r.st, r.tone)}
-          </div>`).join('') || '<div class="d-notice">当前暂无执行记录</div>'}
-      </div>
-    `, {
-      avatar: icon('tasks', 16),
-      pill: pill(t.state, t.tone),
-      foot: t.key === 'token' ? '' : `
-        ${t.failed?.length ? `<button class="btn btn-sm" data-retry-task="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>仅重试失败 (${t.failed.length})</button>` : ''}
-        <button class="btn-primary btn-sm" data-run-task="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>${icon('play', 12)}立即执行</button>
-      `
-    });
-  }
-
-  function openTaskScheduleDrawer(taskIdx, focusAccIdx = -1, _filter = 'all', replace = false) {
-    const t = TASKS[taskIdx];
-    if (!t) return;
-    // 全部排程严格按时间顺序排列，包含令牌隔离与已停用账号
-    const allRows = getTaskScheduleList(t).slice().sort((a, b) => {
-      const ta = (a.time && a.time !== '--:--') ? a.time : '99:99';
-      const tb = (b.time && b.time !== '--:--') ? b.time : '99:99';
-      return ta.localeCompare(tb) || a.rank - b.rank || (a.acc.name || '').localeCompare(b.acc.name || '');
-    });
-    openDrawer(`${t.name} · 今日排程`, `
       <div class="d-card">
         <div class="d-card-head" style="margin-bottom:10px">
-          <span>今日全账号任务时间表</span>
-          <span class="mono muted">系统 ${t.sysWin}${t.recWin ? ` · 回收 ${t.recWin}` : ''}</span>
+          <span>${isTravel ? (effMode === 'rec' ? '回收窗账号排程' : '执行窗账号排程') : '账号执行窗排程'}</span>
+          <span class="mono muted">${allRows.length} 个账号</span>
         </div>
         <div class="sched-head">
-          <span>时间</span>
+          <span>${isTravel && effMode === 'rec' ? '回收时间' : '时间'}</span>
           <span>账号名</span>
           <span>今日所加积分</span>
           <span>状态</span>
@@ -3921,11 +3983,11 @@
             const bVal = Math.round(Number(r.acc?.today_bonus ?? r.acc?.bonus ?? 0));
             const bonusText = bVal > 0 ? `+${fmt(bVal)}` : '0';
             const tipAttr = r.reason ? ` title="${esc(r.reason)}"` : '';
+            const showTime = (isTravel && effMode === 'rec') ? (r.recTime || '—') : r.time;
             return `
             <button type="button" class="sched-row ${r.acc.i === focusAccIdx ? 'is-focus' : ''}" style="--i:${Math.min(k, 20)}"${tipAttr} ${r.acc.i >= 0 ? `data-acc-detail="${r.acc.i}"` : ''}>
               <div class="sched-time">
-                <strong>${esc(r.time)}</strong>
-                ${r.recTime ? `<small>回收 ${esc(r.recTime)}</small>` : ''}
+                <strong>${esc(showTime)}</strong>
               </div>
               <div class="sched-acc">
                 <b class="fade-trunc">${esc(r.acc.name)}</b>
@@ -3937,10 +3999,12 @@
         </div>
       </div>
     `, {
-      avatar: icon('tasks', 16),
       pill: pill(t.state, t.tone),
       replace,
-      foot: `<button class="btn btn-sm" data-task-idx="${taskIdx}">查看任务总览</button>`
+      foot: t.key === 'token' ? '' : `
+        ${t.failed?.length ? `<button class="btn btn-sm" data-retry-task="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>仅重试失败 (${t.failed.length})</button>` : ''}
+        <button type="button" class="hold-btn hold-btn-sm" data-hold-action="run-task:${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}><svg class="hold-ring" viewBox="0 0 18 18"><circle class="bg" cx="9" cy="9" r="6.5"/><circle class="fg" cx="9" cy="9" r="6.5"/></svg><span>长按执行</span></button>
+      `
     });
     if (focusAccIdx >= 0 && !replace) {
       requestAnimationFrame(() => {
@@ -3948,6 +4012,10 @@
         focusEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       });
     }
+  }
+
+  function openTaskScheduleDrawer(taskIdx, focusAccIdx = -1, _filter = 'all', replace = false) {
+    openTaskDrawer(taskIdx, focusAccIdx, null, replace);
   }
 
   function openModelDrawer(id) {
@@ -4623,6 +4691,28 @@
       return;
     }
 
+    const tWinBtn = e.target.closest('[data-travel-win]');
+    if (tWinBtn) {
+      e.stopPropagation();
+      const nextMode = tWinBtn.dataset.travelWin;
+      if (state.travelWinMode === nextMode) return;
+      state.travelWinMode = nextMode;
+      const travelIdx = TASKS.findIndex(x => x.key === 'travel');
+      if (travelIdx >= 0) {
+        const unit = document.querySelector(`.task-row-unit[data-task-unit="${travelIdx}"]`);
+        unit?.querySelectorAll('[data-travel-win]').forEach(b => b.classList.toggle('on', b.dataset.travelWin === nextMode));
+        const listEl = $(`tq-list-${travelIdx}`);
+        if (listEl) listEl.innerHTML = renderTaskQueueRows(TASKS[travelIdx], travelIdx);
+      }
+      return;
+    }
+    const tdWin = e.target.closest('[data-travel-drawer-win]');
+    if (tdWin) {
+      e.stopPropagation();
+      const [tiStr, mode] = tdWin.dataset.travelDrawerWin.split(':');
+      openTaskDrawer(+tiStr, -1, mode, true);
+      return;
+    }
     const tSched = e.target.closest('[data-task-sched]');
     if (tSched) {
       const [ti, ai] = tSched.dataset.taskSched.split(':').map(Number);
@@ -4637,7 +4727,11 @@
     }
 
     const tk = e.target.closest('[data-task-idx]');
-    if (tk) { openTaskDrawer(+tk.dataset.taskIdx); return; }
+    if (tk) {
+      if (e.target.closest('[data-hold-action], [data-quick-retry]')) return;
+      openTaskDrawer(+tk.dataset.taskIdx);
+      return;
+    }
     const ur = e.target.closest('[data-usage-range]');
     if (ur) { if (state.usageRange === ur.dataset.usageRange) return; state.usageRange = ur.dataset.usageRange; persistPreferences(); renderUsage(true); return; }
     const lf = e.target.closest('[data-log-filter]');
@@ -4652,6 +4746,14 @@
       if (state.settingsTab === next) return;
       const dir = next === 'mobile' ? 'right' : 'left';
       state.settingsTab = next; state.settingsDirty = false; renderSettings(dir); return;
+    }
+    const swToggle = e.target.closest('[data-toggle-setting]');
+    if (swToggle) {
+      const k = swToggle.dataset.toggleSetting;
+      state.settings[k] = !(state.settings[k] !== false);
+      swToggle.setAttribute('aria-checked', String(state.settings[k]));
+      syncSettingsDirtyUi();
+      return;
     }
     const sp = e.target.closest('[data-set-preset]');
     if (sp) { state.settings.threshold = +sp.dataset.setPreset; renderSettings(); syncSettingsDirtyUi(); sonner(`退池阈值已预设为 ${state.settings.threshold} 积分`); return; }
@@ -5093,11 +5195,16 @@
           const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.accounts) ? parsed.accounts : [parsed]);
           const items = list.map((raw, k) => {
             const uid = raw.uid || raw.account?.uid || `imp_${Date.now()}_${k}`;
-            const name = raw.name || raw.account?.nickname || uid;
+            const name = raw.name || raw.account?.name || raw.account?.nickname || '';
+            const phone = raw.phone || raw.account?.phone || undefined;
+            const mobile = raw.mobile || raw.account?.mobile || undefined;
+            const email = raw.email || raw.account?.email || undefined;
+            const username = raw.username || raw.account?.username || undefined;
+            const nickname = raw.nickname || raw.account?.nickname || undefined;
             const realm = raw.realm || raw.auth?.realm || 'cn_personal';
             const access_token = raw.access_token || raw.auth?.accessToken || '';
             const refresh_token = raw.refresh_token || raw.auth?.refreshToken || undefined;
-            return { uid, name, realm, access_token, refresh_token, credits: raw.credits ?? undefined };
+            return { uid, name: name || undefined, phone, mobile, email, username, nickname, realm, access_token, refresh_token, credits: raw.credits ?? undefined };
           });
           return window.WB_BRIDGE.importAccountsBatch(items);
         }).then(res => {
@@ -5494,7 +5601,8 @@
 
   document.addEventListener('pointerdown', e => {
     const hb = e.target.closest('[data-hold-action]');
-    if (!hb || hb.classList.contains('done') || hb.classList.contains('is-busy')) return;
+    if (!hb || hb.classList.contains('done') || hb.classList.contains('is-busy') || hb.disabled) return;
+    if (hb.dataset.holdAction.startsWith('run-task:')) e.stopPropagation();
     const actCheck = hb.dataset.holdAction;
     if (holdStates.get(actCheck)?.phase === 'busy') return;
     const lbl = hb.querySelector('span');
@@ -5508,7 +5616,7 @@
     holdTimer = setTimeout(() => {
       holdActiveBtn = null;
       const act = hb.dataset.holdAction;
-      const busyLabel = act === 'scan-nodes' ? '扫描中…' : act === 'run-all-tasks' ? '执行中…' : act === 'pull-models' ? '同步中…' : '处理中…';
+      const busyLabel = act === 'scan-nodes' ? '扫描中…' : (act === 'run-all-tasks' || act.startsWith('run-task:')) ? '执行中…' : act === 'pull-models' ? '同步中…' : '处理中…';
       const seq = ++holdSeq;
       holdStates.set(act, { phase: 'busy', label: busyLabel, seq });
       syncHoldBtnUi(act);
@@ -5520,7 +5628,22 @@
         if (curBtn) restoreHoldBtn(curBtn);
         sonner(errMsg, 'error');
       };
-      if (act === 'run-all-tasks') {
+      if (act.startsWith('run-task:')) {
+        const idx = +act.split(':')[1], t = TASKS[idx];
+        if (!t?.in_off_window) { failHold(`「${t?.name || '任务'}」当前不在官方执行窗内，禁止执行`); return; }
+        if (!window.WB_BRIDGE?.isLive) { failHold('未连接实时核心'); return; }
+        window.WB_BRIDGE.runTask(t.key).then(res => {
+          const fc = Number(res.failed_count || 0), dc = Number(res.done_count || 0), sc = Number(res.skipped_count || 0);
+          const firstErr = Array.isArray(res.errors) && res.errors[0] ? ` · ${res.errors[0]}` : '';
+          const skipTxt = sc > 0 ? ` / 跳 ${sc}` : '';
+          sonner(`「${t.name}」执行完成 · 成 ${dc}${skipTxt} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
+          hydrateFromRust({ rerender: false }).then(() => {
+            if (state.page === 'tasks') updateTasksLiveInPlace();
+            if ($('drawer').open) openTaskDrawer(idx, -1, null, true);
+            markHoldDone(act, 'view-tasks', seq);
+          });
+        }).catch(err => failHold(err.message || '执行任务被拒绝'));
+      } else if (act === 'run-all-tasks') {
         if (!window.WB_BRIDGE?.isLive) { failHold('未连接实时核心'); return; }
         window.WB_BRIDGE.runAllTasks().then(res => {
           hydrateFromRust({ rerender: false }).then(() => {
@@ -5555,11 +5678,13 @@
       } else if (act === 'reset-basic') {
         state.settings.threshold = 100; state.settings.refreshHours = 12; state.settings.dailyTasks = true;
         state.settings.maxBodyMb = 16; state.settings.maxConcurrent = 4; state.settings.minDiskFreeGb = 1; state.settings.queueTimeoutSec = 60; state.settings.stickySessionHours = 12;
+        state.settings.autoFailoverRetries = 2; state.settings.soft_cooldown = true; state.settings.autoRepairContext = true; state.settings.starvedRescue = true; state.settings.logging_enabled = true;
         captureSettingsBaseline();
         if (window.WB_BRIDGE?.isLive) {
           window.WB_BRIDGE.saveSettings({
             threshold: 100, refreshHours: 12, dailyTasks: true,
-            maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12
+            maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
+            autoFailoverRetries: 2, soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
           }).catch(err => sonner(err.message || '恢复默认落盘失败', 'error'));
         }
         renderSettings();

@@ -1211,6 +1211,7 @@ struct ImportAccountItem {
     uid: String,
     name: Option<String>,
     nickname: Option<String>,
+    username: Option<String>,
     phone: Option<String>,
     mobile: Option<String>,
     email: Option<String>,
@@ -1265,6 +1266,11 @@ async fn import_accounts(
                 .collect();
             let dp = wb_domain::account::DeviceProfile::generate(&existing_profiles).ok();
             // Persist credential file atomically if token provided.
+            let jwt_candidates = item
+                .access_token
+                .as_deref()
+                .map(crate::state::extract_jwt_identity_candidates)
+                .unwrap_or_default();
             if let Some(tok) = item.access_token.filter(|s| !s.is_empty()) {
                 let cred = Credential {
                     uid: item.uid.clone(),
@@ -1278,16 +1284,18 @@ async fn import_accounts(
                     continue;
                 }
             }
-            let clean_name = crate::state::pick_preferred_account_name(
-                &[
-                    item.name.as_deref(),
-                    item.phone.as_deref(),
-                    item.mobile.as_deref(),
-                    item.email.as_deref(),
-                    item.nickname.as_deref(),
-                ],
-                &item.uid,
-            );
+            let mut name_cands: Vec<Option<&str>> = vec![
+                item.name.as_deref(),
+                item.phone.as_deref(),
+                item.mobile.as_deref(),
+                item.email.as_deref(),
+                item.username.as_deref(),
+                item.nickname.as_deref(),
+            ];
+            for jc in &jwt_candidates {
+                name_cands.push(Some(jc.as_str()));
+            }
+            let clean_name = crate::state::pick_preferred_account_name(&name_cands, &item.uid);
             let mut acc = ManagedAccount::new(
                 item.uid.clone(),
                 clean_name,
@@ -2482,8 +2490,11 @@ async fn run_maintenance(
     let mut slot_reasons: HashMap<(String, String), String> = HashMap::new();
     let mut auto_isolated_uids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut live_executed = 0usize;
+    let mut task_elapsed_ms: HashMap<String, u128> = HashMap::new();
+    let run_started = std::time::Instant::now();
     if allow_live && !state.local_gateway_echo {
         for key in &target_keys {
+            let key_started = std::time::Instant::now();
             let Some(kind) = parse_task_kind(key) else { continue };
             if kind == TaskKind::Token {
                 continue;
@@ -2623,6 +2634,7 @@ async fn run_maintenance(
                 };
                 live_outcomes.insert((key.clone(), acc.uid.clone()), outcome);
             }
+            task_elapsed_ms.insert(key.clone(), key_started.elapsed().as_millis());
         }
     }
 
@@ -2723,11 +2735,11 @@ async fn run_maintenance(
                         }
                     }
                 }
-                task.duration = if live_executed > 0 {
-                    "实机完成".into()
-                } else {
-                    "本地校验".into()
-                };
+                let dur_ms = task_elapsed_ms
+                    .get(key)
+                    .copied()
+                    .unwrap_or_else(|| run_started.elapsed().as_millis());
+                task.duration = crate::state::format_elapsed_duration(dur_ms);
             }
         }
         rt.evaluate_task_windows(now);
@@ -2974,15 +2986,16 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                             let mut rt = state.runtime.write();
                             for (i, um) in up_models.into_iter().enumerate() {
                                 fetched_live += 1;
+                                let norm_name = crate::state::format_model_display_name(&um.id, &um.name);
                                 if let Some(existing) = rt.data.models.iter_mut().find(|m| m.id == um.id) {
-                                    if !um.name.is_empty() {
-                                        existing.name = um.name;
+                                    if !norm_name.is_empty() {
+                                        existing.name = norm_name;
                                     }
                                     existing.synced = now.format("%H:%M").to_string();
                                 } else {
                                     rt.data.models.push(crate::state::ManagedModel {
                                         id: um.id.clone(),
-                                        name: if um.name.is_empty() { um.id } else { um.name },
+                                        name: if norm_name.is_empty() { um.id } else { norm_name },
                                         realm: realm_lbl.into(),
                                         tier: if um.default_effort.is_empty() { "Auto".into() } else { um.default_effort },
                                         ctx: if um.context_window >= 1_000_000 {
@@ -3310,13 +3323,19 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         };
         let ttft = if lat_n > 0 { lat_s / lat_n } else { m.ttft };
         let (h24, h6) = build_model_hours(&canon_id);
-        let display_name = if m.name.trim().is_empty() {
+        let norm_mname = crate::state::format_model_display_name(&base_id, &m.name);
+        let display_name = if norm_mname.is_empty() {
             format!("{realm_upper} · {base_id}")
-        } else if m.name.to_ascii_uppercase().starts_with(&format!("{realm_upper} ")) {
-            m.name.clone()
+        } else if norm_mname.to_ascii_uppercase().starts_with(&format!("{realm_upper} ")) {
+            norm_mname
         } else {
-            format!("{realm_upper} · {}", m.name)
+            format!("{realm_upper} · {norm_mname}")
         };
+        let pts_est = data.usage_buckets.iter().any(|b| {
+            valid_24h_slots.contains(&b.slot)
+                && crate::state::resolve_bucket_model_id(&b.model, &b.uid, &data.accounts, &data.models) == canon_id
+                && (b.credits_estimated || (b.credits_cost <= 0.0 && b.total_tokens > 0))
+        });
         model_rows.push((
             toks,
             req,
@@ -3330,6 +3349,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 "tokens_raw": toks,
                 "tokens": format_tokens_short(toks),
                 "points": ((pts * 100.0).round()) / 100.0,
+                "points_estimated": pts_est,
                 "ttft": ttft,
                 "hourly_24h": h24,
                 "hourly_6h": h6,
@@ -3342,6 +3362,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             continue;
         }
         let (realm_upper, base_id) = crate::state::canonical_model_key(mid, "CN");
+        let norm_mname = crate::state::format_model_display_name(&base_id, &base_id);
         let rate = (((req.saturating_sub(*err)) as f64 / *req as f64) * 1000.0).round() / 10.0;
         let ttft = if *lat_n > 0 { lat_s / lat_n } else { 0 };
         let (h24, h6) = build_model_hours(mid);
@@ -3350,7 +3371,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             *toks,
             *req,
             json!({
-                "name": format!("{realm_upper} · {base_id}"),
+                "name": format!("{realm_upper} · {norm_mname}"),
                 "id": mid,
                 "base_id": base_id,
                 "realm": realm_upper,
@@ -3359,6 +3380,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 "tokens_raw": toks,
                 "tokens": format_tokens_short(*toks),
                 "points": ((pts * 100.0).round()) / 100.0,
+                "points_estimated": *pts <= 0.0 && *toks > 0,
                 "ttft": ttft,
                 "hourly_24h": h24,
                 "hourly_6h": h6,
@@ -3529,6 +3551,12 @@ struct UpdateSettingsReq {
     queue_timeout_sec: Option<i64>,
     #[serde(rename = "stickySessionHours")]
     sticky_session_hours: Option<i64>,
+    #[serde(rename = "autoFailoverRetries")]
+    auto_failover_retries: Option<i64>,
+    #[serde(rename = "autoRepairContext")]
+    auto_repair_context: Option<bool>,
+    #[serde(rename = "starvedRescue")]
+    starved_rescue: Option<bool>,
     default_node_id: Option<Option<String>>,
     soft_cooldown: Option<bool>,
     sanitize_fingerprints: Option<bool>,
@@ -3617,6 +3645,25 @@ async fn update_settings(
                     s.sticky_session_hours = nv;
                     s.app.sticky_session_hours = nv;
                     changed_labels.push(format!("粘性会话 {}", if nv == 0 { "关闭".into() } else { format!("{nv}h") }));
+                }
+            }
+            if let Some(v) = body.auto_failover_retries {
+                let nv = v.clamp(0, 3) as u8;
+                if s.auto_failover_retries != nv {
+                    s.auto_failover_retries = nv;
+                    changed_labels.push(format!("故障切换重试 {nv}次"));
+                }
+            }
+            if let Some(v) = body.auto_repair_context {
+                if s.auto_repair_context != v {
+                    s.auto_repair_context = v;
+                    changed_labels.push(format!("上下文自愈 {}", if v { "开" } else { "关" }));
+                }
+            }
+            if let Some(v) = body.starved_rescue {
+                if s.starved_rescue != v {
+                    s.starved_rescue = v;
+                    changed_labels.push(format!("思考截断救援 {}", if v { "开" } else { "关" }));
                 }
             }
             if let Some(v) = body.default_node_id {

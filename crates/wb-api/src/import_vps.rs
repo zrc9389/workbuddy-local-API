@@ -1211,11 +1211,11 @@ mod tests {
             r#"{"buckets":[{"s":"h:2026-12-18T23","m":"deepseek-v4-pro","u":"u1","r":"cn","q":12,"e":1,"l":1800,"ln":12,"p":5000,"c":1200,"t":6200,"x":"6.5"}]}"#,
         )
         .unwrap();
-        fs::write(
-            var.join("ops-logs/ops-2026-12-18.jsonl"),
-            "{\"id\":\"ops-1\",\"time\":\"2026-12-18T20:00:00+08:00\",\"kind\":\"system\",\"kind_label\":\"系统\",\"status\":\"ok\",\"source_label\":\"系统\",\"summary\":\"导入验证\",\"detail\":\"ok\"}\n",
-        )
-        .unwrap();
+        let fresh_ts = Utc::now().to_rfc3339();
+        let ops_line = format!(
+            "{{\"id\":\"ops-1\",\"time\":\"{fresh_ts}\",\"kind\":\"system\",\"kind_label\":\"系统\",\"status\":\"ok\",\"source_label\":\"系统\",\"summary\":\"导入验证\",\"detail\":\"ok\"}}\n"
+        );
+        fs::write(var.join("ops-logs/ops-recent.jsonl"), ops_line).unwrap();
         fs::write(
             var.join("deleted-accounts-blacklist.json"),
             r#"{"accounts":[{"uid":"dead_1","deleted_at":"2026-12-01T00:00:00Z"}]}"#,

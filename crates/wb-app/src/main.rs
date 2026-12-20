@@ -642,6 +642,7 @@ async fn async_main() -> ExitCode {
                     };
                     if let Some((tkey, uid, acc, override_ep, eff_proxy)) = due_slot {
                         last_auto_dispatch_at = Some(now);
+                        let task_started = std::time::Instant::now();
                         if let Some(kind) = wb_api::state::parse_task_kind(&tkey) {
                             let cred = worker_state.creds.load(&uid).ok().flatten();
                             let outcome = if let Some(c) = cred.filter(|c| !c.access_token.is_empty()) {
@@ -774,6 +775,9 @@ async fn async_main() -> ExitCode {
                                     rt.sync_account_pool();
                                 }
                                 if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == tkey) {
+                                    task.duration = wb_api::state::format_elapsed_duration(
+                                        task_started.elapsed().as_millis(),
+                                    );
                                     if let Some(slot) = task.schedule_slots.iter_mut().find(|s| s.uid == uid) {
                                         slot.state = if auto_isolate {
                                             slot.retry_at = None;
@@ -862,6 +866,7 @@ async fn async_main() -> ExitCode {
                                     rt.refresh_queue.succeeded(ticket, now);
                                     rt.evaluate_task_windows(now);
                                     rt.upsert_daily_task_pinned_log(now);
+                                    rt.sort_logs(now);
                                     rt.record_credit_snapshot(now);
                                 }
                                 Err(e) => {
