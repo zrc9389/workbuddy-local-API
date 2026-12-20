@@ -104,6 +104,7 @@
     ptsFilter: 'all',
     ptsHeroRange: '7D',
     ptsDrawerRange: '7D',
+    accDrawerRange: '7D',
     creditHistory: { '7D': [], '30D': [] },
     maintMeta: { server_cst_date: '', night_window_active: false, today_credits_gained: 0, paused: false },
     versionInfo: null,
@@ -351,7 +352,10 @@
       }
       if (snap.version) {
         state.versionInfo = snap.version;
-        if (snap.version.version) state.selVer = snap.version.version;
+        const rels = Array.isArray(snap.version.releases) ? snap.version.releases : [];
+        if (snap.version.version && (!state.selVer || (rels.length && !rels.some(r => r.ver === state.selVer)))) {
+          state.selVer = snap.version.version;
+        }
       }
       if (snap.creditHistory7?.points) {
         state.creditHistory['7D'] = snap.creditHistory7.points;
@@ -439,6 +443,7 @@
             creditsEstimated: Boolean(a.credits_estimated || a.source === '估算'),
             hist7,
             hist30,
+            dailyCredits: (a.daily_credits && typeof a.daily_credits === 'object') ? a.daily_credits : {},
             hourly_24h: Array.isArray(a.hourly_24h) ? a.hourly_24h : [],
             history: a.notes || ''
           };
@@ -876,8 +881,9 @@
     const pad = 12;
     let x = e.clientX + 14, y = e.clientY - 36;
     const r = tooltip.getBoundingClientRect();
-    if (x + r.width > window.innerWidth - pad) x = e.clientX - r.width - 14;
+    if (x + r.width > window.innerWidth - pad) x = Math.max(pad, e.clientX - r.width - 14);
     if (y < pad) y = e.clientY + 18;
+    if (y + r.height > window.innerHeight - pad) y = Math.max(pad, e.clientY - r.height - 14);
     tooltip.style.left = x + 'px';
     tooltip.style.top = y + 'px';
   }
@@ -1222,18 +1228,19 @@
 
   function bindInteractiveCharts(root = document) {
     root.querySelectorAll('[data-chart-id]').forEach(box => {
-      const cfg = chartRegistry.get(box.dataset.chartId);
-      if (!cfg || box._bound) return;
+      if (!chartRegistry.has(box.dataset.chartId) || box._bound) return;
       box._bound = true;
       const line = box.querySelector('.scrub-line'), dot = box.querySelector('.scrub-dot');
       box.addEventListener('pointermove', e => {
+        const cfg = chartRegistry.get(box.dataset.chartId);
+        if (!cfg || !cfg.pts || !cfg.pts.length) return;
         const r = box.getBoundingClientRect();
-        const ratio = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+        const ratio = Math.min(1, Math.max(0, (e.clientX - r.left) / Math.max(1, r.width)));
         const idx = Math.round(ratio * (cfg.pts.length - 1));
         const p = cfg.pts[idx];
         box.classList.add('hovering');
-        line.setAttribute('x1', p[0]); line.setAttribute('x2', p[0]);
-        dot.setAttribute('cx', p[0]); dot.setAttribute('cy', p[1]);
+        if (line) { line.setAttribute('x1', p[0]); line.setAttribute('x2', p[0]); }
+        if (dot) { dot.setAttribute('cx', p[0]); dot.setAttribute('cy', p[1]); }
         showTip(e, `<span class="muted">${esc(cfg.labels?.[idx] || '#' + (idx + 1))}</span> · <b class="mono">${fmt(cfg.values[idx])}${cfg.unit}</b>`);
       });
       box.addEventListener('pointerleave', () => { box.classList.remove('hovering'); hideTip(); });
@@ -1305,7 +1312,8 @@
       paths += `<circle cx="${last[0]}" cy="${last[1]}" r="2.6" fill="${s.color}"/>`;
     });
     const scaleTag = opts.scaleLabel ? `<span class="svg-scale-tag">${esc(opts.scaleLabel)}</span>` : '';
-    return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${defs}</defs>${grid}${paths}</svg>${scaleTag}`;
+    const scrub = `<line class="scrub-line" x1="0" y1="${plotTop}" x2="0" y2="${plotBot}"/>`;
+    return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${defs}</defs>${grid}${paths}${scrub}</svg>${scaleTag}`;
   }
 
   /* ========================================================================
@@ -1435,7 +1443,29 @@
   function rotateRoutingColumnItem(listEl, keyAttr, itemKey, html, accentColor = '#6b9bd2') {
     if (!listEl || !itemKey) return;
     const selector = `[${keyAttr}="${itemKey.replace(/"/g, '\\"')}"]:not([data-eroding="1"])`;
-    if (listEl.querySelector(selector)) return;
+    const existing = listEl.querySelector(selector);
+    if (existing) {
+      if (listEl.firstElementChild === existing) return;
+      const prevItems = [...listEl.querySelectorAll('.rt-node:not([data-eroding="1"])')];
+      const firstTops = new Map(prevItems.map(el => [el, el.getBoundingClientRect().top]));
+      listEl.prepend(existing);
+      if (!reducedMotion()) {
+        prevItems.forEach(el => {
+          const dy = firstTops.get(el) - el.getBoundingClientRect().top;
+          if (Math.abs(dy) > 0.5) { el.style.transition = 'none'; el.style.transform = `translate3d(0, ${dy}px, 0)`; }
+        });
+        void listEl.offsetHeight;
+        requestAnimationFrame(() => {
+          prevItems.forEach(el => {
+            el.style.transition = 'transform 0.34s cubic-bezier(0.22, 1, 0.36, 1)';
+            el.style.transform = 'translate3d(0, 0, 0)';
+            setTimeout(() => { el.style.transition = ''; el.style.transform = ''; }, 380);
+          });
+        });
+      }
+      requestAnimationFrame(syncSvgViewBox);
+      return;
+    }
     const prevItems = [...listEl.querySelectorAll('.rt-node:not([data-eroding="1"])')];
     const firstTops = new Map(prevItems.map(el => [el, el.getBoundingClientRect().top]));
 
@@ -1573,10 +1603,12 @@
   function getBezierBetween(fromId, toId) {
     const stage = $('rt-stage'), aEl = $(fromId), bEl = $(toId);
     if (!stage || !aEl || !bEl) return null;
+    syncSvgViewBox();
     const sr = stage.getBoundingClientRect(), ra = aEl.getBoundingClientRect(), rb = bEl.getBoundingClientRect();
+    if (!sr.width || !sr.height) return null;
     const x1 = ra.left - sr.left + ra.width / 2, y1 = ra.top - sr.top + ra.height / 2;
     const x2 = rb.left - sr.left + rb.width / 2, y2 = rb.top - sr.top + rb.height / 2;
-    const dx = Math.max(40, Math.abs(x2 - x1) * 0.48);
+    const dx = Math.max(28, Math.abs(x2 - x1) * 0.48);
     const dir = x2 >= x1 ? 1 : -1;
     return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx * dir).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx * dir).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
   }
@@ -1773,37 +1805,43 @@
 
     const isFail = Number(ev.status || 200) >= 400;
     const accColor = isFail ? '#d65a62' : ev.failover_from ? '#e09145' : '#3fb97a';
+    const wasIdle = !hasLiveRouting();
     if (!state.rtModelIds.includes(targetModel.id)) {
       state.rtModelIds.unshift(targetModel.id);
       if (state.rtModelIds.length > MAX_RT_COL_ITEMS) state.rtModelIds.length = MAX_RT_COL_ITEMS;
-      rotateRoutingColumnItem($('rt-models-list'), 'data-rt-model-key', targetModel.id, makeRtModelNodeHtml(targetModel), targetModel.color || '#6b9bd2');
     }
+    rotateRoutingColumnItem($('rt-models-list'), 'data-rt-model-key', targetModel.id, makeRtModelNodeHtml(targetModel), targetModel.color || '#6b9bd2');
     if (!state.rtAccUids.includes(accKey)) {
       state.rtAccUids.unshift(accKey);
       if (state.rtAccUids.length > MAX_RT_COL_ITEMS) state.rtAccUids.length = MAX_RT_COL_ITEMS;
-      rotateRoutingColumnItem($('rt-accounts-list'), 'data-rt-acc-key', accKey, makeRtAccNodeHtml(targetAcc), accColor);
     }
+    rotateRoutingColumnItem($('rt-accounts-list'), 'data-rt-acc-key', accKey, makeRtAccNodeHtml(targetAcc), accColor);
 
-    flashNode('rt-gw', 'st-call', 720);
-    fireBeam('port-gw-out', `port-m-in-${mk}`, '#6b9bd2', 420, false);
-
-    setTimeout(() => {
+    const launchBeams = () => {
       if (state.page !== 'overview' || state.ovTab !== 'core') return;
-      flashNode(`rt-m-${mk}`, ev.failover_from ? 'st-warn' : 'st-call', 720);
-      fireBeam(`port-m-out-${mk}`, `port-a-in-${ak}`, ev.failover_from ? '#e09145' : '#6b9bd2', 420, !!ev.failover_from);
+      flashNode('rt-gw', 'st-call', 720);
+      fireBeam('port-gw-out', `port-m-in-${mk}`, '#6b9bd2', 420, false);
 
       setTimeout(() => {
         if (state.page !== 'overview' || state.ovTab !== 'core') return;
-        const retColor = isFail ? '#d65a62' : '#3fb97a';
-        flashNode(`rt-a-${ak}`, isFail ? 'st-fail' : 'st-ok', 720);
-        fireBeam(`port-a-in-${ak}`, `port-m-out-${mk}`, retColor, 420, false);
+        flashNode(`rt-m-${mk}`, ev.failover_from ? 'st-warn' : 'st-call', 720);
+        fireBeam(`port-m-out-${mk}`, `port-a-in-${ak}`, ev.failover_from ? '#e09145' : '#6b9bd2', 420, !!ev.failover_from);
+
         setTimeout(() => {
           if (state.page !== 'overview' || state.ovTab !== 'core') return;
-          fireBeam(`port-m-in-${mk}`, 'port-gw-out', retColor, 420, false);
-          flashNode('rt-gw', isFail ? 'st-fail' : 'st-ok', 660);
-        }, 320);
-      }, 340);
-    }, 320);
+          const retColor = isFail ? '#d65a62' : '#3fb97a';
+          flashNode(`rt-a-${ak}`, isFail ? 'st-fail' : 'st-ok', 720);
+          fireBeam(`port-a-in-${ak}`, `port-m-out-${mk}`, retColor, 420, false);
+          setTimeout(() => {
+            if (state.page !== 'overview' || state.ovTab !== 'core') return;
+            fireBeam(`port-m-in-${mk}`, 'port-gw-out', retColor, 420, false);
+            flashNode('rt-gw', isFail ? 'st-fail' : 'st-ok', 660);
+          }, 320);
+        }, 340);
+      }, 320);
+    };
+    if (wasIdle) requestAnimationFrame(() => requestAnimationFrame(launchBeams));
+    else launchBeams();
   }
 
   function setRoutingPillState(text, paused = false) {
@@ -2066,6 +2104,128 @@
     return true;
   }
 
+  function bindHostDualTooltip(el, kind) {
+    if (!el || el._dualBound) return;
+    el._dualBound = true;
+    el.classList.add('chart-scrub');
+    el.addEventListener('pointermove', e => {
+      const sA = padSeriesFixed(kind === 'sys' ? state.host.cpu : state.host.up, 24);
+      const sB = padSeriesFixed(kind === 'sys' ? state.host.mem : state.host.down, 24);
+      if (!sA.length && !sB.length) return;
+      const n = Math.max(sA.length, sB.length);
+      const r = el.getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (e.clientX - r.left) / Math.max(1, r.width)));
+      const idx = Math.round(ratio * (n - 1));
+      const x = +(idx * 520 / Math.max(1, n - 1)).toFixed(1);
+      const scrub = el.querySelector('.scrub-line');
+      if (scrub) { scrub.setAttribute('x1', x); scrub.setAttribute('x2', x); }
+      el.classList.add('hovering');
+      const age = n - 1 - idx;
+      const label = age === 0 ? '最新采样' : `${age * 2} 秒前`;
+      if (kind === 'sys') {
+        showTip(e, `<span class="muted">${label}</span> · CPU <b class="mono green">${sA[idx] ?? 0}%</b> · 内存 <b class="mono sky">${fmtMem(sB[idx] ?? 0)}</b>`);
+      } else {
+        showTip(e, `<span class="muted">${label}</span> · 上行 <b class="mono green">${fmtRate(sA[idx] ?? 0)}</b> · 下行 <b class="mono">${fmtRate(sB[idx] ?? 0)}</b>`);
+      }
+    });
+    el.addEventListener('pointerleave', () => { el.classList.remove('hovering'); hideTip(); });
+  }
+
+  function buildAccountCreditTrend(a, range) {
+    const is30 = range === '30D';
+    const dc = (a && a.dailyCredits && typeof a.dailyCredits === 'object') ? a.dailyCredits : {};
+    const keys = Object.keys(dc).sort();
+    let values = [], labels = [];
+    if (keys.length >= 2) {
+      if (is30) {
+        const sliced = keys.slice(-30);
+        values = sliced.map(k => Number(dc[k] ?? 0));
+        labels = sliced.map((k, idx) => idx === sliced.length - 1 ? '今日' : k.slice(5));
+      } else {
+        const sliced = keys.slice(-7);
+        values = sliced.map(k => Number(dc[k] ?? 0));
+        labels = sliced.map((k, idx) => idx === sliced.length - 1 ? '今日' : k.slice(5));
+      }
+    } else {
+      const fallback = is30
+        ? (Array.isArray(a?.hist30) && a.hist30.length >= 2 ? a.hist30 : a?.hist7)
+        : a?.hist7;
+      if (Array.isArray(fallback) && fallback.length >= 2) {
+        values = fallback.map(v => Number(v || 0));
+        labels = values.map((_, k) => k === values.length - 1 ? '今日' : `D-${values.length - 1 - k}`);
+      }
+    }
+    const hasHist = values.length >= 2;
+    const axisLabels = hasHist
+      ? (is30 ? ['30天', '20天', '14天', '7天', '3天', '1天'] : [labels[0], labels[Math.floor(labels.length / 2)], labels.at(-1)])
+      : [];
+    const color = a?.credit === null ? '#7a8396' : (!hasHist || values.at(-1) >= values[0]) ? '#3fb97a' : '#e09145';
+    return { values, labels, axisLabels, hasHist, color };
+  }
+
+  function flipReorderGrid(hostEl, itemSelector, keyAttr, nextHtml, silent = false) {
+    if (!hostEl) return;
+    const oldEls = [...hostEl.querySelectorAll(itemSelector)];
+    const firstRects = new Map();
+    oldEls.forEach(el => {
+      const k = el.getAttribute(keyAttr);
+      if (k != null) firstRects.set(k, el.getBoundingClientRect());
+    });
+    const tpl = document.createElement('div');
+    tpl.innerHTML = nextHtml;
+    const nextNodes = [...tpl.children];
+    const hasKeyedNext = nextNodes.some(el => el.getAttribute(keyAttr) != null);
+    if (!hasKeyedNext || !oldEls.length || silent || reducedMotion()) {
+      hostEl.innerHTML = nextHtml;
+      return;
+    }
+    const oldMap = new Map(oldEls.map(el => [el.getAttribute(keyAttr), el]));
+    const nextSet = new Set();
+    nextNodes.forEach(nEl => {
+      const k = nEl.getAttribute(keyAttr);
+      if (k == null) { hostEl.appendChild(nEl); return; }
+      nextSet.add(k);
+      const prev = oldMap.get(k);
+      if (prev) {
+        if (prev.className !== nEl.className) prev.className = nEl.className;
+        prev.style.cssText = nEl.style.cssText;
+        prev.innerHTML = nEl.innerHTML;
+        hostEl.appendChild(prev);
+      } else {
+        nEl.style.transform = 'scale(0.96)';
+        hostEl.appendChild(nEl);
+      }
+    });
+    oldEls.forEach(el => {
+      const k = el.getAttribute(keyAttr);
+      if (!nextSet.has(k)) el.remove();
+    });
+    const liveEls = [...hostEl.querySelectorAll(itemSelector)];
+    liveEls.forEach(el => {
+      const k = el.getAttribute(keyAttr);
+      const f = firstRects.get(k);
+      if (!f) return;
+      const l = el.getBoundingClientRect();
+      const dx = f.left - l.left;
+      const dy = f.top - l.top;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        el.style.transition = 'none';
+        el.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+      }
+    });
+    void hostEl.offsetHeight;
+    requestAnimationFrame(() => {
+      liveEls.forEach(el => {
+        if (!el.style.transform) return;
+        el.style.transition = 'transform 0.44s cubic-bezier(0.22, 1, 0.36, 1)';
+        el.style.transform = 'translate3d(0, 0, 0)';
+        const clean = () => { el.style.transition = ''; el.style.transform = ''; el.removeEventListener('transitionend', clean); };
+        el.addEventListener('transitionend', clean);
+        setTimeout(clean, 480);
+      });
+    });
+  }
+
   function renderHostCharts(force = false, silent = false) {
     const nextHostSig = computeHostSig();
     if (!force && nextHostSig === lastHostSig && $('chart-sys')?.querySelector('svg')) return;
@@ -2090,12 +2250,14 @@
       if (!silent || force || !morphHostSvg(sysEl, sysSeries, 520, 142, 100, `顶 ${memMax} MB`)) {
         sysEl.innerHTML = dualAreaSvg(sysSeries, 520, 142, 100, { idPrefix: 'dg_sys', scaleLabel: `顶 ${memMax} MB` });
       }
+      bindHostDualTooltip(sysEl, 'sys');
     }
     const netEl = $('chart-net');
     if (netEl) {
       if (!silent || force || !morphHostSvg(netEl, netSeries, 520, 142, netMax, `顶 ${fmtRate(netMax)}`)) {
         netEl.innerHTML = dualAreaSvg(netSeries, 520, 142, netMax, { idPrefix: 'dg_net', scaleLabel: `顶 ${fmtRate(netMax)}` });
       }
+      bindHostDualTooltip(netEl, 'net');
     }
     const setLegendDiff = (id, text) => {
       const el = $(id);
@@ -2542,8 +2704,8 @@
                   const tw = getEffectiveTravelWin(t);
                   return `<div class="tq-head">
                     <div class="tq-win-tabs">
-                      <button type="button" class="tq-win-tab${tw === 'exec' ? ' on' : ''}" data-travel-win="exec"><span class="tq-live-dot" style="background:${(t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)'}"></span>执行窗</button>
-                      <button type="button" class="tq-win-tab${tw === 'rec' ? ' on' : ''}" data-travel-win="rec"><span class="tq-live-dot" style="background:${(t.in_off_window && t.rec_lit) ? 'var(--sky)' : 'var(--dim)'}"></span>回收窗</button>
+                      <button type="button" class="tq-win-tab is-exec${tw === 'exec' ? ' on' : ''}" data-travel-win="exec"><span class="tq-live-dot" style="background:${(t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)'}"></span>执行窗</button>
+                      <button type="button" class="tq-win-tab is-rec${tw === 'rec' ? ' on' : ''}" data-travel-win="rec"><span class="tq-live-dot" style="background:${(t.in_off_window && t.rec_lit) ? 'var(--sky)' : 'var(--dim)'}"></span>回收窗</button>
                     </div>
                     <button type="button" class="muted" style="font-size:11.5px;white-space:nowrap" data-task-sched="${i}:-1">排程 ↗</button>
                   </div>`;
@@ -2607,9 +2769,12 @@
     }).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:44px;text-align:center;color:var(--muted)">没有匹配的账号</div>';
 
     if (gridOnly && $('acc-grid-host')) {
-      $('acc-grid-host').innerHTML = cardsHtml;
+      flipReorderGrid($('acc-grid-host'), '.acc-card[data-acc-card]', 'data-acc-card', cardsHtml, silent);
       const sortBtn = $('acc-sort-btn');
-      if (sortBtn) sortBtn.innerHTML = `${icon('sort', 14)}${state.accSort === 'credit' ? (state.accDir === 1 ? '积分升序' : '积分降序') : '按积分'}`;
+      if (sortBtn) {
+        sortBtn.innerHTML = `${icon('sort', 14)}${state.accSort === 'credit' ? (state.accDir === 1 ? '积分升序' : '积分降序') : '按积分'}`;
+        sortBtn.classList.toggle('sort-ico-rev', state.accSort === 'credit' && state.accDir === 1);
+      }
       $('view-people').querySelectorAll('[data-acc-filter]').forEach(b => b.classList.toggle('on', b.dataset.accFilter === state.accFilter));
       positionSegments($('view-people'));
       refreshOverflowFades($('view-people'));
@@ -2686,9 +2851,10 @@
     }).join('') || '<div class="panel" style="grid-column:1/-1;padding:42px;text-align:center;color:var(--muted)">当前订阅下无匹配节点</div>';
 
     if (gridOnly && $('node-grid-host')) {
-      $('node-grid-host').innerHTML = cardsHtml;
+      flipReorderGrid($('node-grid-host'), '.node-card[data-node-idx]', 'data-node-idx', cardsHtml, silent);
       $('view-exit').querySelectorAll('[data-node-sub]').forEach(b => b.classList.toggle('on', b.dataset.nodeSub === curSub));
       if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('scan-nodes');
+      refreshOverflowFades($('view-exit'));
       return;
     }
 
@@ -2752,10 +2918,11 @@
       </article>
     `).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:42px;text-align:center;color:var(--muted)">暂无模型目录</div>';
     if (gridOnly && $('model-grid-host')) {
-      $('model-grid-host').innerHTML = cardsHtml;
+      flipReorderGrid($('model-grid-host'), '.model-card[data-model]', 'data-model', cardsHtml, silent);
       if ($('model-count-chip')) $('model-count-chip').textContent = filtered.length;
       $('view-box').querySelectorAll('[data-model-realm]').forEach(b => b.classList.toggle('on', b.dataset.modelRealm === state.modelRealm));
       positionSegments($('view-box'));
+      refreshOverflowFades($('view-box'));
       return;
     }
     $('view-box').innerHTML = `
@@ -2846,9 +3013,10 @@
     }).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:36px;text-align:center;color:var(--muted)">暂无符合条件的账号</div>';
 
     if (gridOnly && $('pts-card-grid-host')) {
-      $('pts-card-grid-host').innerHTML = cardsHtml;
+      flipReorderGrid($('pts-card-grid-host'), '.pts-acc-card[data-pkg-acc]', 'data-pkg-acc', cardsHtml, false);
       $('view-pie').querySelectorAll('[data-pts-filter]').forEach(b => b.classList.toggle('on', b.dataset.ptsFilter === state.ptsFilter));
       positionSegments($('view-pie'));
+      refreshOverflowFades($('view-pie'));
       return;
     }
 
@@ -2946,17 +3114,17 @@
       </div>
 
       <div class="usage-main">
-        <section class="panel spotlight chart-card ${inPlace ? 'morph-item' : 'stagger'}" style="--i:4">
-          <div class="card-head"><h3>Token 消耗趋势</h3><span class="mono muted" style="font-size:11.5px">${is24 ? '24 小时 · 6 段坐标' : '近 6 小时'}</span></div>
-          ${interactiveLineChart({ values: tokSeries, labels: tLabels, color: '#3fb97a', unit: ' Token', w: 660, h: 175, yMinZero: true })}
-          <div class="chart-axis">${axisLabels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
+        <section class="panel spotlight chart-card ${inPlace ? '' : 'stagger'}" style="--i:4">
+          <div class="card-head"><h3>Token 消耗趋势</h3><span class="mono muted" id="usage-range-hint" style="font-size:11.5px">${is24 ? '24 小时 · 6 段坐标' : '近 6 小时'}</span></div>
+          <div id="usage-trend-chart-box">${interactiveLineChart({ values: tokSeries, labels: tLabels, color: '#3fb97a', unit: ' Token', w: 660, h: 175, yMinZero: true })}</div>
+          <div class="chart-axis" id="usage-trend-axis">${axisLabels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
         </section>
-        <section class="panel spotlight chart-card ${inPlace ? 'morph-item' : 'stagger'}" style="--i:5">
+        <section class="panel spotlight chart-card ${inPlace ? '' : 'stagger'}" style="--i:5">
           <div class="card-head"><h3>模型占比</h3><span class="muted" style="font-size:11.5px">前 5</span></div>
-          <div class="stacked-meter" style="margin-bottom:14px">
+          <div class="stacked-meter" id="usage-top5-meter" style="margin-bottom:14px">
             ${top5Models.map(m => `<span class="sm-seg" style="width:${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%;background:${m.color}" data-tip="${esc(m.name)} · ${m.req} 次"></span>`).join('')}
           </div>
-          <div style="display:grid;gap:6px">
+          <div id="usage-top5-list" style="display:grid;gap:6px">
             ${top5Models.map(m => {
               const pct = (Number(m.req || 0) / top5Denom * 100).toFixed(1);
               return `<button type="button" class="rank-item" data-usage-model="${esc(m.id)}">
@@ -2967,7 +3135,7 @@
         </section>
       </div>
 
-      <section class="panel ${inPlace ? 'morph-item' : 'stagger'}" style="--i:6">
+      <section class="panel ${inPlace ? '' : 'stagger'}" style="--i:6">
         <div class="data-table-wrap"><table class="data-table">
           <thead>
             <tr>
@@ -2979,7 +3147,7 @@
               <th>首字延迟</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody id="usage-model-tbody">
             ${sortedModels.length ? sortedModels.map(m => `
               <tr data-usage-model="${esc(m.id)}">
                 <td><b class="fade-trunc">${esc(m.name)}</b></td>
@@ -2994,12 +3162,39 @@
         </table></div>
       </section>
     `;
-    if (inPlace && $('usage-body-host')) {
-      $('usage-body-host').innerHTML = bodyHtml;
+    if (inPlace && $('usage-trend-chart-box')) {
       $('view-bar').querySelectorAll('[data-usage-range]').forEach(b => b.classList.toggle('on', b.dataset.usageRange === state.usageRange));
       positionSegments($('view-bar'));
-      bindInteractiveCharts($('usage-body-host'));
+      if ($('usage-range-hint')) $('usage-range-hint').textContent = is24 ? '24 小时 · 6 段坐标' : '近 6 小时';
+      morphInteractiveLineChart($('usage-trend-chart-box'), { values: tokSeries, labels: tLabels, color: '#3fb97a', unit: ' Token', w: 660, h: 175, yMinZero: true });
+      if ($('usage-trend-axis')) $('usage-trend-axis').innerHTML = axisLabels.map(l => `<span>${esc(l)}</span>`).join('');
+      const kpis = $('usage-body-host')?.querySelectorAll('.kpi-val');
+      if (kpis && kpis.length >= 4) {
+        kpis[0].dataset.countTo = String(set.req); kpis[0].textContent = fmt(set.req);
+        const sSpan = kpis[1].querySelector('[data-count-to]');
+        if (sSpan) { sSpan.dataset.countTo = succRate.toFixed(1); sSpan.textContent = succRate.toFixed(1); }
+        kpis[2].dataset.countTo = String(set.fail); kpis[2].textContent = String(set.fail);
+        kpis[3].textContent = todayTokText;
+      }
+      if ($('usage-top5-meter')) $('usage-top5-meter').innerHTML = top5Models.map(m => `<span class="sm-seg" style="width:${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%;background:${m.color}" data-tip="${esc(m.name)} · ${m.req} 次"></span>`).join('');
+      if ($('usage-top5-list')) $('usage-top5-list').innerHTML = top5Models.map(m => {
+        const pct = (Number(m.req || 0) / top5Denom * 100).toFixed(1);
+        return `<button type="button" class="rank-item" data-usage-model="${esc(m.id)}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12.5px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
+        </button>`;
+      }).join('') || '<div class="muted" style="padding:18px 0;text-align:center;font-size:12px">暂无模型请求</div>';
+      if ($('usage-model-tbody')) $('usage-model-tbody').innerHTML = sortedModels.length ? sortedModels.map(m => `
+        <tr data-usage-model="${esc(m.id)}">
+          <td><b class="fade-trunc">${esc(m.name)}</b></td>
+          <td class="mono ${sortKey === 'tokens' ? 'sort-col-active' : 'muted'}">${esc(fmtTok(m.tokens_raw || 0))}</td>
+          <td class="mono green">${Number(m.rate || 0).toFixed(1)}%</td>
+          <td class="mono ${sortKey === 'req' ? 'sort-col-active' : 'muted'}">${m.req}</td>
+          <td class="mono">${(m.points_estimated || (Number(m.points || 0) <= 0 && Number(m.tokens_raw || 0) > 0)) ? '≈' : ''}${fmtPts(m.points)}</td>
+          <td class="mono muted">${m.ttft ? m.ttft + ' ms' : '—'}</td>
+        </tr>
+      `).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px 0">暂无模型用量记录</td></tr>';
       animateCountUps($('usage-body-host'));
+      refreshOverflowFades($('usage-body-host'));
       return;
     }
     $('view-bar').innerHTML = `
@@ -3107,12 +3302,12 @@
     let content = '';
     if (state.settingsTab === 'basic') {
       const tiles = [
-        { id: 's-body', key: 'maxBodyMb', label: '请求体上限', unit: 'MB', min: 1, max: 128, step: 1, noInf: false },
-        { id: 's-con', key: 'maxConcurrent', label: '最大并发流', unit: '个', min: 1, max: 64, step: 1, noInf: false },
-        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
-        { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
-        { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
-        { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', unit: '次', min: 0, max: 3, step: 1, noInf: true }
+        { id: 's-body', key: 'maxBodyMb', label: '请求体上限', tip: '单次推理请求允许的最大 HTTP 请求体体积，拉至最右端表示不限制。', unit: 'MB', min: 1, max: 128, step: 1, noInf: false },
+        { id: 's-con', key: 'maxConcurrent', label: '最大并发流', tip: '网关同时转发至上游的流式推理连接上限，防止瞬时高并发触发限流。', unit: '个', min: 1, max: 64, step: 1, noInf: false },
+        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '磁盘可用空间低于该阈值时触发写入保护与告警，防止写满系统盘。', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
+        { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '当并发已满或临时无空闲账号时，新请求在队列中等待的最大秒数。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
+        { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
+        { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true }
       ];
       content = `
         <div class="settings-stack">
@@ -3120,14 +3315,14 @@
             <section class="panel set-card stagger" style="--i:0">
               <div class="set-card-head"><div><h3>配额保护与订阅</h3></div></div>
               <div class="form-grid">
-                <label class="field"><div class="field-label"><span>低额退池阈值</span></div><div class="input-wrap"><input id="s-threshold" data-set-input="1" type="number" min="0" value="${s.threshold}"></div></label>
-                <label class="field"><div class="field-label"><span>订阅刷新周期（小时）</span><small class="muted">自动同步</small></div><div class="input-wrap"><input id="s-refresh" data-set-input="1" type="number" min="1" value="${s.refreshHours}"></div></label>
+                <label class="field"><div class="field-label"><span class="tip-label" data-tip="当账号已知余额低于该阈值时自动标记为低额保护，优先暂停普通推理消耗。">低额退池阈值</span></div><div class="input-wrap"><input id="s-threshold" data-set-input="1" type="number" min="0" value="${s.threshold}"></div></label>
+                <label class="field"><div class="field-label"><span class="tip-label" data-tip="后台自动拉取并同步所有已配置代理订阅节点列表的间隔小时数。">订阅刷新周期（小时）</span><small class="muted">自动同步</small></div><div class="input-wrap"><input id="s-refresh" data-set-input="1" type="number" min="1" value="${s.refreshHours}"></div></label>
               </div>
             </section>
             <section class="panel set-card stagger" style="--i:1">
               <div class="set-card-head"><div><h3>自动化维护</h3></div><span id="daily-status-pill">${pill(s.dailyTasks ? '已开启' : '已暂停', s.dailyTasks ? 's0' : 's4')}</span></div>
               <div class="toggle-row">
-                <div><b style="font-size:13.5px">自动执行每日任务</b></div>
+                <div><b class="tip-label" style="font-size:13.5px" data-tip="开启后系统将在每日官方时间窗内按随机抽签计划自动执行签到、旅行及成长任务。">自动执行每日任务</b></div>
                 <button type="button" role="switch" aria-checked="${s.dailyTasks}" class="switch-ui" data-action="toggle-daily"><i></i></button>
               </div>
             </section>
@@ -3135,10 +3330,10 @@
           <section class="panel set-card stagger" style="--i:2">
             <div class="set-card-head"><div><h3>路由与自愈策略</h3></div></div>
             <div class="set-switches-grid">
-              <div class="toggle-row"><div><b style="font-size:13px">限流软冷却</b></div><button type="button" role="switch" aria-checked="${s.soft_cooldown !== false}" class="switch-ui" data-toggle-setting="soft_cooldown"><i></i></button></div>
-              <div class="toggle-row"><div><b style="font-size:13px">上下文工具链自愈</b></div><button type="button" role="switch" aria-checked="${s.autoRepairContext !== false}" class="switch-ui" data-toggle-setting="autoRepairContext"><i></i></button></div>
-              <div class="toggle-row"><div><b style="font-size:13px">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
-              <div class="toggle-row"><div><b style="font-size:13px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
+              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="遇到 429 限流或 403 WAF 拦截时对账号施加有界软冷却，到期后自动恢复健康。">限流软冷却</b></div><button type="button" role="switch" aria-checked="${s.soft_cooldown !== false}" class="switch-ui" data-toggle-setting="soft_cooldown"><i></i></button></div>
+              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="自动补全并修复多轮对话中孤立或缺失配对的工具调用消息结构，降低上游 400 报错。">上下文工具链自愈</b></div><button type="button" role="switch" aria-checked="${s.autoRepairContext !== false}" class="switch-ui" data-toggle-setting="autoRepairContext"><i></i></button></div>
+              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
+              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="控制是否记录常规系统运行日志（日志固定滚动保留最近 24 小时）。">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
             </div>
           </section>
           <div class="limit-tile-grid">
@@ -3150,7 +3345,7 @@
               return `
                 <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-no-inf="${c.noInf ? '1' : '0'}">
                   <div class="limit-tile-top">
-                    <div class="limit-tile-title"><span>${c.label}</span></div>
+                    <div class="limit-tile-title"><span class="tip-label" data-tip="${c.tip}">${c.label}</span></div>
                   </div>
                   <div class="limit-big-wrap">
                     <div class="limit-big-val" id="${c.id}-disp">${isInf ? INF_SVG : `${sliderVal} <small>${c.unit}</small>`}</div>
@@ -3169,8 +3364,8 @@
           <section class="panel set-card stagger" style="--i:6">
             <div class="set-card-head"><div><h3>面板访问密钥修改</h3></div></div>
             <div class="form-grid">
-              <label class="field"><div class="field-label"><span>当前访问密钥</span></div><div class="input-wrap"><input id="s-cur-pwd" type="password" autocomplete="current-password" placeholder="输入当前密钥"></div></label>
-              <label class="field"><div class="field-label"><span>新访问密钥（至少 6 位）</span></div><div class="input-wrap"><input id="s-new-pwd" type="password" autocomplete="new-password" placeholder="输入新密钥"></div></label>
+              <label class="field"><div class="field-label"><span class="tip-label" data-tip="用于校验身份的现有控制台访问密钥。">当前访问密钥</span></div><div class="input-wrap"><input id="s-cur-pwd" type="password" autocomplete="current-password" placeholder="输入当前密钥"></div></label>
+              <label class="field"><div class="field-label"><span class="tip-label" data-tip="新的控制台访问密钥（至少 6 位），修改后立即生效。">新访问密钥（至少 6 位）</span></div><div class="input-wrap"><input id="s-new-pwd" type="password" autocomplete="new-password" placeholder="输入新密钥"></div></label>
             </div>
             <div style="display:flex;justify-content:flex-end;margin-top:12px">
               <button type="button" class="btn btn-sm" data-action="change-admin-password">更新访问密钥</button>
@@ -3193,14 +3388,14 @@
           <div class="pair-grid">
             <section class="panel set-card stagger" style="--i:0">
               <div class="set-card-head">
-                <div><h3>6 位数字配对码</h3></div>
+                <div><h3><span class="tip-label" data-tip="用于安卓端通过 WBS2 P-256 SPAKE2 安全配对协议绑定本控制台的一次性 6 位数字配对码。">6 位数字配对码</span></h3></div>
                 <button class="btn btn-sm" data-action="rotate-pair">${icon('reset', 13)}刷新</button>
               </div>
               <div class="otp-row" id="otp-row">${s.pairCode.split('').map(d => `<span class="otp-box">${d}</span>`).join('')}</div>
             </section>
             <section class="panel set-card stagger" style="--i:1">
               <div class="set-card-head">
-                <div><h3>安卓端接入地址</h3></div>
+                <div><h3><span class="tip-label" data-tip="安卓客户端连接的 TLS 1.3 公网监听地址（默认 27864 端口）。">安卓端接入地址</span></h3></div>
                 ${!s.endpointEditing ? `<div style="display:flex;gap:6px"><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(effEndpoint)}">复制</button><button type="button" class="btn btn-sm" data-action="edit-mobile-endpoint">修改</button></div>` : ''}
               </div>
               ${s.endpointEditing ? `
@@ -3223,7 +3418,7 @@
 
           <section class="panel set-card stagger" style="--i:2;padding:22px 26px;gap:14px">
             <div class="set-card-head">
-              <div style="display:flex;align-items:center;gap:8px"><h3>TLS 证书指纹</h3><span class="count-chip">SPKI SHA-256 (Base64Url)</span></div>
+              <div style="display:flex;align-items:center;gap:8px"><h3><span class="tip-label" data-tip="安卓端用于证书固定（Certificate Pinning）校验的 SPKI SHA-256 指纹，轮换后旧设备需重新配对。">TLS 证书指纹</span></h3><span class="count-chip">SPKI SHA-256 (Base64Url)</span></div>
               <div class="pair-head-acts">
                 ${s.tlsConfirm ? `
                   <button type="button" class="btn-primary btn-sm" data-action="confirm-mobile-tls-rotate">确认轮换</button>
@@ -3237,7 +3432,7 @@
           </section>
 
           <section class="panel set-card pair-devices-card stagger" style="--i:3">
-            <div class="set-card-head"><div><h3>已配对控制终端</h3></div><span class="count-chip">${s.devices.length} 台</span></div>
+            <div class="set-card-head"><div><h3><span class="tip-label" data-tip="当前已通过安全配对绑定至本实例的移动终端清单，可随时吊销其访问凭证。">已配对控制终端</span></h3></div><span class="count-chip">${s.devices.length} 台</span></div>
             <div>
               ${s.devices.map(d => `
                 <div class="kv-row">
@@ -3397,12 +3592,12 @@
           <div class="ver-action-bar" id="ver-action-bar">${renderVersionActionBarHtml()}</div>
         </section>
 
-        <section class="panel stagger" style="--i:1;padding:22px;display:flex;flex-direction:column">
-          <div class="card-head" style="margin-bottom:14px"><h3>版本变更记录</h3></div>
+        <section class="panel ver-changelog-card stagger" style="--i:1;padding:22px">
+          <div class="card-head" style="margin-bottom:12px;flex:none"><h3>版本变更记录</h3></div>
           <div class="ver-tabs" id="ver-tabs">
             ${releases.map(r => `<button type="button" class="ver-tab ${curVer === r.ver ? 'on' : ''}" data-sel-ver="${esc(r.ver)}">${esc(r.ver)}</button>`).join('')}
           </div>
-          <div class="ver-detail-box" id="ver-detail-box">${renderVersionDetail(curVer)}</div>
+          <div class="ver-detail-box" id="ver-detail-box"><div class="ver-detail-stage" id="ver-detail-stage">${renderVersionDetail(curVer)}</div></div>
         </section>
       </div>
 
@@ -3437,12 +3632,23 @@
     `;
     const vTabs = $('ver-tabs');
     if (vTabs) {
+      let targetLeft = vTabs.scrollLeft;
+      let wheelRaf = null;
+      const stepWheel = () => {
+        const diff = targetLeft - vTabs.scrollLeft;
+        if (Math.abs(diff) < 0.8) { vTabs.scrollLeft = targetLeft; wheelRaf = null; return; }
+        vTabs.scrollLeft += diff * 0.24;
+        wheelRaf = requestAnimationFrame(stepWheel);
+      };
       vTabs.addEventListener('wheel', ev => {
         if (vTabs.scrollWidth > vTabs.clientWidth && Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
           ev.preventDefault();
-          vTabs.scrollLeft += ev.deltaY;
+          const maxLeft = Math.max(0, vTabs.scrollWidth - vTabs.clientWidth);
+          targetLeft = Math.max(0, Math.min(maxLeft, targetLeft + ev.deltaY * 0.9));
+          if (!wheelRaf) wheelRaf = requestAnimationFrame(stepWheel);
         }
       }, { passive: false });
+      vTabs.addEventListener('scroll', () => { if (!wheelRaf) targetLeft = vTabs.scrollLeft; }, { passive: true });
     }
   }
 
@@ -3683,14 +3889,11 @@
     const reqTotal = a.ok + a.bad;
     const succRate = reqTotal ? (a.ok / reqTotal * 100).toFixed(1) + '%' : '—';
     const nodeIdx = ALL_NODES.findIndex(([nm, , , nid]) => (a.nodeId && nid === a.nodeId) || nm === a.node);
-    const packs = (PACKAGES[a.i] || []).filter(p => Number(p.remain || 0) > 0).slice().sort((x, y) => x.days - y.days);
     const hm = buildAccountHeatmapHtml(a, false);
     const showForceBtn = a.s === 5 || a.forceEnabled;
     const lowQ = isAccLowQuota(a);
-    const pkgSeries = buildAccountPackageExpirySeries(a.i);
-    const miniChartHtml = pkgSeries.hasData
-      ? sparkSvg(pkgSeries.values, '#3fb97a', 160, 32)
-      : '<span class="muted" style="font-size:11.5px">暂无</span>';
+    const curRng = state.accDrawerRange === '30D' ? '30D' : '7D';
+    const trend = buildAccountCreditTrend(a, curRng);
     openDrawer(a.name, `
       <div class="drawer-stats">
         <div class="d-stat"><span>剩余积分</span><b class="${lowQ ? 'amber' : ''}">${fmtAccCredit(a)}</b></div>
@@ -3703,16 +3906,23 @@
         <div class="heatmap" aria-label="24小时状态方块">${hm}</div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>关联出口与积分</span>${a.nodeId ? `<button type="button" class="btn btn-sm" data-acc-swap="${a.i}">更换</button>` : ''}</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-          <div class="d-stat d-jump" style="min-width:0;overflow:hidden" ${nodeIdx >= 0 ? `data-node-idx="${nodeIdx}"` : `data-acc-swap="${a.i}"`}>
-            <span>绑定出口节点</span>
-            <b class="sky node-truncate" title="${esc(a.node || '未绑定（点击绑定）')}">${esc(a.node || '未绑定（点击绑定）')}</b>
+        <div class="d-card-head">
+          <span>账号积分趋势</span>
+          <div class="seg" id="acc-drawer-seg">
+            <button type="button" class="${curRng === '7D' ? 'on' : ''}" data-acc-drange="7D:${a.i}">7 天</button>
+            <button type="button" class="${curRng === '30D' ? 'on' : ''}" data-acc-drange="30D:${a.i}">30 天</button>
           </div>
-          <div class="d-stat d-jump" style="min-width:0;display:grid;gap:6px" data-pkg-acc="${a.i}">
-            <span>生效积分包 (${packs.length})</span>
-            <div class="pts-mini-chart">${miniChartHtml}</div>
-          </div>
+        </div>
+        <div id="acc-drawer-chart-box" class="pts-drawer-chart-wrap">${trend.hasHist
+          ? interactiveLineChart({ values: trend.values, labels: trend.labels, color: trend.color, unit: ' 积分', w: 460, h: 158 })
+          : '<div class="muted" style="text-align:center;font-size:12px">暂无足够历史余额轨迹</div>'}</div>
+        <div class="chart-axis" id="acc-drawer-axis">${trend.axisLabels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
+      </div>
+      <div class="d-card">
+        <div class="d-card-head"><span>绑定出口节点</span>${a.nodeId ? `<button type="button" class="btn btn-sm" data-acc-swap="${a.i}">更换</button>` : ''}</div>
+        <div class="d-stat d-jump" style="min-width:0;overflow:hidden" ${nodeIdx >= 0 ? `data-node-idx="${nodeIdx}"` : `data-acc-swap="${a.i}"`}>
+          <span>当前出口</span>
+          <b class="sky node-truncate" title="${esc(a.node || '未绑定（点击绑定）')}">${esc(a.node || '未绑定（点击绑定）')}</b>
         </div>
       </div>
       <div class="d-card">
@@ -3923,6 +4133,35 @@
     });
   }
 
+  function buildTaskDrawerRowsHtml(t, effMode, focusAccIdx = -1) {
+    const isTravel = t.key === 'travel';
+    const allRows = getTaskScheduleList(t).slice().sort((a, b) => {
+      const ka = (isTravel && effMode === 'rec' && a.recTime) ? a.recTime : ((a.time && a.time !== '--:--') ? a.time : '99:99');
+      const kb = (isTravel && effMode === 'rec' && b.recTime) ? b.recTime : ((b.time && b.time !== '--:--') ? b.time : '99:99');
+      return ka.localeCompare(kb) || a.rank - b.rank || (a.acc.name || '').localeCompare(b.acc.name || '');
+    });
+    return {
+      count: allRows.length,
+      html: allRows.map((r, k) => {
+        const bVal = Math.round(Number(r.acc?.today_bonus ?? r.acc?.bonus ?? 0));
+        const bonusText = bVal > 0 ? `+${fmt(bVal)}` : '0';
+        const tipAttr = r.reason ? ` title="${esc(r.reason)}"` : '';
+        const showTime = (isTravel && effMode === 'rec') ? (r.recTime || '—') : r.time;
+        return `
+        <button type="button" class="sched-row ${r.acc.i === focusAccIdx ? 'is-focus' : ''}" style="--i:${Math.min(k, 20)}"${tipAttr} ${r.acc.i >= 0 ? `data-acc-detail="${r.acc.i}"` : ''}>
+          <div class="sched-time">
+            <strong>${esc(showTime)}</strong>
+          </div>
+          <div class="sched-acc">
+            <b class="fade-trunc">${esc(r.acc.name)}</b>
+          </div>
+          <span class="sched-bonus${bVal > 0 ? ' is-pos' : ''}">${esc(bonusText)}</span>
+          ${pill(r.st, r.tone)}
+        </button>`;
+      }).join('') || '<div class="d-notice">当前暂无账号排程</div>'
+    };
+  }
+
   function openTaskDrawer(i, focusAccIdx = -1, travelMode = null, replace = false) {
     const t = TASKS[i];
     if (!t) return;
@@ -3935,24 +4174,20 @@
     const offTitle = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
     const offStart = Math.max(0.8, Math.min(99.2, t.owl));
     const offEnd = Math.max(0.8, Math.min(99.2, t.owl + t.oww));
-    const allRows = getTaskScheduleList(t).slice().sort((a, b) => {
-      const ka = (isTravel && effMode === 'rec' && a.recTime) ? a.recTime : ((a.time && a.time !== '--:--') ? a.time : '99:99');
-      const kb = (isTravel && effMode === 'rec' && b.recTime) ? b.recTime : ((b.time && b.time !== '--:--') ? b.time : '99:99');
-      return ka.localeCompare(kb) || a.rank - b.rank || (a.acc.name || '').localeCompare(b.acc.name || '');
-    });
+    const rowsData = buildTaskDrawerRowsHtml(t, effMode, focusAccIdx);
     openDrawer(t.name, `
       <div class="drawer-stats">
         <div class="d-stat"><span>已处理</span><b>${t.processed}/${t.total}</b></div>
-        <div class="d-stat"><span>待回收</span><b class="sky">${isTravel ? (t.waiting_claim ?? t.waiting.length) : 0}</b></div>
+        <div class="d-stat"><span>待回收</span><b class="${isTravel ? 'sky' : 'muted'}">${isTravel ? (t.waiting_claim ?? t.waiting.length) : '—'}</b></div>
         <div class="d-stat"><span>跳过 / 报错</span><b class="${runtimeFailCnt ? 'red' : ''}">${t.skip} / ${runtimeFailCnt}</b></div>
         <div class="d-stat"><span>本轮耗时</span><b>${esc(t.duration || '—')}</b></div>
       </div>
       <div class="d-card">
         <div class="d-card-head">
-          <span>${isTravel ? (effMode === 'rec' ? '回收窗时间轴' : '执行窗时间轴') : '执行窗时间轴'}</span>
-          ${isTravel ? `<div class="tq-win-tabs">
-            <button type="button" class="tq-win-tab${effMode === 'exec' ? ' on' : ''}" data-travel-drawer-win="${i}:exec">执行窗</button>
-            <button type="button" class="tq-win-tab${effMode === 'rec' ? ' on' : ''}" data-travel-drawer-win="${i}:rec">回收窗</button>
+          <span id="drawer-tl-head">${isTravel ? (effMode === 'rec' ? '回收窗时间轴' : '执行窗时间轴') : '执行窗时间轴'}</span>
+          ${isTravel ? `<div class="tq-win-tabs" id="drawer-tl-tabs">
+            <button type="button" class="tq-win-tab is-exec${effMode === 'exec' ? ' on' : ''}" data-travel-drawer-win="${i}:exec">执行窗</button>
+            <button type="button" class="tq-win-tab is-rec${effMode === 'rec' ? ' on' : ''}" data-travel-drawer-win="${i}:rec">回收窗</button>
           </div>` : `<span class="mono muted">官方 ${t.offWin}</span>`}
         </div>
         <div class="timeline-axis"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
@@ -3960,43 +4195,25 @@
           <span class="timeline-off-mark" style="left:${offStart}%"></span>
           <span class="timeline-off-mark" style="left:${offEnd}%"></span>
           ${t.owl2 != null ? `<span class="timeline-off-mark" style="left:${t.owl2}%"></span>` : ''}
-          <span class="timeline-fill ${fillCls}${isTravel ? ` is-clickable${effMode === 'exec' ? ' is-selected' : ''}` : ''}"${isTravel ? ` data-travel-drawer-win="${i}:exec" title="点击切换到执行窗"` : ''}></span>
+          <span class="timeline-fill ${fillCls}${isTravel ? ` is-clickable${effMode === 'exec' ? ' is-selected' : ''}` : ''}" id="drawer-tl-exec"${isTravel ? ` data-travel-drawer-win="${i}:exec" title="点击切换到执行窗"` : ''}></span>
           ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap ${fillCls}" style="left:${t.wl2}%;width:${t.ww2}%"></span>` : ''}
-          ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}${isTravel ? ` is-clickable${effMode === 'rec' ? ' is-selected' : ''}` : ''}"${isTravel ? ` data-travel-drawer-win="${i}:rec" title="点击切换到回收窗"` : ''}></span>` : ''}
+          ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}${isTravel ? ` is-clickable${effMode === 'rec' ? ' is-selected' : ''}` : ''}" id="drawer-tl-rec"${isTravel ? ` data-travel-drawer-win="${i}:rec" title="点击切换到回收窗"` : ''}></span>` : ''}
           <span class="timeline-now"></span>
         </div>
         <div class="muted" style="font-size:11.5px;margin-top:8px;white-space:nowrap;overflow:hidden">官方 ${t.offWin} · 系统 ${t.sysWin}${t.recWin ? ` · 回收 ${t.recWin}` : ''}</div>
       </div>
       <div class="d-card">
         <div class="d-card-head" style="margin-bottom:10px">
-          <span>${isTravel ? (effMode === 'rec' ? '回收窗账号排程' : '执行窗账号排程') : '账号执行窗排程'}</span>
-          <span class="mono muted">${allRows.length} 个账号</span>
+          <span id="drawer-sched-head">${isTravel ? (effMode === 'rec' ? '回收窗账号排程' : '执行窗账号排程') : '账号执行窗排程'}</span>
+          <span class="mono muted">${rowsData.count} 个账号</span>
         </div>
         <div class="sched-head">
-          <span>${isTravel && effMode === 'rec' ? '回收时间' : '时间'}</span>
+          <span id="drawer-sched-col0">${isTravel && effMode === 'rec' ? '回收时间' : '时间'}</span>
           <span>账号名</span>
           <span>今日所加积分</span>
           <span>状态</span>
         </div>
-        <div class="sched-list">
-          ${allRows.map((r, k) => {
-            const bVal = Math.round(Number(r.acc?.today_bonus ?? r.acc?.bonus ?? 0));
-            const bonusText = bVal > 0 ? `+${fmt(bVal)}` : '0';
-            const tipAttr = r.reason ? ` title="${esc(r.reason)}"` : '';
-            const showTime = (isTravel && effMode === 'rec') ? (r.recTime || '—') : r.time;
-            return `
-            <button type="button" class="sched-row ${r.acc.i === focusAccIdx ? 'is-focus' : ''}" style="--i:${Math.min(k, 20)}"${tipAttr} ${r.acc.i >= 0 ? `data-acc-detail="${r.acc.i}"` : ''}>
-              <div class="sched-time">
-                <strong>${esc(showTime)}</strong>
-              </div>
-              <div class="sched-acc">
-                <b class="fade-trunc">${esc(r.acc.name)}</b>
-              </div>
-              <span class="sched-bonus${bVal > 0 ? ' is-pos' : ''}">${esc(bonusText)}</span>
-              ${pill(r.st, r.tone)}
-            </button>`;
-          }).join('') || '<div class="d-notice">当前暂无账号排程</div>'}
-        </div>
+        <div class="sched-stage-wrap"><div class="sched-list" id="drawer-sched-list" data-mode="${effMode}">${rowsData.html}</div></div>
       </div>
     `, {
       pill: pill(t.state, t.tone),
@@ -4556,6 +4773,33 @@
       }
       return;
     }
+    const adr = e.target.closest('[data-acc-drange]');
+    if (adr) {
+      const [rng, idxRaw] = adr.dataset.accDrange.split(':');
+      const idx = +idxRaw;
+      if (state.accDrawerRange === rng) return;
+      state.accDrawerRange = rng;
+      const a = getAcc(idx);
+      const box = $('acc-drawer-chart-box');
+      const seg = $('acc-drawer-seg');
+      if (!a || !box || !seg) { openAccountDrawer(idx); return; }
+      seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.accDrange === adr.dataset.accDrange));
+      positionSegments(seg.parentElement);
+      const trend = buildAccountCreditTrend(a, rng);
+      if ($('acc-drawer-axis')) {
+        $('acc-drawer-axis').innerHTML = trend.axisLabels.map(l => `<span>${esc(l)}</span>`).join('');
+      }
+      morphInteractiveLineChart(box, {
+        values: trend.hasHist ? trend.values : [],
+        labels: trend.labels,
+        color: trend.color,
+        unit: ' 积分',
+        w: 460,
+        h: 158,
+        emptyText: '<div class="muted" style="text-align:center;font-size:12px">暂无足够历史余额轨迹</div>'
+      });
+      return;
+    }
     const pa = e.target.closest('[data-pkg-acc]');
     if (pa) { openPackageDrawer(+pa.dataset.pkgAcc); return; }
     const pdr = e.target.closest('[data-pts-drange]');
@@ -4695,14 +4939,20 @@
     if (tWinBtn) {
       e.stopPropagation();
       const nextMode = tWinBtn.dataset.travelWin;
-      if (state.travelWinMode === nextMode) return;
-      state.travelWinMode = nextMode;
       const travelIdx = TASKS.findIndex(x => x.key === 'travel');
-      if (travelIdx >= 0) {
-        const unit = document.querySelector(`.task-row-unit[data-task-unit="${travelIdx}"]`);
-        unit?.querySelectorAll('[data-travel-win]').forEach(b => b.classList.toggle('on', b.dataset.travelWin === nextMode));
-        const listEl = $(`tq-list-${travelIdx}`);
-        if (listEl) listEl.innerHTML = renderTaskQueueRows(TASKS[travelIdx], travelIdx);
+      if (travelIdx < 0) return;
+      const prevMode = getEffectiveTravelWin(TASKS[travelIdx]);
+      if (prevMode === nextMode) return;
+      state.travelWinMode = nextMode;
+      const unit = document.querySelector(`.task-row-unit[data-task-unit="${travelIdx}"]`);
+      unit?.querySelectorAll('[data-travel-win]').forEach(b => b.classList.toggle('on', b.dataset.travelWin === nextMode));
+      const listEl = $(`tq-list-${travelIdx}`);
+      if (listEl) {
+        const cls = nextMode === 'rec' ? 'win-slide-right' : 'win-slide-left';
+        listEl.classList.remove('win-slide-right', 'win-slide-left');
+        listEl.innerHTML = renderTaskQueueRows(TASKS[travelIdx], travelIdx);
+        void listEl.offsetWidth;
+        listEl.classList.add(cls);
       }
       return;
     }
@@ -4710,7 +4960,26 @@
     if (tdWin) {
       e.stopPropagation();
       const [tiStr, mode] = tdWin.dataset.travelDrawerWin.split(':');
-      openTaskDrawer(+tiStr, -1, mode, true);
+      const ti = +tiStr, t = TASKS[ti];
+      const listEl = $('drawer-sched-list');
+      if (!t || !listEl) { openTaskDrawer(ti, -1, mode, true); return; }
+      const prevMode = listEl.dataset.mode || getEffectiveTravelWin(t);
+      if (prevMode === mode) return;
+      listEl.dataset.mode = mode;
+      const isRec = mode === 'rec';
+      if ($('drawer-tl-head')) $('drawer-tl-head').textContent = isRec ? '回收窗时间轴' : '执行窗时间轴';
+      if ($('drawer-sched-head')) $('drawer-sched-head').textContent = isRec ? '回收窗账号排程' : '执行窗账号排程';
+      if ($('drawer-sched-col0')) $('drawer-sched-col0').textContent = isRec ? '回收时间' : '时间';
+      $('drawer-tl-tabs')?.querySelectorAll('.tq-win-tab').forEach(b => b.classList.toggle('on', b.dataset.travelDrawerWin === `${ti}:${mode}`));
+      $('drawer-tl-exec')?.classList.toggle('is-selected', !isRec);
+      $('drawer-tl-rec')?.classList.toggle('is-selected', isRec);
+      const rowsData = buildTaskDrawerRowsHtml(t, mode, -1);
+      const cls = isRec ? 'win-slide-right' : 'win-slide-left';
+      listEl.classList.remove('win-slide-right', 'win-slide-left');
+      listEl.innerHTML = rowsData.html;
+      void listEl.offsetWidth;
+      listEl.classList.add(cls);
+      refreshOverflowFades($('drawer'));
       return;
     }
     const tSched = e.target.closest('[data-task-sched]');
@@ -4728,7 +4997,8 @@
 
     const tk = e.target.closest('[data-task-idx]');
     if (tk) {
-      if (e.target.closest('[data-hold-action], [data-quick-retry]')) return;
+      if (performance.now() < suppressTaskCardClickUntil) return;
+      if (e.target.closest('[data-hold-action], [data-quick-retry], .task-quick-actions')) return;
       openTaskDrawer(+tk.dataset.taskIdx);
       return;
     }
@@ -4766,12 +5036,17 @@
       const relList = Array.isArray(state.versionInfo?.releases) ? state.versionInfo.releases : [];
       const oldIdx = relList.findIndex(r => r.ver === state.selVer);
       const newIdx = relList.findIndex(r => r.ver === ver);
-      const dirCls = newIdx > oldIdx ? 'slide-from-right' : 'slide-from-left';
+      const dirCls = newIdx > oldIdx ? 'win-slide-right' : 'win-slide-left';
       state.selVer = ver;
-      const tabs = $('ver-tabs'), box = $('ver-detail-box');
-      if (tabs && box) {
+      const tabs = $('ver-tabs'), box = $('ver-detail-box'), stage = $('ver-detail-stage');
+      if (tabs && box && stage) {
         tabs.querySelectorAll('.ver-tab').forEach(b => b.classList.toggle('on', b.dataset.selVer === ver));
-        box.innerHTML = renderVersionDetail(ver);
+        sv.scrollIntoView({ behavior: reducedMotion() ? 'instant' : 'smooth', inline: 'center', block: 'nearest' });
+        box.scrollTop = 0;
+        stage.classList.remove('win-slide-right', 'win-slide-left');
+        stage.innerHTML = renderVersionDetail(ver);
+        void stage.offsetWidth;
+        if (!reducedMotion()) stage.classList.add(dirCls);
       } else renderVersion();
       return;
     }
@@ -5599,10 +5874,14 @@
     const btn = $('export-iso-zip-btn'); if (btn) btn.disabled = cur.size === 0;
   });
 
+  let suppressTaskCardClickUntil = 0;
   document.addEventListener('pointerdown', e => {
     const hb = e.target.closest('[data-hold-action]');
     if (!hb || hb.classList.contains('done') || hb.classList.contains('is-busy') || hb.disabled) return;
-    if (hb.dataset.holdAction.startsWith('run-task:')) e.stopPropagation();
+    if (hb.dataset.holdAction.startsWith('run-task:')) {
+      e.stopPropagation();
+      suppressTaskCardClickUntil = performance.now() + 900;
+    }
     const actCheck = hb.dataset.holdAction;
     if (holdStates.get(actCheck)?.phase === 'busy') return;
     const lbl = hb.querySelector('span');
@@ -5616,6 +5895,7 @@
     holdTimer = setTimeout(() => {
       holdActiveBtn = null;
       const act = hb.dataset.holdAction;
+      if (act.startsWith('run-task:')) suppressTaskCardClickUntil = performance.now() + 900;
       const busyLabel = act === 'scan-nodes' ? '扫描中…' : (act === 'run-all-tasks' || act.startsWith('run-task:')) ? '执行中…' : act === 'pull-models' ? '同步中…' : '处理中…';
       const seq = ++holdSeq;
       holdStates.set(act, { phase: 'busy', label: busyLabel, seq });
@@ -5696,6 +5976,9 @@
 
   const cancelHold = () => {
     clearTimeout(holdTimer);
+    if (holdActiveBtn && holdActiveBtn.dataset.holdAction?.startsWith('run-task:')) {
+      suppressTaskCardClickUntil = performance.now() + 700;
+    }
     if (holdActiveBtn && holdActiveBtn.classList.contains('holding')) {
       const btn = holdActiveBtn;
       const elapsed = performance.now() - holdStartedAt;
@@ -6024,7 +6307,9 @@
             credit: a.credits, bonus: a.today_bonus || 0, ok: a.ok || 0, bad: a.failed || 0,
             time: a.last_seen || '', ping: a.latency_ms, source: a.source || '',
             creditsEstimated: Boolean(a.credits_estimated || a.source === '估算'),
-            hist7, hist30, hourly_24h: Array.isArray(a.hourly_24h) ? a.hourly_24h : [], history: a.notes || ''
+            hist7, hist30,
+            dailyCredits: (a.daily_credits && typeof a.daily_credits === 'object') ? a.daily_credits : {},
+            hourly_24h: Array.isArray(a.hourly_24h) ? a.hourly_24h : [], history: a.notes || ''
           };
         });
       }

@@ -1425,6 +1425,12 @@ fn record_gateway_success(
     let (effective_credit, used_estimate) = if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
         acc.ok += 1;
         acc.last_seen = "刚刚".into();
+        acc.consecutive_fails = 0;
+        acc.session_dead_streak = 0;
+        if acc.status == "cooldown" {
+            acc.status = "healthy".into();
+            acc.cooldown_until = None;
+        }
         let res = acc.record_credit_spend(credit_opt, total_tok, fallback_rate_per_tok, now);
         if let Some(bucket) = acc.hourly_24h.get_mut(cst_hour) {
             bucket.ok += 1;
@@ -2264,6 +2270,16 @@ fn pick_failover_account(
     rt.data.accounts.iter().find(|a| a.uid == best_uid).cloned()
 }
 
+fn next_cst_4am(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+    let cst_now = now + chrono::Duration::hours(8);
+    let mut target_date = cst_now.date_naive();
+    if cst_now.hour() >= 4 {
+        target_date = target_date.succ_opt().unwrap_or(target_date);
+    }
+    let naive = target_date.and_hms_opt(4, 0, 0).expect("valid 04:00:00");
+    chrono::DateTime::<Utc>::from_naive_utc_and_offset(naive - chrono::Duration::hours(8), Utc)
+}
+
 fn record_gateway_failure(
     state: &AppState,
     uid: &str,
@@ -2318,29 +2334,99 @@ fn record_gateway_failure(
             credits_estimated: false,
         });
     }
-    // 客户端请求体/内容策略/参数错误（HTTP 400）不属于账号故障，严禁误罚账号或触发 WAF 熔断
-    if is_client_request_error(status, err_msg) {
+    let lower_err = err_msg.to_ascii_lowercase();
+    // 客户端请求体/内容策略/参数错误/11115（HTTP 400）不属于账号故障，严禁误罚账号或触发 WAF 熔断
+    if is_client_request_error(status, err_msg) || lower_err.contains("11115") {
         return;
     }
     let soft_cd = rt.data.settings.soft_cooldown;
-    let is_model_6004 = err_msg.contains("6004") || err_msg.contains("model_rate_limit");
+    let threshold = rt.data.settings.threshold;
+    let is_hard_credit = status == Some(402)
+        || lower_err.contains("insufficient_quota")
+        || err_msg.contains("余额不足");
+    let is_model_busy_14003 = lower_err.contains("14003") || lower_err.contains("model busy");
+    let is_model_blocked_11102 = lower_err.contains("11102") || lower_err.contains("model_blocked");
+    let is_model_6004 = lower_err.contains("6004") || lower_err.contains("model_rate_limit");
+    let is_session_dead = status == Some(401) || lower_err.contains("12153");
+    let is_waf_403 = status == Some(403);
+    let is_rate_429 = status == Some(429) && !is_model_6004 && !is_model_busy_14003;
+    let is_not_found_404 = status == Some(404);
+
     if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
         acc.failed += 1;
         if let Some(b) = acc.hourly_24h.get_mut(cst_hour) {
             b.failed += 1;
         }
-        // 6004 模型级限流仅冷却当前模型，不封锁同账号其他模型（对齐 Go 6004 豁免机制）
-        if !is_model_6004 && soft_cd && (status == Some(403) || status == Some(429)) {
-            acc.status = "cooldown".into();
+        // 对齐 Go v3.2.2 error_policy.go 十路径状态机 + degrade.go 连败降权
+        if is_hard_credit {
+            acc.credits = Some(0.0);
+            acc.credits_known = true;
+            acc.cooldown_until = Some(next_cst_4am(now));
+            acc.status = if threshold > 0.0 {
+                "low_quota".into()
+            } else {
+                "cooldown".into()
+            };
+        } else if is_model_busy_14003 || is_model_blocked_11102 || is_model_6004 {
+            // 仅模型级冷却，豁免同账号其他模型
+        } else if is_session_dead {
+            acc.session_dead_streak = acc.session_dead_streak.saturating_add(1);
+            if acc.session_dead_streak >= 3 {
+                acc.status = "locked".into();
+                acc.cooldown_until = None;
+            }
+        } else if is_waf_403 {
+            // WAF 403 仅施加 60s 软冷却，绝不永久禁用/隔离
+            if soft_cd {
+                let until = now + chrono::Duration::seconds(60);
+                if acc.cooldown_until.is_none_or(|prev| until > prev) {
+                    acc.cooldown_until = Some(until);
+                }
+                acc.status = "cooldown".into();
+            }
+        } else if is_rate_429 {
+            if soft_cd {
+                let until = now + chrono::Duration::minutes(10);
+                if acc.cooldown_until.is_none_or(|prev| until > prev) {
+                    acc.cooldown_until = Some(until);
+                }
+                acc.status = "cooldown".into();
+            }
+        } else if is_not_found_404 {
+            // 偶发 404 固定 60s 短软冷却，不参与指数升级
+            if soft_cd {
+                let until = now + chrono::Duration::seconds(60);
+                if acc.cooldown_until.is_none_or(|prev| until > prev) {
+                    acc.cooldown_until = Some(until);
+                }
+                acc.status = "cooldown".into();
+            }
+        } else {
+            // 5xx 或未知传输/服务错误：5 连败触发 5 分钟临时降权
+            acc.consecutive_fails = acc.consecutive_fails.saturating_add(1);
+            if acc.consecutive_fails >= 5 {
+                acc.consecutive_fails = 0;
+                let until = now + chrono::Duration::minutes(5);
+                if acc.cooldown_until.is_none_or(|prev| now >= prev) {
+                    acc.cooldown_until = Some(until);
+                    acc.status = "cooldown".into();
+                }
+            }
         }
     }
-    if is_model_6004 || status == Some(429) {
+    if is_model_busy_14003 {
+        rt.pool
+            .note_model_cooldown(uid, model_id, chrono::Duration::seconds(90), now);
+    } else if is_model_blocked_11102 {
+        rt.pool
+            .note_model_cooldown(uid, model_id, chrono::Duration::minutes(30), now);
+    } else if is_model_6004 || is_rate_429 {
         rt.pool
             .note_model_cooldown(uid, model_id, chrono::Duration::minutes(5), now);
     }
-    if status == Some(403) {
+    if is_waf_403 {
         rt.waf_gate.observe_403(uid, now);
-    } else if status == Some(429) && !is_model_6004 {
+    } else if is_rate_429 {
         rt.restrict_gate.observe_11140(uid, now);
     }
     rt.sync_account_pool();
@@ -3239,6 +3325,98 @@ mod tests {
         assert_eq!(ov["credits_estimated"], true);
         assert_eq!(ov["cache"]["points_estimated"], true);
         assert!((ov["cache"]["points"].as_f64().unwrap() - 3.0).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn error_policy_matches_go_v322_state_machine() {
+        let tmp = std::env::temp_dir().join(format!("wb_gw_r41_{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let mut cfg = wb_domain::config::AppConfig::default();
+        cfg.soft_cooldown = true;
+        let state = AppState::open(tmp.clone(), None, cfg, 0).unwrap();
+        let now = Utc::now();
+        {
+            let mut rt = state.runtime.write();
+            rt.data.settings.soft_cooldown = true;
+            rt.data.settings.threshold = 50.0;
+            for uid in ["u_m", "u_waf", "u_404", "u_12153", "u_5xx", "u_402"] {
+                let mut acc = crate::state::ManagedAccount::new(
+                    uid.into(),
+                    uid.into(),
+                    wb_domain::account::AccountRealm::CnPersonal,
+                    "healthy",
+                );
+                acc.credits = Some(500.0);
+                acc.credits_known = true;
+                rt.data.accounts.push(acc);
+            }
+            rt.sync_account_pool();
+        }
+        // 14003 / 11102 / 6004 only cool the model, never the account
+        record_gateway_failure(&state, "u_m", "cn:deepseek-v4.1-flash", now, Some(503), "14003 model busy");
+        record_gateway_failure(&state, "u_m", "cn:glm-5.4", now, Some(403), "11102 model_blocked");
+        record_gateway_failure(&state, "u_m", "cn:step-5", now, Some(429), "6004 model_rate_limit");
+        {
+            let rt = state.runtime.read();
+            let acc = rt.data.accounts.iter().find(|a| a.uid == "u_m").unwrap();
+            assert_eq!(acc.status, "healthy");
+            assert!(acc.cooldown_until.is_none());
+        }
+        // 403 WAF -> 60s soft cooldown (not locked)
+        record_gateway_failure(&state, "u_waf", "cn:deepseek-v4.1-flash", now, Some(403), "waf blocked");
+        {
+            let rt = state.runtime.read();
+            let acc = rt.data.accounts.iter().find(|a| a.uid == "u_waf").unwrap();
+            assert_eq!(acc.status, "cooldown");
+            assert!(acc.cooldown_until.unwrap() > now);
+            assert!(acc.cooldown_until.unwrap() <= now + chrono::Duration::seconds(65));
+        }
+        // 404 -> fixed 60s soft cooldown
+        record_gateway_failure(&state, "u_404", "cn:deepseek-v4.1-flash", now, Some(404), "not found");
+        {
+            let rt = state.runtime.read();
+            let acc = rt.data.accounts.iter().find(|a| a.uid == "u_404").unwrap();
+            assert_eq!(acc.status, "cooldown");
+            assert!(acc.cooldown_until.unwrap() <= now + chrono::Duration::seconds(65));
+        }
+        // 12153 / 401 -> 3-strike isolation
+        record_gateway_failure(&state, "u_12153", "cn:deepseek-v4.1-flash", now, Some(401), "12153 unauthorized");
+        record_gateway_failure(&state, "u_12153", "cn:deepseek-v4.1-flash", now, Some(401), "12153 unauthorized");
+        assert_eq!(
+            state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_12153").unwrap().status,
+            "healthy"
+        );
+        record_gateway_failure(&state, "u_12153", "cn:deepseek-v4.1-flash", now, Some(401), "12153 unauthorized");
+        assert_eq!(
+            state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_12153").unwrap().status,
+            "locked"
+        );
+        // 5xx -> 5 consecutive fails trigger 5m degrade cooldown
+        for _ in 0..4 {
+            record_gateway_failure(&state, "u_5xx", "cn:deepseek-v4.1-flash", now, Some(502), "bad gateway");
+        }
+        assert_eq!(
+            state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_5xx").unwrap().status,
+            "healthy"
+        );
+        record_gateway_failure(&state, "u_5xx", "cn:deepseek-v4.1-flash", now, Some(502), "bad gateway");
+        {
+            let rt = state.runtime.read();
+            let acc = rt.data.accounts.iter().find(|a| a.uid == "u_5xx").unwrap();
+            assert_eq!(acc.status, "cooldown");
+            assert_eq!(acc.consecutive_fails, 0);
+            assert!(acc.cooldown_until.unwrap() >= now + chrono::Duration::seconds(290));
+        }
+        // 402 -> credits=0, cooldown until next CST 04:00, status low_quota when threshold > 0
+        record_gateway_failure(&state, "u_402", "cn:deepseek-v4.1-flash", now, Some(402), "insufficient_quota");
+        {
+            let rt = state.runtime.read();
+            let acc = rt.data.accounts.iter().find(|a| a.uid == "u_402").unwrap();
+            assert_eq!(acc.credits, Some(0.0));
+            assert_eq!(acc.status, "low_quota");
+            assert_eq!(acc.cooldown_until, Some(next_cst_4am(now)));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

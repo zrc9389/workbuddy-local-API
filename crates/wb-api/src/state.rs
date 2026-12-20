@@ -494,6 +494,12 @@ pub struct ManagedAccount {
     #[serde(default)]
     pub credit_state: CreditState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub consecutive_fails: u32,
+    #[serde(default)]
+    pub session_dead_streak: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_profile: Option<wb_domain::account::DeviceProfile>,
 }
 
@@ -539,6 +545,9 @@ impl ManagedAccount {
             hist30: Vec::new(),
             packages: Vec::new(),
             credit_state: CreditState::default(),
+            cooldown_until: None,
+            consecutive_fails: 0,
+            session_dead_streak: 0,
             device_profile: None,
         }
     }
@@ -1671,7 +1680,7 @@ impl ControlRuntime {
             let has_slots = !t.schedule_slots.is_empty();
             let eff_done = if has_slots { done_slots } else { t.processed };
             let eff_fail = if has_slots {
-                failed_slots
+                failed_slots + isolated_slots
             } else {
                 t.fail
             };
@@ -1688,10 +1697,10 @@ impl ControlRuntime {
             t.disabled_count = disabled_slots;
             let total = t
                 .total
-                .max(eff_done + eff_fail + isolated_slots + eff_skip + disabled_slots + waiting_claim_slots + planned_pending_slots)
+                .max(eff_done + eff_fail + eff_skip + disabled_slots + waiting_claim_slots + planned_pending_slots)
                 .max(default_total);
             t.total = total;
-            let terminal = (eff_done + eff_fail + isolated_slots + eff_skip + disabled_slots).min(total);
+            let terminal = (eff_done + eff_fail + eff_skip + disabled_slots).min(total);
             let pending = total
                 .saturating_sub(terminal)
                 .max(planned_pending_slots + waiting_claim_slots);
@@ -1863,10 +1872,22 @@ impl ControlRuntime {
     pub fn sync_account_pool(&mut self) {
         self.pool
             .set_sticky_ttl_hours(self.data.settings.sticky_session_hours);
+        let now = Utc::now();
         let mut active_uids = HashSet::with_capacity(self.data.accounts.len());
         let threshold = self.data.settings.threshold;
         for acc in &mut self.data.accounts {
             active_uids.insert(acc.uid.clone());
+            // 冷却到期自动自愈（对齐 Go v3.2.2 Cooldown 墙钟恢复）
+            if !acc.disabled
+                && (acc.status == "cooldown" || acc.status == "import_cooldown")
+                && acc.cooldown_until.is_some_and(|u| now >= u)
+            {
+                acc.status = "healthy".into();
+                acc.cooldown_until = None;
+                acc.session_dead_streak = 0;
+            } else if acc.status == "healthy" && acc.cooldown_until.is_some() {
+                acc.cooldown_until = None;
+            }
             if acc.source == "估算" {
                 acc.credits_estimated = true;
             }
@@ -3280,6 +3301,7 @@ mod state_tests {
         assert_eq!(token.tone, "s4");
         assert!(token.sys_lit, "token system window should light up at 09:30 CST");
         assert_eq!(token.isolated, 1);
+        assert_eq!(token.fail, 1, "isolated accounts must count toward task fail metric");
         assert_eq!(token.disabled_count, 1);
         assert_eq!(token.skip, 0);
 
@@ -3386,5 +3408,35 @@ mod state_tests {
         assert_eq!(canonical_model_bucket_id("cn:deepseek-v4.1-flash", "CN"), "cn:deepseek-v4.1-flash");
         assert_eq!(canonical_model_bucket_id("deepseek-v4.1-flash", "GLOBAL"), "global:deepseek-v4.1-flash");
         assert_eq!(canonical_model_bucket_id("intl:claude-sonnet", "CN"), "global:claude-sonnet");
+    }
+
+    #[test]
+    fn sync_account_pool_auto_heals_expired_cooldown() {
+        let mut rt = ControlRuntime {
+            data: PersistedRuntime::default_with_config(AppConfig::default(), 27864),
+            pool: AccountPool::default(),
+            restrict_gate: RestrictGate::default(),
+            waf_gate: WafIpGate::default(),
+            starved_rescue: StarvedRescue::default(),
+            refresh_queue: RefreshQueue::default(),
+            daily_plan: None,
+            deletion_plans: HashMap::new(),
+            oauth_sessions: HashMap::new(),
+            host_history: HostHistory::default(),
+            recent_req_timestamps: VecDeque::new(),
+            last_cst_day: cst_date(Utc::now()),
+            active_streams: 0,
+            log_seq: 1,
+            local_node_proxies: HashMap::new(),
+        };
+        let mut a = ManagedAccount::new("u_cd".into(), "冷却号".into(), AccountRealm::CnPersonal, "cooldown");
+        a.cooldown_until = Some(Utc::now() - chrono::Duration::seconds(5));
+        a.session_dead_streak = 2;
+        rt.data.accounts.push(a);
+        rt.sync_account_pool();
+        let after = &rt.data.accounts[0];
+        assert_eq!(after.status, "healthy");
+        assert!(after.cooldown_until.is_none());
+        assert_eq!(after.session_dead_streak, 0);
     }
 }
