@@ -1279,6 +1279,28 @@ enum AnthropicBlockKind {
     ToolUse(usize),
 }
 
+/// 构造符合 OpenAI Streaming Delta 规范的 tool_call 分片（仅在 Some 时输出 id/type/name，避免续帧出现 null）。
+fn chat_tool_call_delta_json(
+    index: usize,
+    id: &Option<String>,
+    name: &Option<String>,
+    arguments_delta: &str,
+) -> Value {
+    let mut fn_obj = serde_json::Map::new();
+    if let Some(n) = name.as_deref().filter(|s| !s.is_empty()) {
+        fn_obj.insert("name".into(), Value::String(n.to_string()));
+    }
+    fn_obj.insert("arguments".into(), Value::String(arguments_delta.to_string()));
+    let mut tc = serde_json::Map::new();
+    tc.insert("index".into(), Value::from(index));
+    if let Some(call_id) = id.as_deref().filter(|s| !s.is_empty()) {
+        tc.insert("id".into(), Value::String(call_id.to_string()));
+        tc.insert("type".into(), Value::String("function".into()));
+    }
+    tc.insert("function".into(), Value::Object(fn_obj));
+    Value::Object(tc)
+}
+
 /// 增量 SSE 协议编码器：每收到一个上游 CanonicalEvent 立即产出下游 SSE 帧，零全量缓冲。
 struct SseStreamEncoder {
     protocol: GatewayProtocol,
@@ -1289,6 +1311,7 @@ struct SseStreamEncoder {
     active_block: Option<AnthropicBlockKind>,
     stop_reason: &'static str,
     out_tokens: u64,
+    chat_usage: Option<(u64, u64, u64)>,
 }
 
 impl SseStreamEncoder {
@@ -1302,6 +1325,7 @@ impl SseStreamEncoder {
             active_block: None,
             stop_reason: "end_turn",
             out_tokens: 0,
+            chat_usage: None,
         }
     }
 
@@ -1376,10 +1400,23 @@ impl SseStreamEncoder {
                         "id": self.req_id,
                         "object": "chat.completion.chunk",
                         "model": self.model,
-                        "choices": [{"index": 0, "delta": {"tool_calls": [{"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": arguments_delta}}]}, "finish_reason": null}]
+                        "choices": [{"index": 0, "delta": {"tool_calls": [chat_tool_call_delta_json(*index, id, name, arguments_delta)]}, "finish_reason": null}]
                     })
                     .to_string(),
                 )),
+                CanonicalEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    ..
+                } => {
+                    let tot = if *total_tokens > 0 {
+                        *total_tokens
+                    } else {
+                        prompt_tokens.saturating_add(*completion_tokens)
+                    };
+                    self.chat_usage = Some((*prompt_tokens, *completion_tokens, tot));
+                }
                 CanonicalEvent::Finish { reason } => {
                     if self.finished {
                         return out;
@@ -1401,6 +1438,23 @@ impl SseStreamEncoder {
                         })
                         .to_string(),
                     ));
+                    if let Some((pt, ct, tt)) = self.chat_usage.take() {
+                        out.push((
+                            String::new(),
+                            json!({
+                                "id": self.req_id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": pt,
+                                    "completion_tokens": ct,
+                                    "total_tokens": tt
+                                }
+                            })
+                            .to_string(),
+                        ));
+                    }
                     out.push((String::new(), "[DONE]".into()));
                 }
                 _ => {}
@@ -2012,7 +2066,7 @@ pub fn render_canonical_sse(
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
                                 "model": model,
-                                "choices": [{"index": 0, "delta": {"tool_calls": [{"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": arguments_delta}}]}, "finish_reason": null}]
+                                "choices": [{"index": 0, "delta": {"tool_calls": [chat_tool_call_delta_json(*index, id, name, arguments_delta)]}, "finish_reason": null}]
                             })
                             .to_string(),
                         ));
@@ -2200,26 +2254,33 @@ pub fn render_canonical_json(
 ) -> Value {
     let mut thinking = String::new();
     let mut text = String::new();
-    let mut tools = Vec::new();
+    let mut tool_map: std::collections::BTreeMap<usize, (String, String, String)> =
+        std::collections::BTreeMap::new();
     let mut prompt_tokens = 0u64;
     let mut completion_tokens = 0u64;
     let mut finish = FinishReason::Stop;
+    let mut saw_non_stop_finish = false;
 
     for ev in events {
         match ev {
             CanonicalEvent::ReasoningDelta { text: t } => thinking.push_str(t),
             CanonicalEvent::TextDelta { text: t } => text.push_str(t),
             CanonicalEvent::ToolCallDelta {
+                index,
                 id,
                 name,
                 arguments_delta,
-                ..
             } => {
-                tools.push((
-                    id.clone().unwrap_or_else(|| "toolu_0".into()),
-                    name.clone().unwrap_or_else(|| "tool".into()),
-                    arguments_delta.clone(),
-                ));
+                let entry = tool_map
+                    .entry(*index)
+                    .or_insert_with(|| (format!("call_wb_{index}"), String::new(), String::new()));
+                if let Some(call_id) = id.as_deref().filter(|s| !s.is_empty()) {
+                    entry.0 = call_id.to_string();
+                }
+                if let Some(fn_name) = name.as_deref().filter(|s| !s.is_empty()) {
+                    entry.1 = fn_name.to_string();
+                }
+                entry.2.push_str(arguments_delta);
             }
             CanonicalEvent::Usage {
                 prompt_tokens: p,
@@ -2229,31 +2290,79 @@ pub fn render_canonical_json(
                 prompt_tokens = *p;
                 completion_tokens = *c;
             }
-            CanonicalEvent::Finish { reason } => finish = reason.clone(),
+            CanonicalEvent::Finish { reason } => {
+                if !matches!(reason, FinishReason::Stop) {
+                    saw_non_stop_finish = true;
+                    finish = reason.clone();
+                } else if !saw_non_stop_finish {
+                    finish = reason.clone();
+                }
+            }
             _ => {}
         }
     }
 
+    let tools: Vec<(String, String, String)> = tool_map.into_values().collect();
+    let has_tools = !tools.is_empty();
+
     match protocol {
-        GatewayProtocol::Chat => json!({
-            "id": req_id,
-            "object": "chat.completion",
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": text,
-                    "reasoning_content": if thinking.is_empty() { Value::Null } else { Value::String(thinking) },
-                },
-                "finish_reason": if matches!(finish, FinishReason::ToolCalls) { "tool_calls" } else { "stop" }
-            }],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens
+        GatewayProtocol::Chat => {
+            let mut msg = serde_json::Map::new();
+            msg.insert("role".into(), Value::String("assistant".into()));
+            if text.is_empty() && has_tools {
+                msg.insert("content".into(), Value::Null);
+            } else {
+                msg.insert("content".into(), Value::String(text));
             }
-        }),
+            msg.insert(
+                "reasoning_content".into(),
+                if thinking.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(thinking)
+                },
+            );
+            if has_tools {
+                let tc_arr: Vec<Value> = tools
+                    .iter()
+                    .map(|(id, name, args)| {
+                        json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": if name.is_empty() { "tool" } else { name.as_str() },
+                                "arguments": args
+                            }
+                        })
+                    })
+                    .collect();
+                msg.insert("tool_calls".into(), Value::Array(tc_arr));
+            }
+            let finish_str = if has_tools || matches!(finish, FinishReason::ToolCalls) {
+                "tool_calls"
+            } else if matches!(finish, FinishReason::Length) {
+                "length"
+            } else if matches!(finish, FinishReason::ContentFilter) {
+                "content_filter"
+            } else {
+                "stop"
+            };
+            json!({
+                "id": req_id,
+                "object": "chat.completion",
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": Value::Object(msg),
+                    "finish_reason": finish_str
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens
+                }
+            })
+        }
         GatewayProtocol::Responses => json!({
             "id": req_id,
             "object": "response",
@@ -2280,7 +2389,12 @@ pub fn render_canonical_json(
             }
             for (id, name, args) in &tools {
                 let input: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
-                content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+                content.push(json!({
+                    "type": "tool_use",
+                    "id": id,
+                    "name": if name.is_empty() { "tool" } else { name.as_str() },
+                    "input": input
+                }));
             }
             json!({
                 "id": req_id,
@@ -2288,7 +2402,13 @@ pub fn render_canonical_json(
                 "role": "assistant",
                 "model": model,
                 "content": content,
-                "stop_reason": if !tools.is_empty() || matches!(finish, FinishReason::ToolCalls) { "tool_use" } else { "end_turn" },
+                "stop_reason": if has_tools || matches!(finish, FinishReason::ToolCalls) {
+                    "tool_use"
+                } else if matches!(finish, FinishReason::Length) {
+                    "max_tokens"
+                } else {
+                    "end_turn"
+                },
                 "usage": {
                     "input_tokens": prompt_tokens,
                     "output_tokens": completion_tokens
@@ -2405,5 +2525,47 @@ mod tests {
         assert_eq!(custom["cache_retention"], "short");
         assert_eq!(custom["extra_vars"]["initiator"], "agent");
         assert_eq!(custom["extra_vars"]["harnessMetadata"], "raw");
+    }
+
+    #[test]
+    fn chat_json_merges_tool_calls_and_preserves_finish_reason_over_trailing_stop() {
+        let events = vec![
+            CanonicalEvent::ReasoningDelta {
+                text: "checking window".into(),
+            },
+            CanonicalEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some("inspect".into()),
+                arguments_delta: "{\"app\":".into(),
+            },
+            CanonicalEvent::ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments_delta: "\"douyin\"}".into(),
+            },
+            CanonicalEvent::Finish {
+                reason: FinishReason::ToolCalls,
+            },
+            CanonicalEvent::Finish {
+                reason: FinishReason::Stop,
+            },
+        ];
+        let resp = render_canonical_json(GatewayProtocol::Chat, "wb_1", "deepseek-v4.1-flash", &events);
+        assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+        assert!(resp["choices"][0]["message"]["content"].is_null());
+        assert_eq!(resp["choices"][0]["message"]["reasoning_content"], "checking window");
+        assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "inspect");
+        assert_eq!(
+            resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"app\":\"douyin\"}"
+        );
+
+        let mut enc = SseStreamEncoder::new(GatewayProtocol::Chat, "wb_1".into(), "m".into());
+        let cont = enc.encode_event(&events[2]);
+        assert!(!cont[0].1.contains("\"id\":null"));
+        assert!(!cont[0].1.contains("\"name\":null"));
     }
 }

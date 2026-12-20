@@ -388,13 +388,14 @@ where
             SseDecoder::new(),
             VecDeque::<CanonicalEvent>::new(),
             false,
+            false,
             req_timeout,
             parse_payload_fn,
         ),
-        |(mut body, mut decoder, mut pending, mut finished, io_timeout, parse_fn)| async move {
+        |(mut body, mut decoder, mut pending, mut finished, mut sent_finish, io_timeout, parse_fn)| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
-                    return Some((Ok(ev), (body, decoder, pending, finished, io_timeout, parse_fn)));
+                    return Some((Ok(ev), (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn)));
                 }
                 if finished {
                     return None;
@@ -408,12 +409,18 @@ where
                                     let data = frame.data.trim();
                                     if data == "[DONE]" {
                                         finished = true;
-                                        pending.push_back(CanonicalEvent::Finish {
-                                            reason: FinishReason::Stop,
-                                        });
+                                        if !sent_finish {
+                                            sent_finish = true;
+                                            pending.push_back(CanonicalEvent::Finish {
+                                                reason: FinishReason::Stop,
+                                            });
+                                        }
                                         break;
                                     }
                                     for ev in parse_fn(data) {
+                                        if matches!(ev, CanonicalEvent::Finish { .. }) {
+                                            sent_finish = true;
+                                        }
                                         pending.push_back(ev);
                                     }
                                 }
@@ -422,7 +429,7 @@ where
                                 finished = true;
                                 return Some((
                                     Err(LiveClientError::Transport(format!("h2 sse decode: {e}"))),
-                                    (body, decoder, pending, finished, io_timeout, parse_fn),
+                                    (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
                                 ));
                             }
                         }
@@ -431,7 +438,7 @@ where
                         finished = true;
                         return Some((
                             Err(LiveClientError::Transport(format!("h2 sse recv: {e}"))),
-                            (body, decoder, pending, finished, io_timeout, parse_fn),
+                            (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
                         ));
                     }
                     Ok(None) => {
@@ -441,10 +448,19 @@ where
                                 let data = frame.data.trim();
                                 if data != "[DONE]" && !data.is_empty() {
                                     for ev in parse_fn(data) {
+                                        if matches!(ev, CanonicalEvent::Finish { .. }) {
+                                            sent_finish = true;
+                                        }
                                         pending.push_back(ev);
                                     }
                                 }
                             }
+                        }
+                        if !sent_finish && !pending.is_empty() {
+                            sent_finish = true;
+                            pending.push_back(CanonicalEvent::Finish {
+                                reason: FinishReason::Stop,
+                            });
                         }
                         if pending.is_empty() {
                             return None;
@@ -454,7 +470,7 @@ where
                         finished = true;
                         return Some((
                             Err(LiveClientError::Transport("h2 sse idle timeout".into())),
-                            (body, decoder, pending, finished, io_timeout, parse_fn),
+                            (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
                         ));
                     }
                 }
