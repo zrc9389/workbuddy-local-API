@@ -429,15 +429,15 @@ async fn handle_inference(
                 "当前无可用健康账号（生产模式 fail-closed，不返回模拟结果）",
             );
         };
-        let (override_ep, sanitize_fp, auto_repair_ctx, max_failovers) = {
+        let (override_ep, sanitize_fp, max_failovers) = {
             let rt = state.runtime.read();
             (
                 rt.data.settings.app.upstream_endpoint.clone(),
                 rt.data.settings.sanitize_fingerprints,
-                rt.data.settings.auto_repair_context,
                 rt.data.settings.auto_failover_retries.min(3) as usize,
             )
         };
+        let auto_repair_ctx = true;
         let mut first_parsed = ingested.parsed_json.take();
         let responses_base_msgs = if protocol == GatewayProtocol::Responses {
             first_parsed
@@ -882,16 +882,16 @@ async fn handle_inference(
                 "当前无可用健康账号（生产模式 fail-closed，不返回模拟结果）",
             );
         };
-        let (override_ep, sanitize_fp, auto_repair_ctx, starved_rescue_on, max_failovers) = {
+        let (override_ep, sanitize_fp, starved_rescue_on, max_failovers) = {
             let rt = state.runtime.read();
             (
                 rt.data.settings.app.upstream_endpoint.clone(),
                 rt.data.settings.sanitize_fingerprints,
-                rt.data.settings.auto_repair_context,
                 rt.data.settings.starved_rescue,
                 rt.data.settings.auto_failover_retries.min(3) as usize,
             )
         };
+        let auto_repair_ctx = true;
         let mut first_parsed = ingested.parsed_json.take();
         let responses_base_msgs_nonstream = if protocol == GatewayProtocol::Responses {
             first_parsed
@@ -2475,7 +2475,7 @@ fn record_gateway_failure(
     if is_client_request_error(status, err_msg) || lower_err.contains("11115") {
         return;
     }
-    let soft_cd = rt.data.settings.soft_cooldown;
+    let soft_cd = true;
     let threshold = rt.data.settings.threshold;
     let is_hard_credit = status == Some(402)
         || lower_err.contains("insufficient_quota")

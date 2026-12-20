@@ -1005,7 +1005,7 @@ impl SettingsRecord {
             log_retention_days: ((app.retention_window_hours / 24).clamp(1, 7)).max(default_log_retention_days()),
             lock_search_inputs: false,
             default_node_id: None,
-            soft_cooldown: app.soft_cooldown,
+            soft_cooldown: true,
             sanitize_fingerprints: app.sanitize_fingerprints,
             record_client_info: app.record_client_info,
             logging_enabled: app.logging_enabled,
@@ -2546,6 +2546,10 @@ impl AppState {
             (persisted.settings.min_disk_free_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0).round() as u64;
         sysmon.set_min_disk_free_bytes(min_disk_bytes);
         persisted.tasks_paused = !persisted.settings.daily_tasks;
+        // 限流软冷却与上下文工具链自愈属于基础安全机制，始终强制开启
+        persisted.settings.soft_cooldown = true;
+        persisted.settings.app.soft_cooldown = true;
+        persisted.settings.auto_repair_context = true;
         let db_rev = store.revision().unwrap_or(1).max(1);
         if persisted.revision < db_rev {
             persisted.revision = db_rev;

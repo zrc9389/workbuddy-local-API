@@ -554,8 +554,16 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
     let req_24h = usage_24h["req"].as_u64().unwrap_or(0);
     let ok_24h = usage_24h["ok"].as_u64().unwrap_or(0);
     let cache_points = usage_24h["points"].as_f64().unwrap_or(0.0);
+    let (cache_inp_24h, cache_hit_24h) = if !rt.data.usage_buckets.is_empty() {
+        (
+            usage_24h["prompt_tokens_24h"].as_u64().unwrap_or(0),
+            usage_24h["cached_tokens_24h"].as_u64().unwrap_or(0),
+        )
+    } else {
+        (rt.data.input_tokens_24h, rt.data.cached_tokens_24h)
+    };
     let cache_points_estimated = usage_24h["points_estimated"].as_bool().unwrap_or(false)
-        || (cache_points <= 0.0 && rt.data.input_tokens_24h > 0)
+        || (cache_points <= 0.0 && cache_inp_24h > 0)
         || credits_estimated;
 
     json!({
@@ -572,8 +580,8 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         "credits_estimated": credits_estimated,
         "today_bonus": today_bonus,
         "cache": {
-            "input_tokens": rt.data.input_tokens_24h,
-            "cached_tokens": rt.data.cached_tokens_24h,
+            "input_tokens": cache_inp_24h,
+            "cached_tokens": cache_hit_24h,
             "points": (cache_points * 100.0).round() / 100.0,
             "points_estimated": cache_points_estimated
         },
@@ -3353,6 +3361,8 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         .collect();
     let is_6h = range == "6H";
     let mut today_tokens_only = 0u64;
+    let mut prompt_tokens_24h = 0u64;
+    let mut cached_tokens_24h = 0u64;
     let mut range_points = 0.0f64;
     let mut range_points_estimated = false;
 
@@ -3361,6 +3371,8 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             if !valid_24h_slots.contains(&b.slot) {
                 continue;
             }
+            prompt_tokens_24h = prompt_tokens_24h.saturating_add(b.prompt_tokens);
+            cached_tokens_24h = cached_tokens_24h.saturating_add(b.cached_tokens);
             let ok = b.requests.saturating_sub(b.errors);
             let mut h_idx: Option<usize> = None;
             let canon_m = crate::state::resolve_bucket_model_id(
@@ -3424,10 +3436,11 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     };
     let fail = total_req.saturating_sub(total_ok);
 
-    let (labels, trend, token_trend, buckets, range_req, range_ok, range_fail): (
+    let (labels, trend, token_trend, rate_trend, buckets, range_req, range_ok, range_fail): (
         Vec<String>,
         Vec<u64>,
         Vec<u64>,
+        Vec<f64>,
         Vec<Value>,
         u64,
         u64,
@@ -3442,19 +3455,25 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         let mut lbls = Vec::with_capacity(6);
         let mut tr = Vec::with_capacity(6);
         let mut tok_tr = Vec::with_capacity(6);
+        let mut r_tr = Vec::with_capacity(6);
         let mut bks = Vec::with_capacity(6);
         let mut r_ok = 0u64;
         let mut r_fail = 0u64;
+        let mut last_r = 0.0f64;
         for offset in (0..6).rev() {
             let h = (now_h + 24 - offset) % 24;
             let ok = hours_ok[h];
             let er = hours_fail[h];
             let tot = ok + er;
+            if tot > 0 {
+                last_r = ((ok as f64 / tot as f64) * 1000.0).round() / 10.0;
+            }
             r_ok += ok;
             r_fail += er;
             lbls.push(format!("{h:02}:00"));
             tr.push(tot);
             tok_tr.push(hours_tokens[h]);
+            r_tr.push(last_r);
             bks.push(json!([
                 format!("{h:02}:00 – {:02}:00", (h + 1) % 24),
                 tot,
@@ -3462,11 +3481,37 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 er
             ]));
         }
-        (lbls, tr, tok_tr, bks, r_ok + r_fail, r_ok, r_fail)
+        (lbls, tr, tok_tr, r_tr, bks, r_ok + r_fail, r_ok, r_fail)
     } else {
         let lbls: Vec<String> = (0..6).map(|g| format!("{:02}:00", g * 4)).collect();
         let tr: Vec<u64> = (0..24).map(|h| hours_ok[h] + hours_fail[h]).collect();
         let tok_tr: Vec<u64> = hours_tokens.to_vec();
+        let mut last_r = 0.0f64;
+        let mut seed_found = false;
+        let mut r_tr = Vec::with_capacity(24);
+        let now_h_24 = ((Utc::now() + chrono::Duration::hours(8))
+            .format("%H")
+            .to_string()
+            .parse::<usize>()
+            .unwrap_or(0))
+            % 24;
+        for offset in (0..24).rev() {
+            let h = (now_h_24 + 24 - offset) % 24;
+            let ok = hours_ok[h];
+            let er = hours_fail[h];
+            let tot = ok + er;
+            if tot > 0 {
+                let rate = ((ok as f64 / tot as f64) * 1000.0).round() / 10.0;
+                if !seed_found {
+                    for prev in r_tr.iter_mut() {
+                        *prev = rate;
+                    }
+                    seed_found = true;
+                }
+                last_r = rate;
+            }
+            r_tr.push(last_r);
+        }
         let mut bks = Vec::with_capacity(6);
         for g in 0..6 {
             let ok: u64 = hours_ok[g * 4..(g + 1) * 4].iter().sum();
@@ -3478,7 +3523,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 er
             ]));
         }
-        (lbls, tr, tok_tr, bks, total_req, total_ok, fail)
+        (lbls, tr, tok_tr, r_tr, bks, total_req, total_ok, fail)
     };
 
     let now_h = ((Utc::now() + chrono::Duration::hours(8))
@@ -3597,9 +3642,12 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         "points_estimated": range_points_estimated,
         "today_tokens_raw": total_tokens_all,
         "today_tokens": format_tokens_short(total_tokens_all),
+        "prompt_tokens_24h": prompt_tokens_24h,
+        "cached_tokens_24h": cached_tokens_24h,
         "labels": labels,
         "trend": trend,
         "token_trend": token_trend,
+        "rate_trend": rate_trend,
         "buckets": buckets,
         "models": models_json
     })
@@ -3873,12 +3921,12 @@ async fn update_settings(
                     changed_labels.push(format!("故障切换重试 {nv}次"));
                 }
             }
-            if let Some(v) = body.auto_repair_context {
-                if s.auto_repair_context != v {
-                    s.auto_repair_context = v;
-                    changed_labels.push(format!("上下文自愈 {}", if v { "开" } else { "关" }));
-                }
-            }
+            // 限流软冷却与上下文工具链自愈属于基础保护，始终强制开启，忽略外部关闭请求
+            s.auto_repair_context = true;
+            s.soft_cooldown = true;
+            s.app.soft_cooldown = true;
+            let _ = body.auto_repair_context;
+            let _ = body.soft_cooldown;
             if let Some(v) = body.starved_rescue {
                 if s.starved_rescue != v {
                     s.starved_rescue = v;
@@ -3903,13 +3951,6 @@ async fn update_settings(
                 if s.default_node_id != v {
                     s.default_node_id = v;
                     changed_labels.push("默认出口".into());
-                }
-            }
-            if let Some(v) = body.soft_cooldown {
-                if s.soft_cooldown != v {
-                    s.soft_cooldown = v;
-                    s.app.soft_cooldown = v;
-                    changed_labels.push(format!("软冷却 {}", if v { "开" } else { "关" }));
                 }
             }
             if let Some(v) = body.sanitize_fingerprints {
@@ -4244,11 +4285,12 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
             "badge": "当前运行",
             "tone": "s0",
             "items": [
-                ["优化", "网络速率改为仅统计 WorkBuddy 本进程入站/出站与上游隧道流量，不再混入宿主机整机网卡。"],
-                ["新增", "设置页支持 1~7 天日志留存周期与磁盘最低预留自动清理早期日志，日志页新增每页 50 条分页。"],
-                ["优化", "修正夜猫子官方执行窗为 23:00–次日 08:00 CST（系统窗 23:15–07:30），猫猫旅行机默认到站预估调至 4h。"],
-                ["优化", "重构账号池/出口/积分/用量/日志切换动画为可中断 WAAPI FLIP，快速连点无闪烁无错位；移除置顶日志额外背景色。"],
-                ["BUG 修复", "修复禁用搜索栏开关切换时未触发「保存设置 · 未保存」状态变化的问题，并统一落盘至设置表。"]
+                ["BUG 修复", "修复 >256KB 大请求仅从前 16KB 预览解析导致末尾 stream:true 丢失并引发上游 502 及粘性会话全池轮询的问题；持久化粘性映射（pool/sticky_v4）。"],
+                ["性能", "Linux 分配器切换至 mimalloc v3（关闭 arena 预提交、purge_delay=0 即时归还物理页），叠加单次 JSON 解析与 HTTP/1.1 头体分离零拷贝，解决长对话后堆内存驻留高位不回落。"],
+                ["优化", "校准全部任务官方执行窗（仅夜猫子限 23:00–次日 08:00 CST），移除夜猫子 00:00 连接处分割线；将令牌续期/签到/活跃/猫猫旅行首窗统一前移至 05:00 CST；未到点或已完成时隐藏账号名与长按执行按钮。"],
+                ["新增", "账号导入支持 ZIP 压缩包（STORE/DEFLATED、UTF-8、initial→current 自动排序），同名或同 UID 改为覆盖更新并保留设备指纹与节点绑定。"],
+                ["优化", "重构概览与实时路由：固定 4 行防晃动空间、空闲粒子消散清空、精简网关卡片并拉宽模型列（无渐变截断）、合并账号额度统计、缓存命中统一 24h 口径、成功率 24h 改为折线图。"],
+                ["优化", "限流软冷却与上下文工具链自愈改为基础常驻开启（移除开关）；网络速率仅统计本进程流量；设置页支持 1~7 天日志留存与磁盘保护，日志每页 50 条分页。"]
             ]
         },
         {
@@ -4749,5 +4791,56 @@ mod zip_tests {
         assert_eq!(arr[0]["ver"], "V4.0.0-beta.2");
         assert_eq!(arr[3]["ver"], "v3.2.1");
         assert_eq!(arr[10]["ver"], "v3.0.1-preview");
+    }
+
+    #[test]
+    fn usage_view_exposes_24h_cache_totals_and_rate_trend() {
+        let mut data = crate::state::PersistedRuntime::default_with_config(
+            wb_domain::config::AppConfig::default(),
+            27864,
+        );
+        let now_cst = Utc::now() + chrono::Duration::hours(8);
+        let recent_slot = format!("h:{}", now_cst.format("%Y-%m-%dT%H"));
+        let stale_slot = format!("h:{}", (now_cst - chrono::Duration::hours(30)).format("%Y-%m-%dT%H"));
+        data.usage_buckets.push(crate::state::UsageBucketRecord {
+            slot: recent_slot,
+            model: "cn:deepseek-v4.1-flash".into(),
+            uid: "u1".into(),
+            requests: 10,
+            errors: 2,
+            latency_sum_ms: 5000,
+            latency_count: 8,
+            prompt_tokens: 1000,
+            completion_tokens: 100,
+            total_tokens: 1100,
+            credits_cost: 1.5,
+            cached_tokens: 800,
+            credits_estimated: false,
+        });
+        data.usage_buckets.push(crate::state::UsageBucketRecord {
+            slot: stale_slot,
+            model: "cn:deepseek-v4.1-flash".into(),
+            uid: "u1".into(),
+            requests: 50,
+            errors: 0,
+            latency_sum_ms: 1000,
+            latency_count: 50,
+            prompt_tokens: 99999,
+            completion_tokens: 10,
+            total_tokens: 100009,
+            credits_cost: 9.0,
+            cached_tokens: 55555,
+            credits_estimated: false,
+        });
+        let view = build_usage_view(&data, "24H");
+        assert_eq!(view["prompt_tokens_24h"], 1000);
+        assert_eq!(view["cached_tokens_24h"], 800);
+        let rt = view["rate_trend"].as_array().unwrap();
+        assert_eq!(rt.len(), 24);
+        assert_eq!(rt[23].as_f64().unwrap(), 80.0);
+        assert!(rt.iter().all(|v| {
+            let x = v.as_f64().unwrap();
+            (0.0..=100.0).contains(&x)
+        }));
     }
 }

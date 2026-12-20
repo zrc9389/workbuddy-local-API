@@ -594,8 +594,8 @@
         } else {
           state.settings.lockSearchInputs = !!state.lockSearchInputs;
         }
-        if (st.soft_cooldown != null) state.settings.soft_cooldown = !!st.soft_cooldown;
-        if (st.autoRepairContext != null) state.settings.autoRepairContext = !!st.autoRepairContext;
+        state.settings.soft_cooldown = true;
+        state.settings.autoRepairContext = true;
         if (st.starvedRescue != null) state.settings.starvedRescue = !!st.starvedRescue;
         if (st.logging_enabled != null) state.settings.logging_enabled = !!st.logging_enabled;
         captureSettingsBaseline();
@@ -820,8 +820,8 @@
       autoFailoverRetries,
       logRetentionDays,
       lockSearchInputs: !!s.lockSearchInputs,
-      soft_cooldown: s.soft_cooldown !== false,
-      autoRepairContext: s.autoRepairContext !== false,
+      soft_cooldown: true,
+      autoRepairContext: true,
       starvedRescue: s.starvedRescue !== false,
       logging_enabled: s.logging_enabled !== false
     };
@@ -851,8 +851,8 @@
       autoFailoverRetries: readNum('s-retry', state.settings.autoFailoverRetries),
       logRetentionDays: readNum('s-log-days', state.settings.logRetentionDays),
       lockSearchInputs: !!state.settings.lockSearchInputs,
-      soft_cooldown: state.settings.soft_cooldown,
-      autoRepairContext: state.settings.autoRepairContext,
+      soft_cooldown: true,
+      autoRepairContext: true,
       starvedRescue: state.settings.starvedRescue,
       logging_enabled: state.settings.logging_enabled
     });
@@ -1097,11 +1097,25 @@
     }
   });
 
-  function sparkSvg(vals, color, w = 80, h = 24) {
+  function sparkSvg(vals, color, w = 68, h = 22) {
     if (!vals || !vals.length) return '';
     const rawMin = Math.min(...vals), rawMax = Math.max(...vals);
     const min = rawMin - 2, max = Math.max(min + 4, rawMax + 2);
     const pts = vals.map((v, i) => [+(2 + i * (w - 4) / Math.max(1, vals.length - 1)).toFixed(1), +(h - 3 - ((v - min) / (max - min)) * (h - 6)).toFixed(1)]);
+    const d = pts.map((p, i) => (i ? 'L' : 'M') + p[0] + ' ' + p[1]).join(' ');
+    const last = pts[pts.length - 1];
+    return `<svg class="kpi-spark" viewBox="0 0 ${w} ${h}" aria-hidden="true"><path d="${d}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${last[0]}" cy="${last[1]}" r="2.5" fill="${color}"/></svg>`;
+  }
+
+  function sparkRateSvg(vals, color, w = 68, h = 22) {
+    if (!vals || !vals.length) return '';
+    const clamped = vals.map(v => Math.max(0, Math.min(100, Number(v) || 0)));
+    const rawMin = Math.min(...clamped), rawMax = Math.max(...clamped);
+    // 百分比折线高度受控在 [0, 100] 内并保留上下边距，避免小波动撑满或越界裁剪
+    let min = Math.max(0, Math.min(rawMin - 6, 80));
+    let max = Math.min(100, Math.max(rawMax + 4, min + 20));
+    if (max - min < 20) min = Math.max(0, max - 20);
+    const pts = clamped.map((v, i) => [+(2 + i * (w - 4) / Math.max(1, clamped.length - 1)).toFixed(1), +(h - 3 - ((v - min) / Math.max(1, max - min)) * (h - 6)).toFixed(1)]);
     const d = pts.map((p, i) => (i ? 'L' : 'M') + p[0] + ' ' + p[1]).join(' ');
     const last = pts[pts.length - 1];
     return `<svg class="kpi-spark" viewBox="0 0 ${w} ${h}" aria-hidden="true"><path d="${d}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${last[0]}" cy="${last[1]}" r="2.5" fill="${color}"/></svg>`;
@@ -1358,7 +1372,7 @@
   /* ========================================================================
      4. REAL-TIME SSE ROUTING TOPOLOGY (IDLE GATEWAY ONLY / LIVE EXPAND)
      ======================================================================== */
-  const MAX_RT_COL_ITEMS = 8;
+  const MAX_RT_COL_ITEMS = 4;
   const LIVE_ROUTE_TTL_MS = 120 * 1000;
   const filterFreshLiveRoutingEvents = (events, activeStreams = 0) => {
     if (!Array.isArray(events)) return [];
@@ -1371,19 +1385,72 @@
     });
   };
   const clearRoutingStageIfIdle = () => {
+    const stage = $('rt-stage');
+    const gwEl = $('rt-gw');
+    const mEls = [...document.querySelectorAll('#rt-models-list .rt-node:not([data-eroding="1"])')];
+    const aEls = [...document.querySelectorAll('#rt-accounts-list .rt-node:not([data-eroding="1"])')];
+    const fEls = [...document.querySelectorAll('#rt-feed .stream-row:not([data-eroding="1"])')];
+    const hasVisibleDom = !!(stage && !stage.classList.contains('is-idle') && (mEls.length || aEls.length || fEls.length || (gwEl && gwEl.dataset.eroding !== '1')));
+
     state.rtFeed = [];
     state.rtFeedSig = '';
     state.rtModelIds = [];
     state.rtAccUids = [];
     state.rtModelMeta.clear();
     state.rtAccMeta.clear();
-    if ($('rt-feed')) $('rt-feed').innerHTML = '';
-    if ($('rt-models-list')) $('rt-models-list').innerHTML = '';
-    if ($('rt-accounts-list')) $('rt-accounts-list').innerHTML = '';
+    rtEngine.beams.forEach(b => { b.bloom?.remove(); b.line?.remove(); b.head?.remove(); });
+    rtEngine.beams = [];
+
+    if (!hasVisibleDom || reducedMotion() || typeof disintegrateElement !== 'function') {
+      if ($('rt-feed')) $('rt-feed').innerHTML = '';
+      if ($('rt-models-list')) $('rt-models-list').innerHTML = '';
+      if ($('rt-accounts-list')) $('rt-accounts-list').innerHTML = '';
+      if (stage) stage.classList.add('is-idle');
+      if (document.querySelector('#view-overview .route-dock')) document.querySelector('#view-overview .route-dock').classList.add('is-idle');
+      state.rtDissolving = false;
+      return;
+    }
+    if (state.rtDissolving) return;
+    state.rtDissolving = true;
+    const targets = [];
+    // 02 和 03 使用粒子消散后直接移除，01 网关与下方记录同步粒子消散并进入空态
+    mEls.forEach(el => targets.push({ el, mode: 'row', accent: '#6b9bd2', remove: true }));
+    aEls.forEach(el => targets.push({ el, mode: 'row', accent: '#3fb97a', remove: true }));
+    fEls.forEach(el => targets.push({ el, mode: 'row', accent: '#6b9bd2', remove: true }));
+    if (gwEl && gwEl.dataset.eroding !== '1') targets.push({ el: gwEl, mode: 'card', accent: '#f0efe9', remove: false });
+
+    let pending = targets.length;
+    const finishOne = (el, shouldRemove) => {
+      if (shouldRemove) el.remove();
+      else { delete el.dataset.eroding; el.style.opacity = ''; el.style.maskImage = ''; el.style.webkitMaskImage = ''; }
+      pending -= 1;
+      if (pending <= 0) {
+        if (!hasLiveRouting()) {
+          state.rtDissolving = false;
+          if ($('rt-feed')) $('rt-feed').innerHTML = '';
+          if ($('rt-models-list')) $('rt-models-list').innerHTML = '';
+          if ($('rt-accounts-list')) $('rt-accounts-list').innerHTML = '';
+          if ($('rt-stage')) $('rt-stage').classList.add('is-idle');
+          const dock = document.querySelector('#view-overview .route-dock');
+          if (dock) dock.classList.add('is-idle');
+        }
+      }
+    };
+    targets.forEach(({ el, mode, accent, remove }) => {
+      el.dataset.eroding = '1';
+      disintegrateElement(el, {
+        mode,
+        direction: 'down-right',
+        accent,
+        erodeDur: 340,
+        particleLife: 480,
+        onEroded: () => finishOne(el, remove)
+      });
+    });
   };
   const rtEngine = { rafId: null, es: null, beams: [], resizeObs: null, flashTimers: new Map() };
   const routingAccounts = () => state.accounts.filter(a => a.s !== 4);
-  const hasLiveRouting = () => state.rtActiveCount > 0 || state.rtFeed.length > 0 || state.rtAccUids.length > 0;
+  const hasLiveRouting = () => state.rtActiveCount > 0 || state.rtFeed.length > 0 || state.rtAccUids.length > 0 || state.rtModelIds.length > 0;
 
   function resolveRoutingModel(rawModel, ev = null) {
     const raw = String(rawModel || ev?.model || 'unknown').trim();
@@ -1563,17 +1630,29 @@
 
   function syncRoutingIdleState() {
     const idle = !hasLiveRouting();
+    if (idle) {
+      clearRoutingStageIfIdle();
+      return;
+    }
+    state.rtDissolving = false;
     const stage = $('rt-stage');
     const dock = document.querySelector('#view-overview .route-dock');
-    if (stage) stage.classList.toggle('is-idle', idle);
-    if (dock) dock.classList.toggle('is-idle', idle);
-    if (!idle) requestAnimationFrame(syncSvgViewBox);
+    const gwEl = $('rt-gw');
+    if (gwEl && gwEl.dataset.eroding === '1') {
+      delete gwEl.dataset.eroding;
+      gwEl.style.opacity = '';
+      gwEl.style.maskImage = '';
+      gwEl.style.webkitMaskImage = '';
+    }
+    if (stage) stage.classList.remove('is-idle');
+    if (dock) dock.classList.remove('is-idle');
+    requestAnimationFrame(syncSvgViewBox);
   }
 
   function renderRoutingTopology() {
     const stage = $('rt-stage');
     if (!stage) return;
-    // 仅展示实际执行过的模型与账号（最多 8 项，溢出时粒子消散轮换），绝不挂载全部空闲账号
+    // 仅展示实际执行过的模型与账号（最多 4 项，固定空间防晃动，溢出或空闲时粒子消散）
     const rModels = state.rtModelIds
       .map(id => MODELS.find(x => x.id === id) || state.rtModelMeta.get(id))
       .filter(Boolean)
@@ -1586,9 +1665,6 @@
       .slice(0, MAX_RT_COL_ITEMS);
     state.rtAccUids = rAccs.map(a => a.uid || a.name);
 
-    const epBase = location.origin;
-    const urls = { OpenAI: `${epBase}/v1`, Claude: `${epBase}/v1/messages` };
-    if (state.rtProtocol !== 'OpenAI' && state.rtProtocol !== 'Claude') state.rtProtocol = 'OpenAI';
     const idle = !hasLiveRouting();
     stage.classList.toggle('is-idle', idle);
 
@@ -1599,13 +1675,6 @@
         <div class="rt-node" id="rt-gw">
           <div class="rt-gw-head">
             <b>WorkBuddy 网关</b>
-          </div>
-          <div class="proto-pills">
-            ${['OpenAI', 'Claude'].map(p => `<button type="button" class="proto-pill ${state.rtProtocol === p ? 'on' : ''}" data-rt-proto="${p}">${p}</button>`).join('')}
-          </div>
-          <div class="gw-endpoint">
-            <code id="rt-ep-text">${urls[state.rtProtocol]}</code>
-            <button type="button" data-copy-ep="1">复制</button>
           </div>
           <span class="port port-r" id="port-gw-out"></span>
         </div>
@@ -1622,7 +1691,7 @@
       </div>
     `;
 
-    syncRoutingIdleState();
+    if (!idle) requestAnimationFrame(syncSvgViewBox);
     if (!rtEngine.resizeObs && typeof ResizeObserver !== 'undefined') {
       rtEngine.resizeObs = new ResizeObserver(() => {
         if (state.page === 'overview' && state.ovTab === 'core' && hasLiveRouting()) syncSvgViewBox();
@@ -1826,6 +1895,7 @@
     if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
     if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
 
+    const wasIdle = !hasLiveRouting() || !!$('rt-stage')?.classList.contains('is-idle');
     const row = formatRoutingRow(ev);
     state.rtFeed.unshift(row);
     if (state.rtFeed.length > 4) state.rtFeed.length = 4;
@@ -1844,7 +1914,6 @@
 
     const isFail = Number(ev.status || 200) >= 400;
     const accColor = isFail ? '#d65a62' : ev.failover_from ? '#e09145' : '#3fb97a';
-    const wasIdle = !hasLiveRouting();
     if (!state.rtModelIds.includes(targetModel.id)) {
       state.rtModelIds.unshift(targetModel.id);
       if (state.rtModelIds.length > MAX_RT_COL_ITEMS) state.rtModelIds.length = MAX_RT_COL_ITEMS;
@@ -1907,16 +1976,22 @@
           if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
           if (Array.isArray(snap.recent)) {
             const liveEvs = filterFreshLiveRoutingEvents(snap.recent, state.rtActiveCount);
-            const liveRows = liveEvs.slice(0, 4).map(formatRoutingRow);
-            const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
-            if (nextFeedSig !== state.rtFeedSig) {
-              state.rtFeedSig = nextFeedSig;
-              state.rtFeed = liveRows;
-              if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
+            if (!liveEvs.length && state.rtActiveCount === 0) {
+              clearRoutingStageIfIdle();
+            } else {
+              const liveRows = liveEvs.slice(0, 4).map(formatRoutingRow);
+              const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
+              if (nextFeedSig !== state.rtFeedSig) {
+                state.rtFeedSig = nextFeedSig;
+                state.rtFeed = liveRows;
+                if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
+              }
+              syncRoutingEntitiesFromEvents(liveEvs, true);
+              syncRoutingIdleState();
             }
-            syncRoutingEntitiesFromEvents(liveEvs, true);
+          } else {
+            syncRoutingIdleState();
           }
-          syncRoutingIdleState();
         },
         onRouting: ev => {
           setRoutingPillState('实时已连', false);
@@ -1973,9 +2048,14 @@
     const availPct = state.accounts.length ? Math.round((t.available / state.accounts.length) * 100) : 0;
     const ov24 = getOverview24hStats();
     const reqSpark = Array.isArray(USAGE_SETS['24H']?.trend) && USAGE_SETS['24H'].trend.length >= 2
-      ? USAGE_SETS['24H'].trend.slice(-8)
+      ? USAGE_SETS['24H'].trend.slice(-24)
       : [ov24.req || 0];
-    const rateTone = ov24.rate >= 95 ? 's0' : ov24.rate >= 80 ? 's2' : 's1';
+    const rateSpark = Array.isArray(USAGE_SETS['24H']?.rate_trend) && USAGE_SETS['24H'].rate_trend.length >= 2
+      ? USAGE_SETS['24H'].rate_trend.slice(-24)
+      : [ov24.rate || 0];
+    const rateColor = ov24.rate >= 95 ? '#3fb97a' : ov24.rate >= 80 ? '#d99b38' : '#d65a62';
+    const ovSrcConfirmed = state.accounts.filter(a => a.credit !== null && a.credit !== undefined && !isAccEstimated(a)).length;
+    const ovSrcPending = Math.max(0, state.accounts.length - ovSrcConfirmed);
     const totCreditPrefix = anyAccEstimated() ? '≈' : '';
 
     $('view-overview').innerHTML = `
@@ -1992,11 +2072,11 @@
           <div class="kpi-val"><span id="ov-avail-num" data-count-to="${t.available}">${t.available}</span><small id="ov-avail-tot">/ ${state.accounts.length}</small></div>
         </article>
         <article class="panel spotlight kpi-card stagger" style="--i:1">
-          <div class="kpi-top"><span class="kpi-label">处理请求 24h</span>${sparkSvg(reqSpark, '#6b9bd2')}</div>
+          <div class="kpi-top"><span class="kpi-label">处理请求 24h</span><span id="ov-req-spark" data-sig="${reqSpark.join(',')}">${sparkSvg(reqSpark, '#6b9bd2')}</span></div>
           <div class="kpi-val"><span id="ov-req-num" data-count-to="${ov24.req}">${fmt(ov24.req)}</span></div>
         </article>
         <article class="panel spotlight kpi-card stagger" style="--i:2">
-          <div class="kpi-top"><span class="kpi-label">成功率 24h</span><span id="ov-rate-pill" data-sig="${fmt(ov24.ok)}/${fmt(ov24.req)}:${rateTone}">${pill(`${fmt(ov24.ok)}/${fmt(ov24.req)}`, rateTone)}</span></div>
+          <div class="kpi-top"><span class="kpi-label">成功率 24h</span><span id="ov-rate-spark" data-tip="成功 ${fmt(ov24.ok)} / 总计 ${fmt(ov24.req)}" data-sig="${rateSpark.join(',')}:${rateColor}">${sparkRateSvg(rateSpark, rateColor)}</span></div>
           <div class="kpi-val"><span id="ov-rate-num" data-count-to="${ov24.rate.toFixed(1)}" data-count-dec="1">${ov24.rate.toFixed(1)}</span><small>%</small></div>
         </article>
         <article class="panel spotlight kpi-card stagger" style="--i:3">
@@ -2033,11 +2113,10 @@
             <b class="mono" id="ov-credit-num" style="font-size:28px" data-count-to="${Math.round(t.credit)}" data-count-prefix="${totCreditPrefix}">${fmtTotalCredit(t.credit)}</b>
             <span class="trend-chip up" id="ov-bonus-chip">今日 +${fmt(t.bonus)}</span>
           </div>
-          <div class="kv-inline"><span>已确认 / 估算</span><b id="ov-src-pair">${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}</b></div>
-          <div class="kv-inline"><span>待校准账号</span><b class="muted" id="ov-unknown-num">${t.unknown}</b></div>
+          <div class="kv-inline"><span>已确认 / 估算待校准</span><b id="ov-src-pair">${ovSrcConfirmed} / ${ovSrcPending}</b></div>
         </article>
         <article class="panel spotlight chart-card stagger" style="--i:6">
-          <div class="card-head"><h3>缓存命中</h3>${pill('Token 复用', 's5')}</div>
+          <div class="card-head"><h3>缓存命中</h3>${pill('24h 复用', 's5')}</div>
           <div class="cache-wrap">
             <div class="cache-ring">
               <svg viewBox="0 0 92 92">
@@ -2047,7 +2126,7 @@
               <div class="cache-ring-val" id="ov-cache-rate">${cacheRate}%</div>
             </div>
             <div style="flex:1">
-              <div class="kv-inline"><span>今日消耗</span><b id="ov-inp-tok">${fmtTok(inpTok)}</b></div>
+              <div class="kv-inline"><span>24h 输入</span><b id="ov-inp-tok">${fmtTok(inpTok)}</b></div>
               <div class="kv-inline"><span>缓存命中</span><b id="ov-hit-tok" style="color:var(--sky)">${fmtTok(hitTok)}</b></div>
               <div class="kv-inline"><span>消耗积分</span><b id="ov-cache-pts" class="green">${fmtOverviewSpentPts()}</b></div>
             </div>
@@ -3595,8 +3674,6 @@
           <section class="panel set-card stagger" style="--i:2">
             <div class="set-card-head"><div><h3>路由与自愈策略</h3></div></div>
             <div class="set-switches-grid">
-              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="遇到 429 限流或 403 WAF 拦截时对账号施加有界软冷却，到期后自动恢复健康。">限流软冷却</b></div><button type="button" role="switch" aria-checked="${s.soft_cooldown !== false}" class="switch-ui" data-toggle-setting="soft_cooldown"><i></i></button></div>
-              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="自动补全并修复多轮对话中孤立或缺失配对的工具调用消息结构，降低上游 400 报错。">上下文工具链自愈</b></div><button type="button" role="switch" aria-checked="${s.autoRepairContext !== false}" class="switch-ui" data-toggle-setting="autoRepairContext"><i></i></button></div>
               <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
               <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="控制是否记录常规系统运行日志（按下方日志保存时间 1~7 天滚动留存，磁盘低余量时自动清理早期日志）。">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
             </div>
@@ -5418,6 +5495,7 @@
     const swToggle = e.target.closest('[data-toggle-setting]');
     if (swToggle) {
       const k = swToggle.dataset.toggleSetting;
+      if (k === 'soft_cooldown' || k === 'autoRepairContext') return;
       state.settings[k] = !(state.settings[k] !== false);
       swToggle.setAttribute('aria-checked', String(state.settings[k]));
       syncSettingsDirtyUi();
@@ -6853,16 +6931,22 @@
         if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
         if (Array.isArray(ov.routing.recent)) {
           const liveEvs = filterFreshLiveRoutingEvents(ov.routing.recent, state.rtActiveCount);
-          const liveRows = liveEvs.slice(0, 4).map(formatRoutingRow);
-          const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
-          if (nextFeedSig !== state.rtFeedSig) {
-            state.rtFeedSig = nextFeedSig;
-            state.rtFeed = liveRows;
-            if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
+          if (!liveEvs.length && state.rtActiveCount === 0) {
+            clearRoutingStageIfIdle();
+          } else {
+            const liveRows = liveEvs.slice(0, 4).map(formatRoutingRow);
+            const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
+            if (nextFeedSig !== state.rtFeedSig) {
+              state.rtFeedSig = nextFeedSig;
+              state.rtFeed = liveRows;
+              if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
+            }
+            syncRoutingEntitiesFromEvents(liveEvs, state.page === 'overview' && state.ovTab === 'core');
+            syncRoutingIdleState();
           }
-          syncRoutingEntitiesFromEvents(liveEvs, state.page === 'overview' && state.ovTab === 'core');
+        } else {
+          syncRoutingIdleState();
         }
-        syncRoutingIdleState();
       }
 
       // Tasks (always synced every 3s for real-time lighting & rotation)
@@ -6986,19 +7070,35 @@
         setTxtDiff('ov-avail-num', t.available, t.available);
         setTxtDiff('ov-avail-tot', `/ ${state.accounts.length}`);
         setTxtDiff('ov-req-num', fmt(ov24.req), ov24.req);
-        setTxtDiff('ov-rate-num', ov24.rate.toFixed(1), ov24.rate.toFixed(1));
-        const rateEl = $('ov-rate-pill');
-        if (rateEl) {
-          const nextRateSig = `${fmt(ov24.ok)}/${fmt(ov24.req)}:${ov24.rate >= 95 ? 's0' : ov24.rate >= 80 ? 's2' : 's1'}`;
-          if (rateEl.dataset.sig !== nextRateSig) {
-            rateEl.dataset.sig = nextRateSig;
-            rateEl.innerHTML = pill(`${fmt(ov24.ok)}/${fmt(ov24.req)}`, ov24.rate >= 95 ? 's0' : ov24.rate >= 80 ? 's2' : 's1');
+        const reqSparkEl = $('ov-req-spark');
+        if (reqSparkEl) {
+          const reqVals = Array.isArray(USAGE_SETS['24H']?.trend) && USAGE_SETS['24H'].trend.length >= 2
+            ? USAGE_SETS['24H'].trend.slice(-24)
+            : [ov24.req || 0];
+          const nextReqSig = reqVals.join(',');
+          if (reqSparkEl.dataset.sig !== nextReqSig) {
+            reqSparkEl.dataset.sig = nextReqSig;
+            reqSparkEl.innerHTML = sparkSvg(reqVals, '#6b9bd2');
           }
+        }
+        setTxtDiff('ov-rate-num', ov24.rate.toFixed(1), ov24.rate.toFixed(1));
+        const rateSparkEl = $('ov-rate-spark');
+        if (rateSparkEl) {
+          const rateVals = Array.isArray(USAGE_SETS['24H']?.rate_trend) && USAGE_SETS['24H'].rate_trend.length >= 2
+            ? USAGE_SETS['24H'].rate_trend.slice(-24)
+            : [ov24.rate || 0];
+          const rateColor = ov24.rate >= 95 ? '#3fb97a' : ov24.rate >= 80 ? '#d99b38' : '#d65a62';
+          const nextRateSig = `${rateVals.join(',')}:${rateColor}`;
+          if (rateSparkEl.dataset.sig !== nextRateSig) {
+            rateSparkEl.dataset.sig = nextRateSig;
+            rateSparkEl.innerHTML = sparkRateSvg(rateVals, rateColor);
+          }
+          rateSparkEl.dataset.tip = `成功 ${fmt(ov24.ok)} / 总计 ${fmt(ov24.req)}`;
         }
         setTxtDiff('ov-credit-num', fmtTotalCredit(t.credit), Math.round(t.credit));
         setTxtDiff('ov-bonus-chip', `今日 +${fmt(t.bonus)}`);
-        setTxtDiff('ov-src-pair', `${state.accounts.filter(a => a.source === '已确认').length} / ${state.accounts.filter(a => a.source === '估算').length}`);
-        setTxtDiff('ov-unknown-num', t.unknown);
+        const ovSrcConfirmed = state.accounts.filter(a => a.credit !== null && a.credit !== undefined && !isAccEstimated(a)).length;
+        setTxtDiff('ov-src-pair', `${ovSrcConfirmed} / ${Math.max(0, state.accounts.length - ovSrcConfirmed)}`);
         const inpTok = state.cache.input_tokens || 0;
         const hitTok = state.cache.cached_tokens || 0;
         const cacheRate = inpTok > 0 ? +((hitTok / inpTok) * 100).toFixed(1) : 0;
