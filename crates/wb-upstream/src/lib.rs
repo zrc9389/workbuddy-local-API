@@ -34,8 +34,9 @@ pub use payload::{
     DeidentificationRule, PayloadPolicy, SessionKey, derive_session_key, normalize_payload,
 };
 pub use sanitize::{
-    BodySanitizer, PromptOverride, ReplacementRule, sanitize_metadata_and_inject_cache_key,
-    sanitize_workbuddy_body,
+    BodySanitizer, PromptOverride, ReplacementRule, has_fingerprint, sanitize_messages,
+    sanitize_metadata, sanitize_metadata_and_inject_cache_key, sanitize_text, sanitize_tools,
+    sanitize_value, sanitize_workbuddy_body,
 };
 pub use spool::{DispatchSpool, DispatchState, ResponseSpool};
 pub use sse::{

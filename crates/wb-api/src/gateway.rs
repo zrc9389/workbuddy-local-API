@@ -23,7 +23,8 @@ use uuid::Uuid;
 use wb_engine::pool::RequestProfile;
 use wb_upstream::{
     CanonicalEvent, FinishReason, GuardedStream, LiveClientError,
-    sanitize_metadata_and_inject_cache_key, sanitize_workbuddy_body, sse::StreamLimits,
+    sanitize_metadata_and_inject_cache_key, sanitize_value, sanitize_workbuddy_body,
+    sse::StreamLimits,
 };
 
 use crate::state::{AppState, RoutingEvent, UsageBucketRecord};
@@ -426,7 +427,7 @@ async fn handle_inference(
                     break;
                 }
             };
-            let upstream_body = prepare_upstream_body(
+            let (upstream_body, shape_summary) = prepare_upstream_body(
                 &state,
                 protocol,
                 &raw_payload,
@@ -500,6 +501,7 @@ async fn handle_inference(
                         model = %ingested.model,
                         status = ?status_opt,
                         attempt,
+                        shape = %shape_summary,
                         error = %err,
                         "upstream streaming request failed"
                     );
@@ -764,7 +766,7 @@ async fn handle_inference(
                     break;
                 }
             };
-            let upstream_body = prepare_upstream_body(
+            let (upstream_body, shape_summary) = prepare_upstream_body(
                 &state,
                 protocol,
                 &raw_payload,
@@ -836,6 +838,7 @@ async fn handle_inference(
                         model = %ingested.model,
                         status = ?status_opt,
                         attempt,
+                        shape = %shape_summary,
                         error = %err,
                         "upstream non-stream request failed"
                     );
@@ -1605,6 +1608,122 @@ fn normalize_upstream_messages(v: &mut Value) {
     }
 }
 
+const DEFAULT_CLI_VERSION_CN: &str = "2.181.0";
+
+fn has_reasoning_effort(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("reasoning_effort").and_then(Value::as_str).is_some()
+        || obj.get("reasoningEffort").and_then(Value::as_str).is_some()
+        || obj
+            .get("reasoning")
+            .and_then(Value::as_object)
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .is_some()
+}
+
+/// 对齐 Go v3.2.2 `internal/upstream/official_fields.go`：补齐官方 CLI 2.181.0 出站字段。
+/// 客户端已显式提供的字段一律不覆盖，`extra_vars` 其它键原样保留。
+fn apply_official_chat_fields(
+    v: &mut Value,
+    cli_version: &str,
+    step_index: usize,
+    previous_message_id: Option<&str>,
+) {
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    if !obj.contains_key("cache_retention") {
+        obj.insert("cache_retention".into(), Value::String("long".into()));
+    }
+    if !obj.contains_key("reasoning_summary") && has_reasoning_effort(obj) {
+        obj.insert("reasoning_summary".into(), Value::String("auto".into()));
+    }
+    let Some(msgs) = obj.get("messages").and_then(Value::as_array) else {
+        return;
+    };
+    let trailing_is_user = msgs
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        .map(|r| r.trim().eq_ignore_ascii_case("user"))
+        .unwrap_or(false);
+
+    if let Some(existing_extra) = obj.get("extra_vars") {
+        if !existing_extra.is_object() {
+            return;
+        }
+    } else {
+        obj.insert("extra_vars".into(), Value::Object(serde_json::Map::new()));
+    }
+    let Some(extra) = obj.get_mut("extra_vars").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if !extra.contains_key("harnessMetadata") {
+        let cli = if cli_version.trim().is_empty() {
+            DEFAULT_CLI_VERSION_CN
+        } else {
+            cli_version.trim()
+        };
+        let cli_json = serde_json::to_string(cli).unwrap_or_else(|_| format!("\"{DEFAULT_CLI_VERSION_CN}\""));
+        let prev_part = match previous_message_id.map(str::trim).filter(|s| step_index > 0 && !s.is_empty()) {
+            Some(prev_id) => {
+                let id_json = serde_json::to_string(prev_id).unwrap_or_else(|_| "\"\"".into());
+                format!(",\"previous\":{{\"conversationMessageId\":{id_json}}}")
+            }
+            None => String::new(),
+        };
+        let meta = format!(
+            "{{\"schemaVersion\":1,\"harnessVersion\":{cli_json},\"stepIndex\":{step_index}{prev_part},\"agent\":{{\"depth\":0}}}}"
+        );
+        extra.insert("harnessMetadata".into(), Value::String(meta));
+    }
+    if !extra.contains_key("initiator") && trailing_is_user {
+        extra.insert("initiator".into(), Value::String("user".into()));
+    }
+}
+
+/// 生成上游失败排查用的安全摘要（仅顶层键名、角色计数、工具数与首条 system 前缀 180 字符）。
+fn summarize_request_value(v: &Value) -> String {
+    let Some(obj) = v.as_object() else {
+        return "non_object".into();
+    };
+    let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    let tools_count = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let mut sys_preview = String::new();
+    let mut roles = Vec::new();
+    if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("?");
+            roles.push(role);
+            if sys_preview.is_empty() && role.eq_ignore_ascii_case("system") {
+                let raw_sys = m
+                    .get("content")
+                    .and_then(|c| {
+                        c.as_str().map(str::to_owned).or_else(|| {
+                            c.as_array().map(|arr| {
+                                arr.iter()
+                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join(" | ")
+                            })
+                        })
+                    })
+                    .unwrap_or_default();
+                let cleaned = raw_sys.replace(['\r', '\n'], " ");
+                sys_preview = cleaned.chars().take(180).collect();
+            }
+        }
+    }
+    format!(
+        "keys={keys:?} tools={tools_count} roles={} sys_prefix={sys_preview:?}",
+        roles.join(",")
+    )
+}
+
 fn prepare_upstream_body(
     state: &AppState,
     protocol: GatewayProtocol,
@@ -1613,8 +1732,8 @@ fn prepare_upstream_body(
     uid: &str,
     conv_seed: &str,
     now: chrono::DateTime<Utc>,
-) -> Vec<u8> {
-    let mut bytes = if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
+) -> (Vec<u8>, String) {
+    if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
         // 剥离显式分池前缀（cn: / global:），仅透传裸模型名给上游
         if let Some(m) = v.get("model").and_then(Value::as_str).map(str::to_owned) {
             let (_, bare) = wb_upstream::split_realm_prefix(&m);
@@ -1673,21 +1792,27 @@ fn prepare_upstream_body(
         }
         // 上游 role 白名单不含 developer（会返回 HTTP 400 code 11128），统一归一为 system
         normalize_upstream_messages(&mut v);
+        // 按 JSON 字段语义安全脱敏（仅改写字符串值，避免破坏数值与键名）
+        if sanitize {
+            sanitize_value(&mut v);
+        }
         // 多模型家族（Kimi/GLM/MiniMax/MiMo/Step/Space-Bunny）历史思考字段镜像：reasoning_content -> reasoning
         wb_upstream::mirror_upstream_reasoning(&mut v);
         // 剥离客户端 metadata 设备指纹并注入账号隔离的稳定 prompt_cache_key
         sanitize_metadata_and_inject_cache_key(&mut v, uid, conv_seed);
-        serde_json::to_vec(&v).unwrap_or_else(|_| raw.to_vec())
+        // 补齐官方 CLI 2.181.0 出站字段（cache_retention / reasoning_summary / extra_vars）
+        apply_official_chat_fields(&mut v, DEFAULT_CLI_VERSION_CN, 0, None);
+        let summary = summarize_request_value(&v);
+        let bytes = serde_json::to_vec(&v).unwrap_or_else(|_| raw.to_vec());
+        (bytes, summary)
+    } else if sanitize {
+        let bytes = sanitize_workbuddy_body(raw, raw.len().max(16 * 1024 * 1024))
+            .unwrap_or_else(|_| raw.to_vec());
+        let len = bytes.len();
+        (bytes, format!("non_json len={len}"))
     } else {
-        raw.to_vec()
-    };
-
-    if sanitize {
-        if let Ok(clean) = sanitize_workbuddy_body(&bytes, bytes.len().max(16 * 1024 * 1024)) {
-            bytes = clean;
-        }
+        (raw.to_vec(), format!("non_json len={}", raw.len()))
     }
-    bytes
 }
 
 fn extract_usage_metrics(events: &[CanonicalEvent], total_bytes: u64) -> (u64, u64, u64, f64) {
@@ -2251,5 +2376,34 @@ mod tests {
         normalize_upstream_messages(&mut v);
         assert_eq!(v["messages"][0]["role"], "system");
         assert_eq!(v["messages"][1]["content"][0]["image_url"]["url"], "https://example.com/a.png");
+    }
+
+    #[test]
+    fn apply_official_chat_fields_injects_defaults_without_overwriting() {
+        let mut v = json!({
+            "model": "deepseek-v4.1-flash",
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}],
+            "extra_vars": {"custom": "keep"}
+        });
+        apply_official_chat_fields(&mut v, DEFAULT_CLI_VERSION_CN, 0, None);
+        assert_eq!(v["cache_retention"], "long");
+        assert_eq!(v["reasoning_summary"], "auto");
+        assert_eq!(v["extra_vars"]["custom"], "keep");
+        assert_eq!(v["extra_vars"]["initiator"], "user");
+        assert_eq!(
+            v["extra_vars"]["harnessMetadata"],
+            r#"{"schemaVersion":1,"harnessVersion":"2.181.0","stepIndex":0,"agent":{"depth":0}}"#
+        );
+
+        let mut custom = json!({
+            "cache_retention": "short",
+            "messages": [{"role": "assistant", "content": "done"}],
+            "extra_vars": {"initiator": "agent", "harnessMetadata": "raw"}
+        });
+        apply_official_chat_fields(&mut custom, DEFAULT_CLI_VERSION_CN, 2, Some("m_prev"));
+        assert_eq!(custom["cache_retention"], "short");
+        assert_eq!(custom["extra_vars"]["initiator"], "agent");
+        assert_eq!(custom["extra_vars"]["harnessMetadata"], "raw");
     }
 }
