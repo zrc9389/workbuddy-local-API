@@ -102,6 +102,7 @@
     oauthNodeId: '',
     uploadedFileName: '',
     uploadedFileObj: null,
+    uploadedFiles: [],
     exportSelectedUids: null,
     nodeQuery: '',
     hideTimeoutNodes: false,
@@ -2674,55 +2675,51 @@
       if (track && track.style.getPropertyValue('--now') !== `${nowPct}%`) {
         track.style.setProperty('--now', `${nowPct}%`);
       }
-      const fill = unit.querySelector('.timeline-fill');
+      const isWrapLeft = !!(t.ww2 > 0 && t.wl <= 0.01);
+      const fill = unit.querySelector('.timeline-fill:not(.is-wrap)');
       if (fill) {
-        const fillCls = `timeline-fill ${taskTimelineFillCls(t)}`;
+        const fillCls = `timeline-fill${isWrapLeft ? ' is-wrap-left' : ''} ${taskTimelineFillCls(t)}`;
         if (fill.className !== fillCls) fill.className = fillCls;
       }
+      const isWrapRight = !!(t.ww2 > 0 && (t.wl2 + t.ww2) >= 99.5);
       const fill2 = unit.querySelector('.timeline-fill.is-wrap');
       if (fill2) {
-        const fillCls2 = `timeline-fill is-wrap ${taskTimelineFillCls(t)}`;
+        const fillCls2 = `timeline-fill is-wrap${isWrapRight ? ' is-wrap-right' : ''} ${taskTimelineFillCls(t)}`;
         if (fill2.className !== fillCls2) fill2.className = fillCls2;
-      }
-      const qRunBtn = unit.querySelector(`[data-hold-action="run-task:${i}"]`);
-      if (qRunBtn) {
-        qRunBtn.disabled = !t.in_off_window;
-        qRunBtn.title = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
-      }
-      const durEl = unit.querySelector('.task-duration');
-      if (durEl && durEl.textContent !== String(t.duration || '—')) {
-        durEl.textContent = String(t.duration || '—');
-      }
-      const qRetryBtn = unit.querySelector('[data-quick-retry]');
-      if (qRetryBtn) {
-        qRetryBtn.disabled = !t.in_off_window;
-        qRetryBtn.title = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
       }
       const rec = unit.querySelector('.timeline-recover');
       if (rec) {
         const recCls = `timeline-recover${t.rec_lit ? ' active' : ''}`;
         if (rec.className !== recCls) rec.className = recCls;
       }
-      const dot = unit.querySelector('.task-pulse-dot');
-      if (dot) {
-        const litActive = !!(t.in_off_window && (t.sys_lit || t.rec_lit));
-        const dotCls = `task-pulse-dot${(t.in_off_window && t.rec_lit && !t.sys_lit) ? ' is-rec' : litActive ? '' : ' idle'}`;
-        if (dot.className !== dotCls) dot.className = dotCls;
+      const durEl = unit.querySelector('.task-duration');
+      if (durEl && durEl.textContent !== String(t.duration || '—')) {
+        durEl.textContent = String(t.duration || '—');
       }
+      const liveInfo = getTaskLiveStripState(t);
+      const dot = unit.querySelector('.task-pulse-dot');
+      if (dot && dot.className !== liveInfo.dotCls) dot.className = liveInfo.dotCls;
       const accTxt = unit.querySelector('.task-live-acc');
       if (accTxt) {
-        const nowAcc = getTaskNowAcc(t);
-        const liveDesc = !t.in_off_window ? '非官方执行窗' : (t.display_state === 'done' ? '今日已完成' : (t.rec_lit && !t.sys_lit ? '回收窗已点亮' : t.sys_lit ? '执行窗已点亮' : '未到时间窗'));
-        const nextName = nowAcc?.name || '—';
-        const bEl = accTxt.querySelector('b');
-        const nextDescPrefix = `${liveDesc} · `;
-        if (accTxt.firstChild && accTxt.firstChild.nodeType === 3) {
-          if (accTxt.firstChild.nodeValue !== nextDescPrefix) accTxt.firstChild.nodeValue = nextDescPrefix;
+        const nowAcc = liveInfo.showLive ? getTaskNowAcc(t) : null;
+        const nextAccHtml = liveInfo.showLive
+          ? `${liveInfo.desc} · <b>${esc(nowAcc?.name || '—')}</b>`
+          : liveInfo.desc;
+        if (accTxt.dataset.liveSig !== nextAccHtml) {
+          accTxt.dataset.liveSig = nextAccHtml;
+          accTxt.innerHTML = nextAccHtml;
         }
-        if (bEl && bEl.textContent !== nextName) {
-          bEl.textContent = nextName;
-        } else if (!bEl) {
-          accTxt.innerHTML = `${liveDesc} · <b>${esc(nextName)}</b>`;
+      }
+      const qActions = unit.querySelector('.task-quick-actions');
+      if (qActions) {
+        const holdingNow = !!qActions.querySelector('[data-holding="1"], .is-holding');
+        if (!holdingNow) {
+          const nextActHtml = buildTaskLiveActionsHtml(t, i, liveInfo.showLive);
+          if (qActions.dataset.actSig !== nextActHtml) {
+            qActions.dataset.actSig = nextActHtml;
+            qActions.innerHTML = nextActHtml;
+            if (liveInfo.showLive && typeof syncHoldBtnUi === 'function') syncHoldBtnUi(`run-task:${i}`);
+          }
         }
       }
       const { segs, metaTags } = buildTaskSegsAndMeta(t);
@@ -2767,6 +2764,63 @@
     return (t.sys_lit && t.in_off_window) ? 'active' : 'base';
   }
 
+  function buildTimelineMarksHtml(t, withTips = true, clampDrawer = false) {
+    const offEnd = Math.min(100, +(t.owl + t.oww).toFixed(2));
+    const isWrap = t.owl2 != null && t.owl <= 0.01;
+    const isFullDay = !isWrap && t.owl <= 0.01 && offEnd >= 99.9;
+    if (isFullDay) return '';
+    const parts = String(t.offWin || '').split('–');
+    const pos = v => clampDrawer ? Math.max(0.8, Math.min(99.2, v)) : v;
+    if (isWrap) {
+      // 跨零点连续窗（如夜猫子 23:00–次日 08:00）：00:00 是连接点而非起止线，不画分割线
+      return [
+        `<span class="timeline-off-mark" style="left:${pos(offEnd)}%"${withTips ? ` data-tip="官方窗终点 ${esc(parts[1] || '')}"` : ''}></span>`,
+        `<span class="timeline-off-mark" style="left:${pos(t.owl2)}%"${withTips ? ` data-tip="官方窗起点 ${esc(parts[0] || '')}"` : ''}></span>`,
+      ].join('');
+    }
+    return [
+      `<span class="timeline-off-mark" style="left:${pos(t.owl)}%"${withTips ? ` data-tip="官方窗起点 ${esc(parts[0] || '')}"` : ''}></span>`,
+      `<span class="timeline-off-mark" style="left:${pos(offEnd)}%"${withTips ? ` data-tip="官方窗终点 ${esc(parts[1] || '')}"` : ''}></span>`,
+      t.owl2 != null ? `<span class="timeline-off-mark" style="left:${pos(t.owl2)}%"${withTips ? ` data-tip="官方窗起点 ${esc(parts[0] || '')}"` : ''}></span>` : '',
+    ].join('');
+  }
+
+  function getTaskLiveStripState(t) {
+    const inOff = !!t.in_off_window;
+    const atPoint = inOff && !!(t.sys_lit || t.rec_lit);
+    const allDone = t.display_state === 'done'
+      || t.display_state === 'skipped'
+      || t.display_state === 'disabled'
+      || t.display_state === 'paused';
+    const desc = !inOff
+      ? '非官方执行窗'
+      : t.display_state === 'done'
+        ? '今日已完成'
+        : t.display_state === 'skipped'
+          ? '今日已跳过'
+          : t.display_state === 'disabled'
+            ? '全部停用'
+            : t.display_state === 'paused'
+              ? '任务已暂停'
+              : (t.rec_lit && !t.sys_lit)
+                ? '回收窗已点亮'
+                : t.sys_lit
+                  ? '执行窗已点亮'
+                  : '未到时间窗';
+    const showLive = atPoint && !allDone;
+    const dotCls = `task-pulse-dot${showLive ? ((t.rec_lit && !t.sys_lit) ? ' is-rec' : '') : ' idle'}`;
+    return { desc, showLive, dotCls };
+  }
+
+  function buildTaskLiveActionsHtml(t, i, showLive) {
+    if (!showLive || t.key === 'token') return '';
+    const retryBtn = (t.failed?.length || 0) > 0
+      ? `<button type="button" class="task-quick-btn warn" data-quick-retry="${i}">${icon('reset', 12)}重试 ${t.failed.length}</button>`
+      : '';
+    const runBtn = `<button type="button" class="hold-btn hold-btn-sm" data-hold-action="run-task:${i}"><svg class="hold-ring" viewBox="0 0 18 18"><circle class="bg" cx="9" cy="9" r="6.5"/><circle class="fg" cx="9" cy="9" r="6.5"/></svg><span>长按执行</span></button>`;
+    return `${retryBtn}${runBtn}`;
+  }
+
   function renderTasks() {
     const { pendingAccs, waitingAccs, retryAccs, doneAccs } = computeTaskSummaryCounts();
     const todayBonus = Math.round(totals().bonus || state.maintMeta.today_credits_gained || 0);
@@ -2798,11 +2852,16 @@
       <div class="task-list-stack">
         ${TASKS.map((t, i) => {
           const fillCls = taskTimelineFillCls(t);
-          const offEnd = Math.min(100, +(t.owl + t.oww).toFixed(1));
-          const nowAcc = getTaskNowAcc(t);
+          const isWrapLeft = !!(t.ww2 > 0 && t.wl <= 0.01);
+          const isWrapRight = !!(t.ww2 > 0 && (t.wl2 + t.ww2) >= 99.5);
+          const wrapStyle = isWrapRight ? `left:auto;right:0;width:${t.ww2}%` : `left:${t.wl2}%;width:${t.ww2}%`;
+          const liveInfo = getTaskLiveStripState(t);
+          const nowAcc = liveInfo.showLive ? getTaskNowAcc(t) : null;
+          const liveAccHtml = liveInfo.showLive
+            ? `${liveInfo.desc} · <b>${esc(nowAcc?.name || '—')}</b>`
+            : liveInfo.desc;
+          const liveActHtml = buildTaskLiveActionsHtml(t, i, liveInfo.showLive);
           const { segs, metaTags } = buildTaskSegsAndMeta(t);
-          const liveDesc = !t.in_off_window ? '非官方执行窗' : (t.display_state === 'done' ? '今日已完成' : (t.rec_lit && !t.sys_lit ? '回收窗已点亮' : t.sys_lit ? '执行窗已点亮' : '未到时间窗'));
-          const offTitle = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
           return `
             <div class="task-row-unit stagger" data-task-unit="${i}" style="--i:${i + 2}">
               <article class="panel spotlight task-card" data-task-idx="${i}" role="button" tabindex="0">
@@ -2817,11 +2876,9 @@
                     <span class="task-win-pill"><em>系统</em> ${t.sysWin}${t.recWin ? ` · <em>回收</em> ${t.recWin}` : ''}</span>
                   </div>
                   <div class="timeline-track" style="--wl:${t.wl}%;--ww:${t.ww}%;${t.recWin ? `--rwl:${t.recWl}%;--rww:${t.recWw}%;` : ''}--now:${nowPct}%">
-                    <span class="timeline-off-mark" style="left:${t.owl}%" data-tip="官方窗起点 ${t.offWin.split('–')[0]}"></span>
-                    <span class="timeline-off-mark" style="left:${offEnd}%" data-tip="官方窗终点 ${t.offWin.split('–')[1] || ''}"></span>
-                    ${t.owl2 != null ? `<span class="timeline-off-mark" style="left:${t.owl2}%" data-tip="官方窗起点 ${t.offWin.split('–')[0]}"></span>` : ''}
-                    <span class="timeline-fill ${fillCls}" data-tip="系统执行窗 ${t.sysWin}"></span>
-                    ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap ${fillCls}" style="left:${t.wl2}%;width:${t.ww2}%" data-tip="系统执行窗 ${t.sysWin}"></span>` : ''}
+                    ${buildTimelineMarksHtml(t, true, false)}
+                    <span class="timeline-fill${isWrapLeft ? ' is-wrap-left' : ''} ${fillCls}" data-tip="系统执行窗 ${t.sysWin}"></span>
+                    ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap${isWrapRight ? ' is-wrap-right' : ''} ${fillCls}" style="${wrapStyle}" data-tip="系统执行窗 ${t.sysWin}"></span>` : ''}
                     ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}" data-tip="二段回收窗 ${t.recWin}"></span>` : ''}
                     <span class="timeline-now" data-tip="当前 CST"></span>
                   </div>
@@ -2830,13 +2887,10 @@
 
                 <div class="task-live-strip">
                   <div class="task-live-left">
-                    <span class="task-pulse-dot${(t.in_off_window && t.rec_lit && !t.sys_lit) ? ' is-rec' : (t.in_off_window && (t.sys_lit || t.rec_lit)) ? '' : ' idle'}"></span>
-                    <span class="task-live-acc">${liveDesc} · <b>${esc(nowAcc?.name || '—')}</b></span>
+                    <span class="${liveInfo.dotCls}"></span>
+                    <span class="task-live-acc" data-live-sig="${esc(liveAccHtml)}">${liveAccHtml}</span>
                   </div>
-                  <div class="task-quick-actions">
-                    ${t.key !== 'token' && (t.failed?.length || 0) > 0 ? `<button type="button" class="task-quick-btn warn" data-quick-retry="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>${icon('reset', 12)}重试 ${t.failed.length}</button>` : ''}
-                    ${t.key !== 'token' ? `<button type="button" class="hold-btn hold-btn-sm" data-hold-action="run-task:${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}><svg class="hold-ring" viewBox="0 0 18 18"><circle class="bg" cx="9" cy="9" r="6.5"/><circle class="fg" cx="9" cy="9" r="6.5"/></svg><span>长按执行</span></button>` : ''}
-                  </div>
+                  <div class="task-quick-actions" data-act-sig="${esc(liveActHtml)}">${liveActHtml}</div>
                 </div>
 
                 <div style="display:grid;gap:8px">
@@ -4323,10 +4377,10 @@
     return `<div style="display:grid;gap:12px">
       <div class="d-card" style="display:grid;gap:14px">
         <div class="d-card-head" style="margin-bottom:0"><span>本地文件导入</span></div>
-        <input type="file" id="acc-file-input" accept=".json,.txt,.csv" hidden>
+        <input type="file" id="acc-file-input" accept=".json,.zip,.txt,.csv" multiple hidden>
         <div class="dropzone" id="acc-dropzone" data-action="pick-acc-file">
           ${icon('upload', 26)}
-          <b>${state.uploadedFileName ? esc(state.uploadedFileName) : '点击选择或拖拽本地 JSON 文件'}</b>
+          <b>${state.uploadedFileName ? esc(state.uploadedFileName) : '点击选择或拖拽本地 JSON / ZIP 文件'}</b>
         </div>
       </div>
       <div class="d-card" style="display:grid;gap:12px">
@@ -4485,8 +4539,9 @@
     const fillCls = taskTimelineFillCls(t);
     const runtimeFailCnt = Number(t.fail ?? (Array.isArray(t.failed) ? t.failed.length : 0));
     const offTitle = t.in_off_window ? '' : `不在官方执行窗（${t.offWin} CST）内，禁止执行`;
-    const offStart = Math.max(0.8, Math.min(99.2, t.owl));
-    const offEnd = Math.max(0.8, Math.min(99.2, t.owl + t.oww));
+    const isWrapLeft = !!(t.ww2 > 0 && t.wl <= 0.01);
+    const isWrapRight = !!(t.ww2 > 0 && (t.wl2 + t.ww2) >= 99.5);
+    const wrapStyle = isWrapRight ? `left:auto;right:0;width:${t.ww2}%` : `left:${t.wl2}%;width:${t.ww2}%`;
     const rowsData = buildTaskDrawerRowsHtml(t, effMode, focusAccIdx);
     openDrawer(t.name, `
       <div class="drawer-stats">
@@ -4505,11 +4560,9 @@
         </div>
         <div class="timeline-axis"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
         <div class="timeline-track" style="--wl:${t.wl}%;--ww:${t.ww}%;${t.recWin ? `--rwl:${t.recWl}%;--rww:${t.recWw}%;` : ''}--now:${nowPct}%;margin-top:6px">
-          <span class="timeline-off-mark" style="left:${offStart}%"></span>
-          <span class="timeline-off-mark" style="left:${offEnd}%"></span>
-          ${t.owl2 != null ? `<span class="timeline-off-mark" style="left:${t.owl2}%"></span>` : ''}
-          <span class="timeline-fill ${fillCls}${isTravel ? ` is-clickable${effMode === 'exec' ? ' is-selected' : ''}` : ''}" id="drawer-tl-exec"${isTravel ? ` data-travel-drawer-win="${i}:exec" title="点击切换到执行窗"` : ''}></span>
-          ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap ${fillCls}" style="left:${t.wl2}%;width:${t.ww2}%"></span>` : ''}
+          ${buildTimelineMarksHtml(t, false, true)}
+          <span class="timeline-fill${isWrapLeft ? ' is-wrap-left' : ''} ${fillCls}${isTravel ? ` is-clickable${effMode === 'exec' ? ' is-selected' : ''}` : ''}" id="drawer-tl-exec"${isTravel ? ` data-travel-drawer-win="${i}:exec" title="点击切换到执行窗"` : ''}></span>
+          ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap${isWrapRight ? ' is-wrap-right' : ''} ${fillCls}" style="${wrapStyle}"></span>` : ''}
           ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}${isTravel ? ` is-clickable${effMode === 'rec' ? ' is-selected' : ''}` : ''}" id="drawer-tl-rec"${isTravel ? ` data-travel-drawer-win="${i}:rec" title="点击切换到回收窗"` : ''}></span>` : ''}
           <span class="timeline-now"></span>
         </div>
@@ -5733,7 +5786,7 @@
         }
       }
       else if (act === 'acc-sort') { state.accDir = state.accSort === 'credit' ? -state.accDir : -1; state.accSort = 'credit'; persistPreferences(); renderPeople(true); }
-      else if (act === 'open-acc-add') { stopOAuthPolling(); state.oauthLink = ''; state.oauthSessionId = ''; state.oauthStatus = ''; state.uploadedFileName = ''; state.exportSelectedUids = null; openAccountAddDrawer(false); }
+      else if (act === 'open-acc-add') { stopOAuthPolling(); state.oauthLink = ''; state.oauthSessionId = ''; state.oauthStatus = ''; state.uploadedFileName = ''; state.uploadedFileObj = null; state.uploadedFiles = []; state.exportSelectedUids = null; openAccountAddDrawer(false); }
       else if (act === 'export-iso-all') {
         const all = state.accounts.filter(a => a.s === 1 && a.uid).map(a => a.uid);
         state.exportSelectedUids = all;
@@ -5808,35 +5861,26 @@
       }
       else if (act === 'pick-acc-file') { $('acc-file-input')?.click(); }
       else if (act === 'submit-acc-file') {
-        if (!state.uploadedFileName || !state.uploadedFileObj) { sonner('请先选择本地账号文件', 'error'); return; }
+        const files = (state.uploadedFiles && state.uploadedFiles.length)
+          ? state.uploadedFiles
+          : (state.uploadedFileObj ? [state.uploadedFileObj] : []);
+        if (!files.length) { sonner('请先选择本地账号文件', 'error'); return; }
         if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
-        state.uploadedFileObj.text().then(txt => {
-          const parsed = JSON.parse(txt);
-          const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.accounts) ? parsed.accounts : [parsed]);
-          const items = list.map((raw, k) => {
-            const uid = raw.uid || raw.account?.uid || `imp_${Date.now()}_${k}`;
-            const name = raw.name || raw.account?.name || raw.account?.nickname || '';
-            const phone = raw.phone || raw.account?.phone || undefined;
-            const mobile = raw.mobile || raw.account?.mobile || undefined;
-            const email = raw.email || raw.account?.email || undefined;
-            const username = raw.username || raw.account?.username || undefined;
-            const nickname = raw.nickname || raw.account?.nickname || undefined;
-            const realm = raw.realm || raw.auth?.realm || 'cn_personal';
-            const access_token = raw.access_token || raw.auth?.accessToken || '';
-            const refresh_token = raw.refresh_token || raw.auth?.refreshToken || undefined;
-            return { uid, name: name || undefined, phone, mobile, email, username, nickname, realm, access_token, refresh_token, credits: raw.credits ?? undefined };
-          });
+        readImportItemsFromFiles(files).then(items => {
+          if (!items.length) throw new Error('未在所选文件中解析到有效的账号 JSON');
           return window.WB_BRIDGE.importAccountsBatch(items);
         }).then(res => {
           state.uploadedFileName = '';
           state.uploadedFileObj = null;
+          state.uploadedFiles = [];
           burstSparks(e.clientX, e.clientY);
           closeDrawer();
           hydrateFromRust();
           const n = (res.imported || []).length;
+          const ov = (res.overwritten || []).length;
           const sk = (res.skipped || []).length;
-          sonner(`文件导入完成：成功 ${n} 个${sk ? `，跳过 ${sk} 个` : ''}`);
-        }).catch(err => sonner(err.message || '账号 JSON 解析或导入失败', 'error'));
+          sonner(`文件导入完成：新增 ${n} 个${ov ? `，覆盖 ${ov} 个` : ''}${sk ? `，跳过 ${sk} 个` : ''}`);
+        }).catch(err => sonner(err.message || '账号文件解析或导入失败', 'error'));
       }
       else if (act === 'delete-account') {
         const delAcc = getAcc(+actEl.dataset.accId);
@@ -6079,10 +6123,128 @@
     }
   });
 
+  function normalizeImportItemsFromParsed(parsed, seedBase) {
+    const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.accounts) ? parsed.accounts : [parsed]);
+    return list.filter(raw => raw && typeof raw === 'object').map((raw, k) => {
+      const uid = raw.uid || raw.account?.uid || raw.user_id || raw.userId || raw.id || `imp_${seedBase}_${k}`;
+      const name = raw.name || raw.account?.name || raw.account?.nickname || '';
+      const phone = raw.phone || raw.account?.phone || undefined;
+      const mobile = raw.mobile || raw.account?.mobile || undefined;
+      const email = raw.email || raw.account?.email || undefined;
+      const username = raw.username || raw.account?.username || undefined;
+      const nickname = raw.nickname || raw.account?.nickname || undefined;
+      const realm = raw.realm || raw.auth?.realm || 'cn_personal';
+      const access_token = raw.access_token || raw.accessToken || raw.auth?.accessToken || raw.auth?.access_token || '';
+      const refresh_token = raw.refresh_token || raw.refreshToken || raw.auth?.refreshToken || raw.auth?.refresh_token || undefined;
+      return { uid, name: name || undefined, phone, mobile, email, username, nickname, realm, access_token, refresh_token, credits: raw.credits ?? undefined };
+    });
+  }
+
+  async function extractJsonEntriesFromZip(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const dv = new DataView(buffer);
+    const minEocd = 22;
+    if (bytes.length < minEocd) throw new Error('ZIP 文件损坏或过小');
+    const searchStart = Math.max(0, bytes.length - 22 - 65535);
+    let eocdPos = -1;
+    for (let i = bytes.length - minEocd; i >= searchStart; i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocdPos = i; break; }
+    }
+    if (eocdPos < 0) throw new Error('未找到有效的 ZIP 中央目录');
+    const totalEntries = dv.getUint16(eocdPos + 10, true);
+    const cdSize = dv.getUint32(eocdPos + 12, true);
+    const cdOffset = dv.getUint32(eocdPos + 16, true);
+    if (totalEntries === 0xffff || cdOffset === 0xffffffff) throw new Error('暂不支持 ZIP64 格式');
+    if (cdOffset + cdSize > bytes.length) throw new Error('ZIP 中央目录边界异常');
+
+    const utf8Dec = new TextDecoder('utf-8');
+    const entries = [];
+    let pos = cdOffset;
+    const MAX_JSON_FILES = 500;
+    const MAX_ENTRY_BYTES = 8 * 1024 * 1024;
+    for (let idx = 0; idx < totalEntries; idx++) {
+      if (pos + 46 > bytes.length || dv.getUint32(pos, true) !== 0x02014b50) {
+        throw new Error('ZIP 目录项结构损坏');
+      }
+      const flags = dv.getUint16(pos + 8, true);
+      const method = dv.getUint16(pos + 10, true);
+      const compSize = dv.getUint32(pos + 20, true);
+      const uncompSize = dv.getUint32(pos + 24, true);
+      const nameLen = dv.getUint16(pos + 28, true);
+      const extraLen = dv.getUint16(pos + 30, true);
+      const commentLen = dv.getUint16(pos + 32, true);
+      const localOffset = dv.getUint32(pos + 42, true);
+      const nameBytes = bytes.subarray(pos + 46, pos + 46 + nameLen);
+      const entryName = utf8Dec.decode(nameBytes);
+      pos += 46 + nameLen + extraLen + commentLen;
+
+      if (!entryName || entryName.endsWith('/') || entryName.startsWith('__MACOSX/') || entryName.includes('/__MACOSX/')) continue;
+      if (!/\.json$/i.test(entryName)) continue;
+      if (entries.length >= MAX_JSON_FILES) throw new Error(`ZIP 内 JSON 文件数量超过上限（${MAX_JSON_FILES}）`);
+      if ((flags & 0x01) !== 0) throw new Error(`ZIP 文件「${entryName}」已加密，暂不支持直接导入`);
+      if (uncompSize > MAX_ENTRY_BYTES) throw new Error(`ZIP 内文件「${entryName}」超过 8MB 上限`);
+      if (localOffset + 30 > bytes.length || dv.getUint32(localOffset, true) !== 0x04034b50) {
+        throw new Error(`ZIP 条目「${entryName}」本地头损坏`);
+      }
+      const localNameLen = dv.getUint16(localOffset + 26, true);
+      const localExtraLen = dv.getUint16(localOffset + 28, true);
+      const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+      const dataEnd = dataStart + compSize;
+      if (dataEnd > bytes.length) throw new Error(`ZIP 条目「${entryName}」数据被截断`);
+      const compBytes = bytes.subarray(dataStart, dataEnd);
+      let rawBytes;
+      if (method === 0) {
+        rawBytes = compBytes;
+      } else if (method === 8) {
+        if (typeof DecompressionStream !== 'function') {
+          throw new Error('当前浏览器不支持 DEFLATE 解压，请升级浏览器或改用无压缩 ZIP / 直接导入 JSON');
+        }
+        const stream = new Blob([compBytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+        const outBuf = await new Response(stream).arrayBuffer();
+        if (outBuf.byteLength > MAX_ENTRY_BYTES) throw new Error(`解压后文件「${entryName}」超过 8MB 上限`);
+        rawBytes = new Uint8Array(outBuf);
+      } else {
+        throw new Error(`ZIP 条目「${entryName}」压缩算法不支持（method=${method}）`);
+      }
+      entries.push({ name: entryName, text: utf8Dec.decode(rawBytes) });
+    }
+    // 确保导出的 *-initial.json 先于 *-current.json 导入，后者自然覆盖前者
+    const rank = n => /-initial\.json$/i.test(n) ? 0 : /-current\.json$/i.test(n) ? 2 : 1;
+    entries.sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
+    return entries;
+  }
+
+  async function readImportItemsFromFiles(files) {
+    const allItems = [];
+    const nowSeed = Date.now();
+    let seq = 0;
+    for (const file of files) {
+      const buf = await file.arrayBuffer();
+      const head = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+      const isZip = /\.zip$/i.test(file.name)
+        || (head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04);
+      if (isZip) {
+        const entries = await extractJsonEntriesFromZip(buf);
+        if (!entries.length) throw new Error(`压缩包「${file.name}」内未找到 .json 账号文件`);
+        for (const ent of entries) {
+          const parsed = JSON.parse(ent.text.replace(/^\uFEFF/, ''));
+          allItems.push(...normalizeImportItemsFromParsed(parsed, `${nowSeed}_${seq++}`));
+        }
+      } else {
+        const txt = new TextDecoder('utf-8').decode(new Uint8Array(buf)).replace(/^\uFEFF/, '');
+        const parsed = JSON.parse(txt);
+        allItems.push(...normalizeImportItemsFromParsed(parsed, `${nowSeed}_${seq++}`));
+      }
+    }
+    return allItems;
+  }
+
   document.addEventListener('change', e => {
-    if (e.target.id === 'acc-file-input' && e.target.files?.[0]) {
-      state.uploadedFileObj = e.target.files[0];
-      state.uploadedFileName = e.target.files[0].name;
+    if (e.target.id === 'acc-file-input' && e.target.files?.length) {
+      const files = [...e.target.files];
+      state.uploadedFiles = files;
+      state.uploadedFileObj = files[0];
+      state.uploadedFileName = files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 个文件`;
       openAccountAddDrawer(true);
       sonner(`已选择文件：${state.uploadedFileName}`);
     }
@@ -6099,8 +6261,14 @@
     const dz = e.target.closest('#acc-dropzone');
     if (!dz) return;
     e.preventDefault(); dz.classList.remove('dragover');
-    const f = e.dataTransfer?.files?.[0];
-    if (f) { state.uploadedFileObj = f; state.uploadedFileName = f.name; openAccountAddDrawer(true); sonner(`已拖入文件：${f.name}`); }
+    const files = e.dataTransfer?.files?.length ? [...e.dataTransfer.files] : [];
+    if (files.length) {
+      state.uploadedFiles = files;
+      state.uploadedFileObj = files[0];
+      state.uploadedFileName = files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 个文件`;
+      openAccountAddDrawer(true);
+      sonner(`已拖入文件：${state.uploadedFileName}`);
+    }
   });
 
   function syncLimitTile(id, rawVal) {

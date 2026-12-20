@@ -832,7 +832,7 @@ svg.fx-svg-redraw {
 .task-title-line { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .task-title-line h3 { font-size: 16px; font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .task-ratio { font: 600 13px var(--mono); color: var(--ink-2); flex-shrink: 0; }
-.task-live-strip { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 10px; background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border); font-size: 12px; color: var(--ink-2); }
+.task-live-strip { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 48px; padding: 9px 12px; border-radius: 10px; background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border); font-size: 12px; color: var(--ink-2); }
 .task-live-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; flex: 1; }
 .task-live-acc { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; white-space: nowrap; line-height: 1.4; }
 .task-live-acc b { display: inline-block; vertical-align: middle; line-height: 1.4; color: var(--ink); min-width: 0; }
@@ -932,6 +932,21 @@ svg.fx-svg-redraw {
   background: rgba(240, 239, 233, 0.16);
   border: 1px solid rgba(240, 239, 233, 0.28);
   animation: none;
+}
+/* 跨零点连续执行窗（如夜猫子 23:15–次日 07:30）：在 00:00 / 24:00 连接处去掉竖向边线与圆角 */
+.timeline-fill.is-wrap-left {
+  border-left: 0;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  clip-path: inset(-14px -14px -14px 0);
+}
+.timeline-fill.is-wrap-right {
+  left: auto;
+  right: 0;
+  border-right: 0;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  clip-path: inset(-14px 0 -14px -14px);
 }
 .timeline-fill.active {
   background: repeating-linear-gradient(-45deg, rgba(240, 239, 233, 0.92) 0 6px, rgba(240, 239, 233, 0.56) 6px 12px);

@@ -361,6 +361,177 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn import_accounts_overwrites_duplicate_uid_and_overlapping_name() {
+        let (dir, state) = test_state();
+        let app = build_main_router(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"admin-password-123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = json_body(resp).await["csrf_token"].as_str().unwrap().to_string();
+
+        // 1. Initial import
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"accounts": [
+                            {"uid": "ov_uid_1", "name": "AlphaUser", "realm": "cn_personal", "access_token": "tok_old", "credits": 100.0}
+                        ]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let r1 = json_body(resp).await;
+        assert_eq!(r1["imported"].as_array().unwrap().len(), 1);
+        assert_eq!(r1["overwritten"].as_array().unwrap().len(), 0);
+
+        let orig_fp = state
+            .runtime
+            .read()
+            .data
+            .accounts[0]
+            .device_profile
+            .clone();
+        {
+            let mut rt = state.runtime.write();
+            rt.data.accounts[0].status = "locked".into();
+            rt.data.accounts[0].consecutive_fails = 5;
+        }
+
+        // 2. Re-import same UID -> overwrites, restores healthy, keeps device profile
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"accounts": [
+                            {"uid": "ov_uid_1", "name": "AlphaUser", "realm": "cn_personal", "access_token": "tok_new", "credits": 250.0}
+                        ]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let r2 = json_body(resp).await;
+        assert_eq!(r2["imported"].as_array().unwrap().len(), 0);
+        assert_eq!(r2["overwritten"].as_array().unwrap().len(), 1);
+        assert_eq!(r2["skipped"].as_array().unwrap().len(), 0);
+        {
+            let rt = state.runtime.read();
+            assert_eq!(rt.data.accounts.len(), 1);
+            assert_eq!(rt.data.accounts[0].status, "healthy");
+            assert_eq!(rt.data.accounts[0].credits, Some(250.0));
+            assert_eq!(rt.data.accounts[0].consecutive_fails, 0);
+            assert_eq!(rt.data.accounts[0].device_profile, orig_fp);
+        }
+        assert_eq!(
+            state.creds.load("ov_uid_1").unwrap().unwrap().access_token,
+            "tok_new"
+        );
+
+        // 3. Import different UID with overlapping name (case-insensitive) -> overwrites in place
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"accounts": [
+                            {"uid": "ov_uid_2", "name": "alphauser", "realm": "global", "access_token": "tok_v3", "credits": 500.0}
+                        ]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let r3 = json_body(resp).await;
+        assert_eq!(r3["imported"].as_array().unwrap().len(), 0);
+        assert_eq!(r3["overwritten"][0], "ov_uid_2");
+        {
+            let rt = state.runtime.read();
+            assert_eq!(rt.data.accounts.len(), 1);
+            assert_eq!(rt.data.accounts[0].uid, "ov_uid_2");
+            assert_eq!(rt.data.accounts[0].credits, Some(500.0));
+            assert_eq!(rt.data.accounts[0].realm, wb_domain::account::AccountRealm::Global);
+        }
+        assert_eq!(
+            state.creds.load("ov_uid_2").unwrap().unwrap().access_token,
+            "tok_v3"
+        );
+
+        // 4. Import synthetic imp_ UID with overlapping name -> keeps existing real UID ov_uid_2
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"accounts": [
+                            {"uid": "imp_999999_0", "name": "AlphaUser", "realm": "cn_personal", "access_token": "tok_v4", "credits": 777.0}
+                        ]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let r4 = json_body(resp).await;
+        assert_eq!(r4["imported"].as_array().unwrap().len(), 0);
+        assert_eq!(r4["overwritten"][0], "ov_uid_2");
+        {
+            let rt = state.runtime.read();
+            assert_eq!(rt.data.accounts.len(), 1);
+            assert_eq!(rt.data.accounts[0].uid, "ov_uid_2");
+            assert_eq!(rt.data.accounts[0].credits, Some(777.0));
+        }
+        assert_eq!(
+            state.creds.load("ov_uid_2").unwrap().unwrap().access_token,
+            "tok_v4"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn large_request_spills_to_disk_spool_and_renders_anthropic_ir() {
         let dir = std::env::temp_dir().join(format!("wb-spool-int-{}", uuid::Uuid::new_v4()));
         let base = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();

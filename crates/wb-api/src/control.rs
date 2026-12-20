@@ -1328,16 +1328,14 @@ async fn import_accounts(
         return e;
     }
     let mut imported = Vec::new();
+    let mut overwritten = Vec::new();
+    let mut rebinds: Vec<(String, String)> = Vec::new();
     let mut skipped = Vec::new();
     {
         let mut rt = state.runtime.write();
         for item in body.accounts {
             if validate_uid(&item.uid).is_err() {
                 skipped.push(json!({"uid": item.uid, "reason": "invalid_uid"}));
-                continue;
-            }
-            if rt.data.accounts.iter().any(|a| a.uid == item.uid) {
-                skipped.push(json!({"uid": item.uid, "reason": "duplicate"}));
                 continue;
             }
             if rt.data.deleted_blacklist.contains(&item.uid)
@@ -1350,32 +1348,11 @@ async fn import_accounts(
                 Some("cn_personal") | Some("CN") => AccountRealm::CnPersonal,
                 _ => AccountRealm::Global,
             };
-            let existing_profiles: Vec<wb_domain::account::DeviceProfile> = rt
-                .data
-                .accounts
-                .iter()
-                .filter_map(|a| a.device_profile.clone())
-                .collect();
-            let dp = wb_domain::account::DeviceProfile::generate(&existing_profiles).ok();
-            // Persist credential file atomically if token provided.
             let jwt_candidates = item
                 .access_token
                 .as_deref()
                 .map(crate::state::extract_jwt_identity_candidates)
                 .unwrap_or_default();
-            if let Some(tok) = item.access_token.filter(|s| !s.is_empty()) {
-                let cred = Credential {
-                    uid: item.uid.clone(),
-                    access_token: tok,
-                    refresh_token: item.refresh_token,
-                    expires_at: None,
-                    device_profile: dp.clone(),
-                };
-                if let Err(e) = state.creds.save(&cred) {
-                    skipped.push(json!({"uid": item.uid, "reason": format!("cred_save: {e}")}));
-                    continue;
-                }
-            }
             let mut name_cands: Vec<Option<&str>> = vec![
                 item.name.as_deref(),
                 item.phone.as_deref(),
@@ -1388,6 +1365,121 @@ async fn import_accounts(
                 name_cands.push(Some(jc.as_str()));
             }
             let clean_name = crate::state::pick_preferred_account_name(&name_cands, &item.uid);
+            let clean_name_trimmed = clean_name.trim().to_string();
+
+            // 名称或 UID 重叠时执行覆盖更新，而不是跳过；优先匹配同 UID，再匹配同名（忽略大小写）
+            let existing_idx = rt
+                .data
+                .accounts
+                .iter()
+                .position(|a| a.uid == item.uid)
+                .or_else(|| {
+                    if clean_name_trimmed.is_empty() {
+                        None
+                    } else {
+                        rt.data
+                            .accounts
+                            .iter()
+                            .position(|a| a.name.trim().eq_ignore_ascii_case(&clean_name_trimmed))
+                    }
+                });
+
+            let has_new_token = item
+                .access_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+            if let Some(idx) = existing_idx {
+                let (old_uid, existing_dp) = {
+                    let existing = &rt.data.accounts[idx];
+                    (existing.uid.clone(), existing.device_profile.clone())
+                };
+                // 若新导入 JSON 未携带真实 uid（前端生成的 imp_ 占位），覆盖同名账号时保留原真实 uid
+                let target_uid = if old_uid != item.uid && item.uid.starts_with("imp_") {
+                    old_uid.clone()
+                } else {
+                    item.uid.clone()
+                };
+                let dp = if existing_dp.is_some() {
+                    existing_dp
+                } else {
+                    let existing_profiles: Vec<wb_domain::account::DeviceProfile> = rt
+                        .data
+                        .accounts
+                        .iter()
+                        .filter_map(|a| a.device_profile.clone())
+                        .collect();
+                    wb_domain::account::DeviceProfile::generate(&existing_profiles).ok()
+                };
+                if let Some(tok) = item.access_token.filter(|s| !s.trim().is_empty()) {
+                    let cred = Credential {
+                        uid: target_uid.clone(),
+                        access_token: tok,
+                        refresh_token: item.refresh_token,
+                        expires_at: None,
+                        device_profile: dp.clone(),
+                    };
+                    if let Err(e) = state.creds.save(&cred) {
+                        skipped.push(json!({"uid": target_uid, "reason": format!("cred_save: {e}")}));
+                        continue;
+                    }
+                }
+                let (old_node_id, snapshot_acc) = {
+                    let acc = &mut rt.data.accounts[idx];
+                    let old_node_id = acc.node_id.clone();
+                    acc.uid = target_uid.clone();
+                    acc.name = clean_name;
+                    acc.realm = realm;
+                    acc.device_profile = dp.clone();
+                    acc.revision = acc.revision.saturating_add(1);
+                    if has_new_token {
+                        acc.status = "healthy".into();
+                        acc.disabled = false;
+                        acc.cooldown_until = None;
+                        acc.consecutive_fails = 0;
+                        acc.session_dead_streak = 0;
+                    }
+                    if let Some(c) = item.credits {
+                        acc.credits = Some(c);
+                        acc.credits_known = true;
+                        acc.source = "已确认".into();
+                    }
+                    (old_node_id, acc.clone())
+                };
+                if old_uid != target_uid {
+                    if let Some(nid) = old_node_id {
+                        rebinds.push((format!("acct:{target_uid}"), nid));
+                    }
+                }
+                if let Some(ref p) = dp {
+                    state.upstream.register_device_profile(&target_uid, p.clone());
+                }
+                rt.data.deleted_blacklist.remove(&target_uid);
+                overwritten.push((target_uid, old_uid, snapshot_acc));
+                continue;
+            }
+
+            let existing_profiles: Vec<wb_domain::account::DeviceProfile> = rt
+                .data
+                .accounts
+                .iter()
+                .filter_map(|a| a.device_profile.clone())
+                .collect();
+            let dp = wb_domain::account::DeviceProfile::generate(&existing_profiles).ok();
+            // Persist credential file atomically if token provided.
+            if let Some(tok) = item.access_token.filter(|s| !s.trim().is_empty()) {
+                let cred = Credential {
+                    uid: item.uid.clone(),
+                    access_token: tok,
+                    refresh_token: item.refresh_token,
+                    expires_at: None,
+                    device_profile: dp.clone(),
+                };
+                if let Err(e) = state.creds.save(&cred) {
+                    skipped.push(json!({"uid": item.uid, "reason": format!("cred_save: {e}")}));
+                    continue;
+                }
+            }
             let mut acc = ManagedAccount::new(
                 item.uid.clone(),
                 clean_name,
@@ -1418,10 +1510,21 @@ async fn import_accounts(
         state.save_account_initial_if_absent(&acc);
         imported_ids.push(uid);
     }
+    let mut overwritten_ids = Vec::with_capacity(overwritten.len());
+    for (uid, old_uid, acc) in overwritten {
+        if old_uid != uid {
+            state.save_account_initial_if_absent(&acc);
+        }
+        overwritten_ids.push(uid);
+    }
+    for (rk, nid) in rebinds {
+        let _ = state.egress.bind_route(&rk, nid);
+    }
     let rev = state.persist_runtime().unwrap_or(1);
     Json(json!({
         "revision": rev,
         "imported": imported_ids,
+        "overwritten": overwritten_ids,
         "skipped": skipped
     }))
     .into_response()
