@@ -125,8 +125,6 @@
     usageSort: 'tokens',
     usageDir: -1,
     logFilter: 'all',
-    logCat: 'all',
-    logQuery: '',
     logPage: 1,
     logMeta: { retentionDays: 1, minDiskFreeGb: 1, diskFreeBytes: 0, diskGuardOk: true },
     rtFeedSig: '',
@@ -203,7 +201,7 @@
   const computeHostSig = () => `${state.host.cpu.join(',')}|${state.host.mem.join(',')}|${state.host.up.join(',')}|${state.host.down.join(',')}`;
   const computeExitSig = () => `${state.nodeSub}|${state.hideTimeoutNodes}|${ALL_NODES.map(n => `${n[3]}:${n[0]}:${n[1]}:${n[4]}`).join(',')}|${state.accounts.map(a => `${a.uid}:${a.nodeId}:${a.ping}`).join(',')}`;
   const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${m.id}:${m.request_count}:${m.ttft}:${m.synced}`).join(',')}`;
-  const computeLogSig = () => `${state.logFilter}|${state.logPage}|${state.logCat}|${state.logQuery}|${LOGS.length}|${LOGS.slice(0, 120).map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
+  const computeLogSig = () => `${state.logFilter}|${state.logPage}|${LOGS.length}|${LOGS.slice(0, 120).map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
 
   function buildAccountHeatmapHtml(a, withDelay = false) {
     const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
@@ -231,15 +229,6 @@
       const delayAttr = withDelay ? ` style="--ci:${j}"` : '';
       return `<span class="hm-cell ${cls}"${delayAttr} data-tip="${esc(a.name)} · ${hh}:00–${nh}:00 · ${desc}"></span>`;
     }).join('');
-  }
-
-  function rollTextSlot(el, nextText) {
-    if (!el) return;
-    const prevText = el.dataset.curVal || el.textContent || '—';
-    el.dataset.curVal = nextText;
-    if (reducedMotion() || prevText === nextText) { el.textContent = nextText; return; }
-    el.innerHTML = `<span class="slot-roll-wrap"><span class="slot-roll-item slot-roll-out">${esc(prevText)}</span><span class="slot-roll-item slot-roll-in">${esc(nextText)}</span></span>`;
-    setTimeout(() => { if (el.dataset.curVal === nextText) el.textContent = nextText; }, 440);
   }
 
   const fmtMem = mb => (mb < 100 ? `${Number(mb).toFixed(2)} MB` : `${Math.round(mb).toLocaleString('en-US')} MB`);
@@ -689,7 +678,6 @@
   }
 
   const getAcc = id => state.accounts.find(a => a.i === id);
-  const nextAccId = () => state.accounts.reduce((m, a) => Math.max(m, a.i), -1) + 1;
 
   const totals = () => {
     const ok = state.accounts.reduce((s, a) => s + a.ok, 0);

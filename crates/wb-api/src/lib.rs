@@ -30,6 +30,7 @@ mod integration_tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
     use wb_domain::config::AppConfig;
+    use wb_egress::EgressDialer;
 
     fn test_state() -> (std::path::PathBuf, std::sync::Arc<AppState>) {
         let dir = std::env::temp_dir().join(format!("wb-api-int-{}", uuid::Uuid::new_v4()));
@@ -112,7 +113,6 @@ mod integration_tests {
 
         for uri in [
             "/panel/api/overview",
-            "/panel/api/accounts",
             "/panel/api/egress",
             "/panel/api/models",
             "/panel/api/maintenance/status",
@@ -207,23 +207,31 @@ mod integration_tests {
         let imp = json_body(resp).await;
         assert_eq!(imp["imported"].as_array().unwrap().len(), 2);
 
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/panel/api/egress/nodes/import")
-                    .header(header::COOKIE, &cookie)
-                    .header("X-CSRF-Token", &csrf)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({"id": "node-hk-01", "name": "香港 01", "uri": "direct://127.0.0.1:0"}).to_string(),
-                    ))
-                    .unwrap(),
-            )
+        state
+            .egress
+            .upsert_nodes(vec![wb_egress::NodeSpec {
+                id: "node-hk-01".into(),
+                name: "香港 01".into(),
+                endpoint: "direct://127.0.0.1:0".into(),
+                official: false,
+            }])
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        state.runtime.write().data.nodes.push(crate::state::ManagedNode {
+            id: "node-hk-01".into(),
+            name: "香港 01".into(),
+            uri: "direct://127.0.0.1:0".into(),
+            protocol: "direct".into(),
+            region: "香港".into(),
+            status: "idle".into(),
+            latency_ms: None,
+            account_uid: None,
+            account_name: None,
+            subscription_id: None,
+            revision: 1,
+            node_history: Vec::new(),
+            sampled_at: None,
+        });
 
         // Bind uid_alpha_1 -> node-hk-01 (200)
         let resp = app
@@ -924,25 +932,25 @@ mod integration_tests {
             "threshold change must immediately reevaluate low_quota"
         );
 
-        // 3. pause_maintenance syncs settings.dailyTasks bidirectionally
+        // 3. Disabling dailyTasks via settings immediately pauses maintenance
+        let rev_before_pause = state.runtime.read().data.settings.revision;
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .method(Method::POST)
-                    .uri("/panel/api/maintenance/pause")
+                    .method(Method::PATCH)
+                    .uri("/panel/api/settings")
                     .header(header::COOKIE, &cookie)
                     .header("X-CSRF-Token", &csrf)
-                    .body(Body::empty())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "expected_revision": rev_before_pause, "dailyTasks": false }).to_string()))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let pj = json_body(resp).await;
-        assert_eq!(pj["paused"], true);
-        assert_eq!(pj["dailyTasks"], false);
         assert_eq!(state.runtime.read().data.settings.daily_tasks, false);
+        assert_eq!(state.runtime.read().data.tasks_paused, true);
 
         // 4. Preferences persistence
         let resp = app
@@ -1193,6 +1201,7 @@ mod integration_tests {
             "/panel/api/mobile/pairing",
             "/panel/api/auth/login",
             "/panel/api/usage",
+            "/panel/api/accounts",
         ] {
             let resp = app
                 .clone()
@@ -1201,7 +1210,12 @@ mod integration_tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "expected 404 for removed route {dead}");
         }
-        for dead_post in ["/panel/api/egress/probe", "/panel/api/models/m-probe-1/probe"] {
+        for dead_post in [
+            "/panel/api/egress/probe",
+            "/panel/api/egress/nodes/import",
+            "/panel/api/maintenance/pause",
+            "/panel/api/models/m-probe-1/probe",
+        ] {
             let resp = app
                 .clone()
                 .oneshot(Request::builder().method(Method::POST).uri(dead_post).header(header::COOKIE, &cookie).header("X-CSRF-Token", &csrf).body(Body::empty()).unwrap())

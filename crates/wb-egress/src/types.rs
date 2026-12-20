@@ -161,12 +161,3 @@ pub trait EgressDialer: Send + Sync {
     fn snapshot_stats(&self) -> EgressStatsSnapshot;
     async fn close_route(&self, route_key: &RouteKey);
 }
-
-#[allow(dead_code)]
-fn _assert_send_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<EgressStatsSnapshot>();
-}
-
-#[allow(dead_code)]
-fn _pin_box_type(_: Pin<Box<dyn AsyncReadWrite>>) {}

@@ -62,7 +62,6 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/refresh", post(panel_refresh))
         .route("/panel/api/telemetry", get(panel_telemetry))
         // Accounts
-        .route("/panel/api/accounts", get(list_accounts))
         .route("/panel/api/accounts/import", post(import_accounts))
         .route("/panel/api/accounts/{uid}", delete(delete_account))
         .route("/panel/api/accounts/{uid}/export", get(export_account))
@@ -76,7 +75,6 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         // Egress / Nodes / Subscriptions
         .route("/panel/api/egress", get(get_egress))
         .route("/panel/api/egress/test", post(test_all_nodes))
-        .route("/panel/api/egress/nodes/import", post(import_node))
         .route("/panel/api/egress/nodes/{id}/test", post(test_node))
         .route("/panel/api/egress/subscriptions", post(add_subscription))
         .route(
@@ -87,7 +85,6 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         // Maintenance & Daily Tasks
         .route("/panel/api/maintenance/status", get(get_maintenance))
         .route("/panel/api/maintenance/run", post(run_maintenance))
-        .route("/panel/api/maintenance/pause", post(pause_maintenance))
         // Models & Policy
         .route("/panel/api/models", get(get_models))
         .route("/panel/api/models/refresh", post(refresh_models))
@@ -209,7 +206,6 @@ fn capabilities_json() -> Value {
         "scheduleSlots": true,
         "creditHistory": true,
         "nodeHistory": true,
-        "onlineModelProbe": false,
         "selfUpdate": true,
         "oauthPrebind": true,
         "topbar": true
@@ -663,19 +659,6 @@ async fn panel_telemetry(State(state): State<Arc<AppState>>, headers: HeaderMap)
             "rx_bytes": egress.total.bytes_down,
         },
         "upstream_calls_triggered": state.panel_upstream_call_count(),
-    }))
-    .into_response()
-}
-
-/// 无界面兼容接口：返回完整账号列表（控制台主视图通过 `/panel/api/bootstrap` 或 `/panel/api/overview` 拉取）。
-async fn list_accounts(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = require_session(&state, &headers) {
-        return e;
-    }
-    let rt = state.runtime.read();
-    Json(json!({
-        "revision": rt.data.revision,
-        "accounts": rt.data.accounts,
     }))
     .into_response()
 }
@@ -2176,66 +2159,6 @@ async fn refresh_subscription(
     Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
 }
 
-#[derive(Deserialize)]
-struct ImportNodeReq {
-    id: Option<String>,
-    name: Option<String>,
-    uri: Option<String>,
-    region: Option<String>,
-}
-
-/// 无界面兼容接口：手动导入单个代理节点（控制台统一通过管理订阅维护）。
-async fn import_node(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<ImportNodeReq>,
-) -> Response {
-    if let Err(e) = require_csrf(&state, &headers) {
-        return e;
-    }
-    let uri = body.uri.unwrap_or_else(|| "direct://127.0.0.1:0".into());
-    let protocol = uri
-        .split("://")
-        .next()
-        .unwrap_or("direct")
-        .to_ascii_lowercase();
-    let id = body
-        .id
-        .unwrap_or_else(|| format!("node-{}", &Uuid::new_v4().simple().to_string()[..8]));
-    let name = body.name.unwrap_or_else(|| id.clone());
-    let spec = NodeSpec {
-        id: id.clone(),
-        name: name.clone(),
-        endpoint: uri.clone(),
-        official: false,
-    };
-    if let Err(e) = state.egress.upsert_nodes(vec![spec]).await {
-        return json_err(StatusCode::BAD_REQUEST, format!("节点注册失败: {e}"));
-    }
-    let node = ManagedNode {
-        id: id.clone(),
-        name,
-        uri,
-        protocol,
-        region: body.region.unwrap_or_else(|| "自定义".into()),
-        status: "idle".into(),
-        latency_ms: None,
-        account_uid: None,
-        account_name: None,
-        subscription_id: None,
-        revision: 1,
-        node_history: Vec::new(),
-        sampled_at: None,
-    };
-    {
-        let mut rt = state.runtime.write();
-        rt.data.nodes.retain(|n| n.id != id);
-        rt.data.nodes.push(node.clone());
-    }
-    let _ = state.persist_runtime();
-    Json(serde_json::to_value(node).unwrap_or_default()).into_response()
-}
-
 async fn test_node(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2958,32 +2881,6 @@ fn summarize_task_error(err: &wb_upstream::LiveClientError) -> String {
         }
         other => other.to_string().chars().take(60).collect(),
     }
-}
-
-/// 无界面兼容接口：切换全局自动任务暂停态，与 `settings.daily_tasks` 双向同步。
-async fn pause_maintenance(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = require_csrf(&state, &headers) {
-        return e;
-    }
-    let paused = {
-        let mut rt = state.runtime.write();
-        rt.data.tasks_paused = !rt.data.tasks_paused;
-        let p = rt.data.tasks_paused;
-        rt.data.settings.daily_tasks = !p;
-        rt.data.settings.revision += 1;
-        rt.evaluate_task_windows(Utc::now());
-        rt.push_log(
-            "任务执行",
-            if p { "已暂停自动每日任务调度" } else { "已恢复自动每日任务调度" },
-            "完成",
-            if p { "s2" } else { "s0" },
-            "任务页调度开关已与系统设置自动每日任务开关双向同步。",
-            vec![("自动调度".into(), if p { "已暂停".into() } else { "已开启".into() })],
-        );
-        p
-    };
-    let rev = state.persist_runtime().unwrap_or(1);
-    Json(json!({ "revision": rev, "paused": paused, "dailyTasks": !paused })).into_response()
 }
 
 async fn get_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

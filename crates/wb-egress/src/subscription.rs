@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv6Addr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -1176,7 +1176,6 @@ fn strip_yaml_comment(value: &str) -> &str {
     value
 }
 
-#[allow(dead_code)]
 fn decode_component(value: &str) -> Result<String> {
     let bytes = value.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
@@ -1203,7 +1202,6 @@ fn decode_component(value: &str) -> Result<String> {
         .map_err(|_| EgressError::Subscription("URI fragment is not UTF-8".into()))
 }
 
-#[allow(dead_code)]
 fn hex(value: u8) -> Option<u8> {
     match value {
         b'0'..=b'9' => Some(value - b'0'),
@@ -1336,9 +1334,4 @@ fn find_renames(
             (old_seen.insert(old.clone()) && new_seen.insert(new.clone())).then_some((old, new))
         })
         .collect()
-}
-
-#[allow(dead_code)]
-fn _reserved_ipv4_doc_ranges() {
-    let _ = Ipv4Addr::new(192, 0, 2, 1);
 }
