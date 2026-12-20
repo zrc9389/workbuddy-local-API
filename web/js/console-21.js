@@ -704,11 +704,11 @@
     if (id === 'view-overview') {
       pulseCls(viewEl.querySelectorAll('.kpi-val, .chart-legend b'), 'fx-num-roll', 36, 520);
       pulseCls(viewEl.querySelectorAll('.kpi-card, .chart-card'), 'fx-tile-sweep', 32, 520);
-      pulseCls(viewEl.querySelectorAll('#chart-sys, #chart-net, .kpi-spark'), 'fx-svg-redraw', 60, 740);
+      pulseCls(viewEl.querySelectorAll('#chart-sys, #chart-net'), 'fx-svg-redraw', 60, 740);
       pulseCls(viewEl.querySelectorAll('#ov-vol-tbody tr'), 'fx-log-slide', 26, 540);
     } else if (id === 'view-tasks') {
       pulseCls(viewEl.querySelectorAll('.health-box strong'), 'fx-num-roll', 42, 520);
-      pulseCls(viewEl.querySelectorAll('.task-row-unit'), 'fx-tile-sweep', 40, 520);
+      pulseCls(viewEl.querySelectorAll('.task-card, .task-queue-win'), 'fx-tile-sweep', 34, 560);
       pulseCls(viewEl.querySelectorAll('.timeline-track'), 'fx-timeline-sweep', 50, 740);
     } else if (id === 'view-people') {
       pulseCls(viewEl.querySelectorAll('.acc-card'), 'fx-tile-sweep', 26, 520);
@@ -731,7 +731,7 @@
       pulseCls(viewEl.querySelectorAll('.pts-card-val'), 'fx-num-roll', 30, 480);
     } else if (id === 'view-bar') {
       animateCountUps(viewEl);
-      pulseCls(viewEl.querySelectorAll('svg'), 'fx-svg-redraw', 50, 740);
+      pulseCls(viewEl.querySelectorAll('#usage-trend-chart-box svg'), 'fx-svg-redraw', 50, 740);
       pulseCls(viewEl.querySelectorAll('.meter > i, .stacked-meter .sm-seg'), 'fx-meter-rebound', 28, 660);
       pulseCls(viewEl.querySelectorAll('.kpi-val'), 'fx-num-roll', 34, 480);
     } else if (id === 'view-logs') {
@@ -744,7 +744,7 @@
   /* 切页后对当前视图内所有折线图统一执行一次由左向右揭示动画 */
   function triggerChartSweepLTR(viewEl) {
     if (!viewEl || reducedMotion()) return;
-    const targets = viewEl.querySelectorAll('#chart-sys, #chart-net, .kpi-spark, .model-card svg, #pts-hero-chart-box svg, #usage-trend-chart-box svg, .drawer-scroll svg');
+    const targets = viewEl.querySelectorAll('#chart-sys, #chart-net, .model-card svg, #pts-hero-chart-box svg, #usage-trend-chart-box svg, .chart-scrub svg');
     targets.forEach((el, idx) => {
       el.classList.remove('fx-svg-redraw');
       el.style.setProperty('--ri', `${Math.min(idx, 6) * 45}ms`);
@@ -1179,7 +1179,7 @@
     lineEl.setAttribute('stroke', color);
     if (scrubDot) scrubDot.setAttribute('fill', color);
     gradStops.forEach(st => st.setAttribute('stop-color', color));
-    if (dotsEl) dotsEl.style.opacity = '0';
+    if (dotsEl) dotsEl.innerHTML = '';
 
     const n = Math.max(prevCfg.pts.length, nextPts.length, 32);
     const fromPts = resamplePts(prevCfg.pts, n);
@@ -1218,8 +1218,6 @@
           dotsEl.innerHTML = cfg.values.length <= 14
             ? nextPts.map(p => `<circle cx="${p[0]}" cy="${p[1]}" r="2.8" fill="#0d1016" stroke="${color}" stroke-width="1.8"/>`).join('')
             : '';
-          dotsEl.style.transition = 'opacity 0.2s ease';
-          dotsEl.style.opacity = '1';
         }
       }
     };
@@ -2190,17 +2188,20 @@
       hostEl.innerHTML = nextHtml;
       return;
     }
+    const parentView = hostEl.closest('.view');
+    if (parentView) parentView.classList.remove('entering');
     const oldMap = new Map(oldEls.map(el => [el.getAttribute(keyAttr), el]));
     const nextSet = new Set();
     const enteringEls = [];
     nextNodes.forEach(nEl => {
+      nEl.classList.remove('stagger', 'morph-item');
       const k = nEl.getAttribute(keyAttr);
       if (k == null) { hostEl.appendChild(nEl); return; }
       nextSet.add(k);
       const prev = oldMap.get(k);
       if (prev) {
+        prev.classList.remove('stagger', 'morph-item');
         if (prev.className !== nEl.className) prev.className = nEl.className;
-        if (prev.style.cssText !== nEl.style.cssText) prev.style.cssText = nEl.style.cssText;
         if (prev.innerHTML !== nEl.innerHTML) prev.innerHTML = nEl.innerHTML;
         hostEl.appendChild(prev);
       } else {
@@ -2636,7 +2637,7 @@
       const accTxt = unit.querySelector('.task-live-acc');
       if (accTxt) {
         const nowAcc = getTaskNowAcc(t);
-        const liveDesc = t.rec_lit && !t.sys_lit ? '回收窗已点亮' : t.sys_lit ? '执行窗已点亮' : t.display_state === 'done' ? '今日已完成' : '未到时间窗';
+        const liveDesc = !t.in_off_window ? '非官方执行窗' : (t.display_state === 'done' ? '今日已完成' : (t.rec_lit && !t.sys_lit ? '回收窗已点亮' : t.sys_lit ? '执行窗已点亮' : '未到时间窗'));
         const nextName = nowAcc?.name || '—';
         const bEl = accTxt.querySelector('b');
         const nextDescPrefix = `${liveDesc} · `;
@@ -2670,9 +2671,16 @@
       if (qWin) {
         // 整个右侧执行窗外框永远不亮起；仅在官方执行窗且系统/回收窗点亮时保留小圆点指示
         qWin.classList.remove('is-active', 'is-rec-active');
-        const dot = qWin.querySelector('.tq-live-dot');
-        if (dot) {
-          dot.style.background = (t.in_off_window && t.rec_lit && !t.sys_lit) ? 'var(--sky)' : (t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)';
+        if (t.key === 'travel') {
+          const execDot = qWin.querySelector('[data-travel-win="exec"] .tq-live-dot');
+          const recDot = qWin.querySelector('[data-travel-win="rec"] .tq-live-dot');
+          if (execDot) execDot.style.background = (t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)';
+          if (recDot) recDot.style.background = (t.in_off_window && t.rec_lit) ? 'var(--sky)' : 'var(--dim)';
+        } else {
+          const dot = qWin.querySelector('.tq-live-dot');
+          if (dot) {
+            dot.style.background = (t.in_off_window && t.rec_lit && !t.sys_lit) ? 'var(--sky)' : (t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)';
+          }
         }
       }
       updateTaskQueueFlip(i, t, silent);
@@ -3729,6 +3737,24 @@
         }
       }, { passive: false });
       vTabs.addEventListener('scroll', () => { if (!wheelRaf) targetLeft = vTabs.scrollLeft; }, { passive: true });
+    }
+    const syncVerHeight = () => {
+      const mainCard = document.querySelector('#view-version .ver-main-card');
+      const logCard = document.querySelector('#view-version .ver-changelog-card');
+      if (!mainCard || !logCard) return;
+      if (window.innerWidth <= 1220) {
+        logCard.style.removeProperty('--ver-card-h');
+        return;
+      }
+      const h = Math.ceil(mainCard.getBoundingClientRect().height);
+      if (h > 200) logCard.style.setProperty('--ver-card-h', `${h}px`);
+    };
+    requestAnimationFrame(syncVerHeight);
+    if (!window._verHeightBound) {
+      window._verHeightBound = true;
+      window.addEventListener('resize', () => {
+        if (state.page === 'version') syncVerHeight();
+      }, { passive: true });
     }
   }
 
