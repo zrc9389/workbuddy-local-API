@@ -325,7 +325,7 @@ impl LiveUpstreamClient {
         url: &Url,
         proxy: Option<&str>,
         account_uid: &str,
-        offer_h2: bool,
+        is_browser_web: bool,
     ) -> Result<(BoxedIo, bool), LiveClientError> {
         let host = url
             .host_str()
@@ -365,19 +365,35 @@ impl LiveUpstreamClient {
         };
 
         if url.scheme() == "https" {
-            let allow_h2 = offer_h2
+            let force_chrome = std::env::var("WB_TLS_PROFILE")
+                .ok()
+                .is_some_and(|v| v.eq_ignore_ascii_case("chrome_auto"));
+            let use_chrome_web = is_browser_web || force_chrome;
+            let allow_h2 = use_chrome_web
                 && std::env::var("WB_UPSTREAM_H2").ok().as_deref() != Some("0");
             if let Some(ref c133) = self.chrome133 {
-                let (tls, is_h2) = c133
-                    .connect_over_stream(
+                if use_chrome_web {
+                    let (tls, is_h2) = c133
+                        .connect_over_stream(
+                            transport,
+                            host,
+                            account_uid,
+                            allow_h2,
+                            self.connect_timeout,
+                        )
+                        .await?;
+                    return Ok((Box::pin(tls), is_h2));
+                }
+                // 默认与 Go v3.2.2 node_official 对齐：Node v22.21.1 BoringSSL + HTTP/1.1 精确头序
+                let tls = c133
+                    .connect_node_official_over_stream(
                         transport,
                         host,
                         account_uid,
-                        allow_h2,
                         self.connect_timeout,
                     )
                     .await?;
-                return Ok((Box::pin(tls), is_h2));
+                return Ok((Box::pin(tls), false));
             }
             let server_name = ServerName::try_from(host.to_string())
                 .map_err(|_| LiveClientError::Url(format!("invalid TLS SNI host: {host}")))?;
@@ -420,7 +436,10 @@ impl LiveUpstreamClient {
         let url = validate_base(&full)?;
         // Fail-Closed 代理守卫：禁止非回环远端上游裸连 VPS 本机 IP
         require_proxy_if_remote(&url, proxy)?;
-        let (mut io, is_h2) = self.connect_for_account(&url, proxy, account_uid, true).await?;
+        let is_web = is_browser_web_headers(&headers);
+        let (mut io, is_h2) = self
+            .connect_for_account(&url, proxy, account_uid, is_web)
+            .await?;
 
         let target = match url.query() {
             Some(q) => format!("{}?{}", url.path(), q),
@@ -582,7 +601,8 @@ impl LiveUpstreamClient {
         let full = format!("{}/v2/chat/completions", base.trim_end_matches('/'));
         let url = validate_base(&full)?;
         require_proxy_if_remote(&url, proxy)?;
-        let (mut io, is_h2) = self.connect_for_account(&url, proxy, uid, true).await?;
+        // Chat 通道对齐 Go v3.2.2 node_official：严格走 Node v22.21.1 BoringSSL HTTP/1.1 + 精确头序
+        let (mut io, is_h2) = self.connect_for_account(&url, proxy, uid, false).await?;
 
         let host_hdr = host_header_for_url(&url);
         let domain = url.host_str().unwrap_or("www.workbuddy.cn");
@@ -1877,6 +1897,61 @@ async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     }
 }
 
+/// 对齐 Go v3.2.2 `internal/upstream/usage.go`：兼容 `credit`/`credits`/`credit_cost`/`creditCost` 及字符串数字。
+fn extract_usage_credit(u: &Value) -> Option<f64> {
+    for key in ["credit", "credits", "credit_cost", "creditCost"] {
+        if let Some(v) = u.get(key) {
+            let parsed = match v {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            };
+            if let Some(f) = parsed.filter(|f| f.is_finite() && *f >= 0.0) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+/// 对齐 Go v3.2.2 `internal/upstream/usage.go`：按优先级聚合缓存命中 token。
+fn extract_usage_cache_read(u: &Value) -> u64 {
+    let candidates = [
+        u.pointer("/prompt_tokens_details/cached_tokens"),
+        u.get("prompt_cache_hit_tokens"),
+        u.get("cache_read_input_tokens"),
+        u.get("cached_tokens"),
+        u.pointer("/input_tokens_details/cached_tokens"),
+    ];
+    for c in candidates.into_iter().flatten() {
+        if let Some(n) = c.as_u64().filter(|&n| n > 0) {
+            return n;
+        }
+    }
+    0
+}
+
+/// 对齐 Go v3.2.2 `header_order.go:isBrowserWebRequest`。
+fn is_browser_web_headers(headers: &[RawHeader]) -> bool {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("x-client-platform") {
+            if let Ok(v) = std::str::from_utf8(&h.value) {
+                if v.trim().eq_ignore_ascii_case("web") {
+                    return true;
+                }
+            }
+        }
+        if h.name.eq_ignore_ascii_case("user-agent") {
+            if let Ok(ua) = std::str::from_utf8(&h.value) {
+                if ua.contains("Mozilla/5.0") && ua.contains("Chrome/") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn parse_sse_frame_data(data: &str) -> Vec<CanonicalEvent> {
     serde_json::from_str::<Value>(data)
         .map(|v| decode_sse_json_value(&v))
@@ -1914,12 +1989,9 @@ fn decode_sse_json_value(v: &Value) -> Vec<CanonicalEvent> {
             prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
             completion_tokens: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
             total_tokens: u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
-            cache_read: u
-                .pointer("/prompt_tokens_details/cached_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            cache_read: extract_usage_cache_read(u),
             cache_miss: 0,
-            credit: u.get("credits").and_then(Value::as_f64),
+            credit: extract_usage_credit(u),
         });
     }
     if let Some(fr) = v
@@ -2028,9 +2100,9 @@ pub fn parse_sse_or_json_events(bytes: &[u8]) -> Result<Vec<CanonicalEvent>, Liv
                 prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
                 completion_tokens: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
                 total_tokens: u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
-                cache_read: u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0),
+                cache_read: extract_usage_cache_read(u),
                 cache_miss: 0,
-                credit: u.get("credits").and_then(Value::as_f64),
+                credit: extract_usage_credit(u),
             });
         }
         let reason = match v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
@@ -2084,9 +2156,9 @@ pub fn parse_sse_or_json_events(bytes: &[u8]) -> Result<Vec<CanonicalEvent>, Liv
                 prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
                 completion_tokens: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
                 total_tokens: u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
-                cache_read: u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0),
+                cache_read: extract_usage_cache_read(u),
                 cache_miss: 0,
-                credit: u.get("credits").and_then(Value::as_f64),
+                credit: extract_usage_credit(u),
             });
         }
         if let Some(fr) = v
@@ -2361,6 +2433,14 @@ fn build_chat_headers_with_meta(
         RawHeader::new("X-Private-Data", priv_data),
         RawHeader::new("acp-connection-id", acp_id),
         RawHeader::new("x-codebuddy-request", "1"),
+    ]);
+    if let Ok(dev_tok) = std::env::var("WB_DEVICE_TOKEN") {
+        let trimmed = dev_tok.trim();
+        if !trimmed.is_empty() {
+            headers.push(RawHeader::new("X-Device-Token", trimmed.to_string()));
+        }
+    }
+    headers.extend([
         RawHeader::new("X-Request-ID", msg_id.clone()),
         RawHeader::new("X-Conversation-Message-ID", msg_id),
         RawHeader::new("X-Conversation-Request-ID", req_id.clone()),
@@ -2380,21 +2460,8 @@ fn build_chat_headers_with_meta(
         RawHeader::new("X-Product", "SaaS"),
         RawHeader::new("User-Agent", wb_client_ua(is_global)),
     ]);
-    if let Some(dp) = device_profile {
-        headers.push(RawHeader::new("X-Machine-ID", dp.machine_id.clone()));
-        headers.push(RawHeader::new("X-Session-ID", dp.session_id.clone()));
-    }
-    if let Ok(dev_tok) = std::env::var("WB_DEVICE_TOKEN") {
-        let trimmed = dev_tok.trim();
-        if !trimmed.is_empty() {
-            headers.push(RawHeader::new("X-Device-Token", trimmed.to_string()));
-        }
-    }
     if !token.is_empty() {
         headers.push(RawHeader::new("Authorization", format!("Bearer {token}")));
-        if token.starts_with("ck_") || token.starts_with("pt_") {
-            headers.push(RawHeader::new("X-API-Key", token.to_string()));
-        }
     } else {
         headers.push(RawHeader::new("X-No-Authorization", "true"));
     }
@@ -2403,10 +2470,19 @@ fn build_chat_headers_with_meta(
     } else {
         headers.push(RawHeader::new("X-No-User-Id", "true"));
     }
-    if let Some(eid) = enterprise_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if !is_global {
+    let ent_trimmed = enterprise_id.map(str::trim).filter(|s| !s.is_empty());
+    if !is_global {
+        if let Some(eid) = ent_trimmed {
             headers.push(RawHeader::new("X-Enterprise-Id", eid.to_string()));
         }
+    }
+    headers.push(RawHeader::new("X-Client-Version", "5.12.3"));
+    headers.push(RawHeader::new("X-Client-Platform", "windows"));
+    headers.push(RawHeader::new("X-Client-Product", wb_client_product(is_global)));
+    if !token.is_empty() && (token.starts_with("ck_") || token.starts_with("pt_")) {
+        headers.push(RawHeader::new("X-API-Key", token.to_string()));
+    }
+    if let Some(eid) = ent_trimmed {
         if !uid.is_empty() {
             use base64::Engine as _;
             let payload = serde_json::json!({"uin": uid, "owner_uin": eid});
@@ -2883,6 +2959,34 @@ mod tests {
         };
         let hs = build_chat_headers_with_meta("www.workbuddy.cn", "www.workbuddy.cn", "tok", "u1", None, false, 10, None, Some(&meta_sup));
         assert!(get(&hs, "X-Conversation-ID").is_none());
+        assert!(get(&hs, "X-Machine-ID").is_none());
+        assert!(get(&hs, "X-Session-ID").is_none());
         assert!(get(&hs, "baggage").unwrap().contains("codebuddy.session_id=,"));
+
+        // 验证头序：X-Client-Product 在 X-API-Key 与 X-Userinfo 之前，且均在 X-Domain 之前
+        let pos = |k: &str| h1.iter().position(|h| h.name == k).unwrap();
+        assert!(pos("X-Client-Product") < pos("X-API-Key"));
+        assert!(pos("X-API-Key") < pos("X-Userinfo"));
+        assert!(pos("X-Userinfo") < pos("X-Domain"));
+    }
+
+    #[test]
+    fn usage_credit_and_cache_read_aliases_parse_singular_credit() {
+        let evs = parse_sse_frame_data(
+            r#"{"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"credit":1.35,"prompt_cache_hit_tokens":64}}"#,
+        );
+        assert!(matches!(
+            evs.as_slice(),
+            [CanonicalEvent::Usage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                cache_read: 64,
+                credit: Some(c),
+                ..
+            }] if (*c - 1.35).abs() < 1e-9
+        ));
+        assert!(is_browser_web_headers(&[RawHeader::new("x-client-platform", "web")]));
+        assert!(!is_browser_web_headers(&[RawHeader::new("X-Client-Platform", "windows")]));
     }
 }

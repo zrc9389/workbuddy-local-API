@@ -455,7 +455,15 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .count();
     let credits: f64 = accounts.iter().filter_map(|a| a.credits).sum();
     let today_bonus: f64 = accounts.iter().map(|a| a.today_bonus).sum();
-    let cache_points: f64 = rt.data.usage_buckets.iter().map(|b| b.credits_cost).sum();
+    let cache_points: f64 = ((rt
+        .data
+        .usage_buckets
+        .iter()
+        .map(|b| b.credits_cost)
+        .sum::<f64>()
+        * 100.0)
+        .round())
+        / 100.0;
     let usage_24h = build_usage_view(&rt.data, "24H");
     let usage_6h = build_usage_view(&rt.data, "6H");
 
@@ -3182,15 +3190,15 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         total_tokens_all = data.input_tokens_24h;
     }
 
-    let total_req = if data.requests_24h > 0 {
-        data.requests_24h
+    let (total_req, total_ok) = if !data.usage_buckets.is_empty() {
+        let ok_sum = hours_ok.iter().sum::<u64>();
+        let fail_sum = hours_fail.iter().sum::<u64>();
+        (ok_sum + fail_sum, ok_sum)
+    } else if data.requests_24h > 0 {
+        (data.requests_24h, data.success_24h)
     } else {
-        hours_ok.iter().sum::<u64>() + hours_fail.iter().sum::<u64>()
-    };
-    let total_ok = if data.success_24h > 0 || data.requests_24h > 0 {
-        data.success_24h
-    } else {
-        hours_ok.iter().sum::<u64>()
+        let ok_sum = hours_ok.iter().sum::<u64>();
+        (ok_sum + hours_fail.iter().sum::<u64>(), ok_sum)
     };
     let fail = total_req.saturating_sub(total_ok);
 
@@ -3307,7 +3315,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 "rate": rate,
                 "tokens_raw": toks,
                 "tokens": format_tokens_short(toks),
-                "points": pts.round() as u64,
+                "points": ((pts * 100.0).round()) / 100.0,
                 "ttft": ttft,
                 "hourly_24h": h24,
                 "hourly_6h": h6,
@@ -3336,7 +3344,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 "rate": rate,
                 "tokens_raw": toks,
                 "tokens": format_tokens_short(*toks),
-                "points": pts.round() as u64,
+                "points": ((pts * 100.0).round()) / 100.0,
                 "ttft": ttft,
                 "hourly_24h": h24,
                 "hourly_6h": h6,

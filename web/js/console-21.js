@@ -45,6 +45,11 @@
   const $ = id => document.getElementById(id);
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const fmt = n => Number(n).toLocaleString('en-US');
+  const fmtPts = n => {
+    const v = Number(n || 0);
+    if (!Number.isFinite(v)) return '0';
+    return Number.isInteger(v) ? fmt(v) : v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+  };
   const pill = (text, tone = 's4') => `<span class="pill ${tone}">${esc(text)}</span>`;
   const reducedMotion = () => !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
@@ -1852,7 +1857,7 @@
             <div style="flex:1">
               <div class="kv-inline"><span>今日消耗</span><b id="ov-inp-tok">${fmtTok(inpTok)}</b></div>
               <div class="kv-inline"><span>缓存命中</span><b id="ov-hit-tok" style="color:var(--sky)">${fmtTok(hitTok)}</b></div>
-              <div class="kv-inline"><span>消耗积分</span><b id="ov-cache-pts" class="green">${fmt(state.cache.points || 0)}</b></div>
+              <div class="kv-inline"><span>消耗积分</span><b id="ov-cache-pts" class="green">${fmtPts(state.cache.points || 0)}</b></div>
             </div>
           </div>
         </article>
@@ -2839,7 +2844,7 @@
                 <td class="mono ${sortKey === 'tokens' ? 'sort-col-active' : 'muted'}">${esc(fmtTok(m.tokens_raw || 0))}</td>
                 <td class="mono green">${Number(m.rate || 0).toFixed(1)}%</td>
                 <td class="mono ${sortKey === 'req' ? 'sort-col-active' : 'muted'}">${m.req}</td>
-                <td class="mono">${fmt(m.points)}</td>
+                <td class="mono">${fmtPts(m.points)}</td>
                 <td class="mono muted">${m.ttft ? m.ttft + ' ms' : '—'}</td>
               </tr>
             `).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px 0">暂无模型用量记录</td></tr>'}
@@ -2964,7 +2969,7 @@
         { id: 's-con', key: 'maxConcurrent', label: '最大并发流', unit: '个', min: 1, max: 64, step: 1, noInf: false },
         { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
         { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
-        { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', unit: '小时', min: 0, max: 24, step: 1, noInf: true, zeroOff: true, span2: true }
+        { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', unit: '小时', min: 0, max: 24, step: 1, noInf: true }
       ];
       content = `
         <div class="settings-stack">
@@ -2990,14 +2995,13 @@
               const isInf = !c.noInf && (raw <= 0 || raw >= c.max);
               const sliderVal = c.noInf ? Math.max(c.min, Math.min(c.max, isNaN(raw) ? c.min : raw)) : (isInf ? c.max : raw);
               const pct = (((sliderVal - c.min) / Math.max(0.001, c.max - c.min)) * 100).toFixed(1);
-              const isZeroOff = !!c.zeroOff && sliderVal === 0;
               return `
-                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}${c.span2 ? ';grid-column:1/-1' : ''}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-no-inf="${c.noInf ? '1' : '0'}" data-zero-off="${c.zeroOff ? '1' : '0'}">
+                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-no-inf="${c.noInf ? '1' : '0'}">
                   <div class="limit-tile-top">
                     <div class="limit-tile-title"><span>${c.label}</span></div>
                   </div>
                   <div class="limit-big-wrap">
-                    <div class="limit-big-val" id="${c.id}-disp">${isInf ? INF_SVG : (isZeroOff ? '已关闭' : `${sliderVal} <small>${c.unit}</small>`)}</div>
+                    <div class="limit-big-val" id="${c.id}-disp">${isInf ? INF_SVG : `${sliderVal} <small>${c.unit}</small>`}</div>
                     <div class="limit-num-box">
                       <input id="${c.id}" type="number" min="${c.min}" max="${c.max}" step="${c.step}" value="${sliderVal}" data-limit-input="${c.id}" aria-label="${c.label}">
                     </div>
@@ -3931,7 +3935,7 @@
         <div class="d-stat"><span>统计窗口</span><b>${is6 ? '6 小时' : '24 小时'}</b></div>
         <div class="d-stat"><span>窗口调用</span><b class="green">${fmt(totalCalls)} 次</b></div>
         <div class="d-stat"><span>消耗 Token</span><b class="sky">${esc(fmtTok(m.tokens_raw || 0))}</b></div>
-        <div class="d-stat"><span>估算积分</span><b>${fmt(m.points || 0)}</b></div>
+        <div class="d-stat"><span>估算积分</span><b>${fmtPts(m.points || 0)}</b></div>
       </div>
       <div class="d-card">
         <div class="d-card-head">
@@ -5300,9 +5304,8 @@
       rng.style.setProperty('--pct', pct + '%');
     }
     if (noInf) {
-      const zeroOff = tile.dataset.zeroOff === '1';
       const clamped = isNaN(num) ? minVal : Math.min(maxVal, Math.max(minVal, num));
-      disp.innerHTML = (zeroOff && clamped === 0) ? '已关闭' : `${clamped} <small>${tile.dataset.unit}</small>`;
+      disp.innerHTML = `${clamped} <small>${tile.dataset.unit}</small>`;
       return;
     }
     const isInf = !isNaN(num) && num >= maxVal;
@@ -5702,13 +5705,11 @@
     }
     if (token !== loginAnimToken) return;
 
-    // On the last slot (index 5), spin in waiting state until server response arrives
+    // 校验等待期间最后一个方块保持静止不翻转；成功后翻白，失败后翻红并完整回退
     if (!settled) {
-      slots[lastIdx].classList.add('waiting');
       await loginReq;
     }
     if (token !== loginAnimToken) return;
-    slots[lastIdx].classList.remove('waiting');
 
     if (authOk) {
       slots[lastIdx].classList.add('flipping', 'lit');
@@ -5977,7 +5978,7 @@
         }
         setTxtDiff('ov-inp-tok', fmtTok(inpTok));
         setTxtDiff('ov-hit-tok', fmtTok(hitTok));
-        setTxtDiff('ov-cache-pts', fmt(state.cache.points || 0));
+        setTxtDiff('ov-cache-pts', fmtPts(state.cache.points || 0));
       } else if (state.page === 'tasks') {
         updateTasksLiveInPlace(true);
       } else if (state.page === 'people' && !isTyping) {

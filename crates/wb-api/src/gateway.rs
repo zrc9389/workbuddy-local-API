@@ -2222,12 +2222,53 @@ fn record_gateway_failure(
 ) {
     let mut rt = state.runtime.write();
     rt.data.requests_24h += 1;
+    let cst_now = now + chrono::Duration::hours(8);
+    let cst_hour = (cst_now.hour() as usize) % 24;
+    let slot_key = format!("h:{}", cst_now.format("%Y-%m-%dT%H"));
+    let acc_realm = rt
+        .data
+        .accounts
+        .iter()
+        .find(|a| a.uid == uid)
+        .map(|a| {
+            if a.realm == wb_domain::account::AccountRealm::Global {
+                "GLOBAL"
+            } else {
+                "CN"
+            }
+        })
+        .unwrap_or("CN");
+    let (realm_upper, base_model) = crate::state::canonical_model_key(model_id, acc_realm);
+    let canon_model = format!("{}:{base_model}", realm_upper.to_ascii_lowercase());
+    // 无论是否 HTTP 400，都将真实失败请求计入 usage_buckets，保证顶部 KPI 与底部模型成功率同源一致
+    if let Some(bucket) = rt.data.usage_buckets.iter_mut().find(|b| {
+        b.slot == slot_key
+            && crate::state::canonical_model_bucket_id(&b.model, acc_realm) == canon_model
+            && b.uid == uid
+    }) {
+        bucket.model = canon_model;
+        bucket.requests += 1;
+        bucket.errors += 1;
+    } else {
+        rt.data.usage_buckets.push(UsageBucketRecord {
+            slot: slot_key,
+            model: canon_model,
+            uid: uid.to_string(),
+            requests: 1,
+            errors: 1,
+            latency_sum_ms: 0,
+            latency_count: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            credits_cost: 0.0,
+        });
+    }
     // 客户端请求体/内容策略/参数错误（HTTP 400）不属于账号故障，严禁误罚账号或触发 WAF 熔断
     if is_client_request_error(status, err_msg) {
         return;
     }
     let soft_cd = rt.data.settings.soft_cooldown;
-    let cst_hour = ((now + chrono::Duration::hours(8)).hour() as usize) % 24;
     let is_model_6004 = err_msg.contains("6004") || err_msg.contains("model_rate_limit");
     if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
         acc.failed += 1;
@@ -2997,5 +3038,56 @@ mod tests {
             CanonicalEvent::Finish { reason: FinishReason::ToolCalls },
         ];
         assert!(!is_non_stream_starved(&ok_tool));
+    }
+
+    #[test]
+    fn record_gateway_failure_tracks_bucket_errors_and_decimal_points() {
+        let tmp = std::env::temp_dir().join(format!("wb_gw_r38_{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::open(tmp.clone(), None, wb_domain::config::AppConfig::default(), 0).unwrap();
+        let now = Utc::now();
+        record_gateway_success(
+            &state,
+            now,
+            GatewayProtocol::Chat,
+            "cn:deepseek-v4.1-flash",
+            "u1",
+            "acc1".into(),
+            None,
+            "n1".into(),
+            120,
+            1,
+            None,
+            100,
+            20,
+            0,
+            0.42,
+        );
+        record_gateway_failure(
+            &state,
+            "u1",
+            "cn:deepseek-v4.1-flash",
+            now,
+            Some(400),
+            "bad request",
+        );
+        let rt = state.runtime.read();
+        let b = rt
+            .data
+            .usage_buckets
+            .iter()
+            .find(|b| b.uid == "u1")
+            .unwrap();
+        assert_eq!(b.requests, 2);
+        assert_eq!(b.errors, 1);
+        assert!((b.credits_cost - 0.42).abs() < 1e-9);
+        let view = crate::control::build_usage_view(&rt.data, "24H");
+        assert_eq!(view["req"], 2);
+        assert_eq!(view["ok"], 1);
+        assert_eq!(view["fail"], 1);
+        assert_eq!(view["models"][0]["rate"], 50.0);
+        assert_eq!(view["models"][0]["points"], 0.42);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

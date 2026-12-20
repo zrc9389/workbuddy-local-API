@@ -1523,20 +1523,6 @@ body.console-locked .canvas { opacity: 0 !important; }
   background: var(--primary-ink);
   transform: scale(0.74) rotate(45deg);
 }
-.lk-slot.waiting {
-  border-color: var(--primary-bg);
-  background: var(--primary-bg);
-  animation: lkSlotWaitSpin 1.05s linear infinite;
-}
-.lk-slot.waiting::after {
-  background: var(--primary-ink);
-  transform: scale(0.74) rotate(45deg);
-}
-@keyframes lkSlotWaitSpin {
-  0% { transform: rotateY(0deg) scale(1.04); }
-  50% { transform: rotateY(180deg) scale(1.04); }
-  100% { transform: rotateY(360deg) scale(1.04); }
-}
 .lk-slot.err {
   transform: rotateY(180deg) scale(1.04);
   border-color: var(--err);

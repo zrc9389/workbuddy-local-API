@@ -111,22 +111,67 @@ impl AccountTlsSessionCache {
 pub struct Chrome133TlsEngine {
     connector_h2: Arc<SslConnector>,
     connector_h1: Arc<SslConnector>,
+    /// Node v22.21.1 / Electron 37.10.3 BoringSSL HTTP/1.1 传输层（对齐 Go `node_official.go`）。
+    connector_node_h1: Arc<SslConnector>,
     sessions: Arc<AccountTlsSessionCache>,
+    /// 与 Chrome Web 分池隔离的 Node API Session Ticket LRU 缓存。
+    node_sessions: Arc<AccountTlsSessionCache>,
 }
 
 impl Chrome133TlsEngine {
     pub fn new() -> Result<Self, String> {
         let connector_h2 = build_chrome133_connector(true)?;
         let connector_h1 = build_chrome133_connector(false)?;
+        let connector_node_h1 = build_node_official_connector()?;
         Ok(Self {
             connector_h2: Arc::new(connector_h2),
             connector_h1: Arc::new(connector_h1),
+            connector_node_h1: Arc::new(connector_node_h1),
             sessions: Arc::new(AccountTlsSessionCache::default()),
+            node_sessions: Arc::new(AccountTlsSessionCache::default()),
         })
     }
 
     pub fn sessions(&self) -> &AccountTlsSessionCache {
         &self.sessions
+    }
+
+    pub fn node_sessions(&self) -> &AccountTlsSessionCache {
+        &self.node_sessions
+    }
+
+    /// 按 Go v3.2.2 `node_official.go` 完成 Electron 37.10.3 / Node v22.21.1 BoringSSL HTTP/1.1 TLS 握手：
+    /// 关闭 GREASE / 扩展重排 / PQ 曲线 / OCSP / SCT，ALPN 严格固定为 `http/1.1`。
+    pub async fn connect_node_official_over_stream<S>(
+        &self,
+        stream: S,
+        host: &str,
+        account_uid: &str,
+        handshake_timeout: Duration,
+    ) -> Result<SslStream<S>, LiveClientError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let mut cfg = self
+            .connector_node_h1
+            .configure()
+            .map_err(|e| LiveClientError::Transport(format!("node boring configure: {e}")))?;
+        cfg.set_verify_hostname(true);
+        if let Some(sess) = self.node_sessions.get(account_uid, host) {
+            unsafe {
+                let _ = cfg.set_session(&sess);
+            }
+        }
+        let tls_stream = timeout(handshake_timeout, tokio_boring::connect(cfg, host, stream))
+            .await
+            .map_err(|_| LiveClientError::Transport("NodeOfficial TLS handshake timeout".into()))?
+            .map_err(|e| LiveClientError::Transport(format!("NodeOfficial TLS handshake: {e}")))?;
+        if !account_uid.is_empty() {
+            if let Some(sess) = tls_stream.ssl().session() {
+                self.node_sessions.put(account_uid, host, sess.to_owned());
+            }
+        }
+        Ok(tls_stream)
     }
 
     /// 在任意底层流（直连 TCP 或 `wb-proxy-core` 加密代理隧道）之上完成 Chrome 133 BoringSSL TLS 握手。
@@ -210,6 +255,69 @@ fn build_chrome133_connector(offer_h2: bool) -> Result<SslConnector, String> {
     };
     b.set_alpn_protos(alpn)
         .map_err(|e| format!("alpn: {e}"))?;
+    Ok(b.build())
+}
+
+const NODE_OFFICIAL_CIPHERS: &str = concat!(
+    "TLS_AES_128_GCM_SHA256:",
+    "TLS_AES_256_GCM_SHA384:",
+    "TLS_CHACHA20_POLY1305_SHA256:",
+    "ECDHE-ECDSA-AES128-GCM-SHA256:",
+    "ECDHE-RSA-AES128-GCM-SHA256:",
+    "ECDHE-ECDSA-AES256-GCM-SHA384:",
+    "ECDHE-RSA-AES256-GCM-SHA384:",
+    "ECDHE-ECDSA-CHACHA20-POLY1305:",
+    "ECDHE-RSA-CHACHA20-POLY1305:",
+    "ECDHE-ECDSA-AES128-SHA:",
+    "ECDHE-RSA-AES128-SHA:",
+    "ECDHE-ECDSA-AES256-SHA:",
+    "ECDHE-RSA-AES256-SHA:",
+    "AES128-GCM-SHA256:",
+    "AES256-GCM-SHA384:",
+    "AES128-SHA:",
+    "AES256-SHA"
+);
+
+const NODE_OFFICIAL_SIGALGS: &str = concat!(
+    "ecdsa_secp256r1_sha256:",
+    "rsa_pss_rsae_sha256:",
+    "rsa_pkcs1_sha256:",
+    "ecdsa_secp384r1_sha384:",
+    "rsa_pss_rsae_sha384:",
+    "rsa_pkcs1_sha384:",
+    "rsa_pss_rsae_sha512:",
+    "rsa_pkcs1_sha512:",
+    "rsa_pkcs1_sha1"
+);
+
+/// 对齐 Go v3.2.2 `internal/upstream/node_official.go`：Electron 37.10.3 / Node v22.21.1 BoringSSL 指纹。
+fn build_node_official_connector() -> Result<SslConnector, String> {
+    let mut b = SslConnector::builder(SslMethod::tls())
+        .map_err(|e| format!("node boring builder: {e}"))?;
+    b.set_verify(SslVerifyMode::PEER);
+    let _ = b.set_default_verify_paths();
+    for ca_file in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ] {
+        if std::path::Path::new(ca_file).exists() && b.set_ca_file(ca_file).is_ok() {
+            break;
+        }
+    }
+    b.set_min_proto_version(Some(SslVersion::TLS1_2))
+        .map_err(|e| format!("node min proto: {e}"))?;
+    b.set_max_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|e| format!("node max proto: {e}"))?;
+    b.set_cipher_list(NODE_OFFICIAL_CIPHERS)
+        .map_err(|e| format!("node ciphers: {e}"))?;
+    b.set_sigalgs_list(NODE_OFFICIAL_SIGALGS)
+        .map_err(|e| format!("node sigalgs: {e}"))?;
+    b.set_curves_list("X25519:P-256:P-384")
+        .map_err(|e| format!("node curves: {e}"))?;
+    b.set_alpn_protos(b"\x08http/1.1")
+        .map_err(|e| format!("node alpn: {e}"))?;
     Ok(b.build())
 }
 
@@ -488,6 +596,7 @@ mod tests {
     fn chrome133_tls_connector_builds_with_grease_and_h2_settings() {
         let engine = Chrome133TlsEngine::new().expect("chrome133 boring connector builds");
         assert_eq!(engine.sessions().cached_count_for("u1"), 0);
+        assert_eq!(engine.node_sessions().cached_count_for("u1"), 0);
         assert_eq!(CHROME133_SESSION_CACHE_SIZE, 32);
         assert_eq!(CHROME133_H2_HEADER_TABLE_SIZE, 65_536);
         assert_eq!(CHROME133_H2_INITIAL_WINDOW_SIZE, 6_291_456);
