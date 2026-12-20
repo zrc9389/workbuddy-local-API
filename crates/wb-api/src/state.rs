@@ -1370,47 +1370,57 @@ impl ControlRuntime {
         deleted
     }
 
-    pub fn upsert_daily_task_pinned_log(&mut self, now: DateTime<Utc>) {
+    fn build_daily_task_pinned_log(&self, now: DateTime<Utc>) -> LogEntry {
         let day = cst_date_str(now);
         let id = format!("auto-daily-{day}");
-        self.unpin_older_pinned("auto-daily-", &id);
-
         let mut ok_cnt = 0usize;
         let mut skip_cnt = 0usize;
-        let mut fail_cnt = 0usize;
+        let mut runtime_fail_cnt = 0usize;
         let mut wait_cnt = 0usize;
-        let mut iso_cnt = 0usize;
         let mut all_terminal = true;
         let mut step_lines = Vec::new();
         for t in &self.data.tasks {
             if t.key == "token" {
                 continue;
             }
+            let task_runtime_fail = t
+                .schedule_slots
+                .iter()
+                .filter(|s| s.state == "failed" || s.state == "node_timeout")
+                .count();
+            let task_iso = t
+                .schedule_slots
+                .iter()
+                .filter(|s| s.state == "isolated" || s.state == "banned")
+                .count();
             ok_cnt += t.processed;
             skip_cnt += t.skip;
-            fail_cnt += t.fail;
+            runtime_fail_cnt += task_runtime_fail;
             if t.key == "travel" {
                 wait_cnt += t.waiting_claim;
             }
-            iso_cnt += t.isolated;
             if t.pending_accounts > 0 && t.display_state != "dormant" {
                 all_terminal = false;
             }
-            step_lines.push(format!(
-                "{}（{}）· 成 {}/{} · 跳 {} · 败 {}{}",
-                t.name,
-                t.state,
-                t.processed,
-                t.total,
-                t.skip,
-                t.fail,
-                if t.key == "travel" && t.waiting_claim > 0 {
-                    format!(" · 待回收 {}", t.waiting_claim)
-                } else {
-                    String::new()
-                }
-            ));
+            let mut line = format!(
+                "{}（{}）· 成 {}/{} · 跳 {} · 败 {}",
+                t.name, t.state, t.processed, t.total, t.skip, task_runtime_fail
+            );
+            if task_iso > 0 {
+                line.push_str(&format!(" · 隔离 {task_iso}"));
+            }
+            if t.key == "travel" && t.waiting_claim > 0 {
+                line.push_str(&format!(" · 待回收 {}", t.waiting_claim));
+            }
+            step_lines.push(line);
         }
+        // 隔离账号按账号池去重统计，不跨 5 项任务重复累加为失败数
+        let iso_acc_cnt = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| a.status == "locked" || a.status == "banned")
+            .count();
         let today_bonus: f64 = self.data.accounts.iter().map(|a| a.today_bonus).sum();
         let all_paused = !self.data.tasks.is_empty()
             && self
@@ -1419,32 +1429,25 @@ impl ControlRuntime {
                 .iter()
                 .filter(|t| t.key != "token")
                 .all(|t| t.state == "已暂停");
-        let (tone, status_override) = if fail_cnt > 0 {
+        let (tone, status_override) = if runtime_fail_cnt > 0 {
             ("s1", None)
         } else if self.data.tasks.iter().any(|t| t.is_active) {
             ("s3", None)
         } else if all_paused && ok_cnt + skip_cnt == 0 {
             ("s4", Some("已暂停"))
         } else if all_terminal && ok_cnt + skip_cnt > 0 {
-            ("s0", None)
+            if iso_acc_cnt > 0 {
+                ("s2", Some("告警"))
+            } else {
+                ("s0", None)
+            }
         } else {
             ("s5", None)
         };
         let (meta_status, level) = canonical_log_meta(tone);
         let status = status_override.unwrap_or(meta_status);
-        let msg = if today_bonus > 0.0 {
-            format!(
-                "每日汇总（{day}）· 成 {ok_cnt} / 跳 {skip_cnt} / 败 {fail_cnt}{} · +{} 分",
-                if wait_cnt > 0 { format!(" / 待回收 {wait_cnt}") } else { String::new() },
-                today_bonus.round() as i64
-            )
-        } else {
-            format!(
-                "每日汇总（{day}）· 成 {ok_cnt} / 跳 {skip_cnt} / 败 {fail_cnt}{}",
-                if wait_cnt > 0 { format!(" / 待回收 {wait_cnt}") } else { String::new() }
-            )
-        };
-        let entry = LogEntry {
+        let msg = format!("每日汇总 · {day}");
+        LogEntry {
             id,
             time: cst_now_dt(now).format("%m-%d %H:%M:%S").to_string(),
             created_at: now,
@@ -1462,91 +1465,36 @@ impl ControlRuntime {
                 ("自然日".into(), day),
                 ("完成".into(), ok_cnt.to_string()),
                 ("跳过".into(), skip_cnt.to_string()),
-                ("失败".into(), fail_cnt.to_string()),
+                ("失败".into(), runtime_fail_cnt.to_string()),
                 ("待回收".into(), wait_cnt.to_string()),
-                ("隔离".into(), iso_cnt.to_string()),
+                ("隔离".into(), iso_acc_cnt.to_string()),
                 ("今日收益".into(), format!("+{}", today_bonus.round() as i64)),
             ],
-        };
+        }
+    }
+
+    pub fn upsert_daily_task_pinned_log(&mut self, now: DateTime<Utc>) {
+        let entry = self.build_daily_task_pinned_log(now);
+        self.unpin_older_pinned("auto-daily-", &entry.id);
         self.upsert_log(entry, now);
     }
 
     /// 仅当置顶每日汇总不存在或内容/状态/详情发生变化时刷新，确保时间与状态实时准确。
     pub fn refresh_daily_pinned_if_stale(&mut self, now: DateTime<Utc>) {
-        let day = cst_date_str(now);
-        let id = format!("auto-daily-{day}");
-        let today_bonus: f64 = self.data.accounts.iter().map(|a| a.today_bonus).sum();
-        let mut ok_cnt = 0usize;
-        let mut skip_cnt = 0usize;
-        let mut fail_cnt = 0usize;
-        let mut wait_cnt = 0usize;
-        let mut all_terminal = true;
-        let mut step_lines = Vec::new();
-        for t in &self.data.tasks {
-            if t.key == "token" {
-                continue;
-            }
-            ok_cnt += t.processed;
-            skip_cnt += t.skip;
-            fail_cnt += t.fail;
-            if t.key == "travel" {
-                wait_cnt += t.waiting_claim;
-            }
-            if t.pending_accounts > 0 && t.display_state != "dormant" {
-                all_terminal = false;
-            }
-            step_lines.push(format!(
-                "{}（{}）· 成 {}/{} · 跳 {} · 败 {}{}",
-                t.name,
-                t.state,
-                t.processed,
-                t.total,
-                t.skip,
-                t.fail,
-                if t.key == "travel" && t.waiting_claim > 0 {
-                    format!(" · 待回收 {}", t.waiting_claim)
-                } else {
-                    String::new()
-                }
-            ));
-        }
-        let all_paused = !self.data.tasks.is_empty()
-            && self
-                .data
-                .tasks
-                .iter()
-                .filter(|t| t.key != "token")
-                .all(|t| t.state == "已暂停");
-        let (expected_tone, expected_status_override) = if fail_cnt > 0 {
-            ("s1", None)
-        } else if self.data.tasks.iter().any(|t| t.is_active) {
-            ("s3", None)
-        } else if all_paused && ok_cnt + skip_cnt == 0 {
-            ("s4", Some("已暂停"))
-        } else if all_terminal && ok_cnt + skip_cnt > 0 {
-            ("s0", None)
-        } else {
-            ("s5", None)
-        };
-        let expected_status = expected_status_override.unwrap_or_else(|| canonical_log_meta(expected_tone).0);
-        let expected_detail = step_lines.join("\n");
-        let expected_bonus = format!("+{}", today_bonus.round() as i64);
-        let stale = match self.data.logs.iter().find(|l| l.id == id && l.pinned) {
+        let expected = self.build_daily_task_pinned_log(now);
+        let stale = match self.data.logs.iter().find(|l| l.id == expected.id && l.pinned) {
             None => true,
             Some(l) => {
-                let get_ex = |k: &str| l.extra.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
-                l.tone != expected_tone
-                    || l.status != expected_status
-                    || l.detail != expected_detail
-                    || get_ex("完成") != Some(ok_cnt.to_string().as_str())
-                    || get_ex("跳过") != Some(skip_cnt.to_string().as_str())
-                    || get_ex("失败") != Some(fail_cnt.to_string().as_str())
-                    || get_ex("待回收") != Some(wait_cnt.to_string().as_str())
-                    || get_ex("今日收益") != Some(expected_bonus.as_str())
+                l.tone != expected.tone
+                    || l.status != expected.status
+                    || l.msg != expected.msg
+                    || l.detail != expected.detail
+                    || l.extra != expected.extra
             }
         };
         if stale {
-            self.upsert_daily_task_pinned_log(now);
+            self.unpin_older_pinned("auto-daily-", &expected.id);
+            self.upsert_log(expected, now);
         }
     }
 

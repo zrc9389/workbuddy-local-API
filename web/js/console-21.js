@@ -2272,8 +2272,8 @@
     return { values, labels, axisLabels, hasHist, color };
   }
 
-  /* 可中断 WAAPI FLIP：筛选/排序/机场切换统一为纯位移动画（无透明度闪烁、无缩放抖动） */
-  function flipReorderGrid(hostEl, itemSelector, keyAttr, nextHtml, silent = false) {
+  /* 可中断 WAAPI FLIP：统一为纯水平/空间方块位移动画（与「全部 → 需关注」完全一致：无上跳、无透明度闪烁、无缩放） */
+  function flipReorderGrid(hostEl, itemSelector, keyAttr, nextHtml, silent = false, slideDir = 0) {
     if (!hostEl) return;
     if (!silent && hostEl._slideAnim) { try { hostEl._slideAnim.cancel(); } catch {} hostEl._slideAnim = null; }
     const oldEls = [...hostEl.querySelectorAll(itemSelector)];
@@ -2326,10 +2326,11 @@
       if (typeof el.animate !== 'function') return;
       const k = el.getAttribute(keyAttr);
       if (enteringSet.has(k)) {
-        // 无透明度闪烁、无缩放跳变、无行间错峰撕裂：统一纯位移动画曲线
+        // 与 FLIP 滑入保持同一水平空间轴线、同一曲线与不透明度，彻底消除两种动画风格
+        const enterX = (slideDir < 0 ? -42 : 42);
         el._flipAnim = el.animate(
           [
-            { transform: 'translate3d(0, 18px, 0)' },
+            { transform: `translate3d(${enterX}px, 0, 0)` },
             { transform: 'translate3d(0, 0, 0)' }
           ],
           { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
@@ -2984,7 +2985,7 @@
     if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('run-all-tasks');
   }
 
-  function renderPeople(gridOnly = false, silent = false) {
+  function renderPeople(gridOnly = false, silent = false, slideDir = 0) {
     lastAccSig = computeAccSig();
     const t = totals();
     const list = state.accounts
@@ -3032,7 +3033,7 @@
     }).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:44px;text-align:center;color:var(--muted)">没有匹配的账号</div>';
 
     if (gridOnly && $('acc-grid-host')) {
-      flipReorderGrid($('acc-grid-host'), '.acc-card[data-acc-card]', 'data-acc-card', cardsHtml, silent);
+      flipReorderGrid($('acc-grid-host'), '.acc-card[data-acc-card]', 'data-acc-card', cardsHtml, silent, slideDir);
       const sortBtn = $('acc-sort-btn');
       if (sortBtn) {
         const lbl = $('acc-sort-label');
@@ -3076,7 +3077,7 @@
     if (inp) inp.oninput = e => { state.accQuery = e.target.value; renderPeople(true); };
   }
 
-  function renderExit(gridOnly = false, silent = false) {
+  function renderExit(gridOnly = false, silent = false, slideDir = 0) {
     lastExitSig = computeExitSig();
     const nodes = ALL_NODES.map(([name, basePing, _uri, id, subId, region, protocol], idx) => {
       const bound = state.accounts.find(a => (a.nodeId && id && a.nodeId === id) || a.node === name);
@@ -3117,7 +3118,7 @@
     }).join('') || '<div class="panel" style="grid-column:1/-1;padding:42px;text-align:center;color:var(--muted)">当前订阅下无匹配节点</div>';
 
     if (gridOnly && $('node-grid-host')) {
-      flipReorderGrid($('node-grid-host'), '.node-card[data-node-idx]', 'data-node-idx', cardsHtml, silent);
+      flipReorderGrid($('node-grid-host'), '.node-card[data-node-idx]', 'data-node-idx', cardsHtml, silent, slideDir);
       $('view-exit').querySelectorAll('[data-node-sub]').forEach(b => b.classList.toggle('on', b.dataset.nodeSub === curSub));
       if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('scan-nodes');
       refreshOverflowFades($('view-exit'));
@@ -3156,7 +3157,7 @@
     if (typeof syncHoldBtnUi === 'function') syncHoldBtnUi('scan-nodes');
   }
 
-  function renderModels(gridOnly = false, silent = false) {
+  function renderModels(gridOnly = false, silent = false, slideDir = 0) {
     lastModelSig = computeModelSig();
     const filtered = MODELS
       .filter(m => state.modelRealm === 'ALL' || m.realm === state.modelRealm)
@@ -3183,7 +3184,7 @@
       </article>
     `).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:42px;text-align:center;color:var(--muted)">暂无模型目录</div>';
     if (gridOnly && $('model-grid-host')) {
-      flipReorderGrid($('model-grid-host'), '.model-card[data-model]', 'data-model', cardsHtml, silent);
+      flipReorderGrid($('model-grid-host'), '.model-card[data-model]', 'data-model', cardsHtml, silent, slideDir);
       if ($('model-count-chip')) $('model-count-chip').textContent = filtered.length;
       $('view-box').querySelectorAll('[data-model-realm]').forEach(b => b.classList.toggle('on', b.dataset.modelRealm === state.modelRealm));
       positionSegments($('view-box'));
@@ -3228,7 +3229,7 @@
     return { values: vals, labels, delta: '0.0' };
   }
 
-  function renderPoints(gridOnly = false) {
+  function renderPoints(gridOnly = false, slideDir = 0) {
     const t = totals();
     let expUrgent = 0, expSoon = 0, expSafe = 0;
     PACKAGES.flat().forEach(p => { if (p.days <= 3) expUrgent += p.remain; else if (p.days <= 7) expSoon += p.remain; else expSafe += p.remain; });
@@ -3278,7 +3279,7 @@
     }).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:36px;text-align:center;color:var(--muted)">暂无符合条件的账号</div>';
 
     if (gridOnly && $('pts-card-grid-host')) {
-      flipReorderGrid($('pts-card-grid-host'), '.pts-acc-card[data-pkg-acc]', 'data-pkg-acc', cardsHtml, false);
+      flipReorderGrid($('pts-card-grid-host'), '.pts-acc-card[data-pkg-acc]', 'data-pkg-acc', cardsHtml, false, slideDir);
       $('view-pie').querySelectorAll('[data-pts-filter]').forEach(b => b.classList.toggle('on', b.dataset.ptsFilter === state.ptsFilter));
       positionSegments($('view-pie'));
       refreshOverflowFades($('view-pie'));
@@ -3494,7 +3495,16 @@
     animateCountUps($('view-bar'));
   }
 
-  const LOG_PAGE_SIZE = 50;
+  const LOG_PAGE_SIZE = 25;
+
+  const parseDailyExtraMap = e => {
+    const map = {};
+    if (Array.isArray(e?.extra)) {
+      e.extra.forEach(([k, v]) => { map[String(k)] = String(v ?? ''); });
+    }
+    return map;
+  };
+  const todayCstDayStr = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
 
   function renderLogs(listOnly = false, silent = false, animKind = '') {
     lastLogSig = computeLogSig();
@@ -3512,14 +3522,30 @@
     const pageSlice = shown.slice(pageStart, pageStart + LOG_PAGE_SIZE);
     const rowsHtml = pageSlice.map(({ e, idx }) => {
       if (e.pinned) {
-        const subLine = String(e.detail || '').split('\n').filter(Boolean).slice(0, 3).join(' · ');
+        const meta = parseDailyExtraMap(e);
+        const dayLabel = meta['自然日'] || String(e.id || '').replace(/^auto-daily-/, '');
+        const okN = Number(meta['完成'] ?? 0);
+        const skipN = Number(meta['跳过'] ?? 0);
+        const failN = Number(meta['失败'] ?? 0);
+        const waitN = Number(meta['待回收'] ?? 0);
+        const isoN = Number(meta['隔离'] ?? 0);
+        const bonusTxt = meta['今日收益'] || '+0';
+        const bonusPos = Number(String(bonusTxt).replace(/[^0-9.-]/g, '')) > 0;
+        const chips = [
+          `<span class="lp-chip is-ok">成 ${okN}</span>`,
+          `<span class="lp-chip is-skip">跳 ${skipN}</span>`,
+          `<span class="lp-chip ${failN > 0 ? 'is-err' : 'is-dim'}">败 ${failN}</span>`,
+          waitN > 0 ? `<span class="lp-chip is-wait">待回收 ${waitN}</span>` : '',
+          isoN > 0 ? `<span class="lp-chip is-iso">隔离 ${isoN}</span>` : '',
+          bonusPos ? `<span class="lp-chip is-ok">${esc(bonusTxt)} 分</span>` : ''
+        ].filter(Boolean).join('');
         return `
           <button type="button" class="log-row ${e.tone} is-pinned" data-log-idx="${idx}">
             <time class="mono muted">${esc(e.time)}</time>
             <span class="log-pin-tag">置顶</span>
             <span class="log-pin-body">
-              <b style="color:var(--ink);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.msg)}</b>
-              ${subLine ? `<span class="log-pin-sub">${esc(subLine)}</span>` : ''}
+              <span class="log-pin-title">${esc(dayLabel ? `每日汇总 · ${dayLabel}` : e.msg)}</span>
+              <span class="log-pin-chips">${chips}</span>
             </span>
             ${pill(e.status, e.tone)}
           </button>
@@ -3625,13 +3651,13 @@
           });
         } else {
           const isNext = animKind === 'page-next';
-          const rowDur = 250;
-          const stepOut = prevMeta.length > 1 ? Math.min(22, 320 / (prevMeta.length - 1)) : 0;
-          const stepIn = newEls.length > 1 ? Math.min(22, 320 / (newEls.length - 1)) : 0;
-          // 顶部抽走到仅剩约 1/3 时，下一页按同向顺序跟进滑入（反切完全反向）
+          const rowDur = 230;
+          const stepOut = prevMeta.length > 1 ? Math.min(16, 220 / (prevMeta.length - 1)) : 0;
+          const stepIn = newEls.length > 1 ? Math.min(16, 220 / (newEls.length - 1)) : 0;
+          // 顶部抽走到仅剩约 1/3 时，下一页按同向顺序滑入；全程保持全黑底色与 opacity:1，绝不泛灰闪烁
           const enterBase = Math.round(rowDur * 0.66);
-          const outX = isNext ? -84 : 84;
-          const inX = isNext ? 84 : -84;
+          const outX = isNext ? '-102%' : '102%';
+          const inX = isNext ? '102%' : '-102%';
 
           prevMeta.forEach((m, i) => {
             const w = document.createElement('div');
@@ -3646,8 +3672,8 @@
             if (typeof gEl.animate === 'function') {
               gEl.animate(
                 [
-                  { transform: 'translate3d(0, 0, 0)', opacity: 1 },
-                  { transform: `translate3d(${outX}px, 0, 0)`, opacity: 0 }
+                  { transform: 'translate3d(0, 0, 0)' },
+                  { transform: `translate3d(${outX}, 0, 0)` }
                 ],
                 { duration: rowDur, delay, easing: 'cubic-bezier(0.32, 0, 0.67, 0)', fill: 'forwards' }
               );
@@ -3660,8 +3686,8 @@
             maxExitMs = Math.max(maxExitMs, delay + rowDur);
             el._logAnim = el.animate(
               [
-                { transform: `translate3d(${inX}px, 0, 0)`, opacity: 0 },
-                { transform: 'translate3d(0, 0, 0)', opacity: 1 }
+                { transform: `translate3d(${inX}, 0, 0)` },
+                { transform: 'translate3d(0, 0, 0)' }
               ],
               { duration: rowDur, delay, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }
             );
@@ -4995,7 +5021,116 @@
   function openLogDrawer(idx) {
     const e = LOGS[idx];
     if (!e) return;
-    const payload = JSON.stringify({ log_id: e.id, time: e.time, category: e.type, status: e.status, detail: e.detail, meta: Object.fromEntries(e.extra), auth_header: '***MASKED***' }, null, 2);
+    const isDailyPinned = !!(e.pinned || String(e.id || '').startsWith('auto-daily-'));
+    const payload = JSON.stringify({ log_id: e.id, time: e.time, category: e.type, status: e.status, detail: e.detail, meta: Object.fromEntries(e.extra || []), auth_header: '***MASKED***' }, null, 2);
+
+    if (isDailyPinned) {
+      const meta = parseDailyExtraMap(e);
+      const dayStr = meta['自然日'] || String(e.id || '').replace(/^auto-daily-/, '');
+      const okN = Number(meta['完成'] ?? 0);
+      const skipN = Number(meta['跳过'] ?? 0);
+      const failN = Number(meta['失败'] ?? 0);
+      const waitN = Number(meta['待回收'] ?? 0);
+      const isoN = Number(meta['隔离'] ?? 0);
+      const bonusStr = meta['今日收益'] || '+0';
+      const bonusPos = Number(String(bonusStr).replace(/[^0-9.-]/g, '')) > 0;
+      const isToday = dayStr === todayCstDayStr() && TASKS.some(t => t.key !== 'token');
+
+      let tasksHtml = '';
+      if (isToday) {
+        tasksHtml = TASKS.map((t, ti) => {
+          if (t.key === 'token') return '';
+          const total = Math.max(1, Number(t.total || 0));
+          const slots = Array.isArray(t.schedule_slots) ? t.schedule_slots : [];
+          const tFail = slots.length
+            ? slots.filter(s => s.state === 'failed' || s.state === 'node_timeout').length
+            : Number(t.fail || 0);
+          const tIso = slots.length
+            ? slots.filter(s => s.state === 'isolated' || s.state === 'banned').length
+            : Number(t.isolated || 0);
+          const tWait = t.key === 'travel' ? Number(t.waiting_claim ?? 0) : 0;
+          const pOk = Math.min(100, (Number(t.processed || 0) / total) * 100);
+          const pWait = Math.min(100 - pOk, (tWait / total) * 100);
+          const pSkip = Math.min(100 - pOk - pWait, (Number(t.skip || 0) / total) * 100);
+          const pFail = Math.min(100 - pOk - pWait - pSkip, (tFail / total) * 100);
+          const pIso = Math.min(100 - pOk - pWait - pSkip - pFail, (tIso / total) * 100);
+          return `
+            <button type="button" class="lp-task-row" data-task-idx="${ti}">
+              <div class="lp-task-top">
+                <div class="lp-task-name"><b>${esc(t.name)}</b><span class="mono muted">${t.processed}/${t.total}</span></div>
+                ${pill(t.state, t.tone)}
+              </div>
+              <div class="stacked-meter thin">
+                ${pOk > 0 ? `<span class="sm-seg" style="width:${pOk.toFixed(1)}%;background:var(--accent)"></span>` : ''}
+                ${pWait > 0 ? `<span class="sm-seg" style="width:${pWait.toFixed(1)}%;background:var(--sky)"></span>` : ''}
+                ${pSkip > 0 ? `<span class="sm-seg" style="width:${pSkip.toFixed(1)}%;background:var(--task-skip)"></span>` : ''}
+                ${pFail > 0 ? `<span class="sm-seg" style="width:${pFail.toFixed(1)}%;background:var(--err)"></span>` : ''}
+                ${pIso > 0 ? `<span class="sm-seg" style="width:${pIso.toFixed(1)}%;background:rgba(214,90,98,0.45)"></span>` : ''}
+              </div>
+              <div class="lp-task-meta">
+                <span class="lp-chip is-ok">成 ${t.processed}</span>
+                <span class="lp-chip is-skip">跳 ${t.skip}</span>
+                <span class="lp-chip ${tFail > 0 ? 'is-err' : 'is-dim'}">败 ${tFail}</span>
+                ${tWait > 0 ? `<span class="lp-chip is-wait">待回收 ${tWait}</span>` : ''}
+                ${tIso > 0 ? `<span class="lp-chip is-iso">隔离 ${tIso}</span>` : ''}
+                <span class="lp-task-go">查看排程 ${icon('chev', 12)}</span>
+              </div>
+            </button>
+          `;
+        }).filter(Boolean).join('');
+      } else {
+        const lines = String(e.detail || '').split('\n').map(s => s.trim()).filter(Boolean);
+        tasksHtml = lines.map(line => {
+          const m = line.match(/^([^（(]+)[（(]([^）)]+)[）)]\s*·\s*(.+)$/);
+          if (!m) return `<div class="lp-task-row is-static"><span style="font-size:12.5px;color:var(--ink-2)">${esc(line)}</span></div>`;
+          const [, tName, tSt, tRest] = m;
+          const stTone = tSt.includes('执行') ? 's3' : tSt.includes('完成') ? 's0' : tSt.includes('错') || tSt.includes('异常') ? 's1' : tSt.includes('停') ? 's4' : 's5';
+          return `
+            <div class="lp-task-row is-static">
+              <div class="lp-task-top">
+                <b>${esc(tName)}</b>
+                ${pill(tSt, stTone)}
+              </div>
+              <div class="mono muted" style="font-size:11.5px">${esc(tRest)}</div>
+            </div>
+          `;
+        }).join('') || '<div class="d-notice">当日暂无分项任务记录</div>';
+      }
+
+      const noticeParts = [];
+      if (isoN > 0) noticeParts.push(`<span>隔离账号 <b class="red">${isoN}</b> 个（已按账号去重，不计入任务报错）</span>`);
+      if (waitN > 0) noticeParts.push(`<span>猫猫旅行待回收 <b class="sky">${waitN}</b> 个</span>`);
+
+      openDrawer(`每日任务汇总 · ${dayStr || '置顶'}`, `
+        <div class="drawer-stats">
+          <div class="d-stat"><span>更新于</span><b>${esc(String(e.time || '—').slice(6))}</b></div>
+          <div class="d-stat"><span>累计完成</span><b class="green">${okN}</b></div>
+          <div class="d-stat"><span>跳过 / 报错</span><b><em class="amber" style="font-style:normal">${skipN}</em> <em style="font-style:normal;color:var(--ink)">/</em> <em class="${failN > 0 ? 'red' : 'muted'}" style="font-style:normal">${failN}</em></b></div>
+          <div class="d-stat"><span>今日收益</span><b class="${bonusPos ? 'green' : 'muted'}">${esc(bonusStr)}</b></div>
+        </div>
+        ${noticeParts.length ? `<div class="lp-note-bar">${noticeParts.join('<span class="dim">·</span>')}</div>` : ''}
+        <div class="d-card">
+          <div class="d-card-head">
+            <span>分项任务执行进度</span>
+            <span class="mono muted">${isToday ? '实时同步 · 点击进入排程' : '历史快照'}</span>
+          </div>
+          <div class="lp-task-list">${tasksHtml}</div>
+        </div>
+        <details class="d-card d-json-fold">
+          <summary class="d-card-head" style="margin-bottom:0;cursor:pointer"><span>原始 JSON 数据</span><span class="mono muted">点击展开</span></summary>
+          <pre class="d-json" style="margin-top:10px">${esc(payload)}</pre>
+        </details>
+      `, {
+        avatar: '汇',
+        pill: pill(e.status, e.tone),
+        foot: `
+          <button class="btn btn-sm" data-action="copy-str" data-str="${esc(e.id)}">复制 ID</button>
+          <button class="btn-primary btn-sm" data-action="copy-json" data-log-idx-copy="${idx}">复制 JSON</button>
+        `
+      });
+      return;
+    }
+
     openDrawer(`日志 · ${e.id}`, `
       <div class="drawer-stats">
         <div class="d-stat"><span>时间</span><b>${esc(e.time)}</b></div>
@@ -5004,9 +5139,9 @@
         <div class="d-stat"><span>级别</span><b>${esc(e.level || (e.tone === 's1' ? 'ERROR' : e.tone === 's2' ? 'WARN' : 'INFO'))}</b></div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>事件摘要与属性</span>${e.pinned ? '<span class="log-pin-tag">置顶</span>' : ''}</div>
+        <div class="d-card-head"><span>事件摘要与属性</span></div>
         <div class="d-notice" style="margin:0 0 12px"><pre class="log-detail-pre">${esc(e.detail)}</pre></div>
-        ${e.extra.map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}
+        ${(e.extra || []).map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>脱敏 JSON Payload</span><span class="mono muted">只读</span></div>
@@ -5233,8 +5368,10 @@
     if (accF) {
       const nextF = accF.dataset.accFilter;
       if (state.accFilter === nextF) return;
+      const ord = { all: 0, issue: 1, ok: 2 };
+      const slideDir = (ord[nextF] ?? 0) >= (ord[state.accFilter] ?? 0) ? 1 : -1;
       state.accFilter = nextF;
-      renderPeople(true);
+      renderPeople(true, false, slideDir);
       return;
     }
     const accDetail = e.target.closest('[data-acc-detail]');
@@ -5276,16 +5413,41 @@
     }
 
     const nsub = e.target.closest('[data-node-sub]');
-    if (nsub) { if (state.nodeSub === nsub.dataset.nodeSub) return; state.nodeSub = nsub.dataset.nodeSub; renderExit(true); return; }
+    if (nsub) {
+      const nextSub = nsub.dataset.nodeSub;
+      if (state.nodeSub === nextSub) return;
+      const prevIdx = SUB_LINKS.findIndex(x => x.id === (state.nodeSub || 'all'));
+      const nextIdx = SUB_LINKS.findIndex(x => x.id === nextSub);
+      const slideDir = nextIdx >= prevIdx ? 1 : -1;
+      state.nodeSub = nextSub;
+      renderExit(true, false, slideDir);
+      return;
+    }
     const nc = e.target.closest('[data-node-idx]');
     if (nc && !e.target.closest('[data-action]')) { openNodeDrawer(+nc.dataset.nodeIdx); return; }
     const mr = e.target.closest('[data-model-realm]');
-    if (mr) { if (state.modelRealm === mr.dataset.modelRealm) return; state.modelRealm = mr.dataset.modelRealm; renderModels(true); return; }
+    if (mr) {
+      const nextR = mr.dataset.modelRealm;
+      if (state.modelRealm === nextR) return;
+      const ord = { ALL: 0, GLOBAL: 1, CN: 2 };
+      const slideDir = (ord[nextR] ?? 0) >= (ord[state.modelRealm] ?? 0) ? 1 : -1;
+      state.modelRealm = nextR;
+      renderModels(true, false, slideDir);
+      return;
+    }
     const md = e.target.closest('[data-model]');
     if (md && !e.target.closest('[data-action]')) { openModelDrawer(md.dataset.model); return; }
 
     const pf = e.target.closest('[data-pts-filter]');
-    if (pf) { if (state.ptsFilter === pf.dataset.ptsFilter) return; state.ptsFilter = pf.dataset.ptsFilter; renderPoints(true); return; }
+    if (pf) {
+      const nextPf = pf.dataset.ptsFilter;
+      if (state.ptsFilter === nextPf) return;
+      const ord = { all: 0, urgent: 1 };
+      const slideDir = (ord[nextPf] ?? 0) >= (ord[state.ptsFilter] ?? 0) ? 1 : -1;
+      state.ptsFilter = nextPf;
+      renderPoints(true, slideDir);
+      return;
+    }
     const phr = e.target.closest('[data-pts-hrange]');
     if (phr) {
       const next = phr.dataset.ptsHrange;
