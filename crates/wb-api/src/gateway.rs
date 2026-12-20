@@ -494,6 +494,15 @@ async fn handle_inference(
                         _ => None,
                     };
                     record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err.to_string());
+                    tracing::warn!(
+                        protocol = %protocol.display_name(),
+                        uid = %active_acc.uid,
+                        model = %ingested.model,
+                        status = ?status_opt,
+                        attempt,
+                        error = %err,
+                        "upstream streaming request failed"
+                    );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err}")));
                     let retryable = matches!(status_opt, None | Some(429) | Some(500..=599));
                     if attempt == 0 && retryable {
@@ -538,6 +547,10 @@ async fn handle_inference(
             }
             drop(guard);
             let http_code = match status_opt {
+                Some(400) => StatusCode::BAD_REQUEST,
+                Some(401) => StatusCode::UNAUTHORIZED,
+                Some(403) => StatusCode::FORBIDDEN,
+                Some(404) => StatusCode::NOT_FOUND,
                 Some(429) => StatusCode::TOO_MANY_REQUESTS,
                 _ => StatusCode::BAD_GATEWAY,
             };
@@ -817,6 +830,15 @@ async fn handle_inference(
                         _ => None,
                     };
                     record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err.to_string());
+                    tracing::warn!(
+                        protocol = %protocol.display_name(),
+                        uid = %active_acc.uid,
+                        model = %ingested.model,
+                        status = ?status_opt,
+                        attempt,
+                        error = %err,
+                        "upstream non-stream request failed"
+                    );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err}")));
                     let retryable = matches!(status_opt, None | Some(429) | Some(500..=599));
                     if attempt == 0 && retryable {
@@ -869,6 +891,10 @@ async fn handle_inference(
                 }
                 drop(guard);
                 let http_code = match status_opt {
+                    Some(400) => StatusCode::BAD_REQUEST,
+                    Some(401) => StatusCode::UNAUTHORIZED,
+                    Some(403) => StatusCode::FORBIDDEN,
+                    Some(404) => StatusCode::NOT_FOUND,
                     Some(429) => StatusCode::TOO_MANY_REQUESTS,
                     _ => StatusCode::BAD_GATEWAY,
                 };
@@ -1551,6 +1577,34 @@ fn build_responses_messages(state: &AppState, v: &Value, now: chrono::DateTime<U
     msgs
 }
 
+fn normalize_upstream_messages(v: &mut Value) {
+    let Some(msgs) = v.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for msg in msgs.iter_mut() {
+        let Some(m) = msg.as_object_mut() else {
+            continue;
+        };
+        if let Some(role) = m.get("role").and_then(Value::as_str) {
+            if role.trim().eq_ignore_ascii_case("developer") {
+                m.insert("role".into(), Value::String("system".into()));
+            }
+        }
+        // 兼容 image_url 字符串写法：{"type":"image_url","image_url":"https://..."} -> {"image_url":{"url":"..."}}
+        if let Some(parts) = m.get_mut("content").and_then(Value::as_array_mut) {
+            for part in parts.iter_mut() {
+                if let Some(p) = part.as_object_mut() {
+                    if p.get("type").and_then(Value::as_str) == Some("image_url") {
+                        if let Some(url_str) = p.get("image_url").and_then(Value::as_str).map(str::to_owned) {
+                            p.insert("image_url".into(), json!({"url": url_str}));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn prepare_upstream_body(
     state: &AppState,
     protocol: GatewayProtocol,
@@ -1605,7 +1659,20 @@ fn prepare_upstream_body(
         // workbuddy.cn 上游仅接受 stream=true（stream=false 返回 HTTP 400 code 11101）；网关对非流式客户端自动聚合 SSE
         if let Some(obj) = v.as_object_mut() {
             obj.insert("stream".into(), Value::Bool(true));
+            if !obj.contains_key("stream_options") {
+                obj.insert("stream_options".into(), json!({"include_usage": true}));
+            }
+            // OpenAI 新规范别名 max_completion_tokens -> max_tokens（对齐 Go v3.2.2 translateMaxCompletionTokens）
+            if let Some(alias) = obj.remove("max_completion_tokens") {
+                if !obj.contains_key("max_tokens") {
+                    if let Some(n) = alias.as_i64().filter(|&n| n > 0) {
+                        obj.insert("max_tokens".into(), Value::from(n));
+                    }
+                }
+            }
         }
+        // 上游 role 白名单不含 developer（会返回 HTTP 400 code 11128），统一归一为 system
+        normalize_upstream_messages(&mut v);
         // 多模型家族（Kimi/GLM/MiniMax/MiMo/Step/Space-Bunny）历史思考字段镜像：reasoning_content -> reasoning
         wb_upstream::mirror_upstream_reasoning(&mut v);
         // 剥离客户端 metadata 设备指纹并注入账号隔离的稳定 prompt_cache_key
@@ -2171,5 +2238,18 @@ mod tests {
                 .iter()
                 .any(|(e, d)| e == "message_delta" && d.contains("\"stop_reason\":\"tool_use\""))
         );
+    }
+
+    #[test]
+    fn normalize_upstream_messages_rewrites_developer_role_and_image_url() {
+        let mut v = json!({
+            "messages": [
+                {"role": "developer", "content": "rules"},
+                {"role": "user", "content": [{"type": "image_url", "image_url": "https://example.com/a.png"}]}
+            ]
+        });
+        normalize_upstream_messages(&mut v);
+        assert_eq!(v["messages"][0]["role"], "system");
+        assert_eq!(v["messages"][1]["content"][0]["image_url"]["url"], "https://example.com/a.png");
     }
 }
