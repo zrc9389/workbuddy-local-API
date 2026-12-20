@@ -726,7 +726,7 @@
     } else if (id === 'view-pie') {
       animateCountUps(viewEl);
       pulseCls(viewEl.querySelectorAll('#pts-hero-chart-box svg'), 'fx-svg-redraw', 0, 740);
-      pulseCls(viewEl.querySelectorAll('.pts-card'), 'fx-tile-sweep', 28, 520);
+      pulseCls(viewEl.querySelectorAll('.pts-acc-card'), 'fx-tile-sweep', 28, 520);
       pulseCls(viewEl.querySelectorAll('.stacked-meter .sm-seg'), 'fx-meter-rebound', 24, 660);
       pulseCls(viewEl.querySelectorAll('.pts-card-val'), 'fx-num-roll', 30, 480);
     } else if (id === 'view-bar') {
@@ -744,7 +744,7 @@
   /* 切页后对当前视图内所有折线图统一执行一次由左向右揭示动画 */
   function triggerChartSweepLTR(viewEl) {
     if (!viewEl || reducedMotion()) return;
-    const targets = viewEl.querySelectorAll('#chart-sys, #chart-net, .kpi-spark, .model-card svg, #pts-hero-chart-box svg');
+    const targets = viewEl.querySelectorAll('#chart-sys, #chart-net, .kpi-spark, .model-card svg, #pts-hero-chart-box svg, #usage-trend-chart-box svg, .drawer-scroll svg');
     targets.forEach((el, idx) => {
       el.classList.remove('fx-svg-redraw');
       el.style.setProperty('--ri', `${Math.min(idx, 6) * 45}ms`);
@@ -2072,6 +2072,17 @@
     renderRoutingTopology();
     startRoutingEngine();
     renderHostCharts();
+    const cArc = $('ov-cache-arc');
+    if (cArc && !reducedMotion()) {
+      const targetOff = cArc.getAttribute('stroke-dashoffset');
+      cArc.style.transition = 'none';
+      cArc.setAttribute('stroke-dashoffset', ringCirc.toFixed(1));
+      void cArc.getBoundingClientRect();
+      requestAnimationFrame(() => {
+        cArc.style.transition = '';
+        cArc.setAttribute('stroke-dashoffset', targetOff);
+      });
+    }
   }
 
   /* 后台 2 秒轮询平滑更新遥测 SVG 路径与圆点坐标（避免 innerHTML 重绘硬切） */
@@ -2181,6 +2192,7 @@
     }
     const oldMap = new Map(oldEls.map(el => [el.getAttribute(keyAttr), el]));
     const nextSet = new Set();
+    const enteringEls = [];
     nextNodes.forEach(nEl => {
       const k = nEl.getAttribute(keyAttr);
       if (k == null) { hostEl.appendChild(nEl); return; }
@@ -2188,11 +2200,13 @@
       const prev = oldMap.get(k);
       if (prev) {
         if (prev.className !== nEl.className) prev.className = nEl.className;
-        prev.style.cssText = nEl.style.cssText;
-        prev.innerHTML = nEl.innerHTML;
+        if (prev.style.cssText !== nEl.style.cssText) prev.style.cssText = nEl.style.cssText;
+        if (prev.innerHTML !== nEl.innerHTML) prev.innerHTML = nEl.innerHTML;
         hostEl.appendChild(prev);
       } else {
-        nEl.style.transform = 'scale(0.96)';
+        nEl.style.transition = 'none';
+        nEl.style.transform = 'translate3d(0, 14px, 0) scale(0.965)';
+        enteringEls.push(nEl);
         hostEl.appendChild(nEl);
       }
     });
@@ -2215,13 +2229,69 @@
     });
     void hostEl.offsetHeight;
     requestAnimationFrame(() => {
-      liveEls.forEach(el => {
+      liveEls.forEach((el, idx) => {
         if (!el.style.transform) return;
-        el.style.transition = 'transform 0.44s cubic-bezier(0.22, 1, 0.36, 1)';
-        el.style.transform = 'translate3d(0, 0, 0)';
+        const isEnter = enteringEls.includes(el);
+        const delay = isEnter ? Math.min(idx, 8) * 18 : 0;
+        el.style.transition = `transform 0.44s cubic-bezier(0.22, 1, 0.36, 1) ${delay}ms`;
+        el.style.transform = 'translate3d(0, 0, 0) scale(1)';
         const clean = () => { el.style.transition = ''; el.style.transform = ''; el.removeEventListener('transitionend', clean); };
         el.addEventListener('transitionend', clean);
-        setTimeout(clean, 480);
+        setTimeout(clean, 500 + delay);
+      });
+    });
+  }
+
+  function flipReorderTableRows(tbodyEl, keyAttr, nextHtml) {
+    if (!tbodyEl) return;
+    const oldRows = [...tbodyEl.querySelectorAll(`tr[${keyAttr}]`)];
+    if (!oldRows.length || reducedMotion()) {
+      tbodyEl.innerHTML = nextHtml;
+      return;
+    }
+    const firstTops = new Map(oldRows.map(r => [r.getAttribute(keyAttr), r.getBoundingClientRect().top]));
+    const tmp = document.createElement('tbody');
+    tmp.innerHTML = nextHtml;
+    const nextRows = [...tmp.children];
+    if (!nextRows.some(r => r.getAttribute(keyAttr) != null)) {
+      tbodyEl.innerHTML = nextHtml;
+      return;
+    }
+    const oldMap = new Map(oldRows.map(r => [r.getAttribute(keyAttr), r]));
+    const seen = new Set();
+    nextRows.forEach(nr => {
+      const k = nr.getAttribute(keyAttr);
+      if (k == null) { tbodyEl.appendChild(nr); return; }
+      seen.add(k);
+      const prev = oldMap.get(k);
+      if (prev) {
+        if (prev.innerHTML !== nr.innerHTML) prev.innerHTML = nr.innerHTML;
+        tbodyEl.appendChild(prev);
+      } else {
+        nr.style.transition = 'none';
+        nr.style.transform = 'translate3d(0, 10px, 0)';
+        tbodyEl.appendChild(nr);
+      }
+    });
+    oldRows.forEach(r => { if (!seen.has(r.getAttribute(keyAttr))) r.remove(); });
+    const liveRows = [...tbodyEl.querySelectorAll(`tr[${keyAttr}]`)];
+    liveRows.forEach(r => {
+      const k = r.getAttribute(keyAttr);
+      const ft = firstTops.get(k);
+      if (ft == null) return;
+      const dy = ft - r.getBoundingClientRect().top;
+      if (Math.abs(dy) > 0.5) {
+        r.style.transition = 'none';
+        r.style.transform = `translate3d(0, ${dy.toFixed(1)}px, 0)`;
+      }
+    });
+    void tbodyEl.offsetHeight;
+    requestAnimationFrame(() => {
+      liveRows.forEach(r => {
+        if (!r.style.transform) return;
+        r.style.transition = 'transform 0.38s cubic-bezier(0.22, 1, 0.36, 1)';
+        r.style.transform = 'translate3d(0, 0, 0)';
+        setTimeout(() => { r.style.transition = ''; r.style.transform = ''; }, 420);
       });
     });
   }
@@ -2445,10 +2515,6 @@
     };
     if (row0Evicted && !reducedMotion() && typeof disintegrateElement === 'function') {
       disintegrateElement(prevRow0, { mode: 'row', direction: 'up-right', accent: '#6b9bd2', erodeDur: 340, particleLife: 480, onEroded: applyNext });
-      return;
-    }
-    if (silent) {
-      container.innerHTML = nextHtml;
       return;
     }
     applyNext();
@@ -3176,14 +3242,27 @@
         kpis[2].dataset.countTo = String(set.fail); kpis[2].textContent = String(set.fail);
         kpis[3].textContent = todayTokText;
       }
-      if ($('usage-top5-meter')) $('usage-top5-meter').innerHTML = top5Models.map(m => `<span class="sm-seg" style="width:${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%;background:${m.color}" data-tip="${esc(m.name)} · ${m.req} 次"></span>`).join('');
-      if ($('usage-top5-list')) $('usage-top5-list').innerHTML = top5Models.map(m => {
+      const meterEl = $('usage-top5-meter');
+      if (meterEl) {
+        const curSegs = [...meterEl.querySelectorAll('.sm-seg')];
+        if (curSegs.length === top5Models.length && top5Models.length > 0) {
+          top5Models.forEach((m, idx) => {
+            curSegs[idx].style.width = `${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%`;
+            curSegs[idx].style.background = m.color;
+            curSegs[idx].dataset.tip = `${m.name} · ${m.req} 次`;
+          });
+        } else {
+          meterEl.innerHTML = top5Models.map(m => `<span class="sm-seg" style="width:${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%;background:${m.color}" data-tip="${esc(m.name)} · ${m.req} 次"></span>`).join('');
+        }
+      }
+      const top5Html = top5Models.map(m => {
         const pct = (Number(m.req || 0) / top5Denom * 100).toFixed(1);
         return `<button type="button" class="rank-item" data-usage-model="${esc(m.id)}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12.5px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
         </button>`;
       }).join('') || '<div class="muted" style="padding:18px 0;text-align:center;font-size:12px">暂无模型请求</div>';
-      if ($('usage-model-tbody')) $('usage-model-tbody').innerHTML = sortedModels.length ? sortedModels.map(m => `
+      if ($('usage-top5-list')) flipReorderGrid($('usage-top5-list'), '.rank-item[data-usage-model]', 'data-usage-model', top5Html, false);
+      const tbodyHtml = sortedModels.length ? sortedModels.map(m => `
         <tr data-usage-model="${esc(m.id)}">
           <td><b class="fade-trunc">${esc(m.name)}</b></td>
           <td class="mono ${sortKey === 'tokens' ? 'sort-col-active' : 'muted'}">${esc(fmtTok(m.tokens_raw || 0))}</td>
@@ -3193,6 +3272,7 @@
           <td class="mono muted">${m.ttft ? m.ttft + ' ms' : '—'}</td>
         </tr>
       `).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px 0">暂无模型用量记录</td></tr>';
+      if ($('usage-model-tbody')) flipReorderTableRows($('usage-model-tbody'), 'data-usage-model', tbodyHtml);
       animateCountUps($('usage-body-host'));
       refreshOverflowFades($('usage-body-host'));
       return;
@@ -3249,7 +3329,7 @@
     }).join('') || `<div style="padding:40px;text-align:center;color:var(--muted)">暂无日志记录</div>`;
 
     if (listOnly && $('logs-list-host')) {
-      $('logs-list-host').innerHTML = rowsHtml;
+      flipReorderGrid($('logs-list-host'), '.log-row[data-log-idx]', 'data-log-idx', rowsHtml, silent);
       if ($('logs-count-chip')) $('logs-count-chip').textContent = `${shown.length} 条`;
       $('view-logs').querySelectorAll('[data-log-filter]').forEach(b => b.classList.toggle('on', b.dataset.logFilter === state.logFilter));
       return;
@@ -3948,7 +4028,7 @@
     });
   }
 
-  function renderAccAddBody() {
+  function renderAccAddStageContent() {
     const tab = state.accAddTab || 'oauth';
     const freeNodes = ALL_NODES.filter(([_n, p, _u, id]) => p !== null && !state.accounts.some(a => a.nodeId === id));
     const nodePool = (freeNodes.length ? freeNodes : ALL_NODES).slice(0, 24);
@@ -3962,16 +4042,9 @@
         <b class="mono" style="font-size:10.5px;flex:none;color:${latencyColor(p)}">${p === null ? '超时' : p + 'ms'}</b>
       </button>`;
     }).join('') || '<div class="muted" style="grid-column:1/-1;font-size:12px">暂无可选节点，将使用默认出口</div>';
-    const tabsHtml = `
-      <div class="seg" style="margin-bottom:14px">
-        <button type="button" class="${tab === 'oauth' ? 'on' : ''}" data-acc-add-tab="oauth">授权登录</button>
-        <button type="button" class="${tab === 'file' ? 'on' : ''}" data-acc-add-tab="file">文件导入</button>
-      </div>
-    `;
     if (tab === 'oauth') {
       const isGlobal = state.oauthRealm === 'global';
-      return `${tabsHtml}
-        <div class="d-card" style="display:grid;gap:14px">
+      return `<div class="d-card" style="display:grid;gap:14px">
           <div class="d-card-head" style="margin-bottom:0"><span>OAuth 授权登录</span></div>
           <div>
             <div class="field-label" style="margin-bottom:6px"><span>账号域</span></div>
@@ -3996,8 +4069,7 @@
               <a href="${esc(state.oauthLink)}" target="_blank" rel="noopener" class="mono" style="font-size:11.5px;color:var(--sky);word-break:break-all;text-decoration:underline">${esc(state.oauthLink)}</a>
             </div>
           ` : ''}
-        </div>
-      `;
+        </div>`;
     }
     const isoAccounts = state.accounts.filter(a => a.s === 1 && a.uid);
     if (!Array.isArray(state.exportSelectedUids)) {
@@ -4018,7 +4090,7 @@
         ${pill('令牌隔离', 's1')}
       </label>`;
     }).join('') : '<div class="d-notice" style="margin:0">当前没有令牌隔离的账号</div>';
-    return `${tabsHtml}
+    return `<div style="display:grid;gap:12px">
       <div class="d-card" style="display:grid;gap:14px">
         <div class="d-card-head" style="margin-bottom:0"><span>本地文件导入</span></div>
         <input type="file" id="acc-file-input" accept=".json,.txt,.csv" hidden>
@@ -4043,6 +4115,17 @@
           <button type="button" class="btn-primary btn-sm" id="export-iso-zip-btn" data-action="export-isolated-zip"${selSet.size ? '' : ' disabled'}>${icon('download', 13)}打包导出 ZIP</button>
         ` : ''}
       </div>
+    </div>`;
+  }
+
+  function renderAccAddBody() {
+    const tab = state.accAddTab || 'oauth';
+    return `
+      <div class="seg" id="acc-add-seg" style="margin-bottom:14px">
+        <button type="button" class="${tab === 'oauth' ? 'on' : ''}" data-acc-add-tab="oauth">授权登录</button>
+        <button type="button" class="${tab === 'file' ? 'on' : ''}" data-acc-add-tab="file">文件导入</button>
+      </div>
+      <div class="sched-stage-wrap"><div id="acc-add-stage">${renderAccAddStageContent()}</div></div>
     `;
   }
 
@@ -4290,10 +4373,10 @@
     const totalCalls = vals.reduce((s, v) => s + Number(v || 0), 0);
     openDrawer(`${m.name} · 调用时间`, `
       <div class="drawer-stats">
-        <div class="d-stat"><span>统计窗口</span><b>${is6 ? '6 小时' : '24 小时'}</b></div>
-        <div class="d-stat"><span>窗口调用</span><b class="green">${fmt(totalCalls)} 次</b></div>
-        <div class="d-stat"><span>消耗 Token</span><b class="sky">${esc(fmtTok(m.tokens_raw || 0))}</b></div>
-        <div class="d-stat"><span>估算积分</span><b>${fmtPts(m.points || 0)}</b></div>
+        <div class="d-stat"><span>统计窗口</span><b id="usage-m-win">${is6 ? '6 小时' : '24 小时'}</b></div>
+        <div class="d-stat"><span>窗口调用</span><b class="green" id="usage-m-calls">${fmt(totalCalls)} 次</b></div>
+        <div class="d-stat"><span>消耗 Token</span><b class="sky" id="usage-m-tok">${esc(fmtTok(m.tokens_raw || 0))}</b></div>
+        <div class="d-stat"><span>估算积分</span><b id="usage-m-pts">${fmtPts(m.points || 0)}</b></div>
       </div>
       <div class="d-card">
         <div class="d-card-head">
@@ -4303,8 +4386,8 @@
             <button type="button" class="${!is6 ? 'on' : ''}" data-usage-mrange="24H:${esc(id)}">24 小时</button>
           </div>
         </div>
-        ${interactiveLineChart({ values: vals, labels: lbls, color: m.color || '#3fb97a', unit: ' 次', w: 460, h: 162, yMinZero: true })}
-        <div class="chart-axis">${axisLabels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
+        <div id="usage-m-chart-box">${interactiveLineChart({ values: vals, labels: lbls, color: m.color || '#3fb97a', unit: ' 次', w: 460, h: 162, yMinZero: true })}</div>
+        <div class="chart-axis" id="usage-m-axis">${axisLabels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
       </div>
     `, {
       avatar: esc((m.name || 'M')[0]),
@@ -4559,7 +4642,15 @@
       enterTimer = setTimeout(() => { $('view-' + key)?.classList.remove('entering'); }, 960);
     }
     $('crumb-group').textContent = META[key][0];
-    $('crumb-page').textContent = META[key][1];
+    const cp = $('crumb-page');
+    if (cp) {
+      cp.textContent = META[key][1];
+      if (changed && !reducedMotion()) {
+        cp.classList.remove('crumb-roll');
+        void cp.offsetWidth;
+        cp.classList.add('crumb-roll');
+      }
+    }
     drawMenu(changed);
     RENDERERS[key]();
     refreshOverflowFades($('view-' + key));
@@ -4652,28 +4743,29 @@
     if (ovVol) {
       const next = ovVol.dataset.ovVol;
       if (state.ovVolRange === next) return;
+      const swCls = next === '24H' ? 'switching-right' : 'switching-left';
       state.ovVolRange = next;
       persistPreferences();
       const seg = $('ov-vol-seg'), tb = $('ov-vol-tbody');
       if (seg && tb) {
         seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.ovVol === next));
         positionSegments(seg.parentElement);
-        tb.classList.remove('switching');
-        void tb.offsetWidth;
-        tb.classList.add('switching');
+        tb.classList.remove('switching-right', 'switching-left');
         const vol = USAGE_SETS[next] || USAGE_SETS['24H'];
         const buckets = Array.isArray(vol.buckets) ? vol.buckets : [];
         const maxB = Math.max(1, ...buckets.map(b => b[1] || 0));
-        tb.innerHTML = buckets.length ? buckets.map(([slot, sum, ok, fail]) => `
-          <tr>
+        tb.innerHTML = buckets.length ? buckets.map(([slot, sum, ok, fail], ri) => `
+          <tr style="--ri:${Math.min(ri, 10) * 24}ms">
             <td class="mono muted">${slot}</td>
-            <td><div class="stacked-meter thin"><span class="sm-seg" style="width:${(ok / maxB * 100).toFixed(1)}%;background:var(--accent)"></span>${fail ? `<span class="sm-seg" style="width:${(fail / maxB * 100).toFixed(1)}%;background:var(--err)"></span>` : ''}</div></td>
-            <td class="mono"><b>${sum}</b></td>
+            <td><div class="stacked-meter thin"><span class="sm-seg" style="width:${(ok / maxB * 100).toFixed(1)}%;background:var(--accent);--ri:${Math.min(ri, 10) * 24}ms"></span>${fail ? `<span class="sm-seg" style="width:${(fail / maxB * 100).toFixed(1)}%;background:var(--err);--ri:${Math.min(ri, 10) * 24 + 40}ms"></span>` : ''}</div></td>
+            <td class="mono"><b class="fx-num-roll" style="--ri:${Math.min(ri, 10) * 24}ms">${sum}</b></td>
             <td class="mono green">${ok}</td>
             <td class="mono ${fail ? 'red' : 'muted'}">${fail}</td>
           </tr>
         `).join('') : '<tr><td colspan="5" class="muted" style="text-align:center;padding:18px 0">暂无分布统计</td></tr>';
-        setTimeout(() => tb.classList.remove('switching'), 300);
+        void tb.offsetWidth;
+        if (!reducedMotion()) tb.classList.add(swCls);
+        setTimeout(() => tb.classList.remove('switching-right', 'switching-left'), 560);
       } else renderOverview();
       return;
     }
@@ -4847,7 +4939,30 @@
     }
 
     const accAddTab = e.target.closest('[data-acc-add-tab]');
-    if (accAddTab) { state.accAddTab = accAddTab.dataset.accAddTab; openAccountAddDrawer(true); return; }
+    if (accAddTab) {
+      const nextTab = accAddTab.dataset.accAddTab;
+      if (state.accAddTab === nextTab) return;
+      const dirCls = nextTab === 'file' ? 'win-slide-right' : 'win-slide-left';
+      state.accAddTab = nextTab;
+      const stage = $('acc-add-stage'), seg = $('acc-add-seg');
+      if (stage && seg) {
+        seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.accAddTab === nextTab));
+        positionSegments(seg.parentElement);
+        stage.classList.remove('win-slide-right', 'win-slide-left');
+        stage.innerHTML = renderAccAddStageContent();
+        void stage.offsetWidth;
+        if (!reducedMotion()) stage.classList.add(dirCls);
+        const footEl = $('drawer')?.querySelector('.drawer-foot');
+        if (nextTab === 'file' && !footEl && $('drawer')) {
+          $('drawer').insertAdjacentHTML('beforeend', `<div class="drawer-foot"><button class="btn-primary btn-sm" data-action="submit-acc-file">确认导入文件</button></div>`);
+        } else if (nextTab === 'oauth' && footEl) {
+          footEl.remove();
+        }
+        const hPill = $('drawer')?.querySelector('.drawer-head .pill');
+        if (hPill) hPill.textContent = nextTab === 'oauth' ? '授权登录' : '导入 / 导出';
+      } else openAccountAddDrawer(true);
+      return;
+    }
     const oauthRealmBtn = e.target.closest('[data-oauth-realm]');
     if (oauthRealmBtn) {
       state.oauthRealm = oauthRealmBtn.dataset.oauthRealm;
@@ -4865,7 +4980,32 @@
     const uMRng = e.target.closest('[data-usage-mrange]');
     if (uMRng) {
       const [rng, mid] = uMRng.dataset.usageMrange.split(':');
-      openUsageModelDrawer(mid, rng);
+      const box = $('usage-m-chart-box'), seg = $('usage-m-seg');
+      if (!box || !seg) { openUsageModelDrawer(mid, rng); return; }
+      seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.usageMrange === uMRng.dataset.usageMrange));
+      positionSegments(seg.parentElement);
+      const set = USAGE_SETS[rng] || USAGE_SETS['24H'];
+      const m = (set.models || []).find(x => x.id === mid)
+        || (USAGE_SETS['24H']?.models || []).find(x => x.id === mid)
+        || { id: mid, name: mid, req: 0, tokens_raw: 0, points: 0, color: '#3fb97a', hourly_24h: [], hourly_6h: [] };
+      const is6 = rng === '6H';
+      const vals = is6
+        ? (Array.isArray(m.hourly_6h) && m.hourly_6h.length ? m.hourly_6h : Array(6).fill(0))
+        : (Array.isArray(m.hourly_24h) && m.hourly_24h.length ? m.hourly_24h : Array(24).fill(0));
+      const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
+      const lbls = is6
+        ? Array.from({ length: vals.length }, (_, i) => `${String((curH + 24 - (vals.length - 1 - i)) % 24).padStart(2, '0')}:00`)
+        : Array.from({ length: vals.length }, (_, i) => `${String(i).padStart(2, '0')}:00`);
+      const axisLabels = is6 ? lbls : ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00'];
+      const totalCalls = vals.reduce((s, v) => s + Number(v || 0), 0);
+      if ($('usage-m-win')) $('usage-m-win').textContent = is6 ? '6 小时' : '24 小时';
+      if ($('usage-m-calls')) $('usage-m-calls').textContent = `${fmt(totalCalls)} 次`;
+      if ($('usage-m-tok')) $('usage-m-tok').textContent = fmtTok(m.tokens_raw || 0);
+      if ($('usage-m-pts')) $('usage-m-pts').textContent = fmtPts(m.points || 0);
+      if ($('usage-m-axis')) $('usage-m-axis').innerHTML = axisLabels.map(l => `<span>${esc(l)}</span>`).join('');
+      const hPill = $('drawer')?.querySelector('.drawer-head .pill');
+      if (hPill) hPill.textContent = is6 ? '6H 调用' : '24H 调用';
+      morphInteractiveLineChart(box, { values: vals, labels: lbls, color: m.color || '#3fb97a', unit: ' 次', w: 460, h: 162, yMinZero: true });
       return;
     }
     const uSort = e.target.closest('[data-usage-sort]');

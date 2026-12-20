@@ -322,16 +322,18 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 .spin-ring { width: 12px; height: 12px; border: 1.8px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 0.6s linear infinite; display: inline-block; flex-shrink: 0; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* Component-Specific Refresh Micro-Interactions (Zero layout jitter / zero translate bounce / zero blank redraw) */
-.fx-num-roll { animation: fxNumRoll 0.36s ease var(--ri, 0ms) both; }
+/* Component-Specific Refresh Micro-Interactions (GPU spatial glide / specular light sweep / spring bar expand) */
+.fx-num-roll { display: inline-block; animation: fxNumRoll 0.44s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxNumRoll {
-  0%, 100% { color: inherit; }
-  45% { color: #ffffff; }
+  0% { transform: translate3d(0, 6px, 0); color: inherit; }
+  45% { transform: translate3d(0, -1px, 0); color: #ffffff; }
+  100% { transform: translate3d(0, 0, 0); color: inherit; }
 }
-.fx-meter-rebound { animation: fxMeterRebound 0.42s ease var(--ri, 0ms) both; }
+.fx-meter-rebound { transform-origin: left center; animation: fxMeterRebound 0.52s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxMeterRebound {
-  0%, 100% { filter: brightness(1); }
-  45% { filter: brightness(1.18); }
+  0% { transform: scaleX(0.18); filter: brightness(1.18); }
+  72% { transform: scaleX(1.03); filter: brightness(1.08); }
+  100% { transform: scaleX(1); filter: brightness(1); }
 }
 /* 折线图手动刷新与切页统一从左向右扫描揭示 */
 .fx-svg-redraw {
@@ -341,39 +343,57 @@ main { margin-left: var(--side); min-height: 100vh; transition: margin-left 0.28
 svg.fx-svg-redraw {
   animation: chartSweepLTR 0.68s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both;
 }
-/* 卡片/方块无位移边框轻扫动效 */
+/* 卡片/方块斜向高光流光扫掠（Specular Light Sweep，零位移零闪白） */
 .fx-tile-sweep {
-  animation: fxTileSweep 0.42s ease var(--ri, 0ms) both;
+  position: relative;
+  overflow: hidden;
+  animation: fxTileSweep 0.54s ease var(--ri, 0ms) both;
+}
+.fx-tile-sweep::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  background: linear-gradient(108deg, transparent 22%, rgba(240, 239, 233, 0.065) 48%, rgba(240, 239, 233, 0.11) 52%, transparent 76%);
+  transform: translate3d(-120%, 0, 0);
+  animation: fxTileSweepBeam 0.62s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both;
+}
+@keyframes fxTileSweepBeam {
+  0% { transform: translate3d(-120%, 0, 0); }
+  100% { transform: translate3d(130%, 0, 0); }
 }
 @keyframes fxTileSweep {
   0%, 100% { border-color: var(--border); }
-  45% { border-color: rgba(240, 239, 233, 0.22); }
+  45% { border-color: rgba(240, 239, 233, 0.24); }
 }
-.fx-bar-spring { animation: fxBarSpring 0.38s ease var(--ri, 0ms) both; }
+.fx-bar-spring { transform-origin: left center; animation: fxBarSpring 0.48s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxBarSpring {
-  0%, 100% { filter: brightness(1); }
-  45% { filter: brightness(1.18); }
+  0% { transform: scaleX(0.14); filter: brightness(1.18); }
+  100% { transform: scaleX(1); filter: brightness(1); }
 }
-.fx-node-ping { animation: fxNodePing 0.46s ease var(--ri, 0ms) both; }
+.fx-node-ping { animation: fxNodePing 0.52s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxNodePing {
-  0%, 100% { border-color: var(--border); box-shadow: none; }
-  40% { border-color: var(--primary-bg); color: var(--ink); box-shadow: 0 0 0 2px rgba(240, 239, 233, 0.14); }
+  0% { transform: scale(0.86); border-color: var(--border); box-shadow: none; }
+  48% { transform: scale(1.08); border-color: var(--primary-bg); color: var(--ink); box-shadow: 0 0 0 2.5px rgba(240, 239, 233, 0.16); }
+  100% { transform: scale(1); border-color: var(--border); box-shadow: none; }
 }
-.fx-timeline-sweep .timeline-now { animation: fxPlayheadCal 0.46s ease var(--ri, 0ms) both; }
-.fx-timeline-sweep .timeline-fill, .fx-timeline-sweep .timeline-recover { animation: fxWinCal 0.44s ease var(--ri, 0ms) both; }
+.fx-timeline-sweep .timeline-now { animation: fxPlayheadCal 0.52s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.fx-timeline-sweep .timeline-fill, .fx-timeline-sweep .timeline-recover { animation: fxWinCal 0.58s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 @keyframes fxPlayheadCal {
-  0%, 100% { filter: brightness(1); }
-  45% { filter: brightness(1.4); }
+  0% { transform: scaleY(0.88); filter: brightness(1); }
+  45% { transform: scaleY(1.08); filter: brightness(1.45); }
+  100% { transform: scaleY(1); filter: brightness(1); }
 }
 @keyframes fxWinCal {
-  0%, 100% { filter: brightness(1); }
-  45% { filter: brightness(1.26); }
+  0% { clip-path: inset(0 100% 0 0); filter: brightness(1.22); }
+  100% { clip-path: inset(0 0% 0 0); filter: brightness(1); }
 }
-.fx-log-slide { animation: fxLogSlide 0.38s ease var(--ri, 0ms) both; }
+.fx-log-slide { animation: fxLogSlide 0.44s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
 .fx-log-slide time { animation: fxTimeFlash 0.44s ease var(--ri, 0ms) both; }
 @keyframes fxLogSlide {
-  0%, 100% { background-color: transparent; }
-  40% { background-color: rgba(255, 255, 255, 0.025); }
+  0% { transform: translate3d(-12px, 0, 0); background-color: rgba(255, 255, 255, 0.032); }
+  100% { transform: translate3d(0, 0, 0); background-color: transparent; }
 }
 @keyframes fxTimeFlash {
   0%, 100% { color: var(--muted); }
@@ -383,6 +403,12 @@ svg.fx-svg-redraw {
 @keyframes fxSetPulse {
   0%, 100% { border-color: var(--border); }
   40% { border-color: var(--border-strong); background: var(--surface-2); }
+}
+#ov-cache-arc { transition: stroke-dashoffset 0.72s cubic-bezier(0.22, 1, 0.36, 1); }
+.crumb-roll { display: inline-block; animation: crumbRollIn 0.3s cubic-bezier(0.22, 1, 0.36, 1) both; }
+@keyframes crumbRollIn {
+  0% { transform: translate3d(0, 7px, 0); }
+  100% { transform: translate3d(0, 0, 0); }
 }
 
 /* Precision Sliding Segmented Control */
@@ -994,7 +1020,7 @@ svg.fx-svg-redraw {
 .tq-row.is-disabled { background: transparent; border-color: transparent; opacity: 0.56; }
 .tq-row.is-disabled time, .tq-row.is-disabled span { color: var(--task-disabled); }
 @keyframes tqScan { 0%, 100% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } }
-.tq-row.tq-enter { opacity: 0; transform: translateY(20px); }
+.tq-row.tq-enter { transform: translate3d(0, 18px, 0) scale(0.985); }
 
 .model-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .model-card { padding: 17px; display: flex; flex-direction: column; gap: 13px; cursor: pointer; transition: border-color 0.18s, background 0.18s; }
@@ -1247,8 +1273,13 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 @keyframes drawerSwap { from { opacity: 1; transform: translateX(14px); } to { opacity: 1; transform: translateX(0); } }
 .chart-morph-in { animation: chartMorph 0.26s ease both; }
 @keyframes chartMorph { from { opacity: 1; } to { opacity: 1; } }
-.vol-tbody.switching tr { animation: volRowSlide 0.22s ease both; }
-@keyframes volRowSlide { from { filter: brightness(1.12); } to { filter: brightness(1); } }
+.vol-tbody.switching-right tr { animation: volRowSlideR 0.3s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.vol-tbody.switching-left tr { animation: volRowSlideL 0.3s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+.vol-tbody.switching-right .sm-seg,
+.vol-tbody.switching-left .sm-seg { transform-origin: left center; animation: fxBarSpring 0.46s cubic-bezier(0.22, 1, 0.36, 1) var(--ri, 0ms) both; }
+@keyframes volRowSlideR { 0% { transform: translate3d(18px, 0, 0); } 100% { transform: translate3d(0, 0, 0); } }
+@keyframes volRowSlideL { 0% { transform: translate3d(-18px, 0, 0); } 100% { transform: translate3d(0, 0, 0); } }
+@keyframes drawerTabSlide { 0% { transform: translate3d(12px, 0, 0); } 100% { transform: translate3d(0, 0, 0); } }
 .eye-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: var(--r-sm); color: var(--muted); transition: color 0.14s, background 0.14s, transform 0.18s var(--bounce); }
 .eye-btn:hover { color: var(--ink); background: var(--surface-2); }
 .eye-btn:active { transform: scale(0.88); }
@@ -1515,7 +1546,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.72); }
 .drawer-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 18px 20px; display: grid; grid-auto-rows: max-content; gap: 12px; align-content: start; }
 .drawer-scroll.push-in { animation: slideFromRight 0.34s var(--spring) both; }
 .drawer-scroll.pop-in { animation: slideFromLeft 0.34s var(--spring) both; }
-.drawer-scroll.tab-morph { animation: morphCardIn 0.32s var(--spring) both; }
+.drawer-scroll.tab-morph { animation: drawerTabSlide 0.28s cubic-bezier(0.22, 1, 0.36, 1) both; }
 .drawer-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 13px 20px; background: var(--surface); border-top: 1px solid var(--border); flex: none; }
 .d-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); padding: 14px 15px; }
 .d-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
