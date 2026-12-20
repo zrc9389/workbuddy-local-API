@@ -527,9 +527,10 @@ svg.fx-svg-redraw {
 
 .route-hero {
   margin-bottom: 16px;
+  min-height: 453px;
   background: var(--surface);
 }
-.route-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.route-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 55px; padding: 14px 18px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .route-title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; min-width: 0; overflow: hidden; white-space: nowrap; }
 .route-title-wrap h2 { font-size: 14.5px; font-weight: 600; letter-spacing: -0.015em; }
 .live-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: var(--r-sm); font: 500 11px var(--mono); color: var(--ink-2); background: var(--bg); border: 1px solid var(--border); }
@@ -541,6 +542,7 @@ svg.fx-svg-redraw {
 
 .route-stage-wrap {
   position: relative; overflow: hidden;
+  height: 236px; min-height: 236px; flex-shrink: 0;
   background-color: #0b0b0c;
   background-image: radial-gradient(circle, rgba(255, 255, 255, 0.048) 1px, transparent 1px);
   background-size: 24px 24px;
@@ -548,15 +550,17 @@ svg.fx-svg-redraw {
 .route-stage {
   position: relative; min-width: 0; width: 100%; padding: 20px 24px;
   display: grid; grid-template-columns: minmax(144px, 176px) minmax(28px, 1fr) minmax(220px, 324px) minmax(28px, 1fr) minmax(176px, 240px);
-  align-items: center; height: 236px; overflow: hidden;
+  grid-template-rows: 100%;
+  align-items: center; height: 236px; min-height: 236px; overflow: hidden;
 }
 .route-stage.is-idle {
   min-width: 0;
   height: 236px;
+  min-height: 236px;
   padding: 20px 24px;
   grid-template-columns: minmax(144px, 176px) minmax(28px, 1fr) minmax(220px, 324px) minmax(28px, 1fr) minmax(176px, 240px);
+  grid-template-rows: 100%;
 }
-.route-stage.is-idle .rt-col-gateway,
 .route-stage.is-idle .rt-col-models,
 .route-stage.is-idle .rt-col-accounts,
 .route-stage.is-idle .route-svg-layer,
@@ -619,8 +623,8 @@ svg.fx-svg-redraw {
 .rt-acc-right { text-align: right; flex: none; min-width: 58px; }
 .rt-acc-ping { display: block; font: 500 11px var(--mono); color: var(--ink-2); }
 
-.route-dock { border-top: 1px solid var(--border); background: #0c0c0d; padding: 10px 18px; min-height: 160px; height: 160px; overflow: hidden; }
-.route-dock.is-idle { border-top-color: var(--border); }
+.route-dock { border-top: 1px solid var(--border); background: #0c0c0d; padding: 10px 18px; min-height: 160px; height: 160px; flex-shrink: 0; overflow: hidden; }
+.route-dock.is-idle { border-top-color: var(--border); min-height: 160px; height: 160px; }
 .stream-feed { display: grid; gap: 4px; position: relative; overflow: hidden; }
 .stream-row {
   display: grid; grid-template-columns: 68px 66px 148px 1fr 72px 72px;

@@ -1386,11 +1386,10 @@
   };
   const clearRoutingStageIfIdle = () => {
     const stage = $('rt-stage');
-    const gwEl = $('rt-gw');
     const mEls = [...document.querySelectorAll('#rt-models-list .rt-node:not([data-eroding="1"])')];
     const aEls = [...document.querySelectorAll('#rt-accounts-list .rt-node:not([data-eroding="1"])')];
     const fEls = [...document.querySelectorAll('#rt-feed .stream-row:not([data-eroding="1"])')];
-    const hasVisibleDom = !!(stage && !stage.classList.contains('is-idle') && (mEls.length || aEls.length || fEls.length || (gwEl && gwEl.dataset.eroding !== '1')));
+    const hasVisibleDom = !!(stage && !stage.classList.contains('is-idle') && (mEls.length || aEls.length || fEls.length));
 
     state.rtFeed = [];
     state.rtFeedSig = '';
@@ -1413,14 +1412,14 @@
     if (state.rtDissolving) return;
     state.rtDissolving = true;
     const targets = [];
-    // 02 和 03 使用粒子消散后直接移除，01 网关与下方记录同步粒子消散并进入空态
+    // 空闲时仅将 02、03 与下方记录粒子消散移除，保留精简后的 01 WorkBuddy 网关方块且外框高度固定不压缩
     mEls.forEach(el => targets.push({ el, mode: 'row', accent: '#6b9bd2', remove: true }));
     aEls.forEach(el => targets.push({ el, mode: 'row', accent: '#3fb97a', remove: true }));
     fEls.forEach(el => targets.push({ el, mode: 'row', accent: '#6b9bd2', remove: true }));
-    if (gwEl && gwEl.dataset.eroding !== '1') targets.push({ el: gwEl, mode: 'card', accent: '#f0efe9', remove: false });
 
     let pending = targets.length;
     const finishOne = (el, shouldRemove) => {
+      el.classList.remove('tg-eroding');
       if (shouldRemove) el.remove();
       else { delete el.dataset.eroding; el.style.opacity = ''; el.style.maskImage = ''; el.style.webkitMaskImage = ''; }
       pending -= 1;
@@ -1640,6 +1639,7 @@
     const gwEl = $('rt-gw');
     if (gwEl && gwEl.dataset.eroding === '1') {
       delete gwEl.dataset.eroding;
+      gwEl.classList.remove('tg-eroding');
       gwEl.style.opacity = '';
       gwEl.style.maskImage = '';
       gwEl.style.webkitMaskImage = '';
