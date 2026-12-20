@@ -49,6 +49,7 @@ use crate::{
 pub const DELETION_JOURNAL_KV_KEY: &str = "deletion_journal/pending";
 
 pub const RUNTIME_KV_KEY: &str = "control/runtime_v4";
+pub const POOL_STICKY_KV_KEY: &str = "pool/sticky_v4";
 pub const MOBILE_DEVICES_KV_KEY: &str = "mobile/devices_v4";
 pub const MAX_LOGS: usize = 5000;
 pub const LOG_RETENTION_HOURS: i64 = 24;
@@ -1954,8 +1955,12 @@ impl ControlRuntime {
             } else if acc.status == "locked" || acc.status == "banned" {
                 PoolRoutingStatus::Quarantined
             } else if acc.cooldown_until.is_some_and(|u| now < u) {
-                // 含 402 硬冷却至次日 04:00 CST 与各类软冷却，未到期前一律出池
-                PoolRoutingStatus::CoolSoft
+                // 402 低额硬冷却至次日 04:00 CST 使用 CoolHard（严禁兜底），其他软冷却使用 CoolSoft（仅全池耗尽时兜底）
+                if acc.status == "low_quota" {
+                    PoolRoutingStatus::CoolHard
+                } else {
+                    PoolRoutingStatus::CoolSoft
+                }
             } else {
                 match acc.status.as_str() {
                     "healthy" | "node_timeout" | "low_quota" => PoolRoutingStatus::Healthy,
@@ -1967,7 +1972,11 @@ impl ControlRuntime {
             };
             if !acc.disabled && !acc.force_enabled && low_balance && acc.status == "healthy" {
                 acc.status = "low_quota".into();
-            } else if !acc.disabled && !low_balance && acc.status == "low_quota" {
+            } else if !acc.disabled
+                && !low_balance
+                && acc.status == "low_quota"
+                && !acc.cooldown_until.is_some_and(|u| now < u)
+            {
                 acc.status = "healthy".into();
             }
             let display = match acc.status.as_str() {
@@ -2565,6 +2574,18 @@ impl AppState {
             local_node_proxies: HashMap::new(),
         };
         runtime.sync_account_pool();
+        if runtime.pool.sticky_ttl_hours > 0 {
+            if let Ok(Some(bytes)) = store.get(POOL_STICKY_KV_KEY) {
+                if let Ok(saved) = serde_json::from_slice::<HashMap<String, (String, DateTime<Utc>)>>(&bytes) {
+                    let ttl = chrono::Duration::hours(runtime.pool.sticky_ttl_hours as i64);
+                    for (sess, (uid, at)) in saved {
+                        if now - at < ttl && runtime.pool.accounts.contains_key(&uid) {
+                            runtime.pool.sticky.insert(sess, (uid, at));
+                        }
+                    }
+                }
+            }
+        }
         runtime.record_credit_snapshot(now);
         if runtime.data.tasks.iter().all(|t| t.schedule_slots.is_empty()) {
             runtime.rebuild_schedule_slots(now);
@@ -2711,6 +2732,39 @@ impl AppState {
         self.store
             .put(MOBILE_DEVICES_KV_KEY, &bytes)
             .map_err(|e| format!("sqlite put devices: {e}"))?;
+        Ok(())
+    }
+
+    pub fn persist_sticky(&self) -> Result<(), String> {
+        let now = Utc::now();
+        let snapshot: HashMap<String, (String, DateTime<Utc>)> = {
+            let mut rt = self.runtime.write();
+            let ttl_h = rt.pool.sticky_ttl_hours;
+            if ttl_h == 0 {
+                rt.pool.sticky.clear();
+                HashMap::new()
+            } else {
+                let ttl = chrono::Duration::hours(ttl_h as i64);
+                let pool = &mut rt.pool;
+                let accs = &pool.accounts;
+                pool.sticky
+                    .retain(|_, (uid, at)| now - *at < ttl && accs.contains_key(uid));
+                let mut entries: Vec<(String, (String, DateTime<Utc>))> = pool
+                    .sticky
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if entries.len() > 2000 {
+                    entries.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+                    entries.truncate(2000);
+                }
+                entries.into_iter().collect()
+            }
+        };
+        let bytes = serde_json::to_vec(&snapshot).map_err(|e| format!("serialize sticky: {e}"))?;
+        self.store
+            .put(POOL_STICKY_KV_KEY, &bytes)
+            .map_err(|e| format!("sqlite put sticky: {e}"))?;
         Ok(())
     }
 

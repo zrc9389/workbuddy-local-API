@@ -57,10 +57,8 @@ pub struct AccountRuntime {
 }
 impl AccountRuntime {
     pub fn eligible(&self, global: bool) -> bool {
-        matches!(
-            self.routing,
-            RoutingStatus::Healthy | RoutingStatus::CoolSoft
-        ) && self.concurrency < 3
+        matches!(self.routing, RoutingStatus::Healthy)
+            && self.concurrency < 3
             && (!global || self.global_concurrency < 3)
             && (!self.credits_known || self.credits > 0 || self.free_tier)
     }
@@ -69,12 +67,13 @@ impl AccountRuntime {
             return false;
         }
         if !model.is_empty() {
-            if let Some(&until) = self.model_cooldowns.get(model) {
+            let key = model.to_ascii_lowercase();
+            if let Some(&until) = self.model_cooldowns.get(&key) {
                 if now < until {
                     return false;
                 }
             }
-            if self.low_balance_floor && self.cost_tier(model, now) == 2 {
+            if self.low_balance_floor && self.cost_tier(&key, now) == 2 {
                 return false;
             }
         }
@@ -83,7 +82,8 @@ impl AccountRuntime {
     /// 实测成本 3 级分层：0 = 实测免费，1 = 无观测（或已过期），2 = 实测收费。
     pub fn cost_tier(&self, model: &str, now: DateTime<Utc>) -> u8 {
         if !model.is_empty() {
-            if let Some(obs) = self.model_costs.get(model) {
+            let key = model.to_ascii_lowercase();
+            if let Some(obs) = self.model_costs.get(&key) {
                 if now < obs.expires_at {
                     return if obs.cost_per_1k <= 0.0 { 0 } else { 2 };
                 }
@@ -167,7 +167,7 @@ impl AccountPool {
         }
         if let Some(acc) = self.accounts.get_mut(uid) {
             acc.model_costs.insert(
-                model.to_string(),
+                model.to_ascii_lowercase(),
                 ModelCostObs {
                     cost_per_1k: cost_per_1k.max(0.0),
                     expires_at: now + Duration::hours(2),
@@ -188,7 +188,7 @@ impl AccountPool {
         }
         if let Some(acc) = self.accounts.get_mut(uid) {
             acc.model_cooldowns
-                .insert(model.to_string(), now + duration);
+                .insert(model.to_ascii_lowercase(), now + duration);
         }
     }
 
@@ -225,6 +225,7 @@ impl AccountPool {
             .filter(|a| a.eligible_for_model(req.global, model, req.now))
             .collect();
         if candidates.is_empty() {
+            let model_lc = model.to_ascii_lowercase();
             candidates = self
                 .accounts
                 .values()
@@ -232,9 +233,9 @@ impl AccountPool {
                     a.routing == RoutingStatus::CoolSoft
                         && a.concurrency < 3
                         && (!req.global || a.global_concurrency < 3)
-                        && (model.is_empty()
+                        && (model_lc.is_empty()
                             || a.model_cooldowns
-                                .get(model)
+                                .get(&model_lc)
                                 .is_none_or(|&u| req.now >= u))
                 })
                 .collect();
@@ -443,6 +444,58 @@ mod tests {
         p.accounts.get_mut("paid_acc").unwrap().low_balance_floor = true;
         assert!(!p.accounts["paid_acc"].eligible_for_model(false, "claude-sonnet", t0 + Duration::minutes(3)));
         assert!(p.accounts["paid_acc"].eligible_for_model(false, "gpt-5", t0 + Duration::minutes(3)));
+    }
+
+    #[test]
+    fn cool_soft_excluded_from_primary_and_cool_hard_never_eligible() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        let mut healthy = acct("healthy");
+        healthy.routing = RoutingStatus::Healthy;
+        let mut soft = acct("soft");
+        soft.routing = RoutingStatus::CoolSoft;
+        let mut hard = acct("hard");
+        hard.routing = RoutingStatus::CoolHard;
+        p.accounts.insert("healthy".into(), healthy);
+        p.accounts.insert("soft".into(), soft);
+        p.accounts.insert("hard".into(), hard);
+
+        // Primary pool picks strictly Healthy, never CoolSoft or CoolHard
+        for _ in 0..5 {
+            assert_eq!(
+                p.choose_for_model(
+                    None,
+                    RequestProfile { bytes: 100, global: false, now: t0 },
+                    "cn:deepseek-v4.1-flash",
+                    "cn",
+                )
+                .as_deref(),
+                Some("healthy")
+            );
+        }
+        // When Healthy is busy, fallback admits CoolSoft (never CoolHard)
+        p.accounts.get_mut("healthy").unwrap().concurrency = 3;
+        assert_eq!(
+            p.choose_for_model(
+                None,
+                RequestProfile { bytes: 100, global: false, now: t0 },
+                "cn:deepseek-v4.1-flash",
+                "cn",
+            )
+            .as_deref(),
+            Some("soft")
+        );
+        // When CoolSoft is also busy, CoolHard (e.g. 402 exhausted) is never picked
+        p.accounts.get_mut("soft").unwrap().concurrency = 3;
+        assert_eq!(
+            p.choose_for_model(
+                None,
+                RequestProfile { bytes: 100, global: false, now: t0 },
+                "cn:deepseek-v4.1-flash",
+                "cn",
+            ),
+            None
+        );
     }
 
     #[test]

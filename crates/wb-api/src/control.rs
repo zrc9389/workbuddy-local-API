@@ -4000,6 +4000,7 @@ async fn update_settings(
         };
     }
     let _ = state.persist_runtime();
+    let _ = state.persist_sticky();
     if pruned_logs > 0 {
         let _ = state.store.compact();
     }

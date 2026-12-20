@@ -244,7 +244,22 @@ async fn handle_inference(
     } else {
         None
     };
-    let session_hint = explicit_session_hint.or(derived_session);
+    let mut session_hint = explicit_session_hint.or(derived_session);
+    // 落盘大请求（> 256KB）的 inline_body 为 None；在生产真实上游模式下先读出请求体并派生稳定会话键，避免粘性会话与 prompt_cache_key 失效
+    let preloaded_payload: Option<Vec<u8>> = if !state.local_gateway_echo
+        && session_hint.is_none()
+        && ingested.spilled_to_disk
+    {
+        match load_ingested_payload(&ingested).await {
+            Ok(bytes) => {
+                session_hint = derive_conversation_seed(&bytes);
+                Some(bytes)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
 
     // FIFO fair concurrency queue via hot-swappable Tokio Semaphore (None = unlimited).
     let sem_opt = state.gateway_sem.read().clone();
@@ -319,11 +334,16 @@ async fn handle_inference(
         None => catalog_is_global || bare_model.contains("claude") || bare_model.contains("gpt"),
     };
     let realm_key = if is_global_model { "global" } else { "cn" };
-    // Choose account via AccountPool (Water-Filling + 3-tier observed cost + conditional exploration + 6004 exemption + credit floor + 12h sticky).
-    let (selected, active_count) = {
+    // 统一与 record_gateway_success / record_gateway_failure 完全一致的小写规范化模型键，确保单模型冷却与实测成本分层命中
+    let canon_model_key = format!("{realm_key}:{}", bare_model.to_ascii_lowercase());
+    // Choose account via AccountPool (Water-Filling + 3-tier observed cost + conditional exploration + 6004 exemption + credit floor + persistent sticky).
+    let (selected, active_count, sticky_dirty) = {
         let mut rt = state.runtime.write();
         rt.active_streams += 1;
         let active = rt.active_streams;
+        let prev_sticky = session_hint
+            .as_deref()
+            .and_then(|s| rt.pool.sticky.get(s).map(|(u, _)| u.clone()));
         let chosen_uid = rt.pool.choose_for_model(
             session_hint.as_deref(),
             RequestProfile {
@@ -331,9 +351,13 @@ async fn handle_inference(
                 global: is_global_model,
                 now,
             },
-            &bare_model,
+            &canon_model_key,
             realm_key,
         );
+        let sticky_dirty = session_hint.as_deref().is_some_and(|s| {
+            let cur = rt.pool.sticky.get(s).map(|(u, _)| u.as_str());
+            cur != prev_sticky.as_deref()
+        });
         if let Some(ref uid) = chosen_uid {
             if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
                 acc_rt.concurrency = acc_rt.concurrency.saturating_add(1);
@@ -344,8 +368,11 @@ async fn handle_inference(
         let acc = chosen_uid
             .as_deref()
             .and_then(|uid| rt.data.accounts.iter().find(|a| a.uid == uid).cloned());
-        (acc, active)
+        (acc, active, sticky_dirty)
     };
+    if sticky_dirty {
+        let _ = state.persist_sticky();
+    }
 
     // Acquire per-egress-key anti-concurrency guard when an account is bound to an exit node.
     let egress_permit = if let Some(ref acc) = selected {
@@ -411,12 +438,15 @@ async fn handle_inference(
                 rt.data.settings.auto_failover_retries.min(3) as usize,
             )
         };
-        let raw_payload = match load_ingested_payload(&ingested).await {
-            Ok(b) => b,
-            Err(msg) => {
-                drop(guard);
-                return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
-            }
+        let raw_payload = match preloaded_payload {
+            Some(b) => b,
+            None => match load_ingested_payload(&ingested).await {
+                Ok(b) => b,
+                Err(msg) => {
+                    drop(guard);
+                    return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
+                }
+            },
         };
 
         let mut active_acc = first_acc;
@@ -440,7 +470,7 @@ async fn handle_inference(
                     last_err = Some((None, format!("账号 {} 缺少有效访问令牌", active_acc.uid)));
                     if failover_count < max_failovers {
                         if let Some(next_acc) =
-                            pick_failover_account(&state, &active_acc.uid, is_global_model, now)
+                            pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
@@ -513,6 +543,7 @@ async fn handle_inference(
                                     &state,
                                     &active_acc.uid,
                                     is_global_model,
+                                    &canon_model_key,
                                     now,
                                 ) {
                                     failover_from = Some(active_acc.name.clone());
@@ -609,7 +640,7 @@ async fn handle_inference(
                     ) && !err_str.to_ascii_lowercase().contains("content_blocked");
                     if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
-                            pick_failover_account(&state, &active_acc.uid, is_global_model, now)
+                            pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
@@ -839,12 +870,15 @@ async fn handle_inference(
                 rt.data.settings.auto_failover_retries.min(3) as usize,
             )
         };
-        let raw_payload = match load_ingested_payload(&ingested).await {
-            Ok(b) => b,
-            Err(msg) => {
-                drop(guard);
-                return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
-            }
+        let raw_payload = match preloaded_payload {
+            Some(b) => b,
+            None => match load_ingested_payload(&ingested).await {
+                Ok(b) => b,
+                Err(msg) => {
+                    drop(guard);
+                    return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
+                }
+            },
         };
 
         let mut active_acc = first_acc.clone();
@@ -868,7 +902,7 @@ async fn handle_inference(
                     ));
                     if failover_count < max_failovers {
                         if let Some(next_acc) =
-                            pick_failover_account(&state, &active_acc.uid, is_global_model, now)
+                            pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
@@ -943,7 +977,7 @@ async fn handle_inference(
                         last_err = Some((Some(502), format!("上游流式读取异常: {err_msg}")));
                         if failover_count < max_failovers {
                             if let Some(next_acc) =
-                                pick_failover_account(&state, &active_acc.uid, is_global_model, now)
+                                pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
                             {
                                 failover_from = Some(active_acc.name.clone());
                                 active_acc = next_acc;
@@ -1055,7 +1089,7 @@ async fn handle_inference(
                     ) && !err_str.to_ascii_lowercase().contains("content_blocked");
                     if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
-                            pick_failover_account(&state, &active_acc.uid, is_global_model, now)
+                            pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
                         {
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
@@ -2251,6 +2285,7 @@ fn pick_failover_account(
     state: &AppState,
     failed_uid: &str,
     global: bool,
+    model_key: &str,
     now: chrono::DateTime<Utc>,
 ) -> Option<crate::state::ManagedAccount> {
     let mut rt = state.runtime.write();
@@ -2258,7 +2293,7 @@ fn pick_failover_account(
         .pool
         .accounts
         .values()
-        .filter(|a| a.uid != failed_uid && a.eligible(global))
+        .filter(|a| a.uid != failed_uid && a.eligible_for_model(global, model_key, now))
         .min_by(|a, b| {
             a.concurrency
                 .cmp(&b.concurrency)
@@ -2320,13 +2355,13 @@ fn record_gateway_failure(
             && crate::state::canonical_model_bucket_id(&b.model, acc_realm) == canon_model
             && b.uid == uid
     }) {
-        bucket.model = canon_model;
+        bucket.model = canon_model.clone();
         bucket.requests += 1;
         bucket.errors += 1;
     } else {
         rt.data.usage_buckets.push(UsageBucketRecord {
             slot: slot_key,
-            model: canon_model,
+            model: canon_model.clone(),
             uid: uid.to_string(),
             requests: 1,
             errors: 1,
@@ -2434,13 +2469,13 @@ fn record_gateway_failure(
     }
     if is_model_busy_14003 {
         rt.pool
-            .note_model_cooldown(uid, model_id, chrono::Duration::seconds(90), now);
+            .note_model_cooldown(uid, &canon_model, chrono::Duration::seconds(90), now);
     } else if is_model_blocked_11102 {
         rt.pool
-            .note_model_cooldown(uid, model_id, chrono::Duration::minutes(30), now);
+            .note_model_cooldown(uid, &canon_model, chrono::Duration::minutes(30), now);
     } else if is_model_6004 || is_rate_429 {
         rt.pool
-            .note_model_cooldown(uid, model_id, chrono::Duration::minutes(5), now);
+            .note_model_cooldown(uid, &canon_model, chrono::Duration::minutes(5), now);
     }
     if is_waf_403 {
         rt.waf_gate.observe_403(uid, now);
@@ -3066,6 +3101,95 @@ mod tests {
     }
 
     #[test]
+    fn spilled_payload_seed_model_cooldown_key_and_sticky_persistence() {
+        // 1. Payload > 256KB (with large tools section before messages) still yields stable session seed
+        let big_tools = "x".repeat(300 * 1024);
+        let turn1 = format!(
+            r#"{{"model":"deepseek-v4.1-flash","tools":[{{"type":"function","desc":"{big_tools}"}}],"messages":[{{"role":"system","content":"sys prompt"}},{{"role":"user","content":"hello world"}}]}}"#
+        );
+        let turn2 = format!(
+            r#"{{"model":"deepseek-v4.1-flash","tools":[{{"type":"function","desc":"{big_tools}"}}],"messages":[{{"role":"system","content":"sys prompt"}},{{"role":"user","content":"hello world"}},{{"role":"assistant","content":"hi"}},{{"role":"user","content":"next step"}}]}}"#
+        );
+        assert!(turn1.len() > INLINE_BODY_LIMIT);
+        let s1 = derive_conversation_seed(turn1.as_bytes()).expect("seed 1");
+        let s2 = derive_conversation_seed(turn2.as_bytes()).expect("seed 2");
+        assert_eq!(s1, s2);
+
+        // 2. Canonical model cooldown key matches pick_failover_account & survives sticky reload across restart
+        let dir = std::env::temp_dir().join(format!("wb-rt-fix-{}", Uuid::new_v4()));
+        let now = Utc::now();
+        {
+            let state = AppState::open(
+                dir.clone(),
+                None,
+                wb_domain::config::AppConfig::default(),
+                27864,
+            )
+            .unwrap();
+            {
+                let mut rt = state.runtime.write();
+                let a1 = crate::state::ManagedAccount::new(
+                    "u_one".into(),
+                    "Acc1".into(),
+                    wb_domain::account::AccountRealm::CnPersonal,
+                    "healthy",
+                );
+                let a2 = crate::state::ManagedAccount::new(
+                    "u_two".into(),
+                    "Acc2".into(),
+                    wb_domain::account::AccountRealm::CnPersonal,
+                    "healthy",
+                );
+                let mut a_low = crate::state::ManagedAccount::new(
+                    "u_low".into(),
+                    "AccLow".into(),
+                    wb_domain::account::AccountRealm::CnPersonal,
+                    "low_quota",
+                );
+                a_low.cooldown_until = Some(now + chrono::Duration::hours(2));
+                rt.data.accounts = vec![a1, a2, a_low];
+                rt.sync_account_pool();
+                assert_eq!(
+                    rt.pool.accounts["u_low"].routing,
+                    wb_engine::pool::RoutingStatus::CoolHard
+                );
+                rt.pool.sticky.insert(s1.clone(), ("u_one".into(), now));
+            }
+            state.persist_runtime().unwrap();
+            state.persist_sticky().unwrap();
+
+            // Failover skips u_two if u_two hits 6004 on "DeepSeek-V4.1-Flash" (stored as "cn:deepseek-v4.1-flash")
+            record_gateway_failure(
+                &state,
+                "u_two",
+                "DeepSeek-V4.1-Flash",
+                now,
+                Some(429),
+                "code 6004 model_rate_limit",
+            );
+            assert!(
+                pick_failover_account(&state, "u_one", false, "cn:deepseek-v4.1-flash", now).is_none()
+            );
+            // Exempts other model on u_two
+            assert_eq!(
+                pick_failover_account(&state, "u_one", false, "cn:glm-5.4", now).map(|a| a.uid),
+                Some("u_two".into())
+            );
+        }
+
+        // Reopen simulates restart -> sticky mapping stays intact
+        let reopened = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        assert_eq!(reopened.runtime.read().pool.sticky_uid(&s1, now), Some("u_one"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn channel_block_classifier_and_client_error_gate() {
         assert!(is_content_or_channel_blocked(Some(400), r#"HTTP 400: {"code":11128,"msg":"Illegal API invocation from an unapproved channel"}"#));
         assert!(is_content_or_channel_blocked(Some(400), "first message is not system prompt"));
@@ -3426,7 +3550,7 @@ mod tests {
             assert_eq!(acc.consecutive_fails, 0);
             assert!(acc.cooldown_until.unwrap() >= now + chrono::Duration::seconds(290));
         }
-        // 402 -> credits=0, cooldown until next CST 04:00, status low_quota when threshold > 0, routed as CoolSoft
+        // 402 -> credits=0, cooldown until next CST 04:00, status low_quota when threshold > 0, routed as CoolHard (never fallback-eligible)
         record_gateway_failure(&state, "u_402", "cn:deepseek-v4.1-flash", now, Some(402), "insufficient_quota");
         {
             let rt = state.runtime.read();
@@ -3436,7 +3560,7 @@ mod tests {
             assert_eq!(acc.cooldown_until, Some(next_cst_4am(now)));
             assert_eq!(
                 rt.pool.accounts.get("u_402").unwrap().routing,
-                wb_engine::pool::RoutingStatus::CoolSoft
+                wb_engine::pool::RoutingStatus::CoolHard
             );
         }
         // Locked account must NEVER be overwritten back to cooldown by subsequent 403/429/404/402
