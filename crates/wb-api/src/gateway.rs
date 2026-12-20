@@ -603,7 +603,10 @@ async fn handle_inference(
                         "upstream streaming request failed"
                     );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
-                    let retryable = matches!(status_opt, None | Some(401) | Some(429) | Some(500..=599));
+                    let retryable = matches!(
+                        status_opt,
+                        None | Some(401) | Some(402) | Some(403) | Some(404) | Some(429) | Some(500..=599)
+                    ) && !err_str.to_ascii_lowercase().contains("content_blocked");
                     if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
@@ -1046,7 +1049,10 @@ async fn handle_inference(
                         "upstream non-stream request failed"
                     );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
-                    let retryable = matches!(status_opt, None | Some(401) | Some(429) | Some(500..=599));
+                    let retryable = matches!(
+                        status_opt,
+                        None | Some(401) | Some(402) | Some(403) | Some(404) | Some(429) | Some(500..=599)
+                    ) && !err_str.to_ascii_lowercase().contains("content_blocked");
                     if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, now)
@@ -2357,6 +2363,10 @@ fn record_gateway_failure(
         if let Some(b) = acc.hourly_24h.get_mut(cst_hour) {
             b.failed += 1;
         }
+        // 已停用 / 已隔离 / 已封号账号绝不被后续软冷却或 402/404/403/5xx 覆写回 cooldown（防误解封）
+        if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+            return;
+        }
         // 对齐 Go v3.2.2 error_policy.go 十路径状态机 + degrade.go 连败降权
         if is_hard_credit {
             acc.credits = Some(0.0);
@@ -2382,7 +2392,9 @@ fn record_gateway_failure(
                 if acc.cooldown_until.is_none_or(|prev| until > prev) {
                     acc.cooldown_until = Some(until);
                 }
-                acc.status = "cooldown".into();
+                if acc.status != "low_quota" {
+                    acc.status = "cooldown".into();
+                }
             }
         } else if is_rate_429 {
             if soft_cd {
@@ -2390,7 +2402,9 @@ fn record_gateway_failure(
                 if acc.cooldown_until.is_none_or(|prev| until > prev) {
                     acc.cooldown_until = Some(until);
                 }
-                acc.status = "cooldown".into();
+                if acc.status != "low_quota" {
+                    acc.status = "cooldown".into();
+                }
             }
         } else if is_not_found_404 {
             // 偶发 404 固定 60s 短软冷却，不参与指数升级
@@ -2399,7 +2413,9 @@ fn record_gateway_failure(
                 if acc.cooldown_until.is_none_or(|prev| until > prev) {
                     acc.cooldown_until = Some(until);
                 }
-                acc.status = "cooldown".into();
+                if acc.status != "low_quota" {
+                    acc.status = "cooldown".into();
+                }
             }
         } else {
             // 5xx 或未知传输/服务错误：5 连败触发 5 分钟临时降权
@@ -2409,7 +2425,9 @@ fn record_gateway_failure(
                 let until = now + chrono::Duration::minutes(5);
                 if acc.cooldown_until.is_none_or(|prev| now >= prev) {
                     acc.cooldown_until = Some(until);
-                    acc.status = "cooldown".into();
+                    if acc.status != "low_quota" {
+                        acc.status = "cooldown".into();
+                    }
                 }
             }
         }
@@ -3408,7 +3426,7 @@ mod tests {
             assert_eq!(acc.consecutive_fails, 0);
             assert!(acc.cooldown_until.unwrap() >= now + chrono::Duration::seconds(290));
         }
-        // 402 -> credits=0, cooldown until next CST 04:00, status low_quota when threshold > 0
+        // 402 -> credits=0, cooldown until next CST 04:00, status low_quota when threshold > 0, routed as CoolSoft
         record_gateway_failure(&state, "u_402", "cn:deepseek-v4.1-flash", now, Some(402), "insufficient_quota");
         {
             let rt = state.runtime.read();
@@ -3416,7 +3434,25 @@ mod tests {
             assert_eq!(acc.credits, Some(0.0));
             assert_eq!(acc.status, "low_quota");
             assert_eq!(acc.cooldown_until, Some(next_cst_4am(now)));
+            assert_eq!(
+                rt.pool.accounts.get("u_402").unwrap().routing,
+                wb_engine::pool::RoutingStatus::CoolSoft
+            );
         }
+        // Locked account must NEVER be overwritten back to cooldown by subsequent 403/429/404/402
+        record_gateway_failure(&state, "u_12153", "cn:deepseek-v4.1-flash", now, Some(403), "waf blocked");
+        record_gateway_failure(&state, "u_12153", "cn:deepseek-v4.1-flash", now, Some(429), "rate limited");
+        record_gateway_failure(&state, "u_12153", "cn:deepseek-v4.1-flash", now, Some(402), "insufficient_quota");
+        assert_eq!(
+            state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_12153").unwrap().status,
+            "locked"
+        );
+        // Transient 404/429 must NOT overwrite a 402 low_quota account's status
+        record_gateway_failure(&state, "u_402", "cn:deepseek-v4.1-flash", now, Some(404), "not found");
+        assert_eq!(
+            state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_402").unwrap().status,
+            "low_quota"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

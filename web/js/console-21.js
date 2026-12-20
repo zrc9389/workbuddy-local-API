@@ -703,41 +703,41 @@
     // 仅在手动刷新与切页时触发统一从左向右扫描揭示，与卡片定向扫掠动效
     if (id === 'view-overview') {
       pulseCls(viewEl.querySelectorAll('.kpi-val, .chart-legend b'), 'fx-num-roll', 36, 520);
-      pulseCls(viewEl.querySelectorAll('.kpi-card, .chart-card'), 'fx-tile-sweep', 32, 520);
-      pulseCls(viewEl.querySelectorAll('#chart-sys, #chart-net'), 'fx-svg-redraw', 60, 740);
+      pulseCls(viewEl.querySelectorAll('.kpi-card, .chart-card'), 'fx-tile-sweep', 32, 660);
+      pulseCls(viewEl.querySelectorAll('#chart-sys, #chart-net'), 'fx-svg-redraw', 60, 760);
       pulseCls(viewEl.querySelectorAll('#ov-vol-tbody tr'), 'fx-log-slide', 26, 540);
     } else if (id === 'view-tasks') {
       pulseCls(viewEl.querySelectorAll('.health-box strong'), 'fx-num-roll', 42, 520);
-      pulseCls(viewEl.querySelectorAll('.task-card, .task-queue-win'), 'fx-tile-sweep', 34, 560);
+      pulseCls(viewEl.querySelectorAll('.task-card, .task-queue-win'), 'fx-tile-sweep', 34, 660);
       pulseCls(viewEl.querySelectorAll('.timeline-track'), 'fx-timeline-sweep', 50, 740);
     } else if (id === 'view-people') {
-      pulseCls(viewEl.querySelectorAll('.acc-card'), 'fx-tile-sweep', 26, 520);
+      pulseCls(viewEl.querySelectorAll('.acc-card'), 'fx-tile-sweep', 26, 660);
       pulseCls(viewEl.querySelectorAll('.acc-card .meter > i'), 'fx-meter-rebound', 34, 660);
-      pulseCls(viewEl.querySelectorAll('.acc-card .acc-bal-top b, .acc-card .acc-counts b'), 'fx-num-roll', 20, 480);
+      pulseCls(viewEl.querySelectorAll('.acc-card .acc-bal-top b, .acc-card .acc-counts b'), 'fx-num-roll', 20, 500);
     } else if (id === 'view-exit') {
-      pulseCls(viewEl.querySelectorAll('.node-card'), 'fx-tile-sweep', 22, 500);
+      pulseCls(viewEl.querySelectorAll('.node-card'), 'fx-tile-sweep', 22, 660);
       pulseCls(viewEl.querySelectorAll('.node-card .node-flag'), 'fx-node-ping', 32, 660);
       pulseCls(viewEl.querySelectorAll('.node-card .stacked-meter .sm-seg'), 'fx-meter-rebound', 32, 660);
-      pulseCls(viewEl.querySelectorAll('.node-card b.mono'), 'fx-num-roll', 28, 480);
+      pulseCls(viewEl.querySelectorAll('.node-card b.mono'), 'fx-num-roll', 28, 500);
     } else if (id === 'view-box') {
-      pulseCls(viewEl.querySelectorAll('.model-card'), 'fx-tile-sweep', 30, 520);
+      pulseCls(viewEl.querySelectorAll('.model-card'), 'fx-tile-sweep', 30, 660);
       pulseCls(viewEl.querySelectorAll('.model-card .model-mark'), 'fx-node-ping', 40, 660);
-      pulseCls(viewEl.querySelectorAll('.model-card svg'), 'fx-svg-redraw', 50, 740);
+      pulseCls(viewEl.querySelectorAll('.model-card svg'), 'fx-svg-redraw', 50, 760);
     } else if (id === 'view-pie') {
       animateCountUps(viewEl);
-      pulseCls(viewEl.querySelectorAll('#pts-hero-chart-box svg'), 'fx-svg-redraw', 0, 740);
-      pulseCls(viewEl.querySelectorAll('.pts-acc-card'), 'fx-tile-sweep', 28, 520);
+      pulseCls(viewEl.querySelectorAll('#pts-hero-chart-box svg'), 'fx-svg-redraw', 0, 760);
+      pulseCls(viewEl.querySelectorAll('.pts-acc-card'), 'fx-tile-sweep', 28, 660);
       pulseCls(viewEl.querySelectorAll('.stacked-meter .sm-seg'), 'fx-meter-rebound', 24, 660);
-      pulseCls(viewEl.querySelectorAll('.pts-card-val'), 'fx-num-roll', 30, 480);
+      pulseCls(viewEl.querySelectorAll('.pts-card-val'), 'fx-num-roll', 30, 500);
     } else if (id === 'view-bar') {
       animateCountUps(viewEl);
-      pulseCls(viewEl.querySelectorAll('#usage-trend-chart-box svg'), 'fx-svg-redraw', 50, 740);
+      pulseCls(viewEl.querySelectorAll('#usage-trend-chart-box svg'), 'fx-svg-redraw', 50, 760);
       pulseCls(viewEl.querySelectorAll('.meter > i, .stacked-meter .sm-seg'), 'fx-meter-rebound', 28, 660);
-      pulseCls(viewEl.querySelectorAll('.kpi-val'), 'fx-num-roll', 34, 480);
+      pulseCls(viewEl.querySelectorAll('.kpi-val'), 'fx-num-roll', 34, 500);
     } else if (id === 'view-logs') {
       pulseCls(viewEl.querySelectorAll('.log-row'), 'fx-log-slide', 32, 560);
     } else if (id === 'view-settings') {
-      pulseCls(viewEl.querySelectorAll('.limit-tile, .set-card'), 'fx-tile-sweep', 28, 520);
+      pulseCls(viewEl.querySelectorAll('.limit-tile, .set-card'), 'fx-tile-sweep', 28, 660);
     }
   }
 
@@ -2846,7 +2846,10 @@
       flipReorderGrid($('acc-grid-host'), '.acc-card[data-acc-card]', 'data-acc-card', cardsHtml, silent);
       const sortBtn = $('acc-sort-btn');
       if (sortBtn) {
-        sortBtn.innerHTML = `${icon('sort', 14)}${state.accSort === 'credit' ? (state.accDir === 1 ? '积分升序' : '积分降序') : '按积分'}`;
+        const lbl = $('acc-sort-label');
+        const nextTxt = state.accSort === 'credit' ? (state.accDir === 1 ? '积分升序' : '积分降序') : '按积分';
+        if (lbl) lbl.textContent = nextTxt;
+        else sortBtn.innerHTML = `${icon('sort', 14)}<span id="acc-sort-label">${nextTxt}</span>`;
         sortBtn.classList.toggle('sort-ico-rev', state.accSort === 'credit' && state.accDir === 1);
       }
       $('view-people').querySelectorAll('[data-acc-filter]').forEach(b => b.classList.toggle('on', b.dataset.accFilter === state.accFilter));
@@ -2873,7 +2876,7 @@
         </div>
         <div class="toolbar-right">
           <label class="search-box">${icon('find', 14)}<input id="acc-search" type="search" value="${esc(state.accQuery)}" placeholder="搜索账号或节点"></label>
-          <button class="btn" id="acc-sort-btn" data-action="acc-sort">${icon('sort', 14)}${state.accSort === 'credit' ? (state.accDir === 1 ? '积分升序' : '积分降序') : '按积分'}</button>
+          <button class="btn${state.accSort === 'credit' && state.accDir === 1 ? ' sort-ico-rev' : ''}" id="acc-sort-btn" data-action="acc-sort">${icon('sort', 14)}<span id="acc-sort-label">${state.accSort === 'credit' ? (state.accDir === 1 ? '积分升序' : '积分降序') : '按积分'}</span></button>
         </div>
       </div>
 
@@ -4920,49 +4923,6 @@
     }
     const pa = e.target.closest('[data-pkg-acc]');
     if (pa) { openPackageDrawer(+pa.dataset.pkgAcc); return; }
-    const pdr = e.target.closest('[data-pts-drange]');
-    if (pdr) {
-      const [rng, idxRaw] = pdr.dataset.ptsDrange.split(':');
-      const idx = +idxRaw;
-      if (state.ptsDrawerRange === rng) return;
-      state.ptsDrawerRange = rng;
-      persistPreferences();
-      const a = getAcc(idx);
-      const box = $('pts-drawer-chart-box');
-      const seg = $('pts-drawer-seg');
-      if (!a || !box || !seg) { openPackageDrawer(idx); return; }
-      seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.ptsDrange === pdr.dataset.ptsDrange));
-      positionSegments(seg.parentElement);
-      const is30 = rng === '30D';
-      const rawVals = is30
-        ? (Array.isArray(a.hist30) && a.hist30.length >= 2 ? a.hist30 : a.hist7)
-        : a.hist7;
-      const hasHist = Array.isArray(rawVals) && rawVals.length >= 2;
-      const lbls = hasHist ? rawVals.map((_, k) => k === rawVals.length - 1 ? '今日' : `D-${rawVals.length - 1 - k}`) : ['今日'];
-      const lineColor = a.credit === null ? '#7a8396' : (!hasHist || rawVals.at(-1) >= rawVals[0]) ? '#3fb97a' : '#e09145';
-      const deltaVal = hasHist ? rawVals.at(-1) - rawVals[0] : 0;
-      const peakVal = hasHist ? Math.max(...rawVals) : (a.credit ?? 0);
-      if ($('pts-d-delta')) {
-        $('pts-d-delta').className = deltaVal >= 0 ? 'green' : 'amber';
-        $('pts-d-delta').textContent = hasHist ? (deltaVal >= 0 ? '+' : '') + fmt(deltaVal) : '—';
-      }
-      if ($('pts-d-peak')) $('pts-d-peak').textContent = hasHist || a.credit !== null ? fmt(peakVal) : '—';
-      if ($('pts-d-axis')) {
-        $('pts-d-axis').innerHTML = hasHist
-          ? (is30 ? '<span>30天</span><span>20天</span><span>14天</span><span>7天</span><span>3天</span><span>1天</span>' : `<span>${lbls[0]}</span><span>${lbls[Math.floor(lbls.length / 2)]}</span><span>${lbls.at(-1)}</span>`)
-          : '';
-      }
-      morphInteractiveLineChart(box, {
-        values: hasHist ? rawVals : [],
-        labels: lbls,
-        color: lineColor,
-        unit: ' 积分',
-        w: 460,
-        h: 162,
-        emptyText: '<div class="muted" style="padding:28px 0;text-align:center;font-size:12px">暂无足够历史余额轨迹</div>'
-      });
-      return;
-    }
 
     const accAddTab = e.target.closest('[data-acc-add-tab]');
     if (accAddTab) {

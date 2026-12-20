@@ -1885,6 +1885,8 @@ impl ControlRuntime {
                 acc.status = "healthy".into();
                 acc.cooldown_until = None;
                 acc.session_dead_streak = 0;
+            } else if acc.status == "low_quota" && acc.cooldown_until.is_some_and(|u| now >= u) {
+                acc.cooldown_until = None;
             } else if acc.status == "healthy" && acc.cooldown_until.is_some() {
                 acc.cooldown_until = None;
             }
@@ -1898,6 +1900,11 @@ impl ControlRuntime {
                 PoolRoutingStatus::Disabled
             } else if acc.force_enabled {
                 PoolRoutingStatus::Healthy
+            } else if acc.status == "locked" || acc.status == "banned" {
+                PoolRoutingStatus::Quarantined
+            } else if acc.cooldown_until.is_some_and(|u| now < u) {
+                // 含 402 硬冷却至次日 04:00 CST 与各类软冷却，未到期前一律出池
+                PoolRoutingStatus::CoolSoft
             } else {
                 match acc.status.as_str() {
                     "healthy" | "node_timeout" | "low_quota" => PoolRoutingStatus::Healthy,
