@@ -149,7 +149,6 @@
       tlsConfirm: false,
       devices: []
     },
-    rtProtocol: 'OpenAI',
     rtPlaying: true,
     rtMode: 'normal',
     rtActiveCount: 0,
@@ -177,7 +176,6 @@
     prefSaveTimer = setTimeout(() => {
       window.WB_BRIDGE.savePreferences({
         hideTimeoutNodes: !!state.hideTimeoutNodes,
-        rtProtocol: state.rtProtocol,
         accSort: state.accSort,
         accDir: state.accDir,
         ovVolRange: state.ovVolRange,
@@ -383,7 +381,6 @@
       if (snap.preferences?.preferences && typeof snap.preferences.preferences === 'object') {
         const pf = snap.preferences.preferences;
         if (typeof pf.hideTimeoutNodes === 'boolean') state.hideTimeoutNodes = pf.hideTimeoutNodes;
-        if (pf.rtProtocol === 'OpenAI' || pf.rtProtocol === 'Claude') state.rtProtocol = pf.rtProtocol;
         if (pf.accSort === 'id' || pf.accSort === 'credit') state.accSort = pf.accSort;
         if (pf.accDir === 1 || pf.accDir === -1) state.accDir = pf.accDir;
         if (pf.ovVolRange === '6H' || pf.ovVolRange === '24H') state.ovVolRange = pf.ovVolRange;
@@ -964,18 +961,6 @@
     document.body.appendChild(r);
     setTimeout(() => r.remove(), 700);
   }
-  function bindTiltCards(root = document) {
-    if (reducedMotion()) return;
-    root.querySelectorAll('.tilt-card').forEach(card => {
-      card.onmousemove = e => {
-        const r = card.getBoundingClientRect();
-        const rx = ((e.clientY - r.top) / r.height - 0.5) * -4.5;
-        const ry = ((e.clientX - r.left) / r.width - 0.5) * 5.5;
-        card.style.transform = `perspective(760px) rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg) translateY(-2px)`;
-      };
-      card.onmouseleave = () => { card.style.transform = ''; };
-    });
-  }
   function positionSubnav(root = document) {
     const nav = root.querySelector('.settings-subnav');
     if (!nav) return;
@@ -1373,10 +1358,18 @@
      4. REAL-TIME SSE ROUTING TOPOLOGY (IDLE GATEWAY ONLY / LIVE EXPAND)
      ======================================================================== */
   const MAX_RT_COL_ITEMS = 4;
-  // 缓存最近 4 条真实调用事件，避免空闲过期后路由图与网关行变得过空
-  const filterFreshLiveRoutingEvents = (events) => {
+  const LIVE_ROUTE_TTL_MS = 20 * 1000;
+  let rtIdleTimer = null;
+  // 严格实时显示：仅保留并发中或近 20 秒内真实调用（最多 4 条），空闲后触发粒子消散
+  const filterFreshLiveRoutingEvents = (events, activeStreams = 0) => {
     if (!Array.isArray(events)) return [];
-    return events.filter(ev => ev && ev.live === true).slice(0, MAX_RT_COL_ITEMS);
+    const nowMs = Date.now();
+    return events.filter(ev => {
+      if (!ev || ev.live !== true) return false;
+      if (activeStreams > 0) return true;
+      const ts = ev.time ? Date.parse(ev.time) : NaN;
+      return Number.isFinite(ts) && (nowMs - ts) <= LIVE_ROUTE_TTL_MS;
+    }).slice(0, MAX_RT_COL_ITEMS);
   };
   const clearRoutingStageIfIdle = () => {
     const stage = $('rt-stage');
@@ -1666,11 +1659,13 @@
       <svg class="route-svg-layer" id="rt-svg"></svg>
       <div class="rt-col rt-col-gateway">
         <div class="rt-col-label"><span>01 接入层</span></div>
-        <div class="rt-node" id="rt-gw">
-          <div class="rt-gw-head">
-            <b>WorkBuddy 网关</b>
+        <div class="rt-col-list rt-gw-slot">
+          <div class="rt-node" id="rt-gw">
+            <div class="rt-gw-head">
+              <b>WorkBuddy 网关</b>
+            </div>
+            <span class="port port-r" id="port-gw-out"></span>
           </div>
-          <span class="port port-r" id="port-gw-out"></span>
         </div>
       </div>
 
@@ -1893,6 +1888,10 @@
     const row = formatRoutingRow(ev);
     state.rtFeed.unshift(row);
     if (state.rtFeed.length > 4) state.rtFeed.length = 4;
+    clearTimeout(rtIdleTimer);
+    rtIdleTimer = setTimeout(() => {
+      if (state.rtActiveCount === 0) clearRoutingStageIfIdle();
+    }, LIVE_ROUTE_TTL_MS + 400);
 
     if (state.page !== 'overview' || state.ovTab !== 'core') return;
     syncRoutingIdleState();
@@ -2180,7 +2179,6 @@
 
     positionSegments($('view-overview'));
     animateCountUps($('view-overview'));
-    bindTiltCards($('view-overview'));
     renderRoutingTopology();
     startRoutingEngine();
     renderHostCharts();
@@ -2336,17 +2334,17 @@
       }
     });
     const liveEls = [...hostEl.querySelectorAll(itemSelector)];
-    liveEls.forEach((el, idx) => {
+    liveEls.forEach(el => {
       if (typeof el.animate !== 'function') return;
       const k = el.getAttribute(keyAttr);
       if (enteringSet.has(k)) {
-        const delay = Math.min(idx, 8) * 12;
+        // 无透明度闪烁、无缩放跳变、无行间错峰撕裂：统一纯位移动画曲线
         el._flipAnim = el.animate(
           [
             { transform: 'translate3d(0, 18px, 0)' },
             { transform: 'translate3d(0, 0, 0)' }
           ],
-          { duration: 340, delay, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }
+          { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
         );
         el._flipAnim.onfinish = () => { el._flipAnim = null; };
         el._flipAnim.oncancel = () => { el._flipAnim = null; };
@@ -2363,7 +2361,7 @@
             { transform: `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)` },
             { transform: 'translate3d(0, 0, 0)' }
           ],
-          { duration: 340, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+          { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
         );
         el._flipAnim.onfinish = () => { el._flipAnim = null; };
         el._flipAnim.oncancel = () => { el._flipAnim = null; };
@@ -3559,6 +3557,7 @@
       const host = $('logs-list-host');
       const clearLogGhosts = () => {
         host.querySelectorAll('[data-log-ghost="1"]').forEach(g => g.remove());
+        host.style.minHeight = '';
         host.querySelectorAll('.log-row').forEach(r => {
           if (r._logAnim) { try { r._logAnim.cancel(); } catch {} r._logAnim = null; }
           if (r._flipAnim) { try { r._flipAnim.cancel(); } catch {} r._flipAnim = null; }
@@ -3566,6 +3565,7 @@
       };
       if ((animKind === 'filter' || animKind === 'page-next' || animKind === 'page-prev') && !silent && !reducedMotion()) {
         clearLogGhosts();
+        const prevH = host.offsetHeight;
         const prevEls = [...host.querySelectorAll('.log-row[data-log-idx]')];
         const prevMeta = prevEls.map(el => ({
           k: el.getAttribute('data-log-idx'),
@@ -3575,11 +3575,12 @@
         }));
         const prevTopMap = new Map(prevMeta.map(m => [m.k, m.top]));
         host.innerHTML = rowsHtml;
+        if (prevH > host.offsetHeight) host.style.minHeight = `${prevH}px`;
         const newEls = [...host.querySelectorAll('.log-row[data-log-idx]')];
         const nextKeySet = new Set(newEls.map(el => el.getAttribute('data-log-idx')));
 
         const ghostLayer = document.createElement('div');
-        ghostLayer.className = 'log-ghost-layer';
+        ghostLayer.className = animKind === 'filter' ? 'log-ghost-layer' : 'log-ghost-layer is-top';
         ghostLayer.setAttribute('data-log-ghost', '1');
         let maxExitMs = 0;
 
@@ -3593,20 +3594,20 @@
             gEl.style.top = `${m.top}px`;
             gEl.style.height = `${m.height}px`;
             ghostLayer.appendChild(gEl);
-            const dur = 260;
+            const dur = 280;
             maxExitMs = Math.max(maxExitMs, dur);
             if (typeof gEl.animate === 'function') {
               gEl.animate(
                 [
                   { transform: 'translate3d(0, 0, 0)', opacity: 1 },
-                  { transform: 'translate3d(0, 44px, 0)', opacity: 0 }
+                  { transform: 'translate3d(0, 46px, 0)', opacity: 0 }
                 ],
                 { duration: dur, easing: 'cubic-bezier(0.32, 0, 0.67, 0)', fill: 'forwards' }
               );
             }
           });
           if (ghostLayer.children.length) host.appendChild(ghostLayer);
-          newEls.forEach((el, idx) => {
+          newEls.forEach(el => {
             if (typeof el.animate !== 'function') return;
             const k = el.getAttribute('data-log-idx');
             if (prevTopMap.has(k)) {
@@ -3625,10 +3626,10 @@
             } else {
               el._logAnim = el.animate(
                 [
-                  { transform: 'translate3d(0, 30px, 0)' },
+                  { transform: 'translate3d(0, 32px, 0)' },
                   { transform: 'translate3d(0, 0, 0)' }
                 ],
-                { duration: 300, delay: Math.min(idx, 12) * 10, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }
+                { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
               );
               el._logAnim.onfinish = () => { el._logAnim = null; };
               el._logAnim.oncancel = () => { el._logAnim = null; };
@@ -3636,13 +3637,13 @@
           });
         } else {
           const isNext = animKind === 'page-next';
-          const rowDur = 210;
-          const stepOut = prevMeta.length > 1 ? Math.min(18, 220 / (prevMeta.length - 1)) : 0;
-          const stepIn = newEls.length > 1 ? Math.min(18, 220 / (newEls.length - 1)) : 0;
-          // 顶部抽走到仅剩约 1/3 时，下一页按同向顺序跟进滑入
+          const rowDur = 250;
+          const stepOut = prevMeta.length > 1 ? Math.min(22, 320 / (prevMeta.length - 1)) : 0;
+          const stepIn = newEls.length > 1 ? Math.min(22, 320 / (newEls.length - 1)) : 0;
+          // 顶部抽走到仅剩约 1/3 时，下一页按同向顺序跟进滑入（反切完全反向）
           const enterBase = Math.round(rowDur * 0.66);
-          const outX = isNext ? -56 : 56;
-          const inX = isNext ? 56 : -56;
+          const outX = isNext ? -84 : 84;
+          const inX = isNext ? 84 : -84;
 
           prevMeta.forEach((m, i) => {
             const w = document.createElement('div');
@@ -3668,6 +3669,7 @@
           newEls.forEach((el, i) => {
             if (typeof el.animate !== 'function') return;
             const delay = Math.round(enterBase + (isNext ? i : (newEls.length - 1 - i)) * stepIn);
+            maxExitMs = Math.max(maxExitMs, delay + rowDur);
             el._logAnim = el.animate(
               [
                 { transform: `translate3d(${inX}px, 0, 0)`, opacity: 0 },
@@ -3680,7 +3682,12 @@
           });
         }
         if (ghostLayer.isConnected) {
-          setTimeout(() => { if (ghostLayer.isConnected) ghostLayer.remove(); }, maxExitMs + 60);
+          setTimeout(() => {
+            if (ghostLayer.isConnected) ghostLayer.remove();
+            if (host.isConnected && !host.querySelector('[data-log-ghost="1"]')) host.style.minHeight = '';
+          }, maxExitMs + 60);
+        } else {
+          host.style.minHeight = '';
         }
       } else {
         clearLogGhosts();
@@ -5233,13 +5240,6 @@
       } else renderOverview();
       return;
     }
-    const rtProto = e.target.closest('[data-rt-proto]');
-    if (rtProto) { state.rtProtocol = rtProto.dataset.rtProto; persistPreferences(); renderRoutingTopology(); sonner(`已切换接入协议：${state.rtProtocol}`); return; }
-    if (e.target.closest('[data-copy-ep]')) {
-      const txt = $('rt-ep-text')?.textContent || `${location.origin}/v1`;
-      navigator.clipboard?.writeText(txt).then(() => sonner('已复制接口地址')).catch(() => sonner(txt));
-      return;
-    }
 
     const accF = e.target.closest('[data-acc-filter]');
     if (accF) {
@@ -5589,8 +5589,6 @@
       if (state.logPage !== prevPage) renderLogs(true, false, state.logPage > prevPage ? 'page-next' : 'page-prev');
       return;
     }
-    const lc = e.target.closest('[data-log-cat]');
-    if (lc) { if (state.logCat === lc.dataset.logCat) return; state.logCat = lc.dataset.logCat; renderLogs(true, true); return; }
     const lr = e.target.closest('[data-log-idx]');
     if (lr) { openLogDrawer(+lr.dataset.logIdx); return; }
     const st = e.target.closest('[data-set-tab]');
@@ -5609,8 +5607,6 @@
       syncSettingsDirtyUi();
       return;
     }
-    const sp = e.target.closest('[data-set-preset]');
-    if (sp) { state.settings.threshold = +sp.dataset.setPreset; renderSettings(); syncSettingsDirtyUi(); sonner(`退池阈值已预设为 ${state.settings.threshold} 积分`); return; }
     const rd = e.target.closest('[data-revoke-dev]');
     if (rd) { revokeDeviceWithParticles(rd.dataset.revokeDev, rd); return; }
     const sv = e.target.closest('[data-sel-ver]');

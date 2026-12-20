@@ -40,6 +40,7 @@ use crate::{
 
 /// 实时路由活跃事件保留窗口（秒）：无活跃流且超过该时间未调用时视为空闲，绝不挂满历史账号。
 const MAX_CACHED_LIVE_ROUTES: usize = 4;
+const LIVE_ROUTE_TTL_SECS: i64 = 20;
 
 const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 
@@ -74,7 +75,6 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/login/poll", get(oauth_poll))
         // Egress / Nodes / Subscriptions
         .route("/panel/api/egress", get(get_egress))
-        .route("/panel/api/egress/probe", post(probe_egress_public_ips))
         .route("/panel/api/egress/test", post(test_all_nodes))
         .route("/panel/api/egress/nodes/import", post(import_node))
         .route("/panel/api/egress/nodes/{id}/test", post(test_node))
@@ -91,11 +91,9 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         // Models & Policy
         .route("/panel/api/models", get(get_models))
         .route("/panel/api/models/refresh", post(refresh_models))
-        .route("/panel/api/models/{id}/probe", post(probe_model))
         .route("/panel/api/model_policy", get(get_model_policy).post(update_model_policy))
-        // Credits / Usage / Logs
+        // Credits & Logs
         .route("/panel/api/credits/history", get(get_credit_history))
-        .route("/panel/api/usage", get(get_usage))
         .route("/panel/api/logs", get(get_logs))
         // Settings & Preferences
         .route(
@@ -486,7 +484,7 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .data
         .recent_routing_events
         .iter()
-        .filter(|e| e.live)
+        .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
         .take(MAX_CACHED_LIVE_ROUTES)
         .cloned()
         .collect();
@@ -1884,70 +1882,6 @@ async fn get_egress(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "tx_bytes": stats.total.bytes_up,
             "rx_bytes": stats.total.bytes_down
         }
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize, Default)]
-struct ProbeEgressReq {
-    #[serde(default)]
-    uid: Option<String>,
-    #[serde(default)]
-    force: bool,
-}
-
-async fn probe_egress_public_ips(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Option<Json<ProbeEgressReq>>,
-) -> Response {
-    if let Err(e) = require_csrf(&state, &headers) {
-        return e;
-    }
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let targets: Vec<(String, Option<String>, Option<String>, bool)> = {
-        let rt = state.runtime.read();
-        rt.data
-            .accounts
-            .iter()
-            .filter(|a| req.uid.as_deref().is_none_or(|u| u == a.uid))
-            .map(|a| {
-                let bound = a
-                    .node_id
-                    .as_deref()
-                    .and_then(|nid| rt.data.nodes.iter().find(|n| n.id == nid));
-                let missing = a.node_id.is_some() && bound.is_none();
-                let name = bound
-                    .map(|n| n.name.clone())
-                    .or_else(|| (!a.node_name.is_empty()).then(|| a.node_name.clone()));
-                let uri = bound
-                    .map(|n| n.uri.clone())
-                    .or_else(|| a.proxy_url.clone());
-                (a.uid.clone(), uri, name, missing)
-            })
-            .collect()
-    };
-    let mut handles = Vec::with_capacity(targets.len());
-    for (uid, uri, bname, missing) in targets {
-        let svc = state.egress_probe.clone();
-        let force = req.force;
-        handles.push(tokio::spawn(async move {
-            svc.probe_account(&uid, uri.as_deref(), bname, missing, force)
-                .await
-        }));
-    }
-    for h in handles {
-        let _ = h.await;
-    }
-    let matrix = {
-        let rt = state.runtime.read();
-        state
-            .egress_probe
-            .build_matrix(&rt.data.accounts, &rt.data.nodes, Utc::now())
-    };
-    Json(json!({
-        "ok": true,
-        "egress_matrix": matrix
     }))
     .into_response()
 }
@@ -3654,19 +3588,6 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     })
 }
 
-async fn get_usage(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(q): Query<RangeQuery>,
-) -> Response {
-    if let Err(e) = require_session(&state, &headers) {
-        return e;
-    }
-    let range = q.range.as_deref().unwrap_or("24H");
-    let rt = state.runtime.read();
-    Json(build_usage_view(&rt.data, range)).into_response()
-}
-
 async fn get_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_session(&state, &headers) {
         return e;
@@ -3709,92 +3630,6 @@ async fn get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     }
     let rt = state.runtime.read();
     Json(serde_json::to_value(&rt.data.settings).unwrap_or_default()).into_response()
-}
-
-/// 无界面兼容接口：执行单模型轻量健康探针。
-async fn probe_model(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(e) = require_csrf(&state, &headers) {
-        return e;
-    }
-    let now = Utc::now();
-    let payload = {
-        let rt = state.runtime.read();
-        let Some(model) = rt.data.models.iter().find(|m| m.id == id).cloned() else {
-            return json_err(StatusCode::NOT_FOUND, "模型不存在");
-        };
-        let target_global = model.realm.eq_ignore_ascii_case("GLOBAL");
-        let avail_accs = rt
-            .data
-            .accounts
-            .iter()
-            .filter(|a| {
-                !a.disabled
-                    && (a.status == "healthy" || a.force_enabled)
-                    && (if target_global {
-                        a.realm == AccountRealm::Global
-                    } else {
-                        a.realm != AccountRealm::Global
-                    })
-            })
-            .count();
-        let mut req_sum = 0u64;
-        let mut err_sum = 0u64;
-        let mut lat_sum = 0u64;
-        let mut lat_cnt = 0u64;
-        for b in &rt.data.usage_buckets {
-            if b.model == id {
-                req_sum += b.requests;
-                err_sum += b.errors;
-                lat_sum += b.latency_sum_ms;
-                lat_cnt += b.latency_count;
-            }
-        }
-        let avg_latency = if lat_cnt > 0 {
-            lat_sum / lat_cnt
-        } else if !model.trend.is_empty() {
-            model.trend.iter().sum::<u64>() / model.trend.len() as u64
-        } else {
-            model.ttft
-        };
-        let success_rate = if req_sum > 0 {
-            (((req_sum.saturating_sub(err_sum)) as f64 / req_sum as f64) * 1000.0).round() / 10.0
-        } else {
-            100.0
-        };
-        let probes: Vec<Value> = model
-            .trend
-            .iter()
-            .enumerate()
-            .map(|(i, ms)| json!({ "sample": i + 1, "latency_ms": ms, "status": "ok" }))
-            .collect();
-        let mode = if state
-            .no_auto_upstream
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            "local_health_check"
-        } else {
-            "telemetry_audit"
-        };
-        json!({
-            "model": id,
-            "name": model.name,
-            "realm": model.realm,
-            "available_accounts": avail_accs,
-            "ttft_ms": model.ttft,
-            "avg_latency_ms": avg_latency,
-            "success_rate": success_rate,
-            "request_count": req_sum.max(model.request_count),
-            "probes": probes,
-            "mode": mode,
-            "checked_at": now
-        })
-    };
-    let _ = state.persist_runtime();
-    Json(payload).into_response()
 }
 
 #[derive(Deserialize)]
@@ -4462,7 +4297,7 @@ async fn get_routing_recent(State(state): State<Arc<AppState>>, headers: HeaderM
         .data
         .recent_routing_events
         .iter()
-        .filter(|e| e.live)
+        .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
         .take(MAX_CACHED_LIVE_ROUTES)
         .cloned()
         .collect();
@@ -4732,7 +4567,7 @@ async fn routing_events_sse(
             .data
             .recent_routing_events
             .iter()
-            .filter(|e| e.live)
+            .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
             .take(MAX_CACHED_LIVE_ROUTES)
             .cloned()
             .collect();

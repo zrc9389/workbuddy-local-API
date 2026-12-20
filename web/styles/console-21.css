@@ -575,7 +575,7 @@ svg.fx-svg-redraw {
 .rt-col-gateway { grid-column: 1; }
 .rt-col-models { grid-column: 3; gap: 10px; }
 .rt-col-accounts { grid-column: 5; gap: 10px; }
-.rt-col-list { display: flex; flex-direction: column; gap: 12px; position: relative; min-width: 0; min-height: 228px; height: 228px; overflow: hidden; }
+.rt-col-list { display: flex; flex-direction: column; justify-content: center; gap: 12px; position: relative; min-width: 0; min-height: 228px; height: 228px; overflow: visible; }
 .rt-col-models .rt-node { padding: 9px 14px; min-height: 48px; height: 48px; display: flex; flex-direction: column; justify-content: center; min-width: 0; }
 .rt-col-label { font: 500 10px var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); display: flex; justify-content: space-between; padding: 0 2px; }
 
@@ -767,6 +767,7 @@ svg.fx-svg-redraw {
 .sub-link-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; min-height: 36px; flex-wrap: wrap; }
 .sub-link-pills { display: flex; align-items: center; gap: 6px; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
 .node-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+#view-exit { overflow-x: clip; }
 .node-card { padding: 15px; display: flex; flex-direction: column; gap: 11px; min-height: 148px; justify-content: space-between; cursor: pointer; transition: border-color 0.18s, background 0.18s; }
 .node-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
 .node-card.is-free { border-style: dashed; }
@@ -1064,12 +1065,12 @@ svg.fx-svg-redraw {
 .logs-pager .pager-btn:hover:not(:disabled) { border-color: var(--border-strong); color: var(--ink); }
 .logs-pager .pager-btn:disabled { opacity: 0.38; cursor: not-allowed; }
 .tile-note { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
-.storage-guard-note { padding: 10px 12px; border-radius: var(--r-sm); background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border); font-size: 12px; color: var(--ink-2); line-height: 1.6; }
-.storage-guard-note.is-warn { border-color: rgba(214, 90, 98, 0.42); color: #f2a2a7; background: rgba(214, 90, 98, 0.06); }
 .log-pin-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .log-pin-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #logs-list-host { position: relative; overflow: hidden; }
-.log-ghost-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 2; }
+#logs-list-host > .log-row { z-index: 1; background: var(--surface); }
+.log-ghost-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 0; }
+.log-ghost-layer.is-top { z-index: 2; }
 .log-ghost-layer .log-row { position: absolute; left: 0; right: 0; background: var(--surface); border-bottom: 1px solid var(--border); }
 .log-row:last-child { border-bottom: 0; }
 .log-row:hover { background: var(--surface-2); }
@@ -1535,7 +1536,6 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 @keyframes sparkFly { to { transform: translate(var(--dx), var(--dy)) scale(0); opacity: 0; } }
 .sonar-ring { position: fixed; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; border: 1.5px solid var(--primary-bg); pointer-events: none; z-index: 998; animation: sonarOut 0.68s ease-out forwards; }
 @keyframes sonarOut { to { transform: scale(4.2); opacity: 0; } }
-.tilt-card { transform-style: preserve-3d; will-change: transform; }
 
 /* ==========================================================================
    Rich Workbench Drawer, Command Palette, Login, Tooltip & Sonner Stack

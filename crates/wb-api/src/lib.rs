@@ -1013,26 +1013,7 @@ mod integration_tests {
         let del_sub = json_body(resp).await;
         assert_eq!(del_sub["removed_nodes"], 1);
 
-        // 6. Model probe endpoint returns structured telemetry
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/panel/api/models/m-probe-1/probe")
-                    .header(header::COOKIE, &cookie)
-                    .header("X-CSRF-Token", &csrf)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let probe_j = json_body(resp).await;
-        assert_eq!(probe_j["model"], "m-probe-1");
-        assert_eq!(probe_j["avg_latency_ms"], 110);
-
-        // 7. Version check runs real SHA-256 + DB revision verification
+        // 6. Version check runs real SHA-256 + DB revision verification
         let resp = app
             .clone()
             .oneshot(
@@ -1192,13 +1173,14 @@ mod integration_tests {
         ).await;
         assert_eq!(r30["points"].as_array().unwrap().len(), 6);
 
-        // Usage 24H -> 6 axis labels + today_tokens present
-        let ru = json_body(
+        // Usage 24H via /panel/api/overview -> 6 axis labels + today_tokens present
+        let ov_u = json_body(
             app.clone()
-                .oneshot(Request::builder().uri("/panel/api/usage?range=24H").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+                .oneshot(Request::builder().uri("/panel/api/overview").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
                 .await
                 .unwrap(),
         ).await;
+        let ru = &ov_u["usage"]["24H"];
         assert_eq!(ru["labels"].as_array().unwrap().len(), 6);
         assert_eq!(ru["trend"].as_array().unwrap().len(), 24);
         assert!(ru.get("today_tokens").is_some());
@@ -1210,6 +1192,7 @@ mod integration_tests {
             "/panel/api/request_logs",
             "/panel/api/mobile/pairing",
             "/panel/api/auth/login",
+            "/panel/api/usage",
         ] {
             let resp = app
                 .clone()
@@ -1217,6 +1200,14 @@ mod integration_tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "expected 404 for removed route {dead}");
+        }
+        for dead_post in ["/panel/api/egress/probe", "/panel/api/models/m-probe-1/probe"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().method(Method::POST).uri(dead_post).header(header::COOKIE, &cookie).header("X-CSRF-Token", &csrf).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "expected 404 for removed POST route {dead_post}");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
