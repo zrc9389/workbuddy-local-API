@@ -507,6 +507,9 @@ async fn async_main() -> ExitCode {
                         if token_retry_after.get(&acc.uid).is_some_and(|until| *until > now) {
                             continue;
                         }
+                        if per_acc_next_at.get(&acc.uid).is_some_and(|next| *next > now) {
+                            continue;
+                        }
                         if let Ok(Some(cred)) = worker_state.creds.load(&acc.uid) {
                             let has_refresh = cred.refresh_token.as_deref().is_some_and(|s| !s.is_empty());
                             let expiring = cred.expires_at.is_some_and(|exp| exp - now.timestamp() < 24 * 3600);
@@ -544,6 +547,10 @@ async fn async_main() -> ExitCode {
                     let _ = worker_state.persist_runtime();
                 }
                 if let Some((acc, override_ep, proxy, rt_tok)) = token_candidate {
+                    per_acc_next_at.insert(
+                        acc.uid.clone(),
+                        now + chrono::Duration::seconds(wb_api::state::random_same_account_gap_secs()),
+                    );
                     let base = acc.upstream_base(override_ep.as_deref());
                     let is_global = acc.realm == wb_domain::account::AccountRealm::Global;
                     match worker_state
@@ -591,18 +598,33 @@ async fn async_main() -> ExitCode {
                         Ok(_) => {
                             let fails = token_fail_counts.entry(acc.uid.clone()).or_insert(0);
                             *fails = fails.saturating_add(1);
-                            let backoff_mins = match *fails { 1 => 5, 2 => 15, 3 => 30, _ => 60 };
-                            token_retry_after.insert(acc.uid.clone(), now + chrono::Duration::minutes(backoff_mins));
+                            if *fails >= 2 {
+                                token_retry_after.insert(acc.uid.clone(), now + chrono::Duration::hours(24));
+                                let mut rt = worker_state.runtime.write();
+                                if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token") {
+                                    if let Some(s) = t.schedule_slots.iter_mut().find(|s| s.uid == acc.uid) {
+                                        s.state = "failed".into();
+                                        s.reason = "自动续期返回空令牌，已停止自动重放".into();
+                                    }
+                                }
+                                rt.evaluate_task_windows(now);
+                                drop(rt);
+                                let _ = worker_state.persist_runtime();
+                            } else {
+                                token_retry_after.insert(acc.uid.clone(), now + chrono::Duration::minutes(15));
+                            }
                         }
                         Err(e) => {
                             let permanent = matches!(e, wb_upstream::LiveClientError::Status { status: 401 | 403, .. });
-                            if !permanent {
+                            let recoverable = !permanent && wb_api::state::is_recoverable_task_error(&e);
+                            if recoverable {
                                 let fails = token_fail_counts.entry(acc.uid.clone()).or_insert(0);
                                 *fails = fails.saturating_add(1);
                                 let backoff_mins = match *fails { 1 => 5, 2 => 15, 3 => 30, _ => 60 };
                                 token_retry_after.insert(acc.uid.clone(), now + chrono::Duration::minutes(backoff_mins));
                             } else {
-                                token_retry_after.remove(&acc.uid);
+                                // 严禁对 400 invalid_grant 等非可恢复错误反复重放一次性 refresh_token
+                                token_retry_after.insert(acc.uid.clone(), now + chrono::Duration::hours(24));
                                 token_fail_counts.remove(&acc.uid);
                             }
                             let mut rt = worker_state.runtime.write();
@@ -614,7 +636,13 @@ async fn async_main() -> ExitCode {
                             if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token") {
                                 if let Some(s) = t.schedule_slots.iter_mut().find(|s| s.uid == acc.uid) {
                                     s.state = "failed".into();
-                                    s.reason = if permanent { "自动续期鉴权失效，已隔离" } else { "自动续期失败，已退避重试" }.into();
+                                    s.reason = if permanent {
+                                        "自动续期鉴权失效，已隔离"
+                                    } else if recoverable {
+                                        "自动续期临时失败，已退避重试"
+                                    } else {
+                                        "自动续期拒绝，已停止重放 refresh_token"
+                                    }.into();
                                 }
                             }
                             rt.sync_account_pool();

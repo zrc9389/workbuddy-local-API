@@ -348,7 +348,9 @@ pub fn compute_travel_second_at(base_at: DateTime<Utc>, now: DateTime<Utc>) -> D
     let jitter_sec: i64 = rng.random_range((15 * 60)..=(150 * 60));
     let mut at = base_at + chrono::Duration::hours(4) + chrono::Duration::seconds(jitter_sec);
     if at < rec_start {
-        at = rec_start;
+        let spread_hi = (rec_cap - rec_start).num_seconds().clamp(0, 4 * 3600);
+        let extra_sec = if spread_hi > 0 { rng.random_range(0..=spread_hi) } else { 0 };
+        at = rec_start + chrono::Duration::seconds(extra_sec);
     }
     if at > rec_cap {
         at = rec_cap;
@@ -2443,7 +2445,14 @@ impl ControlRuntime {
                     continue;
                 }
                 let latest = (deadline - chrono::Duration::minutes(2)).min(win_end);
-                if now >= latest || now >= win_end {
+                if win_start > now {
+                    let occ = future_by_uid.entry(s.uid.clone()).or_default();
+                    let at = pick_scattered_slot_time(win_start, win_end, occ);
+                    occ.push(at);
+                    s.scheduled_at = at;
+                    s.time = cst_now_dt(at).format("%H:%M").to_string();
+                    rescheduled += 1;
+                } else if now >= latest || now >= win_end {
                     s.state = "skipped".into();
                     s.downtime_missed = true;
                     s.reason = "停机跨过执行窗口，按超时跳过".into();
@@ -3994,14 +4003,17 @@ mod state_tests {
         let day_start = (cst_day.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
         let rec_start = day_start + chrono::Duration::hours(14);
         let rec_cap = day_start + chrono::Duration::minutes(23 * 60 + 15);
+        let mut distinct_secs = std::collections::HashSet::new();
         for _ in 0..20 {
             let sec = compute_travel_second_at(now, now);
             assert!(sec >= rec_start && sec <= rec_cap, "travel second_at out of window: {sec}");
+            distinct_secs.insert(sec.timestamp());
             let delay_ms = random_refresh_delay_ms();
             assert!((5_000..=10_000).contains(&delay_ms), "delay_ms out of 5..10s: {delay_ms}");
             let gap = random_auto_account_gap_secs();
             assert!((40..=80).contains(&gap), "gap out of 40..80s: {gap}");
         }
+        assert!(distinct_secs.len() > 1, "morning travel second_at must scatter instead of piling onto 14:00");
         assert!(is_recoverable_task_error(&wb_upstream::LiveClientError::Transport("timeout".into())));
         assert!(is_recoverable_task_error(&wb_upstream::LiveClientError::Status { status: 429, body: String::new() }));
         assert!(is_recoverable_task_error(&wb_upstream::LiveClientError::Status { status: 503, body: String::new() }));
