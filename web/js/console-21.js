@@ -1352,10 +1352,10 @@
      4. REAL-TIME SSE ROUTING TOPOLOGY (IDLE GATEWAY ONLY / LIVE EXPAND)
      ======================================================================== */
   const MAX_RT_COL_ITEMS = 8;
-  const MAX_RT_CACHE_ROWS = 6;
+  const MAX_RT_CACHE_ROWS = 4;
   const LIVE_ROUTE_TTL_MS = 20 * 1000;
   let rtIdleTimer = null;
-  // 严格实时显示：上方拓扑仅保留并发中或近 20 秒内真实调用（每列最多 8 项），空闲后整框内容（含网关方块）粒子消散；下方缓存区保留最近 6 条记录
+  // 严格实时显示：上方拓扑仅保留并发中或近 20 秒内真实调用（每列最多 8 项），空闲后整框内容（含网关方块）粒子消散；下方最近调用区均匀保留 4 条
   const filterFreshLiveRoutingEvents = (events, activeStreams = 0) => {
     if (!Array.isArray(events)) return [];
     const nowMs = Date.now();
@@ -1625,13 +1625,7 @@
     const stage = $('rt-stage');
     const dock = document.querySelector('#view-overview .route-dock');
     const gwEl = $('rt-gw');
-    if (gwEl && gwEl.dataset.eroding === '1') {
-      delete gwEl.dataset.eroding;
-      gwEl.classList.remove('tg-eroding');
-      gwEl.style.opacity = '';
-      gwEl.style.maskImage = '';
-      gwEl.style.webkitMaskImage = '';
-    }
+    if (gwEl) cancelDisintegrate(gwEl);
     if (stage) stage.classList.remove('is-idle');
     requestAnimationFrame(syncSvgViewBox);
   }
@@ -1815,7 +1809,7 @@
 
   const renderStreamRows = () => state.rtCache.length
     ? state.rtCache.slice(0, MAX_RT_CACHE_ROWS).map(makeStreamRowHtml).join('')
-    : '<div class="stream-empty">暂无最近调用缓存</div>';
+    : '<div class="stream-empty">暂无最近调用</div>';
 
   function pushRoutingFeedRowAnimated(row) {
     const feed = $('rt-feed');
@@ -2095,7 +2089,7 @@
         </div>
         <div class="route-stage-wrap"><div class="route-stage${hasLiveRouting() ? '' : ' is-idle'}" id="rt-stage"></div></div>
         <div class="route-dock">
-          <div class="route-dock-head"><span>最近调用缓存</span><span class="mono" id="rt-cache-count">${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}</span></div>
+          <div class="route-dock-head"><span>最近调用</span><span class="mono" id="rt-cache-count">${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}</span></div>
           <div class="stream-feed" id="rt-feed">${renderStreamRows()}</div>
         </div>
       </section>
@@ -4190,11 +4184,27 @@
   /* ========================================================================
      6. DRAWERS
      ======================================================================== */
+  function cancelDisintegrate(el) {
+    if (!el) return;
+    el._erodeToken = (el._erodeToken || 0) + 1;
+    if (el._dustCanvas) {
+      try { el._dustCanvas.remove(); } catch {}
+      el._dustCanvas = null;
+    }
+    delete el.dataset.eroding;
+    el.classList.remove('tg-eroding');
+    el.style.opacity = '';
+    el.style.maskImage = '';
+    el.style.webkitMaskImage = '';
+  }
+
   // Telegram-grade directional mask erosion + high-density sand/pixel dust disintegration
   function disintegrateElement(el, opts = {}) {
     if (!el || reducedMotion()) { opts.onEroded?.(); return; }
     const rect = el.getBoundingClientRect();
     if (!rect.width || !rect.height) { opts.onEroded?.(); return; }
+    const myToken = (el._erodeToken = (el._erodeToken || 0) + 1);
+    if (el._dustCanvas) { try { el._dustCanvas.remove(); } catch {} el._dustCanvas = null; }
     const mode = opts.mode || 'card';
     const accent = opts.accent || '#3fb97a';
     const erodeDur = opts.erodeDur || (mode === 'card' ? 480 : 340);
@@ -4213,6 +4223,7 @@
     cv.width = Math.round(w * dpr);
     cv.height = Math.round(h * dpr);
     document.body.appendChild(cv);
+    el._dustCanvas = cv;
     const ctx = cv.getContext('2d');
     ctx.scale(dpr, dpr);
 
@@ -4258,9 +4269,14 @@
     let erodedFired = false;
     const maxDur = erodeDur + particleLife + 120;
     function frame(now) {
+      if (el._erodeToken !== myToken) {
+        cv.remove();
+        if (el._dustCanvas === cv) el._dustCanvas = null;
+        return;
+      }
       const elapsed = now - t0;
-      // Drive synchronized CSS mask erosion right at the particle wave front
-      if (el.isConnected) {
+      // Drive synchronized CSS mask erosion ONLY before onEroded fires, so reused elements never get re-hidden
+      if (!erodedFired && el.isConnected) {
         const ep = Math.min(1, elapsed / erodeDur);
         const cut = ep * 124 - 16;
         const angle = isUp ? '72deg' : '106deg';
@@ -4298,7 +4314,10 @@
       }
       ctx.globalAlpha = 1;
       if (alive > 0 && elapsed < maxDur) requestAnimationFrame(frame);
-      else cv.remove();
+      else {
+        cv.remove();
+        if (el._dustCanvas === cv) el._dustCanvas = null;
+      }
     }
     requestAnimationFrame(frame);
   }
