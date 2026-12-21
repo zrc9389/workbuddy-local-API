@@ -537,6 +537,10 @@ pub fn import_vps_snapshot(
                                 context_length_override: None,
                                 supported_efforts: Vec::new(),
                                 default_effort: String::new(),
+                                supports_reasoning: None,
+                                only_reasoning: false,
+                                can_disable_thinking: None,
+                                single_effort: String::new(),
                             });
                         }
                     }

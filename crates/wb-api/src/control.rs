@@ -3069,77 +3069,142 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         .no_auto_upstream
         .load(std::sync::atomic::Ordering::Relaxed)
     {
-        let (candidate, override_ep, eff_proxy) = {
+        // CN / Global 双域各挑 1 个健康账号分别拉取 /v3/config + 企业端点并集
+        let (cn_cand, global_cand, override_ep) = {
             let rt = state.runtime.read();
-            let acc = rt
+            let ep = rt.data.settings.app.upstream_endpoint.clone();
+            let cn = rt
                 .data
                 .accounts
                 .iter()
-                .find(|a| !a.disabled && (a.domain.is_some() || rt.data.settings.app.upstream_endpoint.is_some()))
-                .cloned();
-            let px = acc.as_ref().and_then(|a| rt.resolve_account_proxy(a));
-            (acc, rt.data.settings.app.upstream_endpoint.clone(), px)
+                .find(|a| {
+                    !a.disabled
+                        && a.realm != AccountRealm::Global
+                        && (a.domain.is_some() || ep.is_some())
+                })
+                .map(|a| (a.clone(), rt.resolve_account_proxy(a)));
+            let gl = rt
+                .data
+                .accounts
+                .iter()
+                .find(|a| {
+                    !a.disabled
+                        && a.realm == AccountRealm::Global
+                        && (a.domain.is_some() || ep.is_some())
+                })
+                .map(|a| (a.clone(), rt.resolve_account_proxy(a)));
+            (cn, gl, ep)
         };
-        if let Some(acc) = candidate {
-            if let Ok(Some(cred)) = state.creds.load(&acc.uid) {
-                if !cred.access_token.is_empty() {
-                    let base = acc.upstream_base(override_ep.as_deref());
-                    if let Ok(up_models) = state
-                        .upstream
-                        .fetch_models(&base, &cred.access_token, eff_proxy.as_deref())
-                        .await
-                    {
-                        if !up_models.is_empty() {
-                            let realm_lbl = if acc.realm == AccountRealm::Global {
-                                "GLOBAL"
-                            } else {
-                                "CN"
-                            };
-                            let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
-                            let mut rt = state.runtime.write();
-                            for (i, um) in up_models.into_iter().enumerate() {
-                                fetched_live += 1;
-                                let norm_name = crate::state::format_model_display_name(&um.id, &um.name);
-                                if let Some(existing) = rt.data.models.iter_mut().find(|m| m.id == um.id) {
-                                    if !norm_name.is_empty() {
-                                        existing.name = norm_name;
-                                    }
-                                    if !um.supported_efforts.is_empty() {
-                                        existing.supported_efforts = um.supported_efforts.clone();
-                                    }
-                                    if !um.default_effort.is_empty() {
-                                        existing.default_effort = um.default_effort.clone();
-                                    }
-                                    existing.synced = now.format("%H:%M").to_string();
-                                } else {
-                                    rt.data.models.push(crate::state::ManagedModel {
-                                        id: um.id.clone(),
-                                        name: if norm_name.is_empty() { um.id } else { norm_name },
-                                        realm: realm_lbl.into(),
-                                        tier: if um.default_effort.is_empty() { "Auto".into() } else { um.default_effort.clone() },
-                                        ctx: if um.context_window >= 1_000_000 {
-                                            format!("{}M", um.context_window / 1_000_000)
-                                        } else {
-                                            format!("{}K", (um.context_window / 1_000).max(1))
-                                        },
-                                        out: format!("{}K", (um.max_tokens / 1_000).max(1)),
-                                        ttft: 0,
-                                        color: palette[i % palette.len()].into(),
-                                        trend: Vec::new(),
-                                        synced: now.format("%H:%M").to_string(),
-                                        request_count: 0,
-                                        hourly_ttft_24h: Vec::new(),
-                                        disabled: false,
-                                        context_length_override: None,
-                                        supported_efforts: um.supported_efforts,
-                                        default_effort: um.default_effort,
-                                    });
-                                }
+        let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
+        for (is_global_realm, cand) in [(false, cn_cand), (true, global_cand)] {
+            let Some((acc, eff_proxy)) = cand else {
+                continue;
+            };
+            let Ok(Some(cred)) = state.creds.load(&acc.uid) else {
+                continue;
+            };
+            if cred.access_token.is_empty() {
+                continue;
+            }
+            let base = acc.upstream_base(override_ep.as_deref());
+            if let Ok(up_models) = state
+                .upstream
+                .fetch_models_for_realm(
+                    &base,
+                    &cred.access_token,
+                    &acc.uid,
+                    is_global_realm,
+                    eff_proxy.as_deref(),
+                )
+                .await
+            {
+                if !up_models.is_empty() {
+                    let realm_lbl = if is_global_realm { "Global" } else { "CN" };
+                    let mut rt = state.runtime.write();
+                    for (i, um) in up_models.into_iter().enumerate() {
+                        fetched_live += 1;
+                        let norm_name = crate::state::format_model_display_name(&um.id, &um.name);
+                        let ctx_str = if um.context_window >= 1_000_000 {
+                            format!("{}M", um.context_window / 1_000_000)
+                        } else if um.context_window > 0 {
+                            format!("{}K", (um.context_window / 1_000).max(1))
+                        } else {
+                            String::new()
+                        };
+                        let out_str = if um.max_tokens > 0 {
+                            format!("{}K", (um.max_tokens / 1_000).max(1))
+                        } else {
+                            String::new()
+                        };
+                        if let Some(existing) = rt
+                            .data
+                            .models
+                            .iter_mut()
+                            .find(|m| m.id == um.id && m.realm.eq_ignore_ascii_case(realm_lbl))
+                        {
+                            if !norm_name.is_empty() {
+                                existing.name = norm_name;
                             }
+                            if !ctx_str.is_empty() {
+                                existing.ctx = ctx_str;
+                            }
+                            if !out_str.is_empty() {
+                                existing.out = out_str;
+                            }
+                            if !um.supported_efforts.is_empty() {
+                                existing.supported_efforts = um.supported_efforts.clone();
+                            }
+                            if !um.default_effort.is_empty() {
+                                existing.default_effort = um.default_effort.clone();
+                            }
+                            if um.supports_reasoning.is_some() {
+                                existing.supports_reasoning = um.supports_reasoning;
+                            }
+                            if um.only_reasoning {
+                                existing.only_reasoning = true;
+                            }
+                            if um.can_disable_thinking.is_some() {
+                                existing.can_disable_thinking = um.can_disable_thinking;
+                            }
+                            if !um.single_effort.is_empty() {
+                                existing.single_effort = um.single_effort.clone();
+                            }
+                            existing.synced = now.format("%H:%M").to_string();
+                        } else {
+                            rt.data.models.push(crate::state::ManagedModel {
+                                id: um.id.clone(),
+                                name: if norm_name.is_empty() { um.id } else { norm_name },
+                                realm: realm_lbl.into(),
+                                tier: if um.default_effort.is_empty() {
+                                    "Auto".into()
+                                } else {
+                                    um.default_effort.clone()
+                                },
+                                ctx: if ctx_str.is_empty() { "128K".into() } else { ctx_str },
+                                out: if out_str.is_empty() { "16K".into() } else { out_str },
+                                ttft: 0,
+                                color: palette[i % palette.len()].into(),
+                                trend: Vec::new(),
+                                synced: now.format("%H:%M").to_string(),
+                                request_count: 0,
+                                hourly_ttft_24h: Vec::new(),
+                                disabled: false,
+                                context_length_override: None,
+                                supported_efforts: um.supported_efforts,
+                                default_effort: um.default_effort,
+                                supports_reasoning: um.supports_reasoning,
+                                only_reasoning: um.only_reasoning,
+                                can_disable_thinking: um.can_disable_thinking,
+                                single_effort: um.single_effort,
+                            });
                         }
                     }
                 }
             }
+        }
+        if fetched_live > 0 {
+            // 新拉取到权威 /v3/config 能力表后清空运行期 11150 降级缓存
+            state.thinking_strip_cache.write().clear();
         }
     }
 

@@ -24,12 +24,13 @@ use uuid::Uuid;
 use wb_engine::pool::RequestProfile;
 use wb_upstream::{
     CanonicalEvent, ChatSessionMeta, FinishReason, GuardedStream, LiveClientError,
-    clamp_gpt_min_max_tokens, convert_anthropic_request_to_chat,
+    ModelThinkingCaps, clamp_gpt_min_max_tokens, convert_anthropic_request_to_chat,
     convert_responses_request_to_chat, derive_session_key, ensure_leading_system_message,
     ensure_min_output_budget, force_disable_thinking_for_starved_rescue, guard_empty_text_parts,
-    normalize_thinking_and_effort, normalize_tool_choice, parse_catalog_token_limit,
-    relocate_system_to_user_fallback, repair_tool_pairing, sanitize_metadata_and_inject_cache_key,
-    sanitize_value, sanitize_workbuddy_body, sse::StreamLimits,
+    is_thinking_param_rejected_400, normalize_thinking_with_caps, normalize_tool_choice,
+    parse_catalog_token_limit, relocate_system_to_user_fallback, repair_tool_pairing,
+    sanitize_metadata_and_inject_cache_key, sanitize_value, sanitize_workbuddy_body,
+    sse::StreamLimits,
 };
 
 use crate::state::{AppState, RoutingEvent, UsageBucketRecord};
@@ -206,6 +207,12 @@ pub async fn handle_list_models(State(state): State<Arc<AppState>>) -> Response 
                     item["default_effort"] = json!(def_effort);
                 }
             }
+            if m.supports_reasoning == Some(true) {
+                item["supports_reasoning"] = json!(true);
+                if m.can_disable_thinking == Some(true) {
+                    item["can_disable_thinking"] = json!(true);
+                }
+            }
             if let Some(ctx_len) = m.context_length_override {
                 item["context_length"] = json!(ctx_len);
             }
@@ -333,28 +340,26 @@ async fn handle_inference(
     let bare_model = bare_model_ref.to_string();
 
     // 1. 模型策略门禁（model_policy）：禁用模型立即返回 403，不消耗任何账号额度
-    let (
-        model_disabled,
-        catalog_is_global,
-        catalog_max_out,
-        catalog_supported_efforts,
-        catalog_default_effort,
-    ) = {
+    let (model_disabled, catalog_is_global) = {
         let rt = state.runtime.read();
         rt.data
             .models
             .iter()
-            .find(|m| m.id == bare_model)
-            .map(|m| {
-                (
-                    m.disabled,
-                    m.realm.eq_ignore_ascii_case("Global"),
-                    parse_catalog_token_limit(&m.out),
-                    m.supported_efforts.clone(),
-                    m.default_effort.clone(),
-                )
+            .find(|m| {
+                m.id == bare_model
+                    && match explicit_realm {
+                        Some(wb_upstream::ExplicitRealm::Global) => {
+                            m.realm.eq_ignore_ascii_case("Global")
+                        }
+                        Some(wb_upstream::ExplicitRealm::Cn) => {
+                            !m.realm.eq_ignore_ascii_case("Global")
+                        }
+                        None => true,
+                    }
             })
-            .unwrap_or((false, false, None, Vec::new(), String::new()))
+            .or_else(|| rt.data.models.iter().find(|m| m.id == bare_model))
+            .map(|m| (m.disabled, m.realm.eq_ignore_ascii_case("Global")))
+            .unwrap_or((false, false))
     };
     if model_disabled {
         return error_resp(
@@ -374,6 +379,38 @@ async fn handle_inference(
     let realm_key = if is_global_model { "global" } else { "cn" };
     // 统一与 record_gateway_success / record_gateway_failure 完全一致的小写规范化模型键，确保单模型冷却与实测成本分层命中
     let canon_model_key = format!("{realm_key}:{}", bare_model.to_ascii_lowercase());
+    // 按最终 (realm_key, bare_model) 精确提取输出上限与思考能力快照（避免 CN/Global 同名模型串联）
+    let (catalog_max_out, mut thinking_caps) = {
+        let rt = state.runtime.read();
+        let realm_match = rt.data.models.iter().find(|m| {
+            m.id == bare_model && (m.realm.eq_ignore_ascii_case("Global") == is_global_model)
+        });
+        realm_match
+            .or_else(|| rt.data.models.iter().find(|m| m.id == bare_model))
+            .map(|m| {
+                (
+                    parse_catalog_token_limit(&m.out),
+                    ModelThinkingCaps {
+                        supports_reasoning: m.supports_reasoning,
+                        only_reasoning: m.only_reasoning,
+                        can_disable_thinking: m.can_disable_thinking,
+                        supported_efforts: m.supported_efforts.clone(),
+                        default_effort: m.default_effort.clone(),
+                        single_effort: m.single_effort.clone(),
+                        force_strip_thinking: false,
+                    },
+                )
+            })
+            .unwrap_or_else(|| (None, ModelThinkingCaps::default()))
+    };
+    if state
+        .thinking_strip_cache
+        .read()
+        .get(&canon_model_key)
+        .is_some_and(|&until| now < until)
+    {
+        thinking_caps.force_strip_thinking = true;
+    }
     // Choose account via AccountPool (Water-Filling + 3-tier observed cost + conditional exploration + 6004 exemption + credit floor + persistent sticky).
     let (selected, active_count, sticky_dirty) = {
         let mut rt = state.runtime.write();
@@ -495,9 +532,10 @@ async fn handle_inference(
         )> = None;
         let conv_seed = session_hint.as_deref().unwrap_or(&req_id);
         let mut fallback_11128_used = false;
+        let mut thinking_strip_retry_used = false;
         let mut refreshed_on_401 = false;
         let mut failover_count = 0usize;
-        let max_attempts = max_failovers + 3;
+        let max_attempts = max_failovers + 4;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -535,6 +573,10 @@ async fn handle_inference(
                 step_index,
             };
             // 首轮直接原位消耗 parsed_json（单次 JSON 解析 + 发包前即释放 DOM）；仅在极少数重试时按需从磁盘 spool/inline 重读
+            let mut attempt_caps = thinking_caps.clone();
+            if thinking_strip_retry_used {
+                attempt_caps.force_strip_thinking = true;
+            }
             let (upstream_body, shape_summary) = if let Some(mut v) = first_parsed.take() {
                 let res = prepare_upstream_body_from_value(
                     &state,
@@ -548,8 +590,7 @@ async fn handle_inference(
                     prev_msg_id.as_deref(),
                     catalog_max_out,
                     realm_key,
-                    &catalog_supported_efforts,
-                    &catalog_default_effort,
+                    &attempt_caps,
                     false,
                     auto_repair_ctx,
                     now,
@@ -576,8 +617,7 @@ async fn handle_inference(
                     prev_msg_id.as_deref(),
                     catalog_max_out,
                     realm_key,
-                    &catalog_supported_efforts,
-                    &catalog_default_effort,
+                    &attempt_caps,
                     false,
                     auto_repair_ctx,
                     now,
@@ -682,6 +722,23 @@ async fn handle_inference(
                             "upstream 11128/channel block triggered system-to-user fallback retry"
                         );
                         fallback_11128_used = true;
+                        continue;
+                    }
+                    // 11150 / 11133 思考档位参数拒收：同号剥离思考字段静默重试一次并写入 6h 降级缓存
+                    if is_thinking_param_rejected_400(status_opt, &err_str)
+                        && !thinking_strip_retry_used
+                    {
+                        tracing::warn!(
+                            protocol = %protocol.display_name(),
+                            uid = %active_acc.uid,
+                            model = %ingested.model,
+                            realm = %realm_key,
+                            attempt,
+                            error = %err_str,
+                            "upstream 11150/11133 thinking param rejected; retrying once with thinking stripped and caching 6h"
+                        );
+                        thinking_strip_retry_used = true;
+                        cache_thinking_strip(&state, &canon_model_key, now);
                         continue;
                     }
                     // 401 按需续期重放：持有 refresh_token 时先刷新一次并立即重发当前账号
@@ -994,10 +1051,11 @@ async fn handle_inference(
         let mut last_err: Option<(Option<u16>, String)> = None;
         let conv_seed = session_hint.as_deref().unwrap_or(&req_id);
         let mut fallback_11128_used = false;
+        let mut thinking_strip_retry_used = false;
         let mut refreshed_on_401 = false;
         let mut failover_count = 0usize;
         let mut starved_rescue_used = false;
-        let max_attempts = max_failovers + 3;
+        let max_attempts = max_failovers + 4;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -1037,6 +1095,10 @@ async fn handle_inference(
                 previous_message_id: prev_msg_id.clone(),
                 step_index,
             };
+            let mut attempt_caps = thinking_caps.clone();
+            if thinking_strip_retry_used {
+                attempt_caps.force_strip_thinking = true;
+            }
             let (upstream_body, shape_summary) = if let Some(mut v) = first_parsed.take() {
                 let res = prepare_upstream_body_from_value(
                     &state,
@@ -1050,8 +1112,7 @@ async fn handle_inference(
                     prev_msg_id.as_deref(),
                     catalog_max_out,
                     realm_key,
-                    &catalog_supported_efforts,
-                    &catalog_default_effort,
+                    &attempt_caps,
                     starved_rescue_used,
                     auto_repair_ctx,
                     now,
@@ -1078,8 +1139,7 @@ async fn handle_inference(
                     prev_msg_id.as_deref(),
                     catalog_max_out,
                     realm_key,
-                    &catalog_supported_efforts,
-                    &catalog_default_effort,
+                    &attempt_caps,
                     starved_rescue_used,
                     auto_repair_ctx,
                     now,
@@ -1202,6 +1262,22 @@ async fn handle_inference(
                             "upstream 11128/channel block triggered system-to-user fallback retry"
                         );
                         fallback_11128_used = true;
+                        continue;
+                    }
+                    if is_thinking_param_rejected_400(status_opt, &err_str)
+                        && !thinking_strip_retry_used
+                    {
+                        tracing::warn!(
+                            protocol = %protocol.display_name(),
+                            uid = %active_acc.uid,
+                            model = %ingested.model,
+                            realm = %realm_key,
+                            attempt,
+                            error = %err_str,
+                            "upstream 11150/11133 thinking param rejected; retrying once with thinking stripped and caching 6h"
+                        );
+                        thinking_strip_retry_used = true;
+                        cache_thinking_strip(&state, &canon_model_key, now);
                         continue;
                     }
                     if status_opt == Some(401) && !refreshed_on_401 {
@@ -2492,6 +2568,14 @@ fn is_non_stream_starved(events: &[CanonicalEvent]) -> bool {
         || (matches!(finish, FinishReason::Stop) && has_reasoning)
 }
 
+fn cache_thinking_strip(state: &AppState, canon_model_key: &str, now: chrono::DateTime<Utc>) {
+    let mut cache = state.thinking_strip_cache.write();
+    if cache.len() >= 256 {
+        cache.retain(|_, &mut until| now < until);
+    }
+    cache.insert(canon_model_key.to_string(), now + chrono::Duration::hours(6));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_upstream_body_from_value(
     state: &AppState,
@@ -2505,8 +2589,7 @@ fn prepare_upstream_body_from_value(
     previous_message_id: Option<&str>,
     catalog_max_out: Option<i64>,
     realm: &str,
-    remote_efforts: &[String],
-    remote_default: &str,
+    thinking_caps: &ModelThinkingCaps,
     starved_rescue_disable_thinking: bool,
     auto_repair_context: bool,
     now: chrono::DateTime<Utc>,
@@ -2557,7 +2640,7 @@ fn prepare_upstream_body_from_value(
         repair_tool_pairing(v);
     }
     // 全模型思考开关归一化、按域支持档位裁剪与 DeepSeek 多轮 reasoning_content 回填
-    normalize_thinking_and_effort(v, realm, remote_efforts, remote_default);
+    normalize_thinking_with_caps(v, realm, thinking_caps);
     // 动态目录输出预算补全与高档位下限保护（对齐 Go output_budget.go）
     ensure_min_output_budget(v, catalog_max_out);
     if starved_rescue_disable_thinking {
@@ -2601,8 +2684,7 @@ fn prepare_upstream_body(
     previous_message_id: Option<&str>,
     catalog_max_out: Option<i64>,
     realm: &str,
-    remote_efforts: &[String],
-    remote_default: &str,
+    thinking_caps: &ModelThinkingCaps,
     starved_rescue_disable_thinking: bool,
     auto_repair_context: bool,
     now: chrono::DateTime<Utc>,
@@ -2620,8 +2702,7 @@ fn prepare_upstream_body(
             previous_message_id,
             catalog_max_out,
             realm,
-            remote_efforts,
-            remote_default,
+            thinking_caps,
             starved_rescue_disable_thinking,
             auto_repair_context,
             now,
@@ -3708,6 +3789,7 @@ mod tests {
         let state = AppState::open(tmp.clone(), None, wb_domain::config::AppConfig::default(), 0).unwrap();
         let now = Utc::now();
 
+        let empty_caps = ModelThinkingCaps::default();
         let raw_11128 = br#"{"model":"deepseek-v4.1-flash","messages":[{"role":"system","content":"Unknown brand instruction in workspace root"},{"role":"user","content":"ping"}]}"#;
         let (out_bytes, _) = prepare_upstream_body(
             &state,
@@ -3721,8 +3803,7 @@ mod tests {
             Some("prev_m"),
             Some(32768),
             "cn",
-            &[],
-            "",
+            &empty_caps,
             false,
             true,
             now,
@@ -3762,8 +3843,7 @@ mod tests {
             None,
             None,
             "cn",
-            &[],
-            "",
+            &empty_caps,
             false,
             true,
             now,
@@ -3787,8 +3867,7 @@ mod tests {
             None,
             None,
             "cn",
-            &[],
-            "",
+            &empty_caps,
             false,
             true,
             now,

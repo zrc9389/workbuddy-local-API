@@ -572,6 +572,7 @@ mod integration_tests {
             egress_probe: base.egress_probe.clone(),
             conversations: base.conversations.clone(),
             harness_steps: base.harness_steps.clone(),
+            thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
         });
         let app = build_main_router(state);
 
@@ -709,6 +710,10 @@ mod integration_tests {
                     context_length_override: None,
                     supported_efforts: Vec::new(),
                     default_effort: String::new(),
+                    supports_reasoning: None,
+                    only_reasoning: false,
+                    can_disable_thinking: None,
+                    single_effort: String::new(),
                 },
                 state::ManagedModel {
                     id: "m-high".into(),
@@ -727,6 +732,10 @@ mod integration_tests {
                     context_length_override: None,
                     supported_efforts: Vec::new(),
                     default_effort: String::new(),
+                    supports_reasoning: None,
+                    only_reasoning: false,
+                    can_disable_thinking: None,
+                    single_effort: String::new(),
                 },
             ];
             rt.data.usage_buckets = vec![
@@ -885,6 +894,10 @@ mod integration_tests {
                 context_length_override: None,
                 supported_efforts: Vec::new(),
                 default_effort: String::new(),
+                supports_reasoning: None,
+                only_reasoning: false,
+                can_disable_thinking: None,
+                single_effort: String::new(),
             });
         }
 
@@ -1376,6 +1389,7 @@ mod integration_tests {
             egress_probe: base.egress_probe.clone(),
             conversations: base.conversations.clone(),
             harness_steps: base.harness_steps.clone(),
+            thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
         });
         {
             let mut rt = state.runtime.write();
@@ -1396,6 +1410,10 @@ mod integration_tests {
                 context_length_override: None,
                 supported_efforts: Vec::new(),
                 default_effort: String::new(),
+                supports_reasoning: None,
+                only_reasoning: false,
+                can_disable_thinking: None,
+                single_effort: String::new(),
             });
         }
         let app = build_main_router(state.clone());

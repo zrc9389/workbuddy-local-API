@@ -1033,6 +1033,14 @@ pub struct ManagedModel {
     pub supported_efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_reasoning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_disable_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub single_effort: String,
 }
 
 impl ManagedModel {
@@ -2800,6 +2808,8 @@ pub struct AppState {
     pub egress_probe: Arc<EgressProbeService>,
     pub conversations: Arc<ConversationStore>,
     pub harness_steps: Arc<HarnessStepTracker>,
+    /// 运行期 11150 / 11133 思考参数拒收自愈降级缓存（key = "{realm}:{model_lc}"，TTL 6h）。
+    pub thinking_strip_cache: RwLock<HashMap<String, DateTime<Utc>>>,
 }
 
 impl AppState {
@@ -3035,6 +3045,7 @@ impl AppState {
             egress_probe: Arc::new(EgressProbeService::new()),
             conversations,
             harness_steps: Arc::new(HarnessStepTracker::new()),
+            thinking_strip_cache: RwLock::new(HashMap::new()),
         });
         // 1. 崩溃恢复：继续清理任何因意外中断遗留在 deletion_journal 的待删账号，防止防复活墓碑失效
         state.recover_pending_deletions();

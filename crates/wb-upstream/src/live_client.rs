@@ -192,9 +192,9 @@ pub struct UpstreamModel {
     pub id: String,
     #[serde(default, alias = "Name")]
     pub name: String,
-    #[serde(default, alias = "ContextWindow")]
+    #[serde(default, alias = "ContextWindow", alias = "maxInputTokens")]
     pub context_window: u64,
-    #[serde(default, alias = "MaxTokens")]
+    #[serde(default, alias = "MaxTokens", alias = "maxOutputTokens")]
     pub max_tokens: u64,
     #[serde(default, alias = "DefaultEffort")]
     pub default_effort: String,
@@ -205,7 +205,15 @@ pub struct UpstreamModel {
         alias = "efforts"
     )]
     pub supported_efforts: Vec<String>,
-    #[serde(default, alias = "Description")]
+    #[serde(default, alias = "supportsReasoning")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, alias = "onlyReasoning")]
+    pub only_reasoning: bool,
+    #[serde(default, alias = "canDisableThinking")]
+    pub can_disable_thinking: Option<bool>,
+    #[serde(default)]
+    pub single_effort: String,
+    #[serde(default, alias = "Description", alias = "descriptionZh")]
     pub description: String,
     #[serde(default, alias = "Credits")]
     pub credits: String,
@@ -990,6 +998,160 @@ impl LiveUpstreamClient {
         token: &str,
         proxy: Option<&str>,
     ) -> Result<Vec<UpstreamModel>, LiveClientError> {
+        self.fetch_models_for_realm(base, token, "", false, proxy)
+            .await
+    }
+
+    /// 双域权威模型目录探测（对齐 Go v3.2.2 `FetchModels` + `probeGlobalModels`）：
+    /// - CN 域：并发 `/v3/config`（CodeBuddyIDE UA 完整能力）+ `/console/enterprises/personal/models`（cli agent 过滤补缺）；
+    /// - Global 域：并发 `/v3/config` 三路 UA（Desktop 主路 + IDE + CLI）+ 企业端点（`/v2` 优先、`/console` 兜底）；
+    /// - 若新端点全失败，自动回落旧 `/v2/models` 兼容端点。
+    pub async fn fetch_models_for_realm(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        is_global: bool,
+        proxy: Option<&str>,
+    ) -> Result<Vec<UpstreamModel>, LiveClientError> {
+        const CODEBUDDY_IDE_UA: &str = "CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0";
+        const CODEBUDDY_CLI_UA: &str = "CLI/2.63.2 CodeBuddy/2.63.2";
+
+        let domain = Url::parse(base)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| {
+                if is_global {
+                    "www.workbuddy.ai".into()
+                } else {
+                    "www.workbuddy.cn".into()
+                }
+            });
+
+        let fetch_v3 = |ua: &'static str| {
+            let base = base.to_string();
+            let token = token.to_string();
+            let uid = uid.to_string();
+            let domain = domain.clone();
+            let proxy = proxy.map(str::to_string);
+            async move {
+                let mut extras: Vec<(&str, &str)> = vec![
+                    ("User-Agent", ua),
+                    ("X-Domain", domain.as_str()),
+                    ("X-Product", "SaaS"),
+                ];
+                if !uid.is_empty() {
+                    extras.push(("X-User-Id", uid.as_str()));
+                }
+                let (status, raw) = self
+                    .send_json(
+                        "GET",
+                        &base,
+                        "/v3/config",
+                        &token,
+                        &extras,
+                        None,
+                        proxy.as_deref(),
+                    )
+                    .await?;
+                if !(200..300).contains(&status) {
+                    return Err(LiveClientError::Status {
+                        status,
+                        body: String::from_utf8_lossy(&raw).chars().take(512).collect(),
+                    });
+                }
+                let models = parse_v3_or_enterprise_models(&raw, false);
+                if models.is_empty() {
+                    return Err(LiveClientError::Transport("v3/config empty models".into()));
+                }
+                Ok::<Vec<UpstreamModel>, LiveClientError>(models)
+            }
+        };
+
+        let fetch_enterprise = |paths: &'static [&'static str], filter_cli: bool| {
+            let base = base.to_string();
+            let token = token.to_string();
+            let uid = uid.to_string();
+            let domain = domain.clone();
+            let proxy = proxy.map(str::to_string);
+            async move {
+                let mut last_err = LiveClientError::Transport("enterprise models unavailable".into());
+                for path in paths {
+                    let mut extras: Vec<(&str, &str)> = vec![
+                        ("X-Domain", domain.as_str()),
+                        ("X-Product", "SaaS"),
+                    ];
+                    if !uid.is_empty() {
+                        extras.push(("X-User-Id", uid.as_str()));
+                    }
+                    match self
+                        .send_json(
+                            "GET",
+                            &base,
+                            path,
+                            &token,
+                            &extras,
+                            None,
+                            proxy.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok((status, raw)) if (200..300).contains(&status) => {
+                            let models = parse_v3_or_enterprise_models(&raw, filter_cli);
+                            if !models.is_empty() {
+                                return Ok(models);
+                            }
+                        }
+                        Ok((status, raw)) => {
+                            last_err = LiveClientError::Status {
+                                status,
+                                body: String::from_utf8_lossy(&raw).chars().take(512).collect(),
+                            };
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                Err(last_err)
+            }
+        };
+
+        let merged = if is_global {
+            let desktop_ua = wb_client_ua(true);
+            let (v3_desk, v3_ide, v3_cli, ent) = tokio::join!(
+                fetch_v3(desktop_ua),
+                fetch_v3(CODEBUDDY_IDE_UA),
+                fetch_v3(CODEBUDDY_CLI_UA),
+                fetch_enterprise(
+                    &["/v2/enterprises/personal/models", "/console/enterprises/personal/models"],
+                    false
+                ),
+            );
+            let mut out = Vec::new();
+            for res in [v3_desk, v3_ide, v3_cli, ent] {
+                if let Ok(list) = res {
+                    merge_upstream_models(&mut out, list);
+                }
+            }
+            out
+        } else {
+            let (v3_ide, ent) = tokio::join!(
+                fetch_v3(CODEBUDDY_IDE_UA),
+                fetch_enterprise(&["/console/enterprises/personal/models"], true),
+            );
+            let mut out = Vec::new();
+            for res in [v3_ide, ent] {
+                if let Ok(list) = res {
+                    merge_upstream_models(&mut out, list);
+                }
+            }
+            out
+        };
+
+        if !merged.is_empty() {
+            return Ok(merged);
+        }
+
+        // 兼容回落旧 /v2/models
         let (status, raw) = self
             .send_json("GET", base, "/v2/models", token, &[], None, proxy)
             .await?;
@@ -999,49 +1161,7 @@ impl LiveUpstreamClient {
                 body: String::from_utf8_lossy(&raw).chars().take(512).collect(),
             });
         }
-        let v: Value = serde_json::from_slice(&raw)?;
-        let arr = v
-            .pointer("/data/models")
-            .and_then(Value::as_array)
-            .or_else(|| v.get("data").and_then(Value::as_array))
-            .or_else(|| v.get("models").and_then(Value::as_array))
-            .or_else(|| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let nested_efforts: Vec<String> = item
-                .pointer("/reasoning/supportedEfforts")
-                .or_else(|| item.pointer("/reasoning/supported_efforts"))
-                .and_then(Value::as_array)
-                .map(|xs| {
-                    xs.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let nested_default = item
-                .pointer("/reasoning/defaultEffort")
-                .or_else(|| item.pointer("/reasoning/default_effort"))
-                .or_else(|| item.pointer("/reasoning/effort"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            if let Ok(mut m) = serde_json::from_value::<UpstreamModel>(item) {
-                if m.supported_efforts.is_empty() && !nested_efforts.is_empty() {
-                    m.supported_efforts = nested_efforts;
-                }
-                if m.default_effort.is_empty() && !nested_default.is_empty() {
-                    m.default_effort = nested_default;
-                }
-                if !m.id.is_empty() {
-                    out.push(m);
-                }
-            }
-        }
-        Ok(out)
+        Ok(parse_v3_or_enterprise_models(&raw, false))
     }
 
     pub async fn run_daily_checkin(
@@ -3181,6 +3301,295 @@ mod tests {
             BlackcatNeed::Need(5)
         );
     }
+
+    #[tokio::test]
+    async fn fetch_models_for_realm_merges_v3_and_enterprise_with_capabilities() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v3/config") {
+                    r#"{"code":0,"data":{"models":[
+                        {"id":"deepseek-v4.1-flash","name":"DeepSeek-V4.1-Flash","maxInputTokens":1000000,"maxOutputTokens":393216,"credits":"x0.03","supportsReasoning":true,"onlyReasoning":true,"reasoning":{"canDisableThinking":true,"defaultEffort":"high","supportedEfforts":["low","high","max"]}},
+                        {"id":"hunyuan-new","name":"Hunyuan-New","maxInputTokens":128000,"maxOutputTokens":16000,"supportsReasoning":true,"reasoning":{"effort":"medium","canDisableThinking":false}},
+                        {"id":"nes-skip","maxInputTokens":8000,"maxOutputTokens":128},
+                        {"id":"hy4-preview","name":"HY4 Preview","maxInputTokens":256000,"maxOutputTokens":32000,"credits":"x0.29","supportsReasoning":true,"reasoning":{"supportedEfforts":["high"],"defaultEffort":"high"}}
+                    ],"productFeaturesConfig":{"ModelTrialBanner":{"banners":[{"modelId":"hy4-preview-f","targetModelId":"hy4-preview"}]}}}}"#
+                } else {
+                    r#"{"code":0,"data":{"models":[
+                        {"id":"deepseek-v4.1-flash","maxInputTokens":1000000,"maxOutputTokens":128000},
+                        {"id":"glm-5.4","name":"GLM-5.4","maxInputTokens":200000,"maxOutputTokens":32000,"supportsReasoning":true,"reasoning":{"supportedEfforts":["low","high","max"],"defaultEffort":"high","canDisableThinking":true}},
+                        {"id":"ignored-non-cli","maxInputTokens":128000,"maxOutputTokens":8000}
+                    ],"agents":[{"name":"cli","models":["deepseek-v4.1-flash","glm-5.4"]}]}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = LiveUpstreamClient::new();
+        let base = format!("http://{addr}");
+        let models = client
+            .fetch_models_for_realm(&base, "tok", "u1", false, None)
+            .await
+            .unwrap();
+        let by_id: HashMap<&str, &UpstreamModel> =
+            models.iter().map(|m| (m.id.as_str(), m)).collect();
+
+        // /v3/config authoritative over enterprise
+        let ds = by_id["deepseek-v4.1-flash"];
+        assert_eq!(ds.max_tokens, 393216);
+        assert_eq!(ds.supports_reasoning, Some(true));
+        assert!(ds.only_reasoning);
+        assert_eq!(ds.can_disable_thinking, Some(true));
+        assert_eq!(ds.supported_efforts, vec!["low", "high", "max"]);
+        assert_eq!(ds.default_effort, "high");
+
+        // Single-effort declared model recorded without polluting supported_efforts
+        let hy = by_id["hunyuan-new"];
+        assert!(hy.supported_efforts.is_empty());
+        assert_eq!(hy.single_effort, "medium");
+        assert_eq!(hy.can_disable_thinking, Some(false));
+
+        // Trial banner inherits capabilities with credits cleared
+        let trial = by_id["hy4-preview-f"];
+        assert_eq!(trial.supported_efforts, vec!["high"]);
+        assert_eq!(trial.default_effort, "high");
+        assert!(trial.credits.is_empty());
+
+        // Enterprise supplements missing CLI model and skips non-CLI / non-chat models
+        assert!(by_id.contains_key("glm-5.4"));
+        assert!(!by_id.contains_key("ignored-non-cli"));
+        assert!(!by_id.contains_key("nes-skip"));
+
+        server.await.unwrap();
+    }
+}
+
+fn is_non_chat_model(id: &str, max_output_tokens: u64, tags: &[String]) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.starts_with("nes-")
+        || lower.starts_with("completion-")
+        || lower.starts_with("codewise-")
+    {
+        return true;
+    }
+    if max_output_tokens > 0 && max_output_tokens <= 256 {
+        return true;
+    }
+    tags.iter().any(|t| {
+        matches!(
+            t.trim(),
+            "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video"
+        )
+    })
+}
+
+fn merge_upstream_models(target: &mut Vec<UpstreamModel>, incoming: Vec<UpstreamModel>) {
+    let mut seen: std::collections::HashSet<String> =
+        target.iter().map(|m| m.id.clone()).collect();
+    for m in incoming {
+        if !m.id.is_empty() && seen.insert(m.id.clone()) {
+            target.push(m);
+        }
+    }
+}
+
+fn parse_v3_or_enterprise_models(raw: &[u8], filter_cli_agent: bool) -> Vec<UpstreamModel> {
+    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+        return Vec::new();
+    };
+    if let Some(code) = v.get("code").and_then(Value::as_i64) {
+        if code != 0 {
+            return Vec::new();
+        }
+    }
+    let arr = v
+        .pointer("/data/models")
+        .and_then(Value::as_array)
+        .or_else(|| v.get("data").and_then(Value::as_array))
+        .or_else(|| v.get("models").and_then(Value::as_array))
+        .or_else(|| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let cli_allow: Option<std::collections::HashSet<String>> = if filter_cli_agent {
+        v.pointer("/data/agents")
+            .and_then(Value::as_array)
+            .and_then(|agents| {
+                agents.iter().find_map(|ag| {
+                    if ag.get("name").and_then(Value::as_str) == Some("cli") {
+                        let ids: std::collections::HashSet<String> = ag
+                            .get("models")
+                            .and_then(Value::as_array)
+                            .map(|xs| {
+                                xs.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (!ids.is_empty()).then_some(ids)
+                    } else {
+                        None
+                    }
+                })
+            })
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for item in arr {
+        if item.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .or_else(|| item.get("modelId"))
+            .or_else(|| item.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(ref allow) = cli_allow {
+            if !allow.contains(&id) {
+                continue;
+            }
+        }
+        let tags: Vec<String> = item
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|xs| {
+                xs.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_out = item
+            .get("maxOutputTokens")
+            .or_else(|| item.get("max_tokens"))
+            .or_else(|| item.get("MaxTokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if is_non_chat_model(&id, max_out, &tags) {
+            continue;
+        }
+        let nested_efforts: Vec<String> = item
+            .pointer("/reasoning/supportedEfforts")
+            .or_else(|| item.pointer("/reasoning/supported_efforts"))
+            .and_then(Value::as_array)
+            .map(|xs| {
+                xs.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let nested_default = item
+            .pointer("/reasoning/defaultEffort")
+            .or_else(|| item.pointer("/reasoning/default_effort"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let nested_single_effort = item
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let nested_can_disable = item
+            .pointer("/reasoning/canDisableThinking")
+            .or_else(|| item.pointer("/reasoning/can_disable_thinking"))
+            .and_then(Value::as_bool);
+        let top_supports_reasoning = item
+            .get("supportsReasoning")
+            .or_else(|| item.get("supports_reasoning"))
+            .and_then(Value::as_bool);
+        let top_only_reasoning = item
+            .get("onlyReasoning")
+            .or_else(|| item.get("only_reasoning"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut m = serde_json::from_value::<UpstreamModel>(item).unwrap_or_default();
+        m.id = id.clone();
+        if m.max_tokens == 0 {
+            m.max_tokens = max_out;
+        }
+        if m.supported_efforts.is_empty() && !nested_efforts.is_empty() {
+            m.supported_efforts = nested_efforts;
+        }
+        if m.default_effort.is_empty() {
+            if !nested_default.is_empty() {
+                m.default_effort = nested_default;
+            } else if !nested_single_effort.is_empty() {
+                m.default_effort = nested_single_effort.clone();
+            }
+        }
+        if m.supported_efforts.is_empty()
+            && m.single_effort.is_empty()
+            && !nested_single_effort.is_empty()
+        {
+            m.single_effort = nested_single_effort;
+        }
+        if m.can_disable_thinking.is_none() {
+            m.can_disable_thinking = nested_can_disable;
+        }
+        if m.supports_reasoning.is_none() {
+            m.supports_reasoning = top_supports_reasoning;
+        }
+        if top_only_reasoning {
+            m.only_reasoning = true;
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = by_id.entry(id) {
+            e.insert(out.len());
+            out.push(m);
+        }
+    }
+
+    // 补充 ModelTrialBanner 免费试用模型（继承目标模型窗口与思考能力，清空 credits）
+    if let Some(banners) = v
+        .pointer("/data/productFeaturesConfig/ModelTrialBanner/banners")
+        .and_then(Value::as_array)
+    {
+        for b in banners {
+            let Some(bid) = b.get("modelId").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if bid.is_empty() || by_id.contains_key(bid) {
+                continue;
+            }
+            let target_id = b
+                .get("targetModelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let mut m = if let Some(&idx) = by_id.get(target_id) {
+                out[idx].clone()
+            } else {
+                UpstreamModel::default()
+            };
+            m.id = bid.to_string();
+            m.credits.clear();
+            by_id.insert(bid.to_string(), out.len());
+            out.push(m);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -9,6 +9,7 @@ pub mod payload;
 pub mod sanitize;
 pub mod spool;
 pub mod sse;
+pub mod thinking;
 
 pub use chrome133::{
     AccountTlsSessionCache, CHROME133_H2_CONNECTION_FLOW, CHROME133_H2_HEADER_TABLE_SIZE,
@@ -16,13 +17,17 @@ pub use chrome133::{
     CHROME133_SESSION_CACHE_SIZE, Chrome133TlsEngine,
 };
 pub use compat::{
-    ExplicitRealm, choose_reasoning_effort, clamp_gpt_min_max_tokens,
-    convert_anthropic_request_to_chat, convert_responses_request_to_chat, effort_listing,
-    ensure_leading_system_message, ensure_min_output_budget,
+    ExplicitRealm, clamp_gpt_min_max_tokens, convert_anthropic_request_to_chat,
+    convert_responses_request_to_chat, ensure_leading_system_message, ensure_min_output_budget,
     force_disable_thinking_for_starved_rescue, guard_empty_text_parts, mirror_upstream_reasoning,
-    normalize_deepseek_thinking_and_backfill, normalize_thinking_and_effort,
     normalize_tool_choice, parse_catalog_token_limit, reads_upstream_reasoning,
     repair_tool_pairing, split_realm_prefix, validate_strict_history,
+};
+pub use thinking::{
+    ModelThinkingCaps, canonical_effort_value, choose_reasoning_effort, effort_listing,
+    is_deepseek_toggleable, is_known_non_reasoning_model, is_thinking_param_rejected_400,
+    normalize_deepseek_thinking_and_backfill, normalize_thinking_and_effort,
+    normalize_thinking_with_caps, static_can_disable_thinking, static_effort_cap,
 };
 
 pub use fingerprint::{
