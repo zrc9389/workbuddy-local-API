@@ -535,6 +535,8 @@ pub fn import_vps_snapshot(
                                 hourly_ttft_24h: Vec::new(),
                                 disabled: false,
                                 context_length_override: None,
+                                supported_efforts: Vec::new(),
+                                default_effort: String::new(),
                             });
                         }
                     }

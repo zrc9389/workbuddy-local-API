@@ -198,6 +198,13 @@ pub struct UpstreamModel {
     pub max_tokens: u64,
     #[serde(default, alias = "DefaultEffort")]
     pub default_effort: String,
+    #[serde(
+        default,
+        alias = "supportedEfforts",
+        alias = "SupportedEfforts",
+        alias = "efforts"
+    )]
+    pub supported_efforts: Vec<String>,
     #[serde(default, alias = "Description")]
     pub description: String,
     #[serde(default, alias = "Credits")]
@@ -994,15 +1001,41 @@ impl LiveUpstreamClient {
         }
         let v: Value = serde_json::from_slice(&raw)?;
         let arr = v
-            .get("data")
+            .pointer("/data/models")
             .and_then(Value::as_array)
+            .or_else(|| v.get("data").and_then(Value::as_array))
             .or_else(|| v.get("models").and_then(Value::as_array))
             .or_else(|| v.as_array())
             .cloned()
             .unwrap_or_default();
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
-            if let Ok(m) = serde_json::from_value::<UpstreamModel>(item) {
+            let nested_efforts: Vec<String> = item
+                .pointer("/reasoning/supportedEfforts")
+                .or_else(|| item.pointer("/reasoning/supported_efforts"))
+                .and_then(Value::as_array)
+                .map(|xs| {
+                    xs.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let nested_default = item
+                .pointer("/reasoning/defaultEffort")
+                .or_else(|| item.pointer("/reasoning/default_effort"))
+                .or_else(|| item.pointer("/reasoning/effort"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if let Ok(mut m) = serde_json::from_value::<UpstreamModel>(item) {
+                if m.supported_efforts.is_empty() && !nested_efforts.is_empty() {
+                    m.supported_efforts = nested_efforts;
+                }
+                if m.default_effort.is_empty() && !nested_default.is_empty() {
+                    m.default_effort = nested_default;
+                }
                 if !m.id.is_empty() {
                     out.push(m);
                 }

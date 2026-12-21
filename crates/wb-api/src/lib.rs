@@ -707,6 +707,8 @@ mod integration_tests {
                     hourly_ttft_24h: Vec::new(),
                     disabled: false,
                     context_length_override: None,
+                    supported_efforts: Vec::new(),
+                    default_effort: String::new(),
                 },
                 state::ManagedModel {
                     id: "m-high".into(),
@@ -723,6 +725,8 @@ mod integration_tests {
                     hourly_ttft_24h: Vec::new(),
                     disabled: false,
                     context_length_override: None,
+                    supported_efforts: Vec::new(),
+                    default_effort: String::new(),
                 },
             ];
             rt.data.usage_buckets = vec![
@@ -879,6 +883,8 @@ mod integration_tests {
                 hourly_ttft_24h: Vec::new(),
                 disabled: false,
                 context_length_override: None,
+                supported_efforts: Vec::new(),
+                default_effort: String::new(),
             });
         }
 
@@ -1388,6 +1394,8 @@ mod integration_tests {
                 hourly_ttft_24h: Vec::new(),
                 disabled: false,
                 context_length_override: None,
+                supported_efforts: Vec::new(),
+                default_effort: String::new(),
             });
         }
         let app = build_main_router(state.clone());

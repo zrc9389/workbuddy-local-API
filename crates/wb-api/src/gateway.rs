@@ -27,7 +27,7 @@ use wb_upstream::{
     clamp_gpt_min_max_tokens, convert_anthropic_request_to_chat,
     convert_responses_request_to_chat, derive_session_key, ensure_leading_system_message,
     ensure_min_output_budget, force_disable_thinking_for_starved_rescue, guard_empty_text_parts,
-    normalize_deepseek_thinking_and_backfill, normalize_tool_choice, parse_catalog_token_limit,
+    normalize_thinking_and_effort, normalize_tool_choice, parse_catalog_token_limit,
     relocate_system_to_user_fallback, repair_tool_pairing, sanitize_metadata_and_inject_cache_key,
     sanitize_value, sanitize_workbuddy_body, sse::StreamLimits,
 };
@@ -194,6 +194,18 @@ pub async fn handle_list_models(State(state): State<Arc<AppState>>) -> Response 
                 "name": m.name,
                 "realm": m.realm,
             });
+            let (efforts, def_effort) = wb_upstream::effort_listing(
+                if m.realm.eq_ignore_ascii_case("Global") { "global" } else { "cn" },
+                &m.id,
+                &m.supported_efforts,
+                &m.default_effort,
+            );
+            if !efforts.is_empty() {
+                item["supported_efforts"] = json!(efforts);
+                if !def_effort.is_empty() {
+                    item["default_effort"] = json!(def_effort);
+                }
+            }
             if let Some(ctx_len) = m.context_length_override {
                 item["context_length"] = json!(ctx_len);
             }
@@ -321,7 +333,13 @@ async fn handle_inference(
     let bare_model = bare_model_ref.to_string();
 
     // 1. 模型策略门禁（model_policy）：禁用模型立即返回 403，不消耗任何账号额度
-    let (model_disabled, catalog_is_global, catalog_max_out) = {
+    let (
+        model_disabled,
+        catalog_is_global,
+        catalog_max_out,
+        catalog_supported_efforts,
+        catalog_default_effort,
+    ) = {
         let rt = state.runtime.read();
         rt.data
             .models
@@ -332,9 +350,11 @@ async fn handle_inference(
                     m.disabled,
                     m.realm.eq_ignore_ascii_case("Global"),
                     parse_catalog_token_limit(&m.out),
+                    m.supported_efforts.clone(),
+                    m.default_effort.clone(),
                 )
             })
-            .unwrap_or((false, false, None))
+            .unwrap_or((false, false, None, Vec::new(), String::new()))
     };
     if model_disabled {
         return error_resp(
@@ -527,6 +547,9 @@ async fn handle_inference(
                     step_index,
                     prev_msg_id.as_deref(),
                     catalog_max_out,
+                    realm_key,
+                    &catalog_supported_efforts,
+                    &catalog_default_effort,
                     false,
                     auto_repair_ctx,
                     now,
@@ -552,6 +575,9 @@ async fn handle_inference(
                     step_index,
                     prev_msg_id.as_deref(),
                     catalog_max_out,
+                    realm_key,
+                    &catalog_supported_efforts,
+                    &catalog_default_effort,
                     false,
                     auto_repair_ctx,
                     now,
@@ -1023,6 +1049,9 @@ async fn handle_inference(
                     step_index,
                     prev_msg_id.as_deref(),
                     catalog_max_out,
+                    realm_key,
+                    &catalog_supported_efforts,
+                    &catalog_default_effort,
                     starved_rescue_used,
                     auto_repair_ctx,
                     now,
@@ -1048,6 +1077,9 @@ async fn handle_inference(
                     step_index,
                     prev_msg_id.as_deref(),
                     catalog_max_out,
+                    realm_key,
+                    &catalog_supported_efforts,
+                    &catalog_default_effort,
                     starved_rescue_used,
                     auto_repair_ctx,
                     now,
@@ -2472,6 +2504,9 @@ fn prepare_upstream_body_from_value(
     step_index: usize,
     previous_message_id: Option<&str>,
     catalog_max_out: Option<i64>,
+    realm: &str,
+    remote_efforts: &[String],
+    remote_default: &str,
     starved_rescue_disable_thinking: bool,
     auto_repair_context: bool,
     now: chrono::DateTime<Utc>,
@@ -2521,8 +2556,8 @@ fn prepare_upstream_body_from_value(
     if auto_repair_context {
         repair_tool_pairing(v);
     }
-    // DeepSeek 思考开关归一化与多轮 reasoning_content/reasoning 回填
-    normalize_deepseek_thinking_and_backfill(v);
+    // 全模型思考开关归一化、按域支持档位裁剪与 DeepSeek 多轮 reasoning_content 回填
+    normalize_thinking_and_effort(v, realm, remote_efforts, remote_default);
     // 动态目录输出预算补全与高档位下限保护（对齐 Go output_budget.go）
     ensure_min_output_budget(v, catalog_max_out);
     if starved_rescue_disable_thinking {
@@ -2565,6 +2600,9 @@ fn prepare_upstream_body(
     step_index: usize,
     previous_message_id: Option<&str>,
     catalog_max_out: Option<i64>,
+    realm: &str,
+    remote_efforts: &[String],
+    remote_default: &str,
     starved_rescue_disable_thinking: bool,
     auto_repair_context: bool,
     now: chrono::DateTime<Utc>,
@@ -2581,6 +2619,9 @@ fn prepare_upstream_body(
             step_index,
             previous_message_id,
             catalog_max_out,
+            realm,
+            remote_efforts,
+            remote_default,
             starved_rescue_disable_thinking,
             auto_repair_context,
             now,
@@ -3679,6 +3720,9 @@ mod tests {
             1,
             Some("prev_m"),
             Some(32768),
+            "cn",
+            &[],
+            "",
             false,
             true,
             now,
@@ -3717,6 +3761,9 @@ mod tests {
             0,
             None,
             None,
+            "cn",
+            &[],
+            "",
             false,
             true,
             now,
@@ -3739,6 +3786,9 @@ mod tests {
             0,
             None,
             None,
+            "cn",
+            &[],
+            "",
             false,
             true,
             now,

@@ -478,6 +478,124 @@ pub fn clamp_gpt_min_max_tokens(payload: &mut Value) {
     }
 }
 
+fn effort_rank(effort: &str) -> Option<i32> {
+    match effort {
+        "none" => Some(0),
+        "minimal" => Some(1),
+        "low" => Some(2),
+        "medium" => Some(3),
+        "high" => Some(4),
+        "xhigh" => Some(5),
+        "max" => Some(6),
+        _ => None,
+    }
+}
+
+const SAFE_EFFORTS: &[&str] = &["low", "high", "max"];
+
+/// 1:1 对齐 Go v3.2.2 `effort_catalog.go`：按 realm（CN / Global）提供模型思考档位静态兜底表。
+pub fn static_effort_cap(realm: &str, model: &str) -> Option<(&'static [&'static str], &'static str)> {
+    let (_, bare) = split_realm_prefix(model);
+    let key = bare.trim().to_ascii_lowercase();
+    if realm.eq_ignore_ascii_case("global") {
+        let cap: (&'static [&'static str], &'static str) = match key.as_str() {
+            "fast-model" | "balanced-model" | "gpt-5.3-codex" | "gemini-3.5-flash" | "kimi-k3"
+            | "kimi-k2.6" => (&["medium"], ""),
+            "primary-model" | "deepseek-v4.1-flash" => (&["high"], ""),
+            "hy4-preview-f" => (&["high"], "high"),
+            "hy3" => (&["low", "high"], "high"),
+            "gpt-6-astra" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => {
+                (&["low", "medium", "high", "xhigh", "max"], "high")
+            }
+            "gpt-5.5" | "gpt-5.4" => (&["low", "medium", "high", "xhigh"], "high"),
+            "glm-5.3" => (&["low", "high", "max"], "high"),
+            "glm-5.2" => (&["high", "xhigh"], "high"),
+            _ => return None,
+        };
+        return Some(cap);
+    }
+    let cap: (&'static [&'static str], &'static str) = match key.as_str() {
+        "deepseek-v4-flash" | "deepseek-v4-pro" | "glm-5.2" => (&["high", "xhigh"], "high"),
+        "deepseek-v4.1-flash" | "glm-5.4" | "glm-5.3" | "glm-5.3-flash" | "kimi-k3.1-pro"
+        | "kimi-k3-1" | "kimi-k2.8-preview" => (&["low", "high", "max"], "high"),
+        "glm-5.1" | "glm-5v-turbo" | "kimi-k2.7" | "kimi-k2.6" | "minimax-m3" => {
+            (&["medium"], "")
+        }
+        "minimax-m4" | "step-5" => (&["low", "medium", "high", "xhigh", "max"], "high"),
+        "minimax-m3.1-flash" | "space-bunny" => {
+            (&["low", "medium", "high", "xhigh", "max"], "max")
+        }
+        "hy4flash" | "hy4flash-free" | "hy4-preview" | "hy4-preview-x" | "hy4-preview-exp"
+        | "hy4-preview-ctrl" | "hy4ctrl" | "hy4std" | "hy4dev1128a-exp1" | "hy4dev1128b-exp3"
+        | "hy4dev1130a-exp2" | "hy4dev1130b-exp4" => (&["high"], "high"),
+        "hy3" | "hy3-x" => (&["low", "high"], "high"),
+        _ => return None,
+    };
+    Some(cap)
+}
+
+/// 三级查找 `/v1/models` 暴露的 `supported_efforts` 与 `default_effort`（远端权威优先，静态表兜底）。
+pub fn effort_listing(
+    realm: &str,
+    model: &str,
+    remote_efforts: &[String],
+    remote_default: &str,
+) -> (Vec<String>, String) {
+    let (efforts, raw_def): (Vec<String>, String) = if !remote_efforts.is_empty() {
+        let mut seen = HashSet::new();
+        let list = remote_efforts
+            .iter()
+            .filter_map(|s| canonical_effort_value(s).map(str::to_string))
+            .filter(|v| seen.insert(v.clone()))
+            .collect();
+        (list, remote_default.trim().to_ascii_lowercase())
+    } else if let Some((list, def)) = static_effort_cap(realm, model) {
+        (list.iter().map(|s| (*s).to_string()).collect(), def.to_string())
+    } else {
+        return (Vec::new(), String::new());
+    };
+    if efforts.is_empty() {
+        return (Vec::new(), String::new());
+    }
+    let canon_def = canonical_effort_value(&raw_def).unwrap_or("");
+    let final_def = if !canon_def.is_empty() && efforts.iter().any(|e| e == canon_def) {
+        canon_def.to_string()
+    } else {
+        String::new()
+    };
+    (efforts, final_def)
+}
+
+/// 按模型支持集合取档：精确命中保持；否则向上取最近支持档；高于最高档封顶，低于最低档取最低档。
+pub fn choose_reasoning_effort(requested: &str, supported: &[&str]) -> String {
+    let Some(req_rank) = effort_rank(requested) else {
+        return requested.to_string();
+    };
+    if supported.iter().any(|c| *c == requested) {
+        return requested.to_string();
+    }
+    let mut up: Option<(&str, i32)> = None;
+    let mut highest: Option<(&str, i32)> = None;
+    for &cand in supported {
+        let Some(rank) = effort_rank(cand) else {
+            continue;
+        };
+        if rank > req_rank && up.is_none_or(|(_, ur)| rank < ur) {
+            up = Some((cand, rank));
+        }
+        if highest.is_none_or(|(_, hr)| rank > hr) {
+            highest = Some((cand, rank));
+        }
+    }
+    if let Some((u, _)) = up {
+        return u.to_string();
+    }
+    if let Some((h, _)) = highest {
+        return h.to_string();
+    }
+    requested.to_string()
+}
+
 fn canonical_effort_value(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "none" | "off" | "disabled" | "disable" | "false" | "0" => Some("none"),
@@ -499,8 +617,20 @@ fn is_zero_value(v: &Value) -> bool {
     }
 }
 
-/// 对齐 Go v3.2.2 `thinking.go`：归一化思考开关/档位别名，并对 DeepSeek 模型注入默认开关与多轮 `reasoning_content` 回填。
+/// 兼容薄包装：默认按 CN 域与静态能力表执行思考开关归一化与档位裁剪。
 pub fn normalize_deepseek_thinking_and_backfill(payload: &mut Value) {
+    normalize_thinking_and_effort(payload, "cn", &[], "");
+}
+
+/// 1:1 对齐 Go v3.2.2 `thinking.go` + `payload.go`：
+/// 统一处理所有模型的思考关闭意图、DeepSeek 默认开启与多轮 `reasoning_content` 回填、
+/// 以及按 `(realm, model)` 支持集合的档位向上取档/封顶裁剪。
+pub fn normalize_thinking_and_effort(
+    payload: &mut Value,
+    realm: &str,
+    remote_efforts: &[String],
+    remote_default: &str,
+) {
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
@@ -584,9 +714,20 @@ pub fn normalize_deepseek_thinking_and_backfill(payload: &mut Value) {
         .unwrap_or("")
         .to_string();
     let (_, bare) = split_realm_prefix(&model);
-    if !bare.trim().to_ascii_lowercase().starts_with("deepseek") {
-        return;
-    }
+    let is_deepseek = bare.trim().to_ascii_lowercase().starts_with("deepseek");
+
+    // 解析当前 (realm, model) 有效支持档位表与默认档
+    let (listed_efforts, listed_default) = effort_listing(realm, bare, remote_efforts, remote_default);
+    let supported_refs: Vec<&str> = if !listed_efforts.is_empty() {
+        listed_efforts.iter().map(String::as_str).collect()
+    } else {
+        SAFE_EFFORTS.to_vec()
+    };
+    let effective_default = if !listed_default.is_empty() {
+        listed_default.as_str()
+    } else {
+        "high"
+    };
 
     if thinking_off {
         if zero_budget {
@@ -594,9 +735,33 @@ pub fn normalize_deepseek_thinking_and_backfill(payload: &mut Value) {
                 th.remove("budget_tokens");
             }
         }
-        obj.insert("thinking".into(), json!({"type": "disabled"}));
-        obj.remove("reasoning_effort");
-    } else {
+        if let Some(th) = obj.get_mut("thinking").and_then(Value::as_object_mut) {
+            if th
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("enabled"))
+            {
+                th.insert("type".into(), Value::String("disabled".into()));
+            }
+        }
+        if is_deepseek {
+            if let Some(th) = obj.get_mut("thinking").and_then(Value::as_object_mut) {
+                th.insert("type".into(), Value::String("disabled".into()));
+            } else {
+                obj.insert("thinking".into(), json!({"type": "disabled"}));
+            }
+            obj.remove("reasoning_effort");
+        } else {
+            if obj.get("thinking").is_some_and(Value::is_boolean) {
+                obj.remove("thinking");
+            }
+            if supported_refs.iter().any(|&e| e == "none") {
+                obj.insert("reasoning_effort".into(), Value::String("none".into()));
+            } else {
+                obj.remove("reasoning_effort");
+            }
+        }
+    } else if is_deepseek {
         let th_type = obj
             .get("thinking")
             .and_then(Value::as_object)
@@ -606,13 +771,39 @@ pub fn normalize_deepseek_thinking_and_backfill(payload: &mut Value) {
             .trim()
             .to_ascii_lowercase();
         if th_type.is_empty() {
-            obj.insert("thinking".into(), json!({"type": "enabled"}));
+            if let Some(th) = obj.get_mut("thinking").and_then(Value::as_object_mut) {
+                th.insert("type".into(), Value::String("enabled".into()));
+            } else {
+                obj.insert("thinking".into(), json!({"type": "enabled"}));
+            }
             if !obj.contains_key("reasoning_effort") {
-                obj.insert("reasoning_effort".into(), Value::String("high".into()));
+                obj.insert("reasoning_effort".into(), Value::String(effective_default.into()));
             }
         } else if th_type == "enabled" && !obj.contains_key("reasoning_effort") {
-            obj.insert("reasoning_effort".into(), Value::String("high".into()));
+            obj.insert("reasoning_effort".into(), Value::String(effective_default.into()));
         }
+    }
+
+    // 全模型档位合法化裁剪：none 不在支持表时删除，其他档位按支持表向上取档/封顶
+    if let Some(req_effort) = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .and_then(canonical_effort_value)
+    {
+        if req_effort == "none" {
+            if !supported_refs.iter().any(|&e| e == "none") {
+                obj.remove("reasoning_effort");
+            } else {
+                obj.insert("reasoning_effort".into(), Value::String("none".into()));
+            }
+        } else {
+            let eff = choose_reasoning_effort(req_effort, &supported_refs);
+            obj.insert("reasoning_effort".into(), Value::String(eff));
+        }
+    }
+
+    if !is_deepseek {
+        return;
     }
 
     let thinking_enabled = obj
@@ -707,6 +898,18 @@ pub fn convert_anthropic_request_to_chat(payload: &mut Value) {
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
+    if let Some(oc) = obj.remove("output_config") {
+        if !obj.contains_key("reasoning_effort") && !obj.contains_key("reasoningEffort") {
+            if let Some(eff) = oc
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("reasoning_effort".into(), Value::String(eff.to_string()));
+            }
+        }
+    }
     let sys_text = obj.remove("system").map(|sys| match sys {
         Value::String(s) => s,
         Value::Array(arr) => arr
@@ -878,6 +1081,35 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
+    if let Some(reasoning) = obj.remove("reasoning") {
+        if !obj.contains_key("reasoning_effort") && !obj.contains_key("reasoningEffort") {
+            if let Some(eff) = reasoning
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("reasoning_effort".into(), Value::String(eff.to_string()));
+            }
+        }
+        if !obj.contains_key("reasoning_summary") {
+            if let Some(sum) = reasoning
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("reasoning_summary".into(), Value::String(sum.to_string()));
+            }
+        }
+    }
+    if let Some(max_out) = obj.remove("max_output_tokens") {
+        if !obj.contains_key("max_tokens") {
+            if let Some(n) = max_out.as_i64().filter(|&n| n > 0) {
+                obj.insert("max_tokens".into(), Value::from(n));
+            }
+        }
+    }
     let instructions = obj
         .remove("instructions")
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -1336,5 +1568,84 @@ mod tests {
         assert_eq!(rescue["thinking"]["type"], "disabled");
         assert!(rescue.get("reasoning_effort").is_none());
         assert_eq!(rescue["max_tokens"], 4096);
+    }
+
+    #[test]
+    fn effort_catalog_realm_clamping_and_protocol_translation() {
+        // CN deepseek-v4.1-flash: [low, high, max]
+        let mut cn_med = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "medium"});
+        normalize_thinking_and_effort(&mut cn_med, "cn", &[], "");
+        assert_eq!(cn_med["reasoning_effort"], "high");
+
+        let mut cn_xhigh = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "xhigh"});
+        normalize_thinking_and_effort(&mut cn_xhigh, "cn", &[], "");
+        assert_eq!(cn_xhigh["reasoning_effort"], "max");
+
+        let mut cn_low = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "low"});
+        normalize_thinking_and_effort(&mut cn_low, "cn", &[], "");
+        assert_eq!(cn_low["reasoning_effort"], "low");
+
+        // Global deepseek-v4.1-flash: [high] only
+        let mut gl_low = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "low"});
+        normalize_thinking_and_effort(&mut gl_low, "global", &[], "");
+        assert_eq!(gl_low["reasoning_effort"], "high");
+
+        let mut gl_max = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "max"});
+        normalize_thinking_and_effort(&mut gl_max, "global", &[], "");
+        assert_eq!(gl_max["reasoning_effort"], "high");
+
+        // CN deepseek-v4-pro: [high, xhigh]
+        let mut pro_low = json!({"model": "deepseek-v4-pro", "reasoning_effort": "low"});
+        normalize_thinking_and_effort(&mut pro_low, "cn", &[], "");
+        assert_eq!(pro_low["reasoning_effort"], "high");
+
+        let mut pro_max = json!({"model": "deepseek-v4-pro", "reasoning_effort": "max"});
+        normalize_thinking_and_effort(&mut pro_max, "cn", &[], "");
+        assert_eq!(pro_max["reasoning_effort"], "xhigh");
+
+        // Global gpt-5.4: [low, medium, high, xhigh]
+        let mut gpt_max = json!({"model": "gpt-5.4", "reasoning_effort": "max"});
+        normalize_thinking_and_effort(&mut gpt_max, "global", &[], "");
+        assert_eq!(gpt_max["reasoning_effort"], "xhigh");
+
+        // Non-DeepSeek closing intents drop reasoning_effort and zero budget_tokens
+        for mut body in [
+            json!({"model": "glm-5.4", "reasoning_effort": "none"}),
+            json!({"model": "glm-5.4", "reasoning_effort": "off"}),
+            json!({"model": "glm-5.4", "reasoning_effort": false}),
+            json!({"model": "glm-5.4", "thinking": {"type": "enabled", "budget_tokens": 0}, "reasoning_effort": "high"}),
+        ] {
+            normalize_thinking_and_effort(&mut body, "cn", &[], "");
+            assert!(body.get("reasoning_effort").is_none(), "expected none removed: {body}");
+            if let Some(th) = body.get("thinking").and_then(Value::as_object) {
+                assert!(th.get("budget_tokens").is_none(), "expected zero budget removed: {body}");
+            }
+        }
+
+        // DeepSeek adaptive thinking preserved untouched
+        let mut adaptive = json!({"model": "deepseek-v4.1-flash", "thinking": {"type": "adaptive"}});
+        normalize_thinking_and_effort(&mut adaptive, "cn", &[], "");
+        assert_eq!(adaptive["thinking"]["type"], "adaptive");
+        assert!(adaptive.get("reasoning_effort").is_none());
+
+        // enable_thinking: true overrides reasoning_effort: "none"
+        let mut override_on = json!({"model": "deepseek-v4.1-flash", "enable_thinking": true, "reasoning_effort": "none"});
+        normalize_thinking_and_effort(&mut override_on, "cn", &[], "");
+        assert_eq!(override_on["thinking"]["type"], "enabled");
+        assert_eq!(override_on["reasoning_effort"], "high");
+
+        // Responses reasoning object + max_output_tokens translation
+        let mut resp = json!({"model": "gpt-5.4", "reasoning": {"effort": "low", "summary": "concise"}, "max_output_tokens": 2048});
+        convert_responses_request_to_chat(&mut resp);
+        assert!(resp.get("reasoning").is_none());
+        assert_eq!(resp["reasoning_effort"], "low");
+        assert_eq!(resp["reasoning_summary"], "concise");
+        assert_eq!(resp["max_tokens"], 2048);
+
+        // Anthropic output_config.effort translation
+        let mut anth = json!({"model": "claude-sonnet-4-5", "output_config": {"effort": "high"}, "messages": []});
+        convert_anthropic_request_to_chat(&mut anth);
+        assert!(anth.get("output_config").is_none());
+        assert_eq!(anth["reasoning_effort"], "high");
     }
 }

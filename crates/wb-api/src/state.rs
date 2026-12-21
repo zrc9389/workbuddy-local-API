@@ -1029,6 +1029,10 @@ pub struct ManagedModel {
     pub disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length_override: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_effort: String,
 }
 
 impl ManagedModel {

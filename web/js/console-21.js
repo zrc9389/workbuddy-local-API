@@ -1567,17 +1567,26 @@
     const prevItems = [...listEl.querySelectorAll('.rt-node:not([data-eroding="1"])')];
     const firstTops = new Map(prevItems.map(el => [el, el.getBoundingClientRect().top]));
 
+    // 空列首个节点入场：先清残留退场幽灵节点，严禁施加 translateY(-100%)，保证与网关首帧严格水平同轴
+    const isFirstInCol = prevItems.length === 0;
+    if (isFirstInCol) {
+      listEl.querySelectorAll('.rt-node[data-eroding="1"]').forEach(el => {
+        if (typeof cancelDisintegrate === 'function') cancelDisintegrate(el);
+        el.remove();
+      });
+    }
+
     const wrap = document.createElement('div');
     wrap.innerHTML = html.trim();
     const newEl = wrap.firstElementChild;
     if (!newEl) return;
 
-    if (!reducedMotion()) {
+    if (!reducedMotion() && !isFirstInCol) {
       newEl.style.transform = 'translate3d(0, -100%, 0)';
     }
     listEl.prepend(newEl);
 
-    if (!reducedMotion()) {
+    if (!reducedMotion() && !isFirstInCol) {
       prevItems.forEach(el => {
         const dy = firstTops.get(el) - el.getBoundingClientRect().top;
         if (Math.abs(dy) > 0.5) {
@@ -1633,6 +1642,10 @@
     const dock = document.querySelector('#view-overview .route-dock');
     const gwEl = $('rt-gw');
     if (gwEl) cancelDisintegrate(gwEl);
+    document.querySelectorAll('#rt-models-list .rt-node[data-eroding="1"], #rt-accounts-list .rt-node[data-eroding="1"]').forEach(el => {
+      cancelDisintegrate(el);
+      el.remove();
+    });
     if (stage) stage.classList.remove('is-idle');
     requestAnimationFrame(syncSvgViewBox);
   }
@@ -1689,9 +1702,9 @@
   }
 
   function syncSvgViewBox() {
-    const stage = $('rt-stage'), svg = $('rt-svg');
-    if (!stage || !svg) return;
-    const sr = stage.getBoundingClientRect();
+    const svg = $('rt-svg');
+    if (!svg) return;
+    const sr = svg.getBoundingClientRect();
     if (sr.width && sr.height && (svg._vbW !== sr.width || svg._vbH !== sr.height)) {
       svg._vbW = sr.width;
       svg._vbH = sr.height;
@@ -1708,8 +1721,15 @@
 
   function buildBezierFromRects(sr, ra, rb) {
     if (!sr || !ra || !rb || !sr.width || !sr.height) return null;
-    const x1 = ra.left - sr.left + ra.width / 2, y1 = ra.top - sr.top + ra.height / 2;
-    const x2 = rb.left - sr.left + rb.width / 2, y2 = rb.top - sr.top + rb.height / 2;
+    const x1 = ra.left - sr.left + ra.width / 2;
+    let y1 = ra.top - sr.top + ra.height / 2;
+    const x2 = rb.left - sr.left + rb.width / 2;
+    let y2 = rb.top - sr.top + rb.height / 2;
+    if (Math.abs(y2 - y1) <= 1.0) {
+      const my = (y1 + y2) / 2;
+      y1 = my;
+      y2 = my;
+    }
     const dx = Math.max(28, Math.abs(x2 - x1) * 0.48);
     const dir = x2 >= x1 ? 1 : -1;
     return {
@@ -1719,10 +1739,10 @@
   }
 
   function getBezierBetween(fromId, toId) {
-    const stage = $('rt-stage'), aEl = resolveLivePortEl(fromId), bEl = resolveLivePortEl(toId);
-    if (!stage || !aEl || !bEl) return null;
+    const svg = $('rt-svg'), aEl = resolveLivePortEl(fromId), bEl = resolveLivePortEl(toId);
+    if (!svg || !aEl || !bEl) return null;
     syncSvgViewBox();
-    const geo = buildBezierFromRects(stage.getBoundingClientRect(), aEl.getBoundingClientRect(), bEl.getBoundingClientRect());
+    const geo = buildBezierFromRects(svg.getBoundingClientRect(), aEl.getBoundingClientRect(), bEl.getBoundingClientRect());
     return geo ? geo.d : null;
   }
 
@@ -1744,10 +1764,10 @@
   }
 
   function fireBeam(fromPort, toPort, color, duration = 520, dashed = false) {
-    const stage = $('rt-stage'), svg = $('rt-svg');
+    const svg = $('rt-svg');
     const aEl = resolveLivePortEl(fromPort), bEl = resolveLivePortEl(toPort);
-    if (!stage || !svg || !aEl || !bEl) return;
-    const sr = stage.getBoundingClientRect();
+    if (!svg || !aEl || !bEl) return;
+    const sr = svg.getBoundingClientRect();
     const geo = buildBezierFromRects(sr, aEl.getBoundingClientRect(), bEl.getBoundingClientRect());
     if (!geo) return;
     if (svg._vbW !== sr.width || svg._vbH !== sr.height) {
@@ -1811,8 +1831,8 @@
       rtEngine.rafId = null;
       return;
     }
-    const stage = $('rt-stage'), svg = $('rt-svg');
-    const sr = stage ? stage.getBoundingClientRect() : null;
+    const svg = $('rt-svg');
+    const sr = svg ? svg.getBoundingClientRect() : null;
     if (svg && sr && sr.width && sr.height && (svg._vbW !== sr.width || svg._vbH !== sr.height)) {
       svg._vbW = sr.width;
       svg._vbH = sr.height;

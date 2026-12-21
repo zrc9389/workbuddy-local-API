@@ -3104,13 +3104,19 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                                     if !norm_name.is_empty() {
                                         existing.name = norm_name;
                                     }
+                                    if !um.supported_efforts.is_empty() {
+                                        existing.supported_efforts = um.supported_efforts.clone();
+                                    }
+                                    if !um.default_effort.is_empty() {
+                                        existing.default_effort = um.default_effort.clone();
+                                    }
                                     existing.synced = now.format("%H:%M").to_string();
                                 } else {
                                     rt.data.models.push(crate::state::ManagedModel {
                                         id: um.id.clone(),
                                         name: if norm_name.is_empty() { um.id } else { norm_name },
                                         realm: realm_lbl.into(),
-                                        tier: if um.default_effort.is_empty() { "Auto".into() } else { um.default_effort },
+                                        tier: if um.default_effort.is_empty() { "Auto".into() } else { um.default_effort.clone() },
                                         ctx: if um.context_window >= 1_000_000 {
                                             format!("{}M", um.context_window / 1_000_000)
                                         } else {
@@ -3125,6 +3131,8 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                                         hourly_ttft_24h: Vec::new(),
                                         disabled: false,
                                         context_length_override: None,
+                                        supported_efforts: um.supported_efforts,
+                                        default_effort: um.default_effort,
                                     });
                                 }
                             }

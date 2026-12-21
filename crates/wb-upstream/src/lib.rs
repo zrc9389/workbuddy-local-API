@@ -16,11 +16,13 @@ pub use chrome133::{
     CHROME133_SESSION_CACHE_SIZE, Chrome133TlsEngine,
 };
 pub use compat::{
-    ExplicitRealm, clamp_gpt_min_max_tokens, convert_anthropic_request_to_chat,
-    convert_responses_request_to_chat, ensure_leading_system_message, ensure_min_output_budget,
+    ExplicitRealm, choose_reasoning_effort, clamp_gpt_min_max_tokens,
+    convert_anthropic_request_to_chat, convert_responses_request_to_chat, effort_listing,
+    ensure_leading_system_message, ensure_min_output_budget,
     force_disable_thinking_for_starved_rescue, guard_empty_text_parts, mirror_upstream_reasoning,
-    normalize_deepseek_thinking_and_backfill, normalize_tool_choice, parse_catalog_token_limit,
-    reads_upstream_reasoning, repair_tool_pairing, split_realm_prefix, validate_strict_history,
+    normalize_deepseek_thinking_and_backfill, normalize_thinking_and_effort,
+    normalize_tool_choice, parse_catalog_token_limit, reads_upstream_reasoning,
+    repair_tool_pairing, split_realm_prefix, validate_strict_history,
 };
 
 pub use fingerprint::{
