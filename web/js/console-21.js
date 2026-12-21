@@ -1422,8 +1422,14 @@
         }
       }
     };
+    const stripIdsForErode = (root) => {
+      if (!root) return;
+      if (root.id) root.removeAttribute('id');
+      root.querySelectorAll?.('[id]').forEach(node => node.removeAttribute('id'));
+    };
     targets.forEach(({ el, mode, accent, remove }) => {
       el.dataset.eroding = '1';
+      if (remove) stripIdsForErode(el);
       disintegrateElement(el, {
         mode,
         direction: 'down-right',
@@ -1596,6 +1602,8 @@
     if (activeItems.length > MAX_RT_COL_ITEMS) {
       activeItems.slice(MAX_RT_COL_ITEMS).forEach(oldEl => {
         oldEl.dataset.eroding = '1';
+        if (oldEl.id) oldEl.removeAttribute('id');
+        oldEl.querySelectorAll?.('[id]').forEach(node => node.removeAttribute('id'));
         if (reducedMotion() || typeof disintegrateElement !== 'function') {
           oldEl.remove();
           syncSvgViewBox();
@@ -1649,7 +1657,7 @@
     stage.classList.toggle('is-idle', idle);
 
     stage.innerHTML = `
-      <svg class="route-svg-layer" id="rt-svg"></svg>
+      <svg class="route-svg-layer" id="rt-svg" preserveAspectRatio="none"></svg>
       <div class="rt-col rt-col-gateway">
         <div class="rt-col-list rt-gw-slot">
           <div class="rt-node" id="rt-gw">
@@ -1684,20 +1692,44 @@
     const stage = $('rt-stage'), svg = $('rt-svg');
     if (!stage || !svg) return;
     const sr = stage.getBoundingClientRect();
-    if (sr.width && sr.height) svg.setAttribute('viewBox', `0 0 ${sr.width} ${sr.height}`);
+    if (sr.width && sr.height && (svg._vbW !== sr.width || svg._vbH !== sr.height)) {
+      svg._vbW = sr.width;
+      svg._vbH = sr.height;
+      svg.setAttribute('viewBox', `0 0 ${sr.width} ${sr.height}`);
+    }
   }
 
-  function getBezierBetween(fromId, toId) {
-    const stage = $('rt-stage'), aEl = $(fromId), bEl = $(toId);
-    if (!stage || !aEl || !bEl) return null;
-    syncSvgViewBox();
-    const sr = stage.getBoundingClientRect(), ra = aEl.getBoundingClientRect(), rb = bEl.getBoundingClientRect();
-    if (!sr.width || !sr.height) return null;
+  function resolveLivePortEl(portId) {
+    if (!portId) return null;
+    const el = $(portId);
+    if (!el || el.closest('[data-eroding="1"]')) return null;
+    return el;
+  }
+
+  function buildBezierFromRects(sr, ra, rb) {
+    if (!sr || !ra || !rb || !sr.width || !sr.height) return null;
     const x1 = ra.left - sr.left + ra.width / 2, y1 = ra.top - sr.top + ra.height / 2;
     const x2 = rb.left - sr.left + rb.width / 2, y2 = rb.top - sr.top + rb.height / 2;
     const dx = Math.max(28, Math.abs(x2 - x1) * 0.48);
     const dir = x2 >= x1 ? 1 : -1;
-    return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx * dir).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx * dir).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    return {
+      d: `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx * dir).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx * dir).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`,
+      x1, y1, x2, y2
+    };
+  }
+
+  function getBezierBetween(fromId, toId) {
+    const stage = $('rt-stage'), aEl = resolveLivePortEl(fromId), bEl = resolveLivePortEl(toId);
+    if (!stage || !aEl || !bEl) return null;
+    syncSvgViewBox();
+    const geo = buildBezierFromRects(stage.getBoundingClientRect(), aEl.getBoundingClientRect(), bEl.getBoundingClientRect());
+    return geo ? geo.d : null;
+  }
+
+  function ensureBeamLoop() {
+    if (!rtEngine.rafId && rtEngine.beams.length > 0 && state.page === 'overview' && state.ovTab === 'core') {
+      rtEngine.rafId = requestAnimationFrame(tickBeams);
+    }
   }
 
   function flashNode(elId, cls, ms = 680) {
@@ -1712,9 +1744,18 @@
   }
 
   function fireBeam(fromPort, toPort, color, duration = 520, dashed = false) {
-    const svg = $('rt-svg');
-    const d = getBezierBetween(fromPort, toPort);
-    if (!svg || !d) return;
+    const stage = $('rt-stage'), svg = $('rt-svg');
+    const aEl = resolveLivePortEl(fromPort), bEl = resolveLivePortEl(toPort);
+    if (!stage || !svg || !aEl || !bEl) return;
+    const sr = stage.getBoundingClientRect();
+    const geo = buildBezierFromRects(sr, aEl.getBoundingClientRect(), bEl.getBoundingClientRect());
+    if (!geo) return;
+    if (svg._vbW !== sr.width || svg._vbH !== sr.height) {
+      svg._vbW = sr.width;
+      svg._vbH = sr.height;
+      svg.setAttribute('viewBox', `0 0 ${sr.width} ${sr.height}`);
+    }
+    const d = geo.d;
     const ns = 'http://www.w3.org/2000/svg';
 
     const bloom = document.createElementNS(ns, 'path');
@@ -1756,16 +1797,51 @@
 
     rtEngine.beams.push({
       bloom, line, head, len, dashed,
+      fromPort, toPort,
+      lastCoords: [geo.x1, geo.y1, geo.x2, geo.y2],
       start: performance.now(),
       drawDur: reducedMotion() ? 160 : duration,
       fadeDur: 440
     });
+    ensureBeamLoop();
   }
 
   function tickBeams(now) {
-    if (state.page !== 'overview' || state.ovTab !== 'core') { rtEngine.rafId = null; return; }
+    if (state.page !== 'overview' || state.ovTab !== 'core' || rtEngine.beams.length === 0) {
+      rtEngine.rafId = null;
+      return;
+    }
+    const stage = $('rt-stage'), svg = $('rt-svg');
+    const sr = stage ? stage.getBoundingClientRect() : null;
+    if (svg && sr && sr.width && sr.height && (svg._vbW !== sr.width || svg._vbH !== sr.height)) {
+      svg._vbW = sr.width;
+      svg._vbH = sr.height;
+      svg.setAttribute('viewBox', `0 0 ${sr.width} ${sr.height}`);
+    }
     for (let i = rtEngine.beams.length - 1; i >= 0; i--) {
       const b = rtEngine.beams[i];
+      let moved = false;
+      if (sr && sr.width && sr.height) {
+        const aEl = resolveLivePortEl(b.fromPort);
+        const bEl = resolveLivePortEl(b.toPort);
+        if (aEl && bEl) {
+          const geo = buildBezierFromRects(sr, aEl.getBoundingClientRect(), bEl.getBoundingClientRect());
+          if (geo) {
+            const lc = b.lastCoords || [NaN, NaN, NaN, NaN];
+            if (Math.abs(geo.x1 - lc[0]) > 0.25 || Math.abs(geo.y1 - lc[1]) > 0.25 || Math.abs(geo.x2 - lc[2]) > 0.25 || Math.abs(geo.y2 - lc[3]) > 0.25) {
+              b.bloom.setAttribute('d', geo.d);
+              b.line.setAttribute('d', geo.d);
+              b.len = b.line.getTotalLength();
+              b.lastCoords = [geo.x1, geo.y1, geo.x2, geo.y2];
+              if (!b.dashed) {
+                b.line.style.strokeDasharray = `${b.len}`;
+                b.bloom.style.strokeDasharray = `${b.len}`;
+              }
+              moved = true;
+            }
+          }
+        }
+      }
       const elapsed = now - b.start;
       if (elapsed <= b.drawDur) {
         const t = Math.min(1, elapsed / b.drawDur);
@@ -1779,6 +1855,15 @@
         b.head.setAttribute('cx', pt.x.toFixed(1));
         b.head.setAttribute('cy', pt.y.toFixed(1));
       } else {
+        if (moved && !b.dashed) {
+          b.line.style.strokeDashoffset = '0';
+          b.bloom.style.strokeDashoffset = '0';
+        }
+        if (moved && b.head.isConnected) {
+          const endPt = b.line.getPointAtLength(b.len);
+          b.head.setAttribute('cx', endPt.x.toFixed(1));
+          b.head.setAttribute('cy', endPt.y.toFixed(1));
+        }
         const ft = Math.min(1, (elapsed - b.drawDur) / b.fadeDur);
         const alpha = Math.pow(1 - ft, 1.35);
         b.line.style.opacity = alpha.toFixed(2);
@@ -1790,7 +1875,11 @@
         }
       }
     }
-    rtEngine.rafId = requestAnimationFrame(tickBeams);
+    if (rtEngine.beams.length > 0) {
+      rtEngine.rafId = requestAnimationFrame(tickBeams);
+    } else {
+      rtEngine.rafId = null;
+    }
   }
 
   function makeStreamRowHtml(r) {
@@ -1963,7 +2052,7 @@
   function startRoutingEngine() {
     stopRoutingEngine(false);
     if (state.page !== 'overview' || state.ovTab !== 'core') return;
-    if (!rtEngine.rafId) rtEngine.rafId = requestAnimationFrame(tickBeams);
+    ensureBeamLoop();
     if (window.WB_BRIDGE?.isLive && !rtEngine.es) {
       setRoutingPillState('按需建连', false);
       rtEngine.es = window.WB_BRIDGE.connectRoutingEvents({
@@ -2007,6 +2096,10 @@
       rtEngine.es = null;
     }
     if (clear) {
+      if (rtEngine.rafId) {
+        cancelAnimationFrame(rtEngine.rafId);
+        rtEngine.rafId = null;
+      }
       rtEngine.beams.forEach(b => { b.bloom.remove(); b.line.remove(); b.head.remove(); });
       rtEngine.beams = [];
     }

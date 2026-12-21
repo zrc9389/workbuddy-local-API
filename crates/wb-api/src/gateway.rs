@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     convert::Infallible,
     path::PathBuf,
     sync::Arc,
@@ -108,6 +109,24 @@ struct ActiveStreamGuard {
     _egress_permit: Option<wb_egress::EgressGuardPermit>,
 }
 
+impl ActiveStreamGuard {
+    fn switch_uid(&mut self, new_uid: &str) {
+        let prev = self.uid.replace(new_uid.to_string());
+        if prev.as_deref() == Some(new_uid) {
+            return;
+        }
+        let mut rt = self.state.runtime.write();
+        if let Some(old_uid) = prev {
+            if let Some(acc_rt) = rt.pool.accounts.get_mut(&old_uid) {
+                acc_rt.concurrency = acc_rt.concurrency.saturating_sub(1);
+            }
+        }
+        if let Some(acc_rt) = rt.pool.accounts.get_mut(new_uid) {
+            acc_rt.concurrency = acc_rt.concurrency.saturating_add(1);
+        }
+    }
+}
+
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         {
@@ -119,8 +138,8 @@ impl Drop for ActiveStreamGuard {
                 }
             }
         }
-        // 大于 32KB 的对话/推理结束后立即提示分配器回收空页，避免 RSS 停留在峰值
-        if self.total_bytes >= 32 * 1024 {
+        // 大于 256KB 的对话/推理结束后提示分配器回收空页（带 5s 全局节流防抢锁）
+        if self.total_bytes >= 256 * 1024 {
             crate::state::trigger_heap_trim();
         }
     }
@@ -248,12 +267,12 @@ async fn handle_inference(
         ingested
             .parsed_json
             .as_ref()
-            .and_then(derive_conversation_seed_from_value)
+            .and_then(extract_body_session_key)
             .or_else(|| {
                 ingested
                     .inline_body
                     .as_deref()
-                    .and_then(derive_conversation_seed)
+                    .and_then(extract_body_session_key_bytes)
             })
     } else {
         None
@@ -396,7 +415,7 @@ async fn handle_inference(
         None
     };
 
-    let guard = ActiveStreamGuard {
+    let mut guard = ActiveStreamGuard {
         state: state.clone(),
         uid: selected.as_ref().map(|a| a.uid.clone()),
         total_bytes: ingested.total_bytes,
@@ -447,6 +466,7 @@ async fn handle_inference(
             None
         };
         let mut active_acc = first_acc;
+        let mut tried_uids: HashSet<String> = HashSet::from([active_acc.uid.clone()]);
         let mut last_err: Option<(Option<u16>, String)> = None;
         let mut ready_stream: Option<(
             crate::state::ManagedAccount,
@@ -467,8 +487,10 @@ async fn handle_inference(
                     last_err = Some((None, format!("账号 {} 缺少有效访问令牌", active_acc.uid)));
                     if failover_count < max_failovers {
                         if let Some(next_acc) =
-                            pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
+                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
                         {
+                            tried_uids.insert(next_acc.uid.clone());
+                            guard.switch_uid(&next_acc.uid);
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -575,10 +597,11 @@ async fn handle_inference(
                             record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, None, &err.to_string());
                             last_err = Some((Some(502), format!("上游流式首帧异常: {err}")));
                             if failover_count < max_failovers {
-                                if let Some(next_acc) = pick_failover_account(
+                                if let Some(next_acc) = pick_failover_account_excluding(
                                     &state,
-                                    &active_acc.uid,
+                                    &tried_uids,
                                     is_global_model,
+                                    realm_key,
                                     &canon_model_key,
                                     now,
                                 ) {
@@ -592,6 +615,8 @@ async fn handle_inference(
                                         active_count,
                                         failover_from.clone(),
                                     );
+                                    tried_uids.insert(next_acc.uid.clone());
+                                    guard.switch_uid(&next_acc.uid);
                                     failover_from = Some(active_acc.name.clone());
                                     active_acc = next_acc;
                                     failover_count += 1;
@@ -686,7 +711,7 @@ async fn handle_inference(
                     ) && !err_str.to_ascii_lowercase().contains("content_blocked");
                     if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
-                            pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
+                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
                         {
                             emit_routing_attempt_fail(
                                 &state,
@@ -698,6 +723,8 @@ async fn handle_inference(
                                 active_count,
                                 failover_from.clone(),
                             );
+                            tried_uids.insert(next_acc.uid.clone());
+                            guard.switch_uid(&next_acc.uid);
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -749,7 +776,13 @@ async fn handle_inference(
             return error_resp(http_code, "upstream_request_failed", &err_msg);
         };
 
-        // 真首字延迟：收到上游第一帧瞬间落表
+        // 真首字延迟：收到上游第一帧瞬间落表；若发生故障转移则重绑粘性会话到新成功账号
+        if failover_from.is_some() {
+            if let Some(ref sess) = session_hint {
+                state.runtime.write().pool.bind_sticky(sess, acc.uid.clone(), now);
+                let _ = state.persist_sticky();
+            }
+        }
         let ttft_ms = started.elapsed().as_millis().max(1) as u64;
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
         let state_bg = state.clone();
@@ -930,6 +963,7 @@ async fn handle_inference(
             None
         };
         let mut active_acc = first_acc.clone();
+        let mut tried_uids: HashSet<String> = HashSet::from([active_acc.uid.clone()]);
         let mut final_events: Option<Vec<CanonicalEvent>> = None;
         let mut last_err: Option<(Option<u16>, String)> = None;
         let conv_seed = session_hint.as_deref().unwrap_or(&req_id);
@@ -950,8 +984,10 @@ async fn handle_inference(
                     ));
                     if failover_count < max_failovers {
                         if let Some(next_acc) =
-                            pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
+                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
                         {
+                            tried_uids.insert(next_acc.uid.clone());
+                            guard.switch_uid(&next_acc.uid);
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -1064,7 +1100,7 @@ async fn handle_inference(
                         last_err = Some((Some(502), format!("上游流式读取异常: {err_msg}")));
                         if failover_count < max_failovers {
                             if let Some(next_acc) =
-                                pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
+                                pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
                             {
                                 emit_routing_attempt_fail(
                                     &state,
@@ -1076,6 +1112,8 @@ async fn handle_inference(
                                     active_count,
                                     failover_from.clone(),
                                 );
+                                tried_uids.insert(next_acc.uid.clone());
+                                guard.switch_uid(&next_acc.uid);
                                 failover_from = Some(active_acc.name.clone());
                                 active_acc = next_acc;
                                 failover_count += 1;
@@ -1186,7 +1224,7 @@ async fn handle_inference(
                     ) && !err_str.to_ascii_lowercase().contains("content_blocked");
                     if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
-                            pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
+                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
                         {
                             emit_routing_attempt_fail(
                                 &state,
@@ -1198,6 +1236,8 @@ async fn handle_inference(
                                 active_count,
                                 failover_from.clone(),
                             );
+                            tried_uids.insert(next_acc.uid.clone());
+                            guard.switch_uid(&next_acc.uid);
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -1211,13 +1251,21 @@ async fn handle_inference(
         }
 
         match final_events {
-            Some(collected) => (
-                active_acc.uid,
-                active_acc.name,
-                active_acc.node_id,
-                active_acc.node_name,
-                collected,
-            ),
+            Some(collected) => {
+                if failover_from.is_some() {
+                    if let Some(ref sess) = session_hint {
+                        state.runtime.write().pool.bind_sticky(sess, active_acc.uid.clone(), now);
+                        let _ = state.persist_sticky();
+                    }
+                }
+                (
+                    active_acc.uid,
+                    active_acc.name,
+                    active_acc.node_id,
+                    active_acc.node_name,
+                    collected,
+                )
+            }
             None => {
                 let (status_opt, err_msg) = last_err
                     .unwrap_or((Some(502), "上游推理请求失败".into()));
@@ -2240,12 +2288,25 @@ fn summarize_request_value(v: &Value) -> String {
     )
 }
 
-fn extract_text_snippet(content: Option<&Value>, max_bytes: usize) -> String {
+fn extract_text_snippet_depth(content: Option<&Value>, max_bytes: usize, depth: u8) -> String {
     let raw = match content {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
+        Some(Value::Array(parts)) if depth < 2 => parts
             .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .filter_map(|p| {
+                if let Some(s) = p.as_str() {
+                    return Some(s.to_string());
+                }
+                if let Some(s) = p.get("text").and_then(Value::as_str) {
+                    return Some(s.to_string());
+                }
+                if let Some(s) = p.get("input_text").and_then(Value::as_str) {
+                    return Some(s.to_string());
+                }
+                p.get("content")
+                    .map(|nested| extract_text_snippet_depth(Some(nested), max_bytes, depth + 1))
+                    .filter(|s| !s.is_empty())
+            })
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
@@ -2257,9 +2318,52 @@ fn extract_text_snippet(content: Option<&Value>, max_bytes: usize) -> String {
     raw[..end].to_string()
 }
 
-/// 当客户端未传 `X-Session-ID`/`X-Conversation-ID` 时，从首条 `system` 与首条 `user`
+fn extract_text_snippet(content: Option<&Value>, max_bytes: usize) -> String {
+    extract_text_snippet_depth(content, max_bytes, 0)
+}
+
+fn non_empty_trimmed_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .map(str::to_owned)
+}
+
+/// 对齐原版 Go `session.ExtractKey` 提取优先级：
+/// `metadata.conversation_id` -> `metadata.conversationId` -> `conversation_id` -> `conversationId`
+/// -> `prompt_cache_key` -> `previous_response_id` -> 内容哈希派生键。
+fn extract_body_session_key(v: &Value) -> Option<String> {
+    if let Some(meta) = v.get("metadata").and_then(Value::as_object) {
+        if let Some(k) = non_empty_trimmed_str(meta.get("conversation_id")) {
+            return Some(k);
+        }
+        if let Some(k) = non_empty_trimmed_str(meta.get("conversationId")) {
+            return Some(k);
+        }
+    }
+    if let Some(k) = non_empty_trimmed_str(v.get("conversation_id")) {
+        return Some(k);
+    }
+    if let Some(k) = non_empty_trimmed_str(v.get("conversationId")) {
+        return Some(k);
+    }
+    if let Some(k) = non_empty_trimmed_str(v.get("prompt_cache_key")) {
+        return Some(k);
+    }
+    if let Some(k) = non_empty_trimmed_str(v.get("previous_response_id")) {
+        return Some(k);
+    }
+    derive_conversation_seed_from_value(v)
+}
+
+fn extract_body_session_key_bytes(raw: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(raw).ok()?;
+    extract_body_session_key(&v)
+}
+
+/// 当客户端未传 `X-Session-ID`/`X-Conversation-ID` 且请求体无显式会话键时，从首条 `system` 与首条 `user`
 /// 派生稳定的 `d-...` 会话键（自动忽略 `cwd`/`git status`/`current date` 等易变行），
-/// 让 12h 账号粘性与 `prompt_cache_key` 在多轮对话间保持一致。
+/// 让粘性会话与 `prompt_cache_key` 在多轮对话间保持一致。
 fn derive_conversation_seed_from_value(v: &Value) -> Option<String> {
     let mut sys_part = String::new();
     let mut user_part = String::new();
@@ -2281,7 +2385,24 @@ fn derive_conversation_seed_from_value(v: &Value) -> Option<String> {
             }
         }
     } else if let Some(input) = v.get("input") {
-        user_part = extract_text_snippet(Some(input), 512);
+        if let Some(items) = input.as_array() {
+            for item in items {
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+                if sys_part.is_empty() && (role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")) {
+                    sys_part = extract_text_snippet(item.get("content"), 2048);
+                } else if user_part.is_empty() && role.eq_ignore_ascii_case("user") {
+                    user_part = extract_text_snippet(item.get("content"), 512);
+                }
+                if !sys_part.is_empty() && !user_part.is_empty() {
+                    break;
+                }
+            }
+            if user_part.is_empty() {
+                user_part = extract_text_snippet(Some(input), 512);
+            }
+        } else {
+            user_part = extract_text_snippet(Some(input), 512);
+        }
     }
     let material = format!("{sys_part}\n---\n{user_part}");
     if material.trim() == "---" {
@@ -2290,6 +2411,7 @@ fn derive_conversation_seed_from_value(v: &Value) -> Option<String> {
     Some(derive_session_key(&material, "conv").as_str().to_string())
 }
 
+#[cfg(test)]
 fn derive_conversation_seed(raw: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(raw).ok()?;
     derive_conversation_seed_from_value(&v)
@@ -2499,10 +2621,11 @@ fn extract_usage_metrics(events: &[CanonicalEvent], total_bytes: u64) -> (u64, u
     ((total_bytes / 4).max(16), 24, 0, None)
 }
 
-fn pick_failover_account(
+fn pick_failover_account_excluding(
     state: &AppState,
-    failed_uid: &str,
+    tried: &HashSet<String>,
     global: bool,
+    realm: &str,
     model_key: &str,
     now: chrono::DateTime<Utc>,
 ) -> Option<crate::state::ManagedAccount> {
@@ -2511,7 +2634,7 @@ fn pick_failover_account(
         .pool
         .accounts
         .values()
-        .filter(|a| a.uid != failed_uid && a.eligible_for_model(global, model_key, now))
+        .filter(|a| !tried.contains(&a.uid) && a.eligible_for_model_realm(global, model_key, realm, now))
         .min_by(|a, b| {
             a.concurrency
                 .cmp(&b.concurrency)
@@ -2527,6 +2650,19 @@ fn pick_failover_account(
         acc_rt.used_seq = acc_rt.used_seq.saturating_add(1);
     }
     rt.data.accounts.iter().find(|a| a.uid == best_uid).cloned()
+}
+
+#[cfg(test)]
+fn pick_failover_account(
+    state: &AppState,
+    failed_uid: &str,
+    global: bool,
+    model_key: &str,
+    now: chrono::DateTime<Utc>,
+) -> Option<crate::state::ManagedAccount> {
+    let tried = HashSet::from([failed_uid.to_string()]);
+    let realm = if global { "global" } else { "cn" };
+    pick_failover_account_excluding(state, &tried, global, realm, model_key, now)
 }
 
 fn next_cst_4am(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
@@ -3467,6 +3603,61 @@ mod tests {
         let s2 = derive_conversation_seed(turn2).unwrap();
         assert!(s1.starts_with("d-"));
         assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn extract_body_session_key_prefers_explicit_and_parses_responses_array_input() {
+        let with_cache_key: Value = serde_json::json!({
+            "prompt_cache_key": "pck_abc_123",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        assert_eq!(extract_body_session_key(&with_cache_key).as_deref(), Some("pck_abc_123"));
+
+        let with_meta_conv: Value = serde_json::json!({
+            "metadata": {"conversation_id": "conv_meta_1"},
+            "prompt_cache_key": "pck_ignored",
+        });
+        assert_eq!(extract_body_session_key(&with_meta_conv).as_deref(), Some("conv_meta_1"));
+
+        let resp_turn1: Value = serde_json::json!({
+            "instructions": "Be brief",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello responses"}]}]
+        });
+        let resp_turn2: Value = serde_json::json!({
+            "instructions": "Be brief",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "hello responses"}]},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "world"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "follow up"}]}
+            ]
+        });
+        let k1 = extract_body_session_key(&resp_turn1).unwrap();
+        let k2 = extract_body_session_key(&resp_turn2).unwrap();
+        assert!(k1.starts_with("d-"));
+        assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn pick_failover_excluding_never_bounces_back_and_isolates_realm() {
+        let dir = std::env::temp_dir().join(format!("wb-fo-{}", Uuid::new_v4().simple()));
+        let state = AppState::open(dir.clone(), None, wb_domain::config::AppConfig::default(), 27864).unwrap();
+        let now = Utc::now();
+        {
+            let mut rt = state.runtime.write();
+            rt.data.accounts = vec![
+                crate::state::ManagedAccount::new("u_a".into(), "A".into(), wb_domain::account::AccountRealm::CnPersonal, "healthy"),
+                crate::state::ManagedAccount::new("u_b".into(), "B".into(), wb_domain::account::AccountRealm::CnPersonal, "healthy"),
+                crate::state::ManagedAccount::new("u_g".into(), "G".into(), wb_domain::account::AccountRealm::Global, "healthy"),
+            ];
+            rt.sync_account_pool();
+        }
+        let mut tried = HashSet::from(["u_a".to_string()]);
+        let next = pick_failover_account_excluding(&state, &tried, false, "cn", "cn:deepseek-v4.1-flash", now).unwrap();
+        assert_eq!(next.uid, "u_b");
+        tried.insert(next.uid);
+        // Must NOT bounce back to u_a and must NOT cross into Global u_g
+        assert!(pick_failover_account_excluding(&state, &tried, false, "cn", "cn:deepseek-v4.1-flash", now).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

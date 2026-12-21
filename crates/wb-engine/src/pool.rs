@@ -48,7 +48,13 @@ pub struct AccountRuntime {
     /// 积分保底标记：触底时仅拦实测收费模型（tier 2），放行免费/未知模型（对齐 Go floorBlocked）。
     #[serde(default)]
     pub low_balance_floor: bool,
-    /// 模型级实测扣费台账（TTL 2 小时，对齐 Go internal/pool/pick.go costTier）。
+    /// 账号所属域（"cn" / "global"，为空表示未限定，兼容旧单测）。
+    #[serde(default)]
+    pub realm: String,
+    /// SWRR 平滑加权轮询当前权重（仅内存态）。
+    #[serde(default)]
+    pub current_weight: f64,
+    /// 模型级实测扣费台账（TTL 6 小时，对齐 Go internal/pool/pick.go costTier）。
     #[serde(default)]
     pub model_costs: HashMap<String, ModelCostObs>,
     /// 模型级 6004 限流冷却（豁免同账号其他模型，对齐 Go healthyForModel）。
@@ -61,6 +67,18 @@ impl AccountRuntime {
             && self.concurrency < 3
             && (!global || self.global_concurrency < 3)
             && (!self.credits_known || self.credits > 0 || self.free_tier)
+    }
+    pub fn matches_realm(&self, realm: &str) -> bool {
+        realm.is_empty() || self.realm.is_empty() || self.realm.eq_ignore_ascii_case(realm)
+    }
+    pub fn eligible_for_model_realm(
+        &self,
+        global: bool,
+        model: &str,
+        realm: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.matches_realm(realm) && self.eligible_for_model(global, model, now)
     }
     pub fn eligible_for_model(&self, global: bool, model: &str, now: DateTime<Utc>) -> bool {
         if !self.eligible(global) {
@@ -155,6 +173,12 @@ impl AccountPool {
             .map(|(u, _)| u.as_str())
     }
 
+    pub fn bind_sticky(&mut self, session: &str, uid: String, now: DateTime<Utc>) {
+        if self.sticky_ttl_hours > 0 && !session.is_empty() {
+            self.sticky.insert(session.to_owned(), (uid, now));
+        }
+    }
+
     pub fn note_model_cost(
         &mut self,
         uid: &str,
@@ -170,7 +194,7 @@ impl AccountPool {
                 model.to_ascii_lowercase(),
                 ModelCostObs {
                     cost_per_1k: cost_per_1k.max(0.0),
-                    expires_at: now + Duration::hours(2),
+                    expires_at: now + Duration::hours(6),
                 },
             );
         }
@@ -206,23 +230,25 @@ impl AccountPool {
         for acc in self.accounts.values_mut() {
             acc.prune_expired_model_state(req.now);
         }
-        if let Some(uid) = session
-            .and_then(|s| self.sticky_uid(s, req.now))
-            .map(str::to_owned)
-        {
-            if self
-                .accounts
-                .get(&uid)
-                .is_some_and(|a| a.eligible_for_model(req.global, model, req.now))
-            {
-                return Some(uid);
+        if let Some(sess_key) = session {
+            if let Some(uid) = self.sticky_uid(sess_key, req.now).map(str::to_owned) {
+                if self
+                    .accounts
+                    .get(&uid)
+                    .is_some_and(|a| a.eligible_for_model_realm(req.global, model, realm, req.now))
+                {
+                    if let Some(entry) = self.sticky.get_mut(sess_key) {
+                        entry.1 = req.now;
+                    }
+                    return Some(uid);
+                }
+                // Busy spillover or realm mismatch is temporary; the original binding is deliberately retained.
             }
-            // Busy spillover is temporary; the original binding is deliberately retained.
         }
         let mut candidates: Vec<_> = self
             .accounts
             .values()
-            .filter(|a| a.eligible_for_model(req.global, model, req.now))
+            .filter(|a| a.eligible_for_model_realm(req.global, model, realm, req.now))
             .collect();
         if candidates.is_empty() {
             let model_lc = model.to_ascii_lowercase();
@@ -230,7 +256,8 @@ impl AccountPool {
                 .accounts
                 .values()
                 .filter(|a| {
-                    a.routing == RoutingStatus::CoolSoft
+                    a.matches_realm(realm)
+                        && a.routing == RoutingStatus::CoolSoft
                         && a.concurrency < 3
                         && (!req.global || a.global_concurrency < 3)
                         && (model_lc.is_empty()
@@ -247,34 +274,38 @@ impl AccountPool {
         let min_load = candidates.iter().map(|a| a.concurrency).min().unwrap_or(0);
         candidates.retain(|a| a.concurrency == min_load);
 
-        // 实测成本 3 级分层：0 = 免费, 1 = 未知, 2 = 收费
+        // 实测成本分层：仅在池内确有已实测免费号（tier 0）时强优先免费层，
+        // 并允许每 30 分钟搭车探索 1 个未知号（tier 1）；
+        // 若无免费号（全为未知/收费），则将 tier 1 与 tier 2 合并进入 SWRR，防止重启/过期后把所有号逐个扫一遍。
         let mut best_tier = candidates
             .iter()
             .map(|a| a.cost_tier(model, req.now))
             .min()
             .unwrap_or(2);
 
-        // 条件探索（搭车改道）：每 30 分钟允许把 1 个真实请求路由给未知号（tier 1），零额外上游探针
         let mut explored = false;
         let explore_key = format!("{realm}\x1f{model}");
-        if !model.is_empty() && best_tier != 1 {
-            let has_tier1 = candidates.iter().any(|a| a.cost_tier(model, req.now) == 1);
-            let due = self
-                .explore_last
-                .get(&explore_key)
-                .is_none_or(|t| req.now - *t >= Duration::minutes(30));
-            if has_tier1 && due {
-                best_tier = 1;
-                explored = true;
+        let mut tier: Vec<_> = if best_tier == 0 {
+            if !model.is_empty() {
+                let has_tier1 = candidates.iter().any(|a| a.cost_tier(model, req.now) == 1);
+                let due = self
+                    .explore_last
+                    .get(&explore_key)
+                    .is_none_or(|t| req.now - *t >= Duration::minutes(30));
+                if has_tier1 && due {
+                    best_tier = 1;
+                    explored = true;
+                }
             }
-        }
+            candidates
+                .into_iter()
+                .filter(|a| a.cost_tier(model, req.now) == best_tier)
+                .collect()
+        } else {
+            candidates
+        };
 
         let probe = req.bytes <= 256 * 1024;
-        let mut tier: Vec<_> = candidates
-            .into_iter()
-            .filter(|a| a.cost_tier(model, req.now) == best_tier)
-            .collect();
-
         if probe && best_tier == 0 {
             let exploring: Vec<_> = tier
                 .iter()
@@ -292,23 +323,69 @@ impl AccountPool {
             }
         }
 
-        let chosen = tier.into_iter().min_by(|a, b| {
-            let wa = a.base_weight as f64
-                * a.latency_factor()
-                * if a.credits_expiring_soon { 3.0 } else { 1.0 };
-            let wb = b.base_weight as f64
-                * b.latency_factor()
-                * if b.credits_expiring_soon { 3.0 } else { 1.0 };
-            wb.total_cmp(&wa)
-                .then_with(|| a.last_used.cmp(&b.last_used))
-                .then_with(|| a.used_seq.cmp(&b.used_seq))
-        })?;
-        let uid = chosen.uid.clone();
+        // Nginx SWRR 平滑加权轮询（对齐 Go internal/pool/pick.go）：
+        // 权重 = (1 + credits/max_credits * 10 + idle_bonus) * short_cool * latency_factor * expiring_mult
+        let max_credits = tier.iter().map(|a| a.credits.max(0)).max().unwrap_or(0);
+        let scored: Vec<(String, f64, Option<DateTime<Utc>>, u64, bool)> = tier
+            .into_iter()
+            .map(|a| {
+                let mut w = 1.0_f64;
+                if max_credits > 0 && a.credits > 0 {
+                    w += (a.credits as f64 / max_credits as f64) * 10.0;
+                }
+                match a.last_used {
+                    None => w += 3.0,
+                    Some(last) => {
+                        let secs = (req.now - last).num_milliseconds() as f64 / 1000.0;
+                        if (0.0..10.0).contains(&secs) {
+                            w *= 0.5 + 0.5 * (secs / 10.0);
+                        } else if secs >= 10.0 {
+                            w += ((secs / 3600.0) * 0.5).min(3.0);
+                        }
+                    }
+                }
+                w *= a.latency_factor();
+                if a.credits_expiring_soon {
+                    w *= 3.0;
+                }
+                (a.uid.clone(), w.max(0.1), a.last_used, a.used_seq, a.free_tier)
+            })
+            .collect();
+
+        let mut total_w = 0.0_f64;
+        let mut best: Option<(String, f64, Option<DateTime<Utc>>, u64, bool)> = None;
+        for (uid, w, last_used, used_seq, free_tier) in scored {
+            let cw = if let Some(acc) = self.accounts.get_mut(&uid) {
+                acc.current_weight += w;
+                acc.current_weight
+            } else {
+                continue;
+            };
+            total_w += w;
+            let replace = match &best {
+                None => true,
+                Some((b_uid, b_cw, b_last, b_seq, _)) => {
+                    match cw.total_cmp(b_cw) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Equal => (last_used, used_seq, &uid)
+                            < (*b_last, *b_seq, b_uid),
+                    }
+                }
+            };
+            if replace {
+                best = Some((uid, cw, last_used, used_seq, free_tier));
+            }
+        }
+        let (uid, _, _, _, chosen_free_tier) = best?;
+        if let Some(acc) = self.accounts.get_mut(&uid) {
+            acc.current_weight -= total_w;
+        }
         if explored {
             self.explore_last.insert(explore_key, req.now);
             self.cost_explore_events += 1;
         }
-        if probe && chosen.free_tier {
+        if probe && chosen_free_tier {
             self.free_probe_at.insert(uid.clone(), req.now);
         }
         if self.sticky_ttl_hours > 0 {
@@ -345,6 +422,8 @@ mod tests {
             today_bonus: 0,
             soft_streak: 0,
             low_balance_floor: false,
+            realm: String::new(),
+            current_weight: 0.0,
             model_costs: HashMap::new(),
             model_cooldowns: HashMap::new(),
         }
@@ -521,5 +600,107 @@ mod tests {
             RequestProfile { bytes: 1, global: false, now: t0 },
         );
         assert!(p.sticky.is_empty());
+    }
+
+    #[test]
+    fn realm_isolation_blocks_cross_realm_routing_and_sticky() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        let mut cn = acct("cn1");
+        cn.realm = "cn".into();
+        let mut gl = acct("gl1");
+        gl.realm = "global".into();
+        p.accounts.insert("cn1".into(), cn);
+        p.accounts.insert("gl1".into(), gl);
+
+        // First call binds sticky to cn1 for CN model
+        let picked = p.choose_for_model(
+            Some("sess"),
+            RequestProfile { bytes: 100, global: false, now: t0 },
+            "cn:deepseek-v4.1-flash",
+            "cn",
+        );
+        assert_eq!(picked.as_deref(), Some("cn1"));
+
+        // Switching to Global model on same session must NOT route to cn1
+        let picked_gl = p.choose_for_model(
+            Some("sess"),
+            RequestProfile { bytes: 100, global: true, now: t0 + Duration::seconds(5) },
+            "global:claude-sonnet",
+            "global",
+        );
+        assert_eq!(picked_gl.as_deref(), Some("gl1"));
+        // Original CN sticky binding remains preserved
+        assert_eq!(p.sticky_uid("sess", t0 + Duration::seconds(5)), Some("cn1"));
+    }
+
+    #[test]
+    fn paid_pool_does_not_force_sweep_unknown_before_paid_and_uses_credits_swrr() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        let mut rich = acct("rich");
+        rich.realm = "cn".into();
+        rich.credits = 2000;
+        rich.credits_known = true;
+        let mut poor = acct("poor");
+        poor.realm = "cn".into();
+        poor.credits = 100;
+        poor.credits_known = true;
+        p.accounts.insert("rich".into(), rich);
+        p.accounts.insert("poor".into(), poor);
+
+        // Mark rich as observed paid (tier 2) while poor stays unknown (tier 1)
+        p.note_model_cost("rich", "cn:deepseek-v4.1-flash", 0.5, t0);
+        assert_eq!(p.accounts["rich"].cost_tier("cn:deepseek-v4.1-flash", t0), 2);
+        assert_eq!(p.accounts["poor"].cost_tier("cn:deepseek-v4.1-flash", t0), 1);
+
+        // Without any tier-0 free account, SWRR keeps both in pool and favors rich by credits
+        let mut rich_hits = 0usize;
+        let mut poor_hits = 0usize;
+        for i in 0..10 {
+            let uid = p
+                .choose_for_model(
+                    None,
+                    RequestProfile {
+                        bytes: 100,
+                        global: false,
+                        now: t0 + Duration::seconds(i * 15),
+                    },
+                    "cn:deepseek-v4.1-flash",
+                    "cn",
+                )
+                .unwrap();
+            if uid == "rich" {
+                rich_hits += 1;
+            } else {
+                poor_hits += 1;
+            }
+        }
+        assert!(rich_hits > poor_hits, "expected rich_hits ({rich_hits}) > poor_hits ({poor_hits})");
+    }
+
+    #[test]
+    fn sticky_hit_refreshes_last_active_timestamp() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        p.set_sticky_ttl_hours(6);
+        let mut a = acct("a");
+        a.realm = "cn".into();
+        p.accounts.insert("a".into(), a);
+        p.sticky.insert("s1".into(), ("a".into(), t0));
+
+        let t1 = t0 + Duration::hours(5);
+        assert_eq!(
+            p.choose_for_model(
+                Some("s1"),
+                RequestProfile { bytes: 10, global: false, now: t1 },
+                "cn:deepseek-v4.1-flash",
+                "cn",
+            )
+            .as_deref(),
+            Some("a")
+        );
+        // Should still be alive 5h after t1 (10h after t0) because t1 refreshed it
+        assert_eq!(p.sticky_uid("s1", t1 + Duration::hours(5)), Some("a"));
     }
 }

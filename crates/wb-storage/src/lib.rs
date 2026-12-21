@@ -38,6 +38,7 @@ struct WriteJob {
 }
 pub struct SqliteWalStore {
     path: PathBuf,
+    reader: Mutex<Connection>,
     writer: mpsc::Sender<WriteJob>,
     revision: Arc<Mutex<u64>>,
 }
@@ -55,15 +56,44 @@ impl SqliteWalStore {
             conn.query_row("SELECT COALESCE(MAX(revision),0) FROM revisions", [], |r| {
                 r.get::<_, i64>(0)
             })? as u64;
-        drop(conn);
         let (tx, rx) = mpsc::channel::<WriteJob>();
         let thread_path = path.clone();
         std::thread::Builder::new().name("wb-sqlite-writer".into()).spawn(move||{let conn=Connection::open(thread_path).expect("writer sqlite open");configure(&conn).expect("writer sqlite configure");for job in rx{let result=(||{let tx=conn.unchecked_transaction()?;let next:i64=tx.query_row("SELECT COALESCE(MAX(revision),0)+1 FROM revisions",[],|r|r.get(0))?;match job.value{Some(v)=>{tx.execute("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![job.key,v])?;}None=>{tx.execute("DELETE FROM kv WHERE key=?1",params![job.key])?;}}tx.execute("INSERT INTO revisions(revision,created_at) VALUES(?1,?2)",params![next,Utc::now().timestamp()])?;tx.commit()?;Ok(next as u64)})();let _=job.reply.send(result);}}).map_err(|_|StorageError::WriterStopped)?;
         Ok(Self {
             path,
+            reader: Mutex::new(conn),
             writer: tx,
             revision: Arc::new(Mutex::new(rev)),
         })
+    }
+    /// 按 key 前缀列出 `kv` 表中的匹配记录（复用只读连接，用于定期清理过期 `conv/*` 等）。
+    pub fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let upper = prefix_upper_bound(prefix);
+        let c = self.reader.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(hi) = upper {
+            let mut stmt = c.prepare("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2")?;
+            let rows = stmt.query_map(params![prefix, hi], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = c.prepare("SELECT key, value FROM kv WHERE key >= ?1")?;
+            let rows = stmt.query_map(params![prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for row in rows {
+                let item: (String, Vec<u8>) = row?;
+                if item.0.starts_with(prefix) {
+                    out.push(item);
+                }
+            }
+        }
+        Ok(out)
+    }
+    /// 非阻塞温和 WAL 检查点（不阻塞并发读写）。
+    pub fn checkpoint_passive(&self) -> Result<()> {
+        let c = self.reader.lock().unwrap();
+        c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        Ok(())
     }
     pub fn append_retained_record(&self, table: &str, created_at: i64, bytes: &[u8]) -> Result<()> {
         let column = match table {
@@ -151,6 +181,11 @@ impl SqliteWalStore {
             params![cut14],
         )?;
         trim_logs(&conn, &mut r)?;
+        // 仅保留最新 1 行 revision，防止 revisions 表无限增长且保证 MAX(revision) 单调递增
+        let _ = conn.execute(
+            "DELETE FROM revisions WHERE revision < COALESCE((SELECT MAX(revision) FROM revisions), 0)",
+            [],
+        );
         Ok(r)
     }
     /// 磁盘低余量触发日志裁剪后，执行 WAL 检查点与 VACUUM 以实际回收磁盘空间。
@@ -162,7 +197,21 @@ impl SqliteWalStore {
     }
 }
 fn configure(c: &Connection) -> rusqlite::Result<()> {
-    c.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")
+    c.execute_batch(
+        "PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=4194304;",
+    )
+}
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < 0xFF {
+            bytes.push(last + 1);
+            if let Ok(s) = String::from_utf8(bytes.clone()) {
+                return Some(s);
+            }
+        }
+    }
+    None
 }
 fn create_schema(c: &Connection) -> rusqlite::Result<()> {
     for table in SqliteWalStore::tables() {
@@ -202,8 +251,7 @@ fn trim_logs(c: &Connection, r: &mut RetentionReport) -> rusqlite::Result<()> {
 }
 impl Repository for SqliteWalStore {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let c = Connection::open(&self.path)?;
-        configure(&c)?;
+        let c = self.reader.lock().unwrap();
         Ok(
             c.query_row("SELECT value FROM kv WHERE key=?1", params![key], |r| {
                 r.get(0)
@@ -233,17 +281,12 @@ impl Repository for SqliteWalStore {
                 reply: tx,
             })
             .map_err(|_| StorageError::WriterStopped)?;
-        let _ = rx.recv().map_err(|_| StorageError::WriterStopped)??;
+        let rev = rx.recv().map_err(|_| StorageError::WriterStopped)??;
+        *self.revision.lock().unwrap() = rev;
         Ok(())
     }
     fn revision(&self) -> Result<u64> {
-        let c = Connection::open(&self.path)?;
-        configure(&c)?;
-        Ok(
-            c.query_row("SELECT COALESCE(MAX(revision),0) FROM revisions", [], |r| {
-                r.get::<_, i64>(0)
-            })? as u64,
-        )
+        Ok(*self.revision.lock().unwrap())
     }
 }
 
@@ -552,6 +595,35 @@ mod tests {
         assert_eq!(count, 1000);
         drop(conn);
         drop(store);
+        let _ = fs::remove_file(&db);
+        for suffix in ["db-wal", "db-shm"] {
+            let _ = fs::remove_file(db.with_extension(suffix));
+        }
+    }
+    #[test]
+    fn revisions_prune_keeps_monotonic_revision_and_prefix_list_works() {
+        let db = temp("rev-prune");
+        let store = SqliteWalStore::open(&db).unwrap();
+        for i in 0..10 {
+            store.put(&format!("conv/id_{i}"), b"v").unwrap();
+        }
+        store.put("other/keep", b"x").unwrap();
+        assert_eq!(store.revision().unwrap(), 11);
+        let listed = store.list_prefix("conv/").unwrap();
+        assert_eq!(listed.len(), 10);
+        store.retain(Utc::now()).unwrap();
+        store.checkpoint_passive().unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let rev_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM revisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rev_rows, 1);
+        drop(conn);
+        drop(store);
+        let reopened = SqliteWalStore::open(&db).unwrap();
+        assert_eq!(reopened.revision().unwrap(), 11);
+        assert_eq!(reopened.put("other/k2", b"y").unwrap(), 12);
+        drop(reopened);
         let _ = fs::remove_file(&db);
         for suffix in ["db-wal", "db-shm"] {
             let _ = fs::remove_file(db.with_extension(suffix));

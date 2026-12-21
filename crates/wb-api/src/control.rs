@@ -25,7 +25,7 @@ use wb_domain::{
 };
 use wb_egress::{EgressDialer, NodeSpec, parse_subscription};
 use wb_engine::deletion::{DeleteStage, DeletionPlan};
-use wb_storage::Credential;
+use wb_storage::{Credential, Repository};
 
 use crate::{
     auth::{SESSION_COOKIE_NAME, SessionInfo, extract_session_cookie},
@@ -496,17 +496,21 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
     let snap = state.sysmon.sample(now.timestamp());
     let rss_mb = snap.memory_rss_mb;
 
-    let mut rt = state.runtime.write();
-    rt.host_history.mem_total_mb = snap.host_mem_total_mb;
-    if rt.host_history.cpu.len() < 2 {
-        rt.host_history.push(
-            snap.host_cpu_percent,
-            snap.memory_rss_mb,
-            snap.net_up_kbps,
-            snap.net_down_kbps,
-        );
+    // 仅在首次冷启动历史采样不足 2 点时短暂取写锁补点；常规 2 秒轮询全程只持读锁
+    if state.runtime.read().host_history.cpu.len() < 2 {
+        let mut rt = state.runtime.write();
+        rt.host_history.mem_total_mb = snap.host_mem_total_mb;
+        if rt.host_history.cpu.len() < 2 {
+            rt.host_history.push(
+                snap.host_cpu_percent,
+                snap.memory_rss_mb,
+                snap.net_up_kbps,
+                snap.net_down_kbps,
+            );
+        }
     }
-    let qps = rt.current_qps(now);
+    let rt = state.runtime.read();
+    let qps = rt.peek_qps(now);
     let recent_routes: Vec<_> = rt
         .data
         .recent_routing_events
@@ -522,7 +526,7 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .take(MAX_ROUTING_CACHE_ROWS)
         .cloned()
         .collect();
-    let accounts = rt.data.accounts.clone();
+    let accounts = &rt.data.accounts;
     let total_accounts = accounts.len();
     let accounts_json: Vec<Value> = accounts
         .iter()
@@ -1285,6 +1289,8 @@ async fn delete_account(
                 rt.sync_account_pool();
                 rt.record_credit_snapshot(Utc::now());
                 rt.sync_schedule_slots_incremental(Utc::now());
+                drop(rt);
+                let _ = state.store.delete(&AppState::account_initial_key(&uid));
             }
             DeleteStage::BlacklistTombstone => {
                 state

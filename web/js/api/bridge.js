@@ -134,8 +134,8 @@
       const jobs = [
         ['telemetry', api('/panel/api/telemetry')],
         ['overview', api('/panel/api/overview')],
-        ['maintenance', api('/panel/api/maintenance/status')],
       ];
+      if (page === 'tasks' || page === 'logs') jobs.push(['maintenance', api('/panel/api/maintenance/status')]);
       if (page === 'exit') jobs.push(['egress', api('/panel/api/egress')]);
       if (page === 'box') jobs.push(['models', api('/panel/api/models')]);
       if (page === 'logs') jobs.push(['logs', api('/panel/api/logs')]);

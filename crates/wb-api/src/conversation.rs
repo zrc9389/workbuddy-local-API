@@ -112,6 +112,38 @@ impl ConversationStore {
         self.insert_hot(conv, bytes.len());
     }
 
+    /// 定期清理热缓存与 SQLite `kv` 表中已过期的 `conv/*` 记录（返回 SQLite 删除条数）。
+    pub fn prune_expired(&self, now: DateTime<Utc>) -> usize {
+        {
+            let mut hot = self.hot.lock();
+            let expired_ids: Vec<String> = hot
+                .map
+                .iter()
+                .filter(|(_, (conv, _))| conv.expires_at <= now)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id in expired_ids {
+                if let Some((_, sz)) = hot.map.remove(&id) {
+                    hot.total_bytes = hot.total_bytes.saturating_sub(sz);
+                }
+                hot.order.retain(|k| k != &id);
+            }
+        }
+        let mut deleted = 0usize;
+        if let Ok(entries) = self.store.list_prefix("conv/") {
+            for (key, bytes) in entries {
+                let expired = match serde_json::from_slice::<StoredConversation>(&bytes) {
+                    Ok(conv) => conv.expires_at <= now,
+                    Err(_) => true,
+                };
+                if expired && self.store.delete(&key).is_ok() {
+                    deleted += 1;
+                }
+            }
+        }
+        deleted
+    }
+
     fn insert_hot(&self, conv: StoredConversation, byte_len: usize) {
         let mut hot = self.hot.lock();
         let id = conv.response_id.clone();
@@ -160,6 +192,22 @@ mod tests {
         assert_eq!(loaded.messages[1]["content"], "world");
         // Expired after 25h
         assert!(cs2.load("wb_resp_1", now + Duration::hours(25)).is_none());
+        cs2.save(
+            "wb_resp_exp",
+            "gpt-5",
+            vec![json!({"role": "user", "content": "old"})],
+            now,
+        );
+        cs2.save(
+            "wb_resp_keep",
+            "gpt-5",
+            vec![json!({"role": "user", "content": "fresh"})],
+            now + Duration::hours(20),
+        );
+        let removed = cs2.prune_expired(now + Duration::hours(25));
+        assert_eq!(removed, 1);
+        assert!(cs2.load("wb_resp_exp", now + Duration::hours(25)).is_none());
+        assert!(cs2.load("wb_resp_keep", now + Duration::hours(25)).is_some());
         let _ = std::fs::remove_file(&path);
     }
 }

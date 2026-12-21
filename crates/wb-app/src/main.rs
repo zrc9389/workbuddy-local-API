@@ -317,10 +317,11 @@ async fn async_main() -> ExitCode {
         }
     }
 
-    // Background 1-minute retention (1-7d dynamic logs + disk-guard auto-prune) + 7-day quarantine pruner + RSS trim
+    // Background 1-minute retention (1-7d dynamic logs + disk-guard auto-prune) + 7-day quarantine pruner + 10m conv/WAL maintenance + RSS trim
     let bg_state = state.clone();
     let retention_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        let mut tick_count: u64 = 0;
         ticker.tick().await;
         loop {
             ticker.tick().await;
@@ -335,6 +336,16 @@ async fn async_main() -> ExitCode {
             if let Err(e) = bg_state.creds.prune_quarantine(now) {
                 warn!(error = %e, "credential quarantine prune error");
             }
+            if tick_count % 10 == 0 {
+                let conv_pruned = bg_state.conversations.prune_expired(now);
+                if conv_pruned > 0 {
+                    info!(pruned = conv_pruned, "pruned expired conversation records");
+                }
+                if let Err(e) = bg_state.store.checkpoint_passive() {
+                    warn!(error = %e, "sqlite passive wal checkpoint error");
+                }
+            }
+            tick_count = tick_count.wrapping_add(1);
             let disk_free = bg_state.sysmon.sample(now.timestamp()).disk_free_bytes;
             let pruned_for_disk = {
                 let mut rt = bg_state.runtime.write();

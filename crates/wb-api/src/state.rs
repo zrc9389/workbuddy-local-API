@@ -54,14 +54,32 @@ pub const POOL_STICKY_KV_KEY: &str = "pool/sticky_v4";
 pub const MOBILE_DEVICES_KV_KEY: &str = "mobile/devices_v4";
 
 static HEAP_TRIM_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static LAST_HEAP_TRIM_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 pub fn register_heap_trim_hook(f: fn()) {
     let _ = HEAP_TRIM_HOOK.set(f);
 }
 
-pub fn trigger_heap_trim() {
+pub fn trigger_heap_trim_now() {
+    LAST_HEAP_TRIM_MS.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
     if let Some(f) = HEAP_TRIM_HOOK.get() {
         f();
+    }
+}
+
+pub fn trigger_heap_trim() {
+    let now_ms = Utc::now().timestamp_millis();
+    let prev = LAST_HEAP_TRIM_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 5_000 {
+        return;
+    }
+    if LAST_HEAP_TRIM_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        if let Some(f) = HEAP_TRIM_HOOK.get() {
+            f();
+        }
     }
 }
 pub const MAX_LOGS: usize = 5000;
@@ -987,6 +1005,10 @@ pub struct ModelLatencyHour {
     pub updated_unix: i64,
 }
 
+fn is_empty_hourly_ttft(slots: &[ModelLatencyHour]) -> bool {
+    slots.iter().all(|s| s.count == 0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedModel {
     pub id: String,
@@ -1001,7 +1023,7 @@ pub struct ManagedModel {
     pub synced: String,
     #[serde(default)]
     pub request_count: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_empty_hourly_ttft")]
     pub hourly_ttft_24h: Vec<ModelLatencyHour>,
     #[serde(default)]
     pub disabled: bool,
@@ -1257,6 +1279,8 @@ pub struct PersistedRuntime {
     pub last_auto_dispatch_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub next_auto_gap_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub model_costs: HashMap<String, HashMap<String, wb_engine::pool::ModelCostObs>>,
 }
 
 impl PersistedRuntime {
@@ -1320,6 +1344,7 @@ impl PersistedRuntime {
             recent_routing_events: VecDeque::new(),
             last_auto_dispatch_at: None,
             next_auto_gap_secs: None,
+            model_costs: HashMap::new(),
         }
     }
 }
@@ -1432,6 +1457,19 @@ impl ControlRuntime {
         while self.data.logs.len() > MAX_LOGS {
             self.data.logs.pop_back();
         }
+        let bucket_cutoff = now - chrono::Duration::hours(48);
+        self.data.usage_buckets.retain(|b| {
+            let Some(rest) = b.slot.strip_prefix("h:") else {
+                return true;
+            };
+            let full = format!("{rest}:00:00");
+            let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&full, "%Y-%m-%dT%H:%M:%S") else {
+                return true;
+            };
+            let slot_utc =
+                chrono::DateTime::<Utc>::from_naive_utc_and_offset(naive - chrono::Duration::hours(8), Utc);
+            slot_utc >= bucket_cutoff
+        });
         if self.data.usage_buckets.len() > 4000 {
             let drain_n = self.data.usage_buckets.len() - 4000;
             self.data.usage_buckets.drain(0..drain_n);
@@ -1972,6 +2010,17 @@ impl ControlRuntime {
         });
     }
 
+    pub fn peek_qps(&self, now: DateTime<Utc>) -> f64 {
+        let cutoff = now - chrono::Duration::seconds(60);
+        let cnt = self
+            .recent_req_timestamps
+            .iter()
+            .filter(|&&ts| ts >= cutoff)
+            .count();
+        let qps = cnt as f64 / 60.0;
+        (qps * 100.0).round() / 100.0
+    }
+
     pub fn current_qps(&mut self, now: DateTime<Utc>) -> f64 {
         let cutoff = now - chrono::Duration::seconds(60);
         while let Some(&front) = self.recent_req_timestamps.front() {
@@ -2008,6 +2057,17 @@ impl ControlRuntime {
         self.pool
             .set_sticky_ttl_hours(self.data.settings.sticky_session_hours);
         let now = Utc::now();
+        let has_nodes = !self.data.nodes.is_empty();
+        let bound_ok: HashSet<String> = if has_nodes {
+            self.data
+                .accounts
+                .iter()
+                .filter(|a| self.resolve_account_proxy(a).is_some())
+                .map(|a| a.uid.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut active_uids = HashSet::with_capacity(self.data.accounts.len());
         let threshold = self.data.settings.threshold;
         for acc in &mut self.data.accounts {
@@ -2037,6 +2097,8 @@ impl ControlRuntime {
                 PoolRoutingStatus::Healthy
             } else if acc.status == "locked" || acc.status == "banned" {
                 PoolRoutingStatus::Quarantined
+            } else if has_nodes && !bound_ok.contains(&acc.uid) {
+                PoolRoutingStatus::Unbound
             } else if acc.cooldown_until.is_some_and(|u| now < u) {
                 // 402 低额硬冷却至次日 04:00 CST 使用 CoolHard（严禁兜底），其他软冷却使用 CoolSoft（仅全池耗尽时兜底）
                 if acc.status == "low_quota" {
@@ -2108,11 +2170,22 @@ impl ControlRuntime {
                     today_bonus: acc.today_bonus.round() as i64,
                     soft_streak: 0,
                     low_balance_floor: low_balance && !acc.force_enabled,
+                    realm: if acc.realm == AccountRealm::Global {
+                        "global".into()
+                    } else {
+                        "cn".into()
+                    },
+                    current_weight: 0.0,
                     model_costs: HashMap::new(),
                     model_cooldowns: HashMap::new(),
                 });
             entry.routing = routing;
             entry.display = display;
+            entry.realm = if acc.realm == AccountRealm::Global {
+                "global".into()
+            } else {
+                "cn".into()
+            };
             entry.credits = credits;
             entry.low_balance_floor = low_balance && !acc.force_enabled;
             entry.credits_known = acc.credits_known;
@@ -2824,6 +2897,16 @@ impl AppState {
             local_node_proxies: HashMap::new(),
         };
         runtime.sync_account_pool();
+        // 恢复未过期的 6 小时模型实测成本账本，防止重启后重新触发未知层扫号
+        for (uid, costs) in &runtime.data.model_costs {
+            if let Some(entry) = runtime.pool.accounts.get_mut(uid) {
+                for (model_key, obs) in costs {
+                    if now < obs.expires_at {
+                        entry.model_costs.insert(model_key.clone(), obs.clone());
+                    }
+                }
+            }
+        }
         if runtime.pool.sticky_ttl_hours > 0 {
             if let Ok(Some(bytes)) = store.get(POOL_STICKY_KV_KEY) {
                 if let Ok(saved) = serde_json::from_slice::<HashMap<String, (String, DateTime<Utc>)>>(&bytes) {
@@ -2963,8 +3046,23 @@ impl AppState {
     }
 
     pub fn persist_runtime(&self) -> Result<u64, String> {
+        let now = Utc::now();
         let bytes = {
-            let rt = self.runtime.read();
+            let mut rt = self.runtime.write();
+            let mut persisted_costs: HashMap<String, HashMap<String, wb_engine::pool::ModelCostObs>> =
+                HashMap::new();
+            for (uid, acc) in &rt.pool.accounts {
+                let live_costs: HashMap<String, wb_engine::pool::ModelCostObs> = acc
+                    .model_costs
+                    .iter()
+                    .filter(|(_, obs)| now < obs.expires_at)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if !live_costs.is_empty() {
+                    persisted_costs.insert(uid.clone(), live_costs);
+                }
+            }
+            rt.data.model_costs = persisted_costs;
             serde_json::to_vec(&rt.data).map_err(|e| format!("serialize runtime: {e}"))?
         };
         let rev = self
