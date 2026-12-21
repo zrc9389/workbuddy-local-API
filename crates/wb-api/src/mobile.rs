@@ -610,7 +610,7 @@ async fn mobile_account_action(
                     }
                 }
                 rt.sync_account_pool();
-                rt.rebuild_schedule_slots(now);
+                rt.sync_schedule_slots_incremental(now);
                 rt.evaluate_task_windows(now);
             }
             let _ = state.creds.quarantine(&uid, now);

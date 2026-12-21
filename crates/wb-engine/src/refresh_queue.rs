@@ -1,4 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use wb_domain::{RefreshIntent, TaskKind, cst_date};
@@ -81,12 +82,13 @@ impl RefreshQueue {
     ) {
         if transient && !permanent && ticket.attempt < 2 {
             ticket.attempt += 1;
-            let (lo, hi) = if ticket.attempt == 1 {
-                (45, 90)
+            let mut rng = rand::rng();
+            let delay_ms: i64 = if ticket.attempt == 1 {
+                rng.random_range(45_000..=90_000)
             } else {
-                (180, 300)
+                rng.random_range(180_000..=300_000)
             };
-            ticket.due = now + Duration::seconds((lo + hi) / 2);
+            ticket.due = now + Duration::milliseconds(delay_ms);
             self.tickets.insert(ticket.uid.clone(), ticket);
         }
     }
@@ -123,12 +125,12 @@ mod tests {
         let t = q.take_due(n + Duration::seconds(1)).pop().unwrap();
         q.failed(t, n + Duration::seconds(1), true, false);
         assert!(q.pending("u").unwrap().attempt == 1);
-        let t = q.take_due(n + Duration::seconds(70)).pop().unwrap();
-        q.succeeded(t, n + Duration::seconds(70));
+        let t = q.take_due(n + Duration::seconds(91)).pop().unwrap();
+        q.succeeded(t, n + Duration::seconds(91));
         q.schedule(
             "u",
             RefreshIntent::OncePerDay(TaskKind::Activity),
-            n + Duration::seconds(71),
+            n + Duration::seconds(92),
             Duration::seconds(1),
         );
         assert!(q.pending("u").is_none());

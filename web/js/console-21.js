@@ -5203,8 +5203,8 @@
     }
 
     openDrawer(`日志 · ${e.id}`, `
-      <div class="drawer-stats">
-        <div class="d-stat"><span>时间</span><b>${esc(e.time)}</b></div>
+      <div class="drawer-stats is-log-meta">
+        <div class="d-stat is-time"><span>时间</span><b>${esc(e.time)}</b></div>
         <div class="d-stat"><span>分类</span><b>${esc(e.type)}</b></div>
         <div class="d-stat"><span>状态</span><b class="${e.tone === 's1' ? 'red' : e.tone === 's2' ? 'amber' : 'green'}">${esc(e.status)}</b></div>
         <div class="d-stat"><span>级别</span><b>${esc(e.level || (e.tone === 's1' ? 'ERROR' : e.tone === 's2' ? 'WARN' : 'INFO'))}</b></div>

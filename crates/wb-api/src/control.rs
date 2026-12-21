@@ -14,6 +14,7 @@ use axum::{
 };
 use chrono::Utc;
 use futures::stream;
+use rand::{Rng, seq::SliceRandom};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_http::services::ServeDir;
@@ -1284,7 +1285,7 @@ async fn delete_account(
                 rt.data.accounts.retain(|a| a.uid != uid);
                 rt.sync_account_pool();
                 rt.record_credit_snapshot(Utc::now());
-                rt.rebuild_schedule_slots(Utc::now());
+                rt.sync_schedule_slots_incremental(Utc::now());
             }
             DeleteStage::BlacklistTombstone => {
                 state
@@ -1531,7 +1532,7 @@ async fn import_accounts(
         }
         rt.sync_account_pool();
         rt.record_credit_snapshot(Utc::now());
-        rt.rebuild_schedule_slots(Utc::now());
+        rt.sync_schedule_slots_incremental(Utc::now());
         rt.evaluate_task_windows(Utc::now());
     }
     let mut imported_ids = Vec::with_capacity(imported.len());
@@ -1835,7 +1836,7 @@ async fn oauth_poll(
             s.completed_uid = Some(acct.uid.clone());
         }
         rt.sync_account_pool();
-        rt.rebuild_schedule_slots(Utc::now());
+        rt.sync_schedule_slots_incremental(Utc::now());
         rt.evaluate_task_windows(Utc::now());
         rt.push_log(
             "账号状态",
@@ -2593,8 +2594,8 @@ async fn run_maintenance(
     let mut task_elapsed_ms: HashMap<String, u128> = HashMap::new();
     let run_started = std::time::Instant::now();
     if allow_live && !state.local_gateway_echo {
+        let mut live_jobs: Vec<(String, TaskKind, ManagedAccount, String, Option<String>)> = Vec::new();
         for key in &target_keys {
-            let key_started = std::time::Instant::now();
             let Some(kind) = parse_task_kind(key) else { continue };
             if kind == TaskKind::Token {
                 continue;
@@ -2633,108 +2634,132 @@ async fn run_maintenance(
                 if !body.live.unwrap_or(false) && acc.domain.is_none() && override_ep.is_none() {
                     continue;
                 }
-                let base = acc.upstream_base(override_ep.as_deref());
-                let proxy = proxy_by_uid.get(&acc.uid).and_then(|x| x.as_deref());
-                let is_global = acc.realm == wb_domain::account::AccountRealm::Global;
-                let res = match kind {
-                    TaskKind::Checkin => {
-                        state
-                            .upstream
-                            .run_daily_checkin_for(&base, &cred.access_token, &acc.uid, is_global, proxy)
-                            .await
-                    }
-                    TaskKind::Activity => {
-                        state
-                            .upstream
-                            .run_activity_report_for(
-                                &base,
-                                &cred.access_token,
-                                &acc.uid,
-                                "deepseek-v4-flash",
-                                "DeepSeek V4 Flash",
-                                proxy,
-                            )
-                            .await
-                    }
-                    TaskKind::Travel => {
-                        state
-                            .upstream
-                            .run_travel_full(&base, &cred.access_token, &acc.uid, proxy)
-                            .await
-                    }
-                    TaskKind::Growth => {
-                        state
-                            .upstream
-                            .run_growth_full(&base, &cred.access_token, &acc.uid, proxy)
-                            .await
-                    }
-                    TaskKind::Blackcat => {
-                        state
-                            .upstream
-                            .run_night_chat_for(&base, &cred.access_token, &acc.uid, proxy)
-                            .await
-                    }
-                    _ => continue,
-                };
-                live_executed += 1;
-                let outcome = match res {
-                    Ok(r) => {
-                        if r.skipped {
-                            let rsn = if r.message.is_empty() {
-                                "暂无可执行项，已跳过".to_string()
-                            } else {
-                                r.message.chars().take(64).collect()
-                            };
-                            skip_reasons.insert((key.clone(), acc.uid.clone()), rsn);
-                            continue;
-                        }
-                        if r.already_done {
-                            slot_reasons.insert((key.clone(), acc.uid.clone()), "今日已完成".into());
-                        } else if !r.message.is_empty() && r.message != "ok" {
-                            slot_reasons.insert(
-                                (key.clone(), acc.uid.clone()),
-                                r.message.chars().take(64).collect(),
-                            );
-                        }
-                        let travel = if kind == TaskKind::Travel {
-                            Some(if r.verified {
-                                wb_domain::task::TravelOutcome::Claimed
-                            } else if r.succeeded {
-                                wb_domain::task::TravelOutcome::Departed
-                            } else {
-                                wb_domain::task::TravelOutcome::None
-                            })
-                        } else {
-                            None
-                        };
-                        TaskExecutionOutcome {
-                            succeeded: r.succeeded,
-                            verified: r.verified,
-                            credits_delta: r.credits_delta,
-                            travel,
-                            ..TaskExecutionOutcome::default()
-                        }
-                    }
-                    Err(e) => {
-                        let is_auth_dead = matches!(e, wb_upstream::LiveClientError::Status { status: 401, .. });
-                        let concise = if is_auth_dead {
-                            auto_isolated_uids.insert(acc.uid.clone());
-                            "鉴权失效 (401)，已自动隔离".into()
-                        } else {
-                            summarize_task_error(&e)
-                        };
-                        tracing::warn!(task = %key, uid = %acc.uid, reason = %concise, auto_isolated = is_auth_dead, "manual task execution failed");
-                        slot_reasons.insert((key.clone(), acc.uid.clone()), concise);
-                        TaskExecutionOutcome {
-                            succeeded: false,
-                            verified: false,
-                            ..TaskExecutionOutcome::default()
-                        }
-                    }
-                };
-                live_outcomes.insert((key.clone(), acc.uid.clone()), outcome);
+                let px = proxy_by_uid.get(&acc.uid).and_then(|x| x.clone());
+                live_jobs.push((key.clone(), kind, acc.clone(), cred.access_token, px));
             }
-            task_elapsed_ms.insert(key.clone(), key_started.elapsed().as_millis());
+        }
+        // 打散手动批处理顺序并加随机错峰间隔（单任务单账号仍保持 0ms 即时响应）
+        if live_jobs.len() > 1 {
+            live_jobs.shuffle(&mut rand::rng());
+        }
+        let total_jobs = live_jobs.len();
+        let mut last_uid: Option<String> = None;
+        for (idx, (key, kind, acc, access_token, proxy_opt)) in live_jobs.into_iter().enumerate() {
+            if idx > 0 {
+                let same_uid = last_uid.as_deref() == Some(acc.uid.as_str());
+                let gap_ms: u64 = if same_uid {
+                    rand::rng().random_range(1_800..=3_200)
+                } else if total_jobs > 14 {
+                    rand::rng().random_range(400..=1_100)
+                } else {
+                    rand::rng().random_range(800..=2_200)
+                };
+                tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+            }
+            last_uid = Some(acc.uid.clone());
+            let key_started = std::time::Instant::now();
+            let base = acc.upstream_base(override_ep.as_deref());
+            let proxy = proxy_opt.as_deref();
+            let is_global = acc.realm == wb_domain::account::AccountRealm::Global;
+            let res = match kind {
+                TaskKind::Checkin => {
+                    state
+                        .upstream
+                        .run_daily_checkin_for(&base, &access_token, &acc.uid, is_global, proxy)
+                        .await
+                }
+                TaskKind::Activity => {
+                    state
+                        .upstream
+                        .run_activity_report_for(
+                            &base,
+                            &access_token,
+                            &acc.uid,
+                            "deepseek-v4-flash",
+                            "DeepSeek V4 Flash",
+                            proxy,
+                        )
+                        .await
+                }
+                TaskKind::Travel => {
+                    state
+                        .upstream
+                        .run_travel_full(&base, &access_token, &acc.uid, proxy)
+                        .await
+                }
+                TaskKind::Growth => {
+                    state
+                        .upstream
+                        .run_growth_full(&base, &access_token, &acc.uid, proxy)
+                        .await
+                }
+                TaskKind::Blackcat => {
+                    state
+                        .upstream
+                        .run_night_chat_for(&base, &access_token, &acc.uid, proxy)
+                        .await
+                }
+                _ => continue,
+            };
+            live_executed += 1;
+            let outcome = match res {
+                Ok(r) => {
+                    if r.skipped {
+                        let rsn = if r.message.is_empty() {
+                            "暂无可执行项，已跳过".to_string()
+                        } else {
+                            r.message.chars().take(64).collect()
+                        };
+                        skip_reasons.insert((key.clone(), acc.uid.clone()), rsn);
+                        continue;
+                    }
+                    if r.already_done {
+                        slot_reasons.insert((key.clone(), acc.uid.clone()), "今日已完成".into());
+                    } else if !r.message.is_empty() && r.message != "ok" {
+                        slot_reasons.insert(
+                            (key.clone(), acc.uid.clone()),
+                            r.message.chars().take(64).collect(),
+                        );
+                    }
+                    let travel = if kind == TaskKind::Travel {
+                        Some(if r.verified {
+                            wb_domain::task::TravelOutcome::Claimed
+                        } else if r.succeeded {
+                            wb_domain::task::TravelOutcome::Departed
+                        } else {
+                            wb_domain::task::TravelOutcome::None
+                        })
+                    } else {
+                        None
+                    };
+                    TaskExecutionOutcome {
+                        succeeded: r.succeeded,
+                        verified: r.verified,
+                        credits_delta: r.credits_delta,
+                        travel,
+                        ..TaskExecutionOutcome::default()
+                    }
+                }
+                Err(e) => {
+                    let is_auth_dead = matches!(e, wb_upstream::LiveClientError::Status { status: 401, .. });
+                    let concise = if is_auth_dead {
+                        auto_isolated_uids.insert(acc.uid.clone());
+                        "鉴权失效 (401)，已自动隔离".into()
+                    } else {
+                        summarize_task_error(&e)
+                    };
+                    tracing::warn!(task = %key, uid = %acc.uid, reason = %concise, auto_isolated = is_auth_dead, "manual task execution failed");
+                    slot_reasons.insert((key.clone(), acc.uid.clone()), concise);
+                    TaskExecutionOutcome {
+                        succeeded: false,
+                        verified: false,
+                        ..TaskExecutionOutcome::default()
+                    }
+                }
+            };
+            live_outcomes.insert((key.clone(), acc.uid.clone()), outcome);
+            let entry = task_elapsed_ms.entry(key).or_insert(0);
+            *entry = entry.saturating_add(key_started.elapsed().as_millis());
         }
     }
 
@@ -2833,7 +2858,7 @@ async fn run_maintenance(
                             slot.credits_delta = None;
                         }
                         if st == "waiting_claim" && task.key == "travel" && slot.second_at.is_none() {
-                            slot.second_at = Some(now + chrono::Duration::hours(8));
+                            slot.second_at = Some(crate::state::compute_travel_second_at(now, now));
                         }
                         if let Some(reason) = skip_reasons.get(&(key.clone(), slot.uid.clone())) {
                             slot.reason = reason.clone();
@@ -3778,8 +3803,13 @@ async fn update_settings(
             }
         }
         if let Some(v) = body.daily_tasks {
+            let was_paused = rt.data.tasks_paused;
             rt.data.tasks_paused = !v;
-            rt.evaluate_task_windows(Utc::now());
+            let now_ts = Utc::now();
+            if was_paused && v {
+                let _ = rt.reschedule_missed_on_resume(now_ts);
+            }
+            rt.evaluate_task_windows(now_ts);
         }
         if threshold_changed {
             rt.reevaluate_low_quota();
@@ -3798,7 +3828,7 @@ async fn update_settings(
                 format!("已保存设置：{}", changed_labels.join("、")),
                 "完成",
                 "s0",
-                "仅记录实际发生变更的配置项。",
+                format!("已变更字段：{}", changed_labels.join("、")),
                 vec![("变更项".into(), changed_labels.len().to_string())],
             );
         }

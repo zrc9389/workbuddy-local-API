@@ -9,6 +9,7 @@ use std::{
 
 use chrono::{DateTime, NaiveDate, Timelike, Utc};
 use parking_lot::RwLock;
+use rand::{Rng, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, Semaphore, broadcast};
@@ -307,6 +308,116 @@ pub fn cst_now_dt(now: DateTime<Utc>) -> DateTime<Utc> {
 
 pub fn cst_date_str(dt: DateTime<Utc>) -> String {
     cst_date(dt).format("%Y-%m-%d").to_string()
+}
+
+/// 计算给定任务在 `now` 所在 CST 日期的 `(系统窗开始, 抽签上界, 官方/窗口截止)`。
+/// 严格保留当前 `05:00` 起始窗与二段回收窗。
+pub fn task_slot_window_bounds(key: &str, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>) {
+    let cst_today = cst_date(now);
+    let day_start_utc = (cst_today.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
+    let cst_hour = cst_now_dt(now).hour();
+    let (start_min, end_min, deadline_min) = match key {
+        "token" => (5 * 60i64, 22 * 60 + 58, 23 * 60),
+        "checkin" | "activity" => (5 * 60, 22 * 60 + 28, 24 * 60),
+        "travel" => (5 * 60, 12 * 60 + 28, 24 * 60),
+        "growth" => (90, 23 * 60 + 55, 24 * 60),
+        "night" | "blackcat" => {
+            if cst_hour < 8 {
+                (-45, 7 * 60 + 25, 8 * 60)
+            } else {
+                (23 * 60 + 15, 24 * 60 + 7 * 60 + 25, 24 * 60 + 8 * 60)
+            }
+        }
+        _ => (5 * 60, 22 * 60, 24 * 60),
+    };
+    (
+        day_start_utc + chrono::Duration::minutes(start_min),
+        day_start_utc + chrono::Duration::minutes(end_min),
+        day_start_utc + chrono::Duration::minutes(deadline_min),
+    )
+}
+
+/// 猫猫旅行二段回收时刻：基于预估到站时刻（派出后 4h）随机延迟 `15~150 分钟`（精确到秒），
+/// 严格夹在 `[14:00 CST, 23:15 CST]` 回收窗内，消除排程/自动/手动三处不一致。
+pub fn compute_travel_second_at(base_at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let cst_day = cst_date(now);
+    let day_start_utc = (cst_day.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
+    let rec_start = day_start_utc + chrono::Duration::hours(14);
+    let rec_cap = day_start_utc + chrono::Duration::minutes(23 * 60 + 15);
+    let mut rng = rand::rng();
+    let jitter_sec: i64 = rng.random_range((15 * 60)..=(150 * 60));
+    let mut at = base_at + chrono::Duration::hours(4) + chrono::Duration::seconds(jitter_sec);
+    if at < rec_start {
+        at = rec_start;
+    }
+    if at > rec_cap {
+        at = rec_cap;
+    }
+    if at <= now && now + chrono::Duration::seconds(15) < rec_cap {
+        let extra = rng.random_range(15..=90);
+        at = (now + chrono::Duration::seconds(extra)).min(rec_cap);
+    }
+    at
+}
+
+/// 仅对临时可恢复错误（传输异常 / 超时 / 429 / 5xx）执行单次重试，避免永久错误重复打上游。
+pub fn is_recoverable_task_error(err: &wb_upstream::LiveClientError) -> bool {
+    match err {
+        wb_upstream::LiveClientError::Transport(_) => true,
+        wb_upstream::LiveClientError::Status { status, .. } => {
+            *status == 429 || (500..=599).contains(status)
+        }
+        _ => false,
+    }
+}
+
+/// 在 `[now + 30s, deadline - 2m]` 范围内随机抽取重试时刻（精确到秒）；空间不足返回 `None`。
+pub fn random_auto_retry_at(now: DateTime<Utc>, deadline: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let start = now + chrono::Duration::seconds(30);
+    let end = deadline - chrono::Duration::minutes(2);
+    if end <= start {
+        return None;
+    }
+    let ts = rand::rng().random_range(start.timestamp()..=end.timestamp());
+    chrono::DateTime::from_timestamp(ts, 0)
+}
+
+/// 任务完成后余额刷新的精确毫秒随机延迟：`5.000s ~ 10.000s`（精确到小数秒）。
+pub fn random_refresh_delay_ms() -> i64 {
+    rand::rng().random_range(5_000..=10_000)
+}
+
+/// 跨账号自动调度随机间隔：`40~80s`（与原版 Go `autoAccountGapMin/Max` 一致）。
+pub fn random_auto_account_gap_secs() -> i64 {
+    rand::rng().random_range(40..=80)
+}
+
+/// 同账号跨任务互斥随机间隔：`15~30s`。
+pub fn random_same_account_gap_secs() -> i64 {
+    rand::rng().random_range(15..=30)
+}
+
+fn pick_scattered_slot_time(
+    win_start: DateTime<Utc>,
+    win_end: DateTime<Utc>,
+    occupied: &[DateTime<Utc>],
+) -> DateTime<Utc> {
+    let lo = win_start.timestamp();
+    let hi = win_end.timestamp().max(lo);
+    if hi <= lo {
+        return win_start;
+    }
+    let mut rng = rand::rng();
+    for (min_gap, tries) in [(1800i64, 160usize), (600i64, 80usize)] {
+        for _ in 0..tries {
+            let cand = rng.random_range(lo..=hi);
+            if occupied.iter().all(|o| (cand - o.timestamp()).abs() >= min_gap) {
+                return chrono::DateTime::from_timestamp(cand, 0).unwrap_or(win_start);
+            }
+        }
+    }
+    let cand = rng.random_range(lo..=hi);
+    chrono::DateTime::from_timestamp(cand, 0).unwrap_or(win_start)
 }
 
 /// 判断给定时间点 CST 是否在各任务**官方执行窗**内（非官方窗禁止手动/自动执行）。
@@ -1138,6 +1249,10 @@ pub struct PersistedRuntime {
     pub credit_snapshots: HashMap<String, f64>,
     #[serde(default)]
     pub recent_routing_events: VecDeque<RoutingEvent>,
+    #[serde(default)]
+    pub last_auto_dispatch_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub next_auto_gap_secs: Option<i64>,
 }
 
 impl PersistedRuntime {
@@ -1199,6 +1314,8 @@ impl PersistedRuntime {
             usage_buckets: Vec::new(),
             credit_snapshots: HashMap::new(),
             recent_routing_events: VecDeque::new(),
+            last_auto_dispatch_at: None,
+            next_auto_gap_secs: None,
         }
     }
 }
@@ -2130,11 +2247,14 @@ impl ControlRuntime {
         plan.date = Some(cst_date(now));
         plan.assign_orders(&uids, &prev_orders);
 
-        let cst_today = cst_date(now);
-        let day_start_utc = (cst_today.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
         let cst_hour = cst_now_dt(now).hour();
+        let mut occupied_by_uid: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
+        let mut task_indices: Vec<usize> = (0..self.data.tasks.len()).collect();
+        let mut rng = rand::rng();
+        task_indices.shuffle(&mut rng);
 
-        for t in &mut self.data.tasks {
+        for ti in task_indices {
+            let t = &mut self.data.tasks[ti];
             // CarryBlackcat / CarryToken：跨 CST 零点时保留前一日仍在有效期内的未完成夜猫子/令牌续期槽位
             let mut carried_by_uid: HashMap<String, ManagedTaskSlot> = HashMap::new();
             if (t.key == "night" && cst_hour < 7) || t.key == "token" {
@@ -2149,35 +2269,20 @@ impl ControlRuntime {
                 }
             }
 
-            let mut order_uids: Vec<(u8, String)> = uids
-                .iter()
-                .map(|uid| (plan.order.get(uid).copied().unwrap_or(0), uid.clone()))
-                .collect();
-            order_uids.sort_by_key(|(o, _)| *o);
-
-            let (start_min, end_min, rec_offset_min) = match t.key.as_str() {
-                "token" => (5 * 60i64, 22 * 60, 0i64),
-                "checkin" | "activity" => (5 * 60, 22 * 60, 0),
-                "travel" => (5 * 60, 12 * 60 + 20, 4 * 60),
-                "growth" => (90, 23 * 60 + 40, 0),
-                "night" | "blackcat" => {
-                    if cst_hour < 8 {
-                        (-45, 7 * 60 + 30, 0)
-                    } else {
-                        (23 * 60 + 15, 24 * 60 + 7 * 60 + 30, 0)
-                    }
-                }
-                _ => (8 * 60, 22 * 60, 0),
-            };
-            let span = (end_min - start_min).max(1);
-            let n = order_uids.len().max(1) as i64;
-            let mut slots = Vec::with_capacity(order_uids.len());
-            for (idx, (_card, uid)) in order_uids.iter().enumerate() {
-                if let Some(carried) = carried_by_uid.remove(uid) {
+            let mut shuffled_uids = uids.clone();
+            shuffled_uids.shuffle(&mut rng);
+            let (win_start, win_end, _deadline) = task_slot_window_bounds(&t.key, now);
+            let mut slots = Vec::with_capacity(shuffled_uids.len());
+            for uid in shuffled_uids {
+                if let Some(carried) = carried_by_uid.remove(&uid) {
+                    occupied_by_uid
+                        .entry(uid.clone())
+                        .or_default()
+                        .push(carried.scheduled_at);
                     slots.push(carried);
                     continue;
                 }
-                let acc_opt = self.data.accounts.iter().find(|a| a.uid == *uid);
+                let acc_opt = self.data.accounts.iter().find(|a| a.uid == uid);
                 let name = acc_opt.map(|a| a.name.clone()).unwrap_or_else(|| uid.clone());
                 let is_disabled = acc_opt.is_some_and(|a| a.disabled);
                 let is_banned = acc_opt.is_some_and(|a| a.status == "banned");
@@ -2191,16 +2296,17 @@ impl ControlRuntime {
                 } else {
                     ("planned", "")
                 };
-                let min_off = start_min + ((idx as i64) * span) / n;
-                let planned_at = day_start_utc + chrono::Duration::minutes(min_off);
-                let second_at = if rec_offset_min > 0 {
-                    Some(planned_at + chrono::Duration::minutes(rec_offset_min))
+                let occ = occupied_by_uid.entry(uid.clone()).or_default();
+                let planned_at = pick_scattered_slot_time(win_start, win_end, occ);
+                occ.push(planned_at);
+                let second_at = if t.key == "travel" {
+                    Some(compute_travel_second_at(planned_at, now))
                 } else {
                     None
                 };
                 let cst_slot = cst_now_dt(planned_at);
                 slots.push(ManagedTaskSlot {
-                    uid: uid.clone(),
+                    uid,
                     name,
                     task: t.key.clone(),
                     time: cst_slot.format("%H:%M").to_string(),
@@ -2215,6 +2321,7 @@ impl ControlRuntime {
                     credits_delta: None,
                 });
             }
+            slots.sort_by_key(|s| s.scheduled_at);
             t.total = uids.len();
             t.processed = 0;
             t.fail = slots.iter().filter(|s| s.state == "isolated" || s.state == "banned").count();
@@ -2226,6 +2333,201 @@ impl ControlRuntime {
             t.schedule_slots = slots;
         }
         self.daily_plan = Some(plan);
+    }
+
+    /// 增量同步排程槽位：增删/导入账号时仅移除失效 UID 与为新 UID 补抽随机槽位，绝不冲掉已有账号当日进度。
+    pub fn sync_schedule_slots_incremental(&mut self, now: DateTime<Utc>) {
+        let active_uids: HashSet<String> = self.data.accounts.iter().map(|a| a.uid.clone()).collect();
+        let mut occupied_by_uid: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
+        for t in &mut self.data.tasks {
+            t.schedule_slots.retain(|s| active_uids.contains(&s.uid));
+            for s in &t.schedule_slots {
+                occupied_by_uid
+                    .entry(s.uid.clone())
+                    .or_default()
+                    .push(s.scheduled_at);
+            }
+        }
+        let accs: Vec<(String, String, bool, bool, bool)> = self
+            .data
+            .accounts
+            .iter()
+            .map(|a| {
+                (
+                    a.uid.clone(),
+                    a.name.clone(),
+                    a.disabled,
+                    a.status == "banned",
+                    a.status == "locked",
+                )
+            })
+            .collect();
+        for t in &mut self.data.tasks {
+            let existing: HashSet<String> = t.schedule_slots.iter().map(|s| s.uid.clone()).collect();
+            let (win_start, win_end, _deadline) = task_slot_window_bounds(&t.key, now);
+            let floor = now + chrono::Duration::seconds(30);
+            let lower = win_start.max(floor);
+            for (uid, name, is_disabled, is_banned, is_locked) in &accs {
+                if existing.contains(uid) {
+                    continue;
+                }
+                let occ = occupied_by_uid.entry(uid.clone()).or_default();
+                let (planned_at, slot_state, slot_reason) = if *is_disabled {
+                    (pick_scattered_slot_time(win_start, win_end, occ), "disabled", "账号已停用")
+                } else if *is_banned {
+                    (pick_scattered_slot_time(win_start, win_end, occ), "banned", "封号")
+                } else if *is_locked {
+                    (pick_scattered_slot_time(win_start, win_end, occ), "isolated", "令牌隔离")
+                } else if lower > win_end {
+                    (win_end, "skipped", "窗口已过，今日跳过")
+                } else {
+                    (pick_scattered_slot_time(lower, win_end, occ), "planned", "")
+                };
+                occ.push(planned_at);
+                let second_at = if t.key == "travel" {
+                    Some(compute_travel_second_at(planned_at, now))
+                } else {
+                    None
+                };
+                t.schedule_slots.push(ManagedTaskSlot {
+                    uid: uid.clone(),
+                    name: name.clone(),
+                    task: t.key.clone(),
+                    time: cst_now_dt(planned_at).format("%H:%M").to_string(),
+                    state: slot_state.into(),
+                    scheduled_at: planned_at,
+                    second_at,
+                    retry_at: None,
+                    retry_done: false,
+                    carried_over: false,
+                    downtime_missed: false,
+                    reason: slot_reason.into(),
+                    credits_delta: None,
+                });
+            }
+            t.schedule_slots.sort_by_key(|s| s.scheduled_at);
+            t.total = active_uids.len();
+        }
+    }
+
+    /// 停机/重启/恢复暂停重排（对齐 Go `RescheduleMissedOnResume`，保留现有 `05:00` 窗口）：
+    /// - 过期 token 槽位随机重排到 `now + 15..=90s`；
+    /// - 已过窗任务标 `skipped` (`downtime_missed=true`)；
+    /// - 仍在窗内的逾期任务按截止线优先级共享串行容量预算，随机抽签后以 `>=40s`（±25%）错峰摆入时间线。
+    pub fn reschedule_missed_on_resume(&mut self, now: DateTime<Utc>) -> (usize, usize) {
+        let mut rng = rand::rng();
+        let mut rescheduled = 0usize;
+        let mut expired = 0usize;
+        let mut candidates: Vec<(usize, usize, String, String, DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+        let mut future_by_uid: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
+
+        for (ti, t) in self.data.tasks.iter_mut().enumerate() {
+            let (win_start, win_end, deadline) = task_slot_window_bounds(&t.key, now);
+            for (si, s) in t.schedule_slots.iter_mut().enumerate() {
+                if !matches!(s.state.as_str(), "planned" | "pending") {
+                    continue;
+                }
+                if s.scheduled_at >= now {
+                    future_by_uid
+                        .entry(s.uid.clone())
+                        .or_default()
+                        .push(s.scheduled_at);
+                    continue;
+                }
+                if t.key == "token" {
+                    let jitter = rng.random_range(15..=90);
+                    let at = now + chrono::Duration::seconds(jitter);
+                    s.scheduled_at = at;
+                    s.time = cst_now_dt(at).format("%H:%M").to_string();
+                    rescheduled += 1;
+                    continue;
+                }
+                let latest = (deadline - chrono::Duration::minutes(2)).min(win_end);
+                if now >= latest || now >= win_end {
+                    s.state = "skipped".into();
+                    s.downtime_missed = true;
+                    s.reason = "停机跨过执行窗口，按超时跳过".into();
+                    expired += 1;
+                } else {
+                    candidates.push((ti, si, s.uid.clone(), t.key.clone(), win_start, latest));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            for t in &mut self.data.tasks {
+                t.schedule_slots.sort_by_key(|s| s.scheduled_at);
+            }
+            return (rescheduled, expired);
+        }
+        candidates.shuffle(&mut rng);
+        candidates.sort_by_key(|c| c.5);
+
+        let mut selected = Vec::new();
+        let mut dropped = Vec::new();
+        for c in candidates {
+            let cap = wb_engine::scheduler::downtime_budget(c.5, now) as usize;
+            if selected.len() < cap {
+                selected.push(c);
+            } else {
+                dropped.push(c);
+            }
+        }
+        for (ti, si, _uid, _key, _ws, _latest) in dropped {
+            if let Some(slot) = self.data.tasks.get_mut(ti).and_then(|t| t.schedule_slots.get_mut(si)) {
+                slot.state = "skipped".into();
+                slot.downtime_missed = true;
+                slot.reason = "停机恢复容量预算已满，按超时跳过".into();
+                expired += 1;
+            }
+        }
+        let n = selected.len();
+        let mut cursor = now + chrono::Duration::seconds(rng.random_range(15..=90));
+        let mut last_by_uid: HashMap<String, DateTime<Utc>> = HashMap::new();
+        for (idx, (ti, si, uid, key, win_start, latest)) in selected.into_iter().enumerate() {
+            let mut at = cursor.max(win_start);
+            if let Some(last) = last_by_uid.get(&uid) {
+                let min_same = *last + chrono::Duration::minutes(30);
+                if min_same <= latest && at < min_same {
+                    at = min_same;
+                }
+            }
+            if let Some(futs) = future_by_uid.get(&uid) {
+                if futs.iter().any(|f| (at - *f).num_seconds().abs() < 1800) {
+                    let pushed = at + chrono::Duration::minutes(30);
+                    if pushed <= latest {
+                        at = pushed;
+                    }
+                }
+            }
+            if at > latest {
+                if let Some(slot) = self.data.tasks.get_mut(ti).and_then(|t| t.schedule_slots.get_mut(si)) {
+                    slot.state = "skipped".into();
+                    slot.downtime_missed = true;
+                    slot.reason = "停机恢复剩余时间不足，按超时跳过".into();
+                    expired += 1;
+                }
+                continue;
+            }
+            if let Some(slot) = self.data.tasks.get_mut(ti).and_then(|t| t.schedule_slots.get_mut(si)) {
+                slot.scheduled_at = at;
+                slot.time = cst_now_dt(at).format("%H:%M").to_string();
+                if key == "travel" {
+                    slot.second_at = Some(compute_travel_second_at(at, now));
+                }
+                rescheduled += 1;
+            }
+            last_by_uid.insert(uid.clone(), at);
+            let rem_count = (n.saturating_sub(idx + 1)).max(1) as i64;
+            let rem_secs = (latest - at).num_seconds().max(40);
+            let base_spacing = (rem_secs / rem_count).clamp(40, 120);
+            let jitter_lo = (base_spacing * 3 / 4).max(40);
+            let jitter_hi = (base_spacing * 5 / 4).max(jitter_lo);
+            cursor = at + chrono::Duration::seconds(rng.random_range(jitter_lo..=jitter_hi));
+        }
+        for t in &mut self.data.tasks {
+            t.schedule_slots.sort_by_key(|s| s.scheduled_at);
+        }
+        (rescheduled, expired)
     }
 
     /// 跨 CST 自然日自动滚动每日任务计划（保留 CarryBlackcat / CarryToken，并应用停机恢复容量预算）。
@@ -2245,43 +2547,12 @@ impl ControlRuntime {
         true
     }
 
-    /// 停机恢复容量预算（对齐 Go daily_plan.go DowntimeMissed）：
-    /// 若重启或恢复暂停后剩余窗口容量不足以跑完所有过期未执行槽位，超出预算的槽位标记为跳过而非失败。
+    /// 停机恢复容量预算（保留兼容入口，内部统一复用 `reschedule_missed_on_resume`）。
     pub fn apply_downtime_recovery_budget(&mut self, now: DateTime<Utc>) {
-        let cst_today = cst_date(now);
-        let day_start_utc = (cst_today.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
-        for t in &mut self.data.tasks {
-            if t.key == "token" {
-                continue;
-            }
-            let deadline_min = match t.key.as_str() {
-                "checkin" | "activity" => 22 * 60 + 30,
-                "travel" => 12 * 60 + 30,
-                "growth" => 23 * 60 + 59,
-                "night" => 7 * 60 + 30,
-                _ => 22 * 60,
-            };
-            let deadline = day_start_utc + chrono::Duration::minutes(deadline_min);
-            let budget = wb_engine::scheduler::downtime_budget(deadline, now) as usize;
-            let mut overdue_indices = Vec::new();
-            for (idx, s) in t.schedule_slots.iter().enumerate() {
-                if matches!(s.state.as_str(), "planned" | "pending") && s.scheduled_at + chrono::Duration::minutes(30) < now {
-                    overdue_indices.push(idx);
-                }
-            }
-            if overdue_indices.len() > budget {
-                for &idx in &overdue_indices[budget..] {
-                    if let Some(slot) = t.schedule_slots.get_mut(idx) {
-                        slot.state = "skipped".into();
-                        slot.downtime_missed = true;
-                        slot.reason = "停机恢复容量预算已满，按超时跳过".into();
-                    }
-                }
-            }
-        }
+        let _ = self.reschedule_missed_on_resume(now);
     }
 
-    /// Executes the unified post-task refresh decision (fixing Go 3.2.2 bugs #1-#5).
+    /// Executes the unified post-task refresh decision with randomized fractional 5.000~10.000s delay.
     pub fn record_task_outcome(
         &mut self,
         task: TaskKind,
@@ -2292,8 +2563,9 @@ impl ControlRuntime {
     ) -> RefreshIntent {
         let intent = RefreshIntent::decide(task, realm, outcome);
         if intent != RefreshIntent::None {
+            let delay_ms = random_refresh_delay_ms();
             self.refresh_queue
-                .schedule(uid, intent, now, chrono::Duration::seconds(5));
+                .schedule(uid, intent, now, chrono::Duration::milliseconds(delay_ms));
         }
         intent
     }
@@ -2904,7 +3176,7 @@ impl AppState {
                 rt.data.deleted_blacklist.insert(uid.clone());
             }
             rt.sync_account_pool();
-            rt.rebuild_schedule_slots(now);
+            rt.sync_schedule_slots_incremental(now);
         }
         let _ = self.store.delete(DELETION_JOURNAL_KV_KEY);
     }
@@ -3438,7 +3710,13 @@ mod state_tests {
             assert!(!task_window_state(key, cst_0459).0, "task {} should stay closed at 04:59 CST", key);
             assert!(task_window_state(key, cst_0500).0, "task {} should open at 05:00 CST", key);
             let earliest = task.schedule_slots.iter().map(|s| s.time.as_str()).min().unwrap();
-            assert_eq!(earliest, "05:00", "task {} earliest scheduled slot should start at 05:00 CST", key);
+            let latest = task.schedule_slots.iter().map(|s| s.time.as_str()).max().unwrap();
+            let end_hhmm = expected_sys.split('–').nth(1).unwrap();
+            assert!(
+                earliest >= "05:00" && latest <= end_hhmm,
+                "task {} randomized slots [{earliest}..{latest}] must remain inside [05:00..{end_hhmm}] CST",
+                key
+            );
         }
 
         // Travel sys window lit at 09:30 CST (05:00-12:30 / rec 14:00-23:15)
@@ -3623,5 +3901,111 @@ mod state_tests {
         assert_eq!(pruned, 15);
         assert_eq!(rt.data.logs.len(), 21);
         assert!(rt.data.logs.iter().any(|e| e.id == "pin_guard"));
+    }
+
+    #[test]
+    fn schedule_scatters_tasks_with_gaps_and_incremental_preserves_existing() {
+        use chrono::TimeZone;
+        let now = Utc.with_ymd_and_hms(2026, 12, 21, 0, 10, 0).unwrap(); // 08:10 CST
+        let mut rt = ControlRuntime {
+            data: PersistedRuntime::default_with_config(AppConfig::default(), 27864),
+            pool: AccountPool::default(),
+            restrict_gate: RestrictGate::default(),
+            waf_gate: WafIpGate::default(),
+            starved_rescue: StarvedRescue::default(),
+            refresh_queue: RefreshQueue::default(),
+            daily_plan: None,
+            deletion_plans: HashMap::new(),
+            oauth_sessions: HashMap::new(),
+            host_history: HostHistory::default(),
+            recent_req_timestamps: VecDeque::new(),
+            last_cst_day: cst_date(now),
+            active_streams: 0,
+            log_seq: 1,
+            local_node_proxies: HashMap::new(),
+        };
+        for i in 0..4 {
+            rt.data.accounts.push(ManagedAccount::new(
+                format!("u{i}"),
+                format!("acc{i}"),
+                AccountRealm::CnPersonal,
+                "healthy",
+            ));
+        }
+        rt.rebuild_schedule_slots(now);
+        // Same-account day tasks must not all collide at 05:00
+        for uid in ["u0", "u1", "u2", "u3"] {
+            let mut times: Vec<i64> = rt
+                .data
+                .tasks
+                .iter()
+                .filter(|t| t.key != "night")
+                .filter_map(|t| t.schedule_slots.iter().find(|s| s.uid == uid).map(|s| s.scheduled_at.timestamp()))
+                .collect();
+            times.sort();
+            let min_gap = times.windows(2).map(|w| w[1] - w[0]).min().unwrap_or(1800);
+            assert!(min_gap >= 600, "uid {uid} tasks clustered too tightly: min_gap={min_gap}s");
+        }
+        // Incremental add/delete preserves existing slot state and timestamp
+        let kept_ts = rt
+            .data
+            .tasks
+            .iter()
+            .find(|t| t.key == "checkin")
+            .unwrap()
+            .schedule_slots
+            .iter()
+            .find(|s| s.uid == "u0")
+            .unwrap()
+            .scheduled_at;
+        if let Some(slot) = rt
+            .data
+            .tasks
+            .iter_mut()
+            .find(|t| t.key == "checkin")
+            .unwrap()
+            .schedule_slots
+            .iter_mut()
+            .find(|s| s.uid == "u0")
+        {
+            slot.state = "done".into();
+        }
+        rt.data.accounts.retain(|a| a.uid != "u3");
+        rt.data.accounts.push(ManagedAccount::new(
+            "u4".into(),
+            "acc4".into(),
+            AccountRealm::CnPersonal,
+            "healthy",
+        ));
+        rt.sync_schedule_slots_incremental(now);
+        let checkin = rt.data.tasks.iter().find(|t| t.key == "checkin").unwrap();
+        let u0 = checkin.schedule_slots.iter().find(|s| s.uid == "u0").unwrap();
+        assert_eq!(u0.state, "done");
+        assert_eq!(u0.scheduled_at, kept_ts);
+        assert!(checkin.schedule_slots.iter().all(|s| s.uid != "u3"));
+        assert!(checkin.schedule_slots.iter().any(|s| s.uid == "u4"));
+    }
+
+    #[test]
+    fn travel_second_at_refresh_delay_and_recoverable_error_guards() {
+        use chrono::TimeZone;
+        let now = Utc.with_ymd_and_hms(2026, 12, 21, 0, 10, 0).unwrap(); // 08:10 CST
+        let cst_day = cst_date(now);
+        let day_start = (cst_day.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
+        let rec_start = day_start + chrono::Duration::hours(14);
+        let rec_cap = day_start + chrono::Duration::minutes(23 * 60 + 15);
+        for _ in 0..20 {
+            let sec = compute_travel_second_at(now, now);
+            assert!(sec >= rec_start && sec <= rec_cap, "travel second_at out of window: {sec}");
+            let delay_ms = random_refresh_delay_ms();
+            assert!((5_000..=10_000).contains(&delay_ms), "delay_ms out of 5..10s: {delay_ms}");
+            let gap = random_auto_account_gap_secs();
+            assert!((40..=80).contains(&gap), "gap out of 40..80s: {gap}");
+        }
+        assert!(is_recoverable_task_error(&wb_upstream::LiveClientError::Transport("timeout".into())));
+        assert!(is_recoverable_task_error(&wb_upstream::LiveClientError::Status { status: 429, body: String::new() }));
+        assert!(is_recoverable_task_error(&wb_upstream::LiveClientError::Status { status: 503, body: String::new() }));
+        assert!(!is_recoverable_task_error(&wb_upstream::LiveClientError::Status { status: 401, body: String::new() }));
+        assert!(!is_recoverable_task_error(&wb_upstream::LiveClientError::Status { status: 400, body: String::new() }));
     }
 }

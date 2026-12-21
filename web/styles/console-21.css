@@ -944,14 +944,16 @@ svg.fx-svg-redraw {
 .tq-live-dot { width: 5.5px; height: 5.5px; border-radius: 1px; background: var(--dim); animation: none; }
 .task-queue-win.is-active .tq-live-dot { background: var(--task-run); animation: beaconPulse 2.2s ease-in-out infinite; }
 .task-queue-win.is-rec-active .tq-live-dot { background: var(--sky); animation: beaconPulse 2.2s ease-in-out infinite; }
-.tq-list { display: flex; flex-direction: column; gap: 4px; flex: 1; overflow: hidden; position: relative; }
-.tq-row { position: relative; height: 34px; display: grid; grid-template-columns: 56px 1fr; align-items: center; gap: 10px; padding: 0 22px 0 10px; border-radius: var(--r-sm); font-size: 12px; background: transparent; border: 1px solid transparent; cursor: pointer; text-align: left; flex: none; overflow: hidden; transition: background 0.28s var(--spring), border-color 0.28s var(--spring), opacity 0.28s ease, transform 0.22s var(--spring); }
+.tq-list { display: flex; flex-direction: column; gap: 4px; flex: 1; overflow: hidden; position: relative; padding: 2px; }
+.tq-row { position: relative; height: 34px; display: grid; grid-template-columns: 56px 1fr; align-items: center; gap: 10px; padding: 0 22px 0 10px; border-radius: var(--r-sm); font-size: 12px; background: transparent; border: 1px solid transparent; cursor: pointer; text-align: left; flex: none; overflow: hidden; transform-origin: center; transition: background 0.28s var(--spring), border-color 0.28s var(--spring), opacity 0.28s ease, transform 0.22s var(--spring); }
 .tq-row::after { content: '›'; position: absolute; right: 8px; top: 50%; transform: translate(-4px, -50%); font: 500 13px var(--mono); color: var(--muted); opacity: 0; transition: opacity 0.18s ease, transform 0.22s var(--spring); }
-.tq-row:hover { background: var(--surface-2); border-color: var(--border); transform: translateX(2px); }
+.tq-row:hover { background: var(--surface-2); transform: scale(0.978); }
+.tq-row:not(.is-cur-waiting):not(.is-cur-running):hover { border-color: var(--border-strong); }
 .tq-row:hover::after { opacity: 1; transform: translate(0, -50%); }
-.tq-row:hover time { color: var(--ink-2); }
-.tq-row time { font: 500 11px var(--mono); color: var(--dim); transition: color 0.25s ease; }
-.tq-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-weight: 500; transition: color 0.25s ease; }
+.tq-row:hover time { color: var(--ink-2); transform: translateX(2px); }
+.tq-row:hover span { transform: translateX(2px); }
+.tq-row time { font: 500 11px var(--mono); color: var(--dim); transition: color 0.25s ease, transform 0.22s var(--spring); }
+.tq-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-weight: 500; transition: color 0.25s ease, transform 0.22s var(--spring); }
 .tq-row.is-last-done { background: transparent; border-color: transparent; }
 .tq-row.is-last-fail { background: transparent; border-color: transparent; }
 .tq-row.is-last-fail time, .tq-row.is-last-fail span { color: var(--err); }
@@ -1485,9 +1487,11 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.72); }
 .cd-rem { font-style: normal; font-size: 11px; color: var(--warn); }
 .cd-row.is-global .cd-rem { color: var(--err); }
 .drawer-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; background: var(--border); border: 1px solid var(--border); border-radius: var(--r-sm); overflow: hidden; }
+.drawer-stats.is-log-meta { grid-template-columns: 1.7fr 0.78fr 0.78fr 0.74fr; }
 .d-stat { padding: 10px 11px; border-radius: 0; background: var(--bg); border: 0; }
 .d-stat span { display: block; font-size: 10px; color: var(--muted); }
 .d-stat b { display: block; font: 600 14px var(--mono); margin-top: 3px; }
+.d-stat.is-time b { font-size: 12.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .d-option { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 11px 13px; border-radius: var(--r-md); background: var(--bg); border: 1px solid var(--border); margin-bottom: 6px; transition: border-color 0.14s, background 0.14s, transform 0.14s; }
 .d-option:hover { border-color: var(--border-strong); background: var(--surface-2); transform: translateX(2px); }
 .d-notice { padding: 10px 12px; border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border); font-size: 12px; color: var(--ink-2); line-height: 1.55; }
