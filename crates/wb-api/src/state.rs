@@ -642,6 +642,8 @@ pub struct ManagedAccount {
     #[serde(default)]
     pub session_dead_streak: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_confirmed_credits: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_profile: Option<wb_domain::account::DeviceProfile>,
 }
 
@@ -690,6 +692,7 @@ impl ManagedAccount {
             cooldown_until: None,
             consecutive_fails: 0,
             session_dead_streak: 0,
+            last_confirmed_credits: None,
             device_profile: None,
         }
     }
@@ -711,17 +714,19 @@ impl ManagedAccount {
     }
 
     pub fn apply_user_resource(&mut self, res: UserResource, now: DateTime<Utc>) {
-        let prev_credits = self.credits;
-        let was_known = self.credits_known;
+        let base_confirmed = self.last_confirmed_credits.or(if self.credits_known && !self.credits_estimated {
+            self.credits
+        } else {
+            None
+        });
         self.credits = Some(res.credits);
-        if was_known {
-            if let Some(prev) = prev_credits {
-                let delta = res.credits - prev;
-                if delta >= 1.0 && delta < 50_000.0 {
-                    self.today_bonus = ((self.today_bonus + delta) * 100.0).round() / 100.0;
-                }
+        if let Some(prev) = base_confirmed {
+            let delta = res.credits - prev;
+            if delta >= 1.0 && delta < 50_000.0 {
+                self.today_bonus = ((self.today_bonus + delta) * 100.0).round() / 100.0;
             }
         }
+        self.last_confirmed_credits = Some(res.credits);
         if res.credits_total > 0.0 {
             self.credits_total = res.credits_total;
         }
@@ -732,6 +737,7 @@ impl ManagedAccount {
         self.last_seen = "刚刚".into();
         self.credit_state.calibrate(res.credits.round() as i64);
         if !res.credit_packages.is_empty() {
+            let mut domain_pkgs: Vec<CreditPackage> = Vec::with_capacity(res.credit_packages.len());
             self.packages = res
                 .credit_packages
                 .into_iter()
@@ -744,6 +750,13 @@ impl ManagedAccount {
                         .map(|d| d.with_timezone(&Utc))
                         .unwrap_or_else(|| now + chrono::Duration::days(p.days.max(1)));
                     let days = (exp - now).num_days().max(0);
+                    let rem_i = p.remaining.max(0.0).round() as i64;
+                    let tot_i = p.total.max(p.remaining).max(0.0).round() as i64;
+                    domain_pkgs.push(CreditPackage {
+                        expires_at: Some(exp),
+                        remaining: rem_i,
+                        used: (tot_i - rem_i).max(0),
+                    });
                     AccountPackageView {
                         id: format!("pkg-{}-{i}", self.uid),
                         name: if p.name.is_empty() {
@@ -758,10 +771,11 @@ impl ManagedAccount {
                     }
                 })
                 .collect();
+            self.credit_state.packages = domain_pkgs;
             self.credits_expiring = self
                 .packages
                 .iter()
-                .filter(|p| p.days <= 7)
+                .filter(|p| p.expires_at > now && (p.expires_at - now).num_days().max(0) <= 7)
                 .map(|p| p.remaining)
                 .sum();
         }
@@ -843,8 +857,10 @@ impl ManagedAccount {
                 let drop_int = bf - af;
                 if drop_int > 0 {
                     let mut rem = drop_int as f64;
-                    let mut order: Vec<usize> = (0..self.packages.len()).collect();
-                    order.sort_by_key(|&i| self.packages[i].days);
+                    let mut order: Vec<usize> = (0..self.packages.len())
+                        .filter(|&i| self.packages[i].expires_at > now)
+                        .collect();
+                    order.sort_by_key(|&i| self.packages[i].expires_at);
                     for i in order {
                         if rem <= 0.0 {
                             break;
@@ -858,7 +874,11 @@ impl ManagedAccount {
                     self.credits_expiring = self
                         .packages
                         .iter()
-                        .filter(|p| p.days <= 7 && p.remaining > 0.0)
+                        .filter(|p| {
+                            p.expires_at > now
+                                && (p.expires_at - now).num_days().max(0) <= 7
+                                && p.remaining > 0.0
+                        })
                         .map(|p| p.remaining)
                         .sum();
                     self.credit_state.deduct_packages(drop_int, now);
@@ -1293,6 +1313,10 @@ pub struct PersistedRuntime {
     pub next_auto_gap_secs: Option<i64>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub model_costs: HashMap<String, HashMap<String, wb_engine::pool::ModelCostObs>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cst_day: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_night_session: Option<NaiveDate>,
 }
 
 impl PersistedRuntime {
@@ -1357,6 +1381,8 @@ impl PersistedRuntime {
             last_auto_dispatch_at: None,
             next_auto_gap_secs: None,
             model_costs: HashMap::new(),
+            last_cst_day: Some(cst_date(now)),
+            last_night_session: Some(wb_domain::cst_night_session_key(now)),
         }
     }
 }
@@ -1608,11 +1634,11 @@ impl ControlRuntime {
             ("s3", None)
         } else if all_paused && ok_cnt + skip_cnt == 0 {
             ("s4", Some("已暂停"))
-        } else if all_terminal && ok_cnt + skip_cnt > 0 {
-            if iso_acc_cnt > 0 {
+        } else if all_terminal {
+            if iso_acc_cnt > 0 && ok_cnt + skip_cnt > 0 {
                 ("s2", Some("告警"))
             } else {
-                ("s0", None)
+                ("s0", Some("完成"))
             }
         } else {
             ("s5", None)
@@ -2010,9 +2036,7 @@ impl ControlRuntime {
         }
         for m in &mut self.data.models {
             let key = canonical_model_bucket_id(&m.id, &m.realm);
-            if let Some(&c) = counts.get(&key) {
-                m.request_count = c;
-            }
+            m.request_count = counts.get(&key).copied().unwrap_or(0);
         }
         self.data.models.sort_by(|a, b| {
             b.request_count
@@ -2105,8 +2129,6 @@ impl ControlRuntime {
                 && acc.credits.is_some_and(|c| c < threshold);
             let routing = if acc.disabled {
                 PoolRoutingStatus::Disabled
-            } else if acc.force_enabled {
-                PoolRoutingStatus::Healthy
             } else if acc.status == "locked" || acc.status == "banned" {
                 PoolRoutingStatus::Quarantined
             } else if has_nodes && !bound_ok.contains(&acc.uid) {
@@ -2118,6 +2140,8 @@ impl ControlRuntime {
                 } else {
                     PoolRoutingStatus::CoolSoft
                 }
+            } else if acc.force_enabled {
+                PoolRoutingStatus::Healthy
             } else {
                 match acc.status.as_str() {
                     "healthy" | "node_timeout" | "low_quota" => PoolRoutingStatus::Healthy,
@@ -2201,6 +2225,7 @@ impl ControlRuntime {
             entry.credits = credits;
             entry.low_balance_floor = low_balance && !acc.force_enabled;
             entry.credits_known = acc.credits_known;
+            entry.free_tier = acc.credits_known && credits == 0;
             entry.credits_expiring_soon = expiring_soon;
             entry.hourly_24h = hourly;
             entry.today_bonus = acc.today_bonus.round() as i64;
@@ -2209,6 +2234,16 @@ impl ControlRuntime {
         self.pool
             .accounts
             .retain(|uid, _| active_uids.contains(uid));
+        let ttl_h = self.pool.sticky_ttl_hours;
+        if ttl_h == 0 {
+            self.pool.sticky.clear();
+        } else {
+            let ttl = chrono::Duration::hours(ttl_h as i64);
+            let accs = &self.pool.accounts;
+            self.pool
+                .sticky
+                .retain(|_, (uid, at)| now - *at < ttl && accs.contains_key(uid));
+        }
     }
 
     pub fn is_usable_proxy_uri(uri: &str) -> bool {
@@ -2264,10 +2299,15 @@ impl ControlRuntime {
             .filter(|u| Self::is_usable_proxy_uri(u))
     }
 
-    pub fn reevaluate_low_quota(&mut self) {
+    pub fn reevaluate_low_quota(&mut self, now: DateTime<Utc>) {
         let threshold = self.data.settings.threshold;
         for acc in &mut self.data.accounts {
-            if acc.disabled || acc.status == "locked" || acc.status == "banned" || acc.status == "cooldown" {
+            if acc.disabled
+                || acc.status == "locked"
+                || acc.status == "banned"
+                || acc.status == "cooldown"
+                || acc.status == "import_cooldown"
+            {
                 continue;
             }
             let low = threshold > 0.0
@@ -2275,12 +2315,12 @@ impl ControlRuntime {
                 && acc.credits.is_some_and(|c| c < threshold);
             if low && !acc.force_enabled {
                 acc.status = "low_quota".into();
-            } else if acc.status == "low_quota" {
+            } else if acc.status == "low_quota" && !acc.cooldown_until.is_some_and(|u| now < u) {
                 acc.status = "healthy".into();
             }
         }
         self.sync_account_pool();
-        self.evaluate_task_windows(Utc::now());
+        self.evaluate_task_windows(now);
     }
 
     pub fn record_credit_snapshot(&mut self, now: DateTime<Utc>) {
@@ -2344,9 +2384,28 @@ impl ControlRuntime {
 
         for ti in task_indices {
             let t = &mut self.data.tasks[ti];
-            // CarryBlackcat / CarryToken：跨 CST 零点时保留前一日仍在有效期内的未完成夜猫子/令牌续期槽位
+            let night_key = wb_domain::cst_night_session_key(now);
+            let same_night_session = t.key == "night"
+                && cst_hour < 8
+                && self.data.last_night_session == Some(night_key);
+            let (win_start_carry, _, _) = task_slot_window_bounds(&t.key, now);
+            // CarryBlackcat / CarryToken：跨 CST 零点时保留同一夜猫子场次全部槽位（含已完成/跳过），并重置陈旧 running
             let mut carried_by_uid: HashMap<String, ManagedTaskSlot> = HashMap::new();
-            if (t.key == "night" && cst_hour < 7) || t.key == "token" {
+            if same_night_session {
+                for old in &t.schedule_slots {
+                    let mut c = old.clone();
+                    c.carried_over = true;
+                    if c.state == "running" {
+                        c.state = "planned".into();
+                        let reset_at = win_start_carry.max(now);
+                        if c.scheduled_at < reset_at {
+                            c.scheduled_at = reset_at;
+                            c.time = cst_now_dt(reset_at).format("%H:%M").to_string();
+                        }
+                    }
+                    carried_by_uid.insert(c.uid.clone(), c);
+                }
+            } else if t.key == "token" {
                 for old in &t.schedule_slots {
                     if matches!(old.state.as_str(), "planned" | "pending" | "running")
                         && old.scheduled_at <= now + chrono::Duration::hours(8)
@@ -2524,11 +2583,18 @@ impl ControlRuntime {
                     continue;
                 }
                 if t.key == "token" {
-                    let jitter = rng.random_range(15..=90);
-                    let at = now + chrono::Duration::seconds(jitter);
-                    s.scheduled_at = at;
-                    s.time = cst_now_dt(at).format("%H:%M").to_string();
-                    rescheduled += 1;
+                    if now >= win_end {
+                        s.state = "skipped".into();
+                        s.downtime_missed = true;
+                        s.reason = "停机跨过执行窗口，按超时跳过".into();
+                        expired += 1;
+                    } else {
+                        let jitter = rng.random_range(15..=90);
+                        let at = (now + chrono::Duration::seconds(jitter)).min(win_end);
+                        s.scheduled_at = at;
+                        s.time = cst_now_dt(at).format("%H:%M").to_string();
+                        rescheduled += 1;
+                    }
                     continue;
                 }
                 let latest = (deadline - chrono::Duration::minutes(2)).min(win_end);
@@ -2626,20 +2692,88 @@ impl ControlRuntime {
         (rescheduled, expired)
     }
 
-    /// 跨 CST 自然日自动滚动每日任务计划（保留 CarryBlackcat / CarryToken，并应用停机恢复容量预算）。
+    /// 跨 CST 自然日自动滚动每日任务计划（保留同一夜猫子场次 / CarryToken，并应用停机恢复容量预算）。
     pub fn rollover_daily_plan_if_needed(&mut self, now: DateTime<Utc>) -> bool {
         let today = cst_date(now);
         if today == self.last_cst_day {
-            return false;
+            return self.rollover_night_session_if_needed(now);
         }
+        let night_key = wb_domain::cst_night_session_key(now);
         self.last_cst_day = today;
+        self.data.last_cst_day = Some(today);
         for acc in &mut self.data.accounts {
             acc.today_bonus = 0.0;
         }
         self.rebuild_schedule_slots(now);
+        self.data.last_night_session = Some(night_key);
         self.apply_downtime_recovery_budget(now);
         self.evaluate_task_windows(now);
         self.upsert_daily_task_pinned_log(now);
+        true
+    }
+
+    /// 当 CST 23:00 开启新的夜猫子场次时，仅重置 `night` 任务槽位而不影响白天任务。
+    pub fn rollover_night_session_if_needed(&mut self, now: DateTime<Utc>) -> bool {
+        let cst_hour = cst_now_dt(now).hour();
+        if cst_hour < 23 {
+            return false;
+        }
+        let night_key = wb_domain::cst_night_session_key(now);
+        if self.data.last_night_session == Some(night_key) {
+            return false;
+        }
+        self.data.last_night_session = Some(night_key);
+        let uids: Vec<(String, String, bool, bool, bool)> = self
+            .data
+            .accounts
+            .iter()
+            .map(|a| (a.uid.clone(), a.name.clone(), a.disabled, a.status == "banned", a.status == "locked"))
+            .collect();
+        let (win_start, win_end, _) = task_slot_window_bounds("night", now);
+        let mut rng = rand::rng();
+        let mut shuffled = uids;
+        shuffled.shuffle(&mut rng);
+        if let Some(t) = self.data.tasks.iter_mut().find(|t| t.key == "night") {
+            let mut slots = Vec::with_capacity(shuffled.len());
+            for (uid, name, is_disabled, is_banned, is_locked) in shuffled {
+                let (slot_state, slot_reason) = if is_disabled {
+                    ("disabled", "账号已停用")
+                } else if is_banned {
+                    ("banned", "封号")
+                } else if is_locked {
+                    ("isolated", "令牌隔离")
+                } else {
+                    ("planned", "")
+                };
+                let planned_at = pick_scattered_slot_time(win_start, win_end, &[]);
+                slots.push(ManagedTaskSlot {
+                    uid,
+                    name,
+                    task: "night".into(),
+                    time: cst_now_dt(planned_at).format("%H:%M").to_string(),
+                    state: slot_state.into(),
+                    scheduled_at: planned_at,
+                    second_at: None,
+                    retry_at: None,
+                    retry_done: false,
+                    carried_over: false,
+                    downtime_missed: false,
+                    reason: slot_reason.into(),
+                    credits_delta: None,
+                });
+            }
+            slots.sort_by_key(|s| s.scheduled_at);
+            t.total = slots.len();
+            t.processed = 0;
+            t.fail = slots.iter().filter(|s| s.state == "isolated" || s.state == "banned").count();
+            t.skip = 0;
+            t.disabled_count = slots.iter().filter(|s| s.state == "disabled").count();
+            t.isolated = t.fail;
+            t.waiting_claim = 0;
+            t.duration = "—".into();
+            t.schedule_slots = slots;
+        }
+        self.evaluate_task_windows(now);
         true
     }
 
@@ -2810,6 +2944,7 @@ pub struct AppState {
     pub harness_steps: Arc<HarnessStepTracker>,
     /// 运行期 11150 / 11133 思考参数拒收自愈降级缓存（key = "{realm}:{model_lc}"，TTL 6h）。
     pub thinking_strip_cache: RwLock<HashMap<String, DateTime<Utc>>>,
+    pub persist_lock: parking_lot::Mutex<()>,
 }
 
 impl AppState {
@@ -2856,11 +2991,14 @@ impl AppState {
             .get(RUNTIME_KV_KEY)
             .map_err(|e| format!("kv read: {e}"))?
         {
-            Some(bytes) => {
-                serde_json::from_slice::<PersistedRuntime>(&bytes).unwrap_or_else(|_| {
+            Some(bytes) => match serde_json::from_slice::<PersistedRuntime>(&bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to deserialize PersistedRuntime; backing up raw bytes");
+                    let _ = store.put("control/runtime_v4_corrupt_backup", &bytes);
                     PersistedRuntime::default_with_config(config.clone(), mobile_port)
-                })
-            }
+                }
+            },
             None => PersistedRuntime::default_with_config(config.clone(), mobile_port),
         };
         let min_disk_bytes =
@@ -2893,6 +3031,18 @@ impl AppState {
             .unwrap_or(persisted.logs.len() as u64)
             + 1;
         let now = Utc::now();
+        let inferred_day = persisted.last_cst_day.or_else(|| {
+            persisted
+                .tasks
+                .iter()
+                .filter(|t| t.key != "night" && t.key != "token")
+                .flat_map(|t| t.schedule_slots.iter().map(|s| cst_date(s.scheduled_at)))
+                .max()
+        });
+        let init_last_cst_day = inferred_day.unwrap_or_else(|| cst_date(now));
+        if persisted.last_night_session.is_none() {
+            persisted.last_night_session = Some(wb_domain::cst_night_session_key(now));
+        }
         let mut runtime = ControlRuntime {
             data: persisted,
             pool: AccountPool::default(),
@@ -2905,7 +3055,7 @@ impl AppState {
             oauth_sessions: HashMap::new(),
             host_history: HostHistory::default(),
             recent_req_timestamps: VecDeque::new(),
-            last_cst_day: cst_date(now),
+            last_cst_day: init_last_cst_day,
             active_streams: 0,
             log_seq,
             local_node_proxies: HashMap::new(),
@@ -2934,8 +3084,11 @@ impl AppState {
             }
         }
         runtime.record_credit_snapshot(now);
-        if runtime.data.tasks.iter().all(|t| t.schedule_slots.is_empty()) {
+        let rolled = runtime.rollover_daily_plan_if_needed(now);
+        if !rolled && runtime.data.tasks.iter().all(|t| t.schedule_slots.is_empty()) {
             runtime.rebuild_schedule_slots(now);
+            runtime.data.last_cst_day = Some(cst_date(now));
+            runtime.data.last_night_session = Some(wb_domain::cst_night_session_key(now));
         }
         runtime.evaluate_task_windows(now);
         for m in &mut runtime.data.models {
@@ -2954,7 +3107,7 @@ impl AppState {
                 .any(|t| !t.schedule_slots.iter().any(|s| s.uid == a.uid))
         });
         if missing_any_slot {
-            runtime.rebuild_schedule_slots(now);
+            runtime.sync_schedule_slots_incremental(now);
             runtime.evaluate_task_windows(now);
         }
         // Normalize legacy stored account names (strip area codes including bare 852/86 prefixes).
@@ -2965,6 +3118,7 @@ impl AppState {
             }
         }
         // Backfill 24h hourly TTFT slots for models from existing usage_buckets without erasing persisted ttft.
+        let models_snap = runtime.data.models.clone();
         for m in &mut runtime.data.models {
             if m.hourly_ttft_24h.len() != 24 {
                 m.hourly_ttft_24h = (0..24u8)
@@ -2975,8 +3129,11 @@ impl AppState {
                     .collect();
             }
             if m.hourly_ttft_24h.iter().all(|s| s.count == 0) {
+                let m_canon = canonical_model_bucket_id(&m.id, &m.realm);
+                let cutoff_slot = format!("h:{}", cst_now_dt(now - chrono::Duration::hours(24)).format("%Y-%m-%dT%H"));
                 for b in &runtime.data.usage_buckets {
-                    if b.model == m.id && b.latency_count > 0 {
+                    let b_canon = resolve_bucket_model_id(&b.model, &b.uid, &runtime.data.accounts, &models_snap);
+                    if b_canon == m_canon && b.latency_count > 0 && b.slot >= cutoff_slot {
                         if let Some(h) = b.slot.rsplit('T').next().and_then(|s| s.parse::<usize>().ok()) {
                             if let Some(slot) = m.hourly_ttft_24h.get_mut(h % 24) {
                                 slot.sum_ms = slot.sum_ms.saturating_add(b.latency_sum_ms);
@@ -3046,6 +3203,7 @@ impl AppState {
             conversations,
             harness_steps: Arc::new(HarnessStepTracker::new()),
             thinking_strip_cache: RwLock::new(HashMap::new()),
+            persist_lock: parking_lot::Mutex::new(()),
         });
         // 1. 崩溃恢复：继续清理任何因意外中断遗留在 deletion_journal 的待删账号，防止防复活墓碑失效
         state.recover_pending_deletions();
@@ -3061,6 +3219,7 @@ impl AppState {
     }
 
     pub fn persist_runtime(&self) -> Result<u64, String> {
+        let _guard = self.persist_lock.lock();
         let now = Utc::now();
         let bytes = {
             let mut rt = self.runtime.write();
@@ -3085,7 +3244,7 @@ impl AppState {
             .put(RUNTIME_KV_KEY, &bytes)
             .map_err(|e| format!("sqlite put: {e}"))?;
         let mut rt = self.runtime.write();
-        rt.data.revision = rev;
+        rt.data.revision = rt.data.revision.max(rev);
         Ok(rev)
     }
 
@@ -3290,6 +3449,7 @@ impl AppState {
             for uid in &pending {
                 let _ = self.creds.quarantine(uid, now);
                 rt.data.accounts.retain(|a| a.uid != *uid);
+                rt.pool.sticky.retain(|_, (u, _)| u != uid);
                 for n in &mut rt.data.nodes {
                     if n.account_uid.as_deref() == Some(uid.as_str()) {
                         n.account_uid = None;
@@ -3301,7 +3461,13 @@ impl AppState {
             }
             rt.sync_account_pool();
             rt.sync_schedule_slots_incremental(now);
+            rt.evaluate_task_windows(now);
         }
+        for uid in &pending {
+            self.egress_probe.invalidate(uid);
+            let _ = self.store.delete(&Self::account_initial_key(uid));
+        }
+        let _ = self.persist_sticky();
         let _ = self.store.delete(DELETION_JOURNAL_KV_KEY);
     }
 
@@ -4134,5 +4300,60 @@ mod state_tests {
         assert!(is_recoverable_task_error(&wb_upstream::LiveClientError::Status { status: 503, body: String::new() }));
         assert!(!is_recoverable_task_error(&wb_upstream::LiveClientError::Status { status: 401, body: String::new() }));
         assert!(!is_recoverable_task_error(&wb_upstream::LiveClientError::Status { status: 400, body: String::new() }));
+    }
+
+    #[test]
+    fn r24_rollover_night_session_and_force_enabled_precedence() {
+        use chrono::TimeZone;
+        let mut rt = ControlRuntime {
+            data: PersistedRuntime::default_with_config(AppConfig::default(), 27864),
+            pool: AccountPool::default(),
+            restrict_gate: RestrictGate::new(),
+            waf_gate: WafIpGate::default(),
+            starved_rescue: StarvedRescue::default(),
+            refresh_queue: RefreshQueue::default(),
+            daily_plan: None,
+            deletion_plans: HashMap::new(),
+            oauth_sessions: HashMap::new(),
+            host_history: HostHistory::default(),
+            recent_req_timestamps: VecDeque::new(),
+            last_cst_day: chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
+            active_streams: 0,
+            log_seq: 1,
+            local_node_proxies: HashMap::new(),
+        };
+        let mut locked = ManagedAccount::new("u_lock".into(), "lock".into(), AccountRealm::CnPersonal, "locked");
+        locked.force_enabled = true;
+        let ok_acc = ManagedAccount::new("u_ok".into(), "ok".into(), AccountRealm::CnPersonal, "healthy");
+        rt.data.accounts.push(locked);
+        rt.data.accounts.push(ok_acc);
+        rt.sync_account_pool();
+        assert_eq!(rt.pool.accounts.get("u_lock").unwrap().routing, PoolRoutingStatus::Quarantined);
+
+        let now_night = Utc.with_ymd_and_hms(2026, 12, 20, 16, 5, 0).unwrap(); // 2026-12-21 00:05 CST
+        let night_key = wb_domain::cst_night_session_key(now_night);
+        rt.data.last_night_session = Some(night_key);
+        if let Some(nt) = rt.data.tasks.iter_mut().find(|t| t.key == "night") {
+            nt.schedule_slots.push(ManagedTaskSlot {
+                uid: "u_ok".into(),
+                name: "ok".into(),
+                task: "night".into(),
+                time: "23:30".into(),
+                state: "done".into(),
+                scheduled_at: now_night - chrono::Duration::minutes(35),
+                second_at: None,
+                retry_at: None,
+                retry_done: false,
+                carried_over: false,
+                downtime_missed: false,
+                reason: String::new(),
+                credits_delta: Some(10),
+            });
+        }
+        assert!(rt.rollover_daily_plan_if_needed(now_night));
+        let nt = rt.data.tasks.iter().find(|t| t.key == "night").unwrap();
+        let slot = nt.schedule_slots.iter().find(|s| s.uid == "u_ok").unwrap();
+        assert_eq!(slot.state, "done", "same night session must preserve done slots across midnight");
+        assert!(slot.carried_over);
     }
 }

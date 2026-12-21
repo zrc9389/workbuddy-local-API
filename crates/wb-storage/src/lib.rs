@@ -5,7 +5,11 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 use thiserror::Error;
 
@@ -39,8 +43,9 @@ struct WriteJob {
 pub struct SqliteWalStore {
     path: PathBuf,
     reader: Mutex<Connection>,
+    write_lock: Arc<Mutex<()>>,
     writer: mpsc::Sender<WriteJob>,
-    revision: Arc<Mutex<u64>>,
+    revision: Arc<AtomicU64>,
 }
 impl SqliteWalStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -58,12 +63,60 @@ impl SqliteWalStore {
             })? as u64;
         let (tx, rx) = mpsc::channel::<WriteJob>();
         let thread_path = path.clone();
-        std::thread::Builder::new().name("wb-sqlite-writer".into()).spawn(move||{let conn=Connection::open(thread_path).expect("writer sqlite open");configure(&conn).expect("writer sqlite configure");for job in rx{let result=(||{let tx=conn.unchecked_transaction()?;let next:i64=tx.query_row("SELECT COALESCE(MAX(revision),0)+1 FROM revisions",[],|r|r.get(0))?;match job.value{Some(v)=>{tx.execute("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![job.key,v])?;}None=>{tx.execute("DELETE FROM kv WHERE key=?1",params![job.key])?;}}tx.execute("INSERT INTO revisions(revision,created_at) VALUES(?1,?2)",params![next,Utc::now().timestamp()])?;tx.commit()?;Ok(next as u64)})();let _=job.reply.send(result);}}).map_err(|_|StorageError::WriterStopped)?;
+        let write_lock = Arc::new(Mutex::new(()));
+        let rev_atomic = Arc::new(AtomicU64::new(rev));
+        let thread_write_lock = write_lock.clone();
+        let thread_rev = rev_atomic.clone();
+        std::thread::Builder::new()
+            .name("wb-sqlite-writer".into())
+            .spawn(move || {
+                let conn = Connection::open(thread_path).expect("writer sqlite open");
+                configure(&conn).expect("writer sqlite configure");
+                for job in rx {
+                    let result = (|| {
+                        let _wguard = thread_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        conn.execute_batch("BEGIN IMMEDIATE;")?;
+                        let step = (|| -> Result<u64> {
+                            let next: i64 = conn.query_row(
+                                "SELECT COALESCE(MAX(revision),0)+1 FROM revisions",
+                                [],
+                                |r| r.get(0),
+                            )?;
+                            match job.value {
+                                Some(v) => {
+                                    conn.execute(
+                                        "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                        params![job.key, v],
+                                    )?;
+                                }
+                                None => {
+                                    conn.execute("DELETE FROM kv WHERE key=?1", params![job.key])?;
+                                }
+                            }
+                            conn.execute(
+                                "INSERT INTO revisions(revision,created_at) VALUES(?1,?2)",
+                                params![next, Utc::now().timestamp()],
+                            )?;
+                            conn.execute_batch("COMMIT;")?;
+                            let next_u = next as u64;
+                            thread_rev.fetch_max(next_u, Ordering::SeqCst);
+                            Ok(next_u)
+                        })();
+                        if step.is_err() {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                        }
+                        step
+                    })();
+                    let _ = job.reply.send(result);
+                }
+            })
+            .map_err(|_| StorageError::WriterStopped)?;
         Ok(Self {
             path,
             reader: Mutex::new(conn),
+            write_lock,
             writer: tx,
-            revision: Arc::new(Mutex::new(rev)),
+            revision: rev_atomic,
         })
     }
     /// 按 key 前缀列出 `kv` 表中的匹配记录（复用只读连接，用于定期清理过期 `conv/*` 等）。
@@ -105,6 +158,7 @@ impl SqliteWalStore {
             | "maintenance_cooldown" => "created_at",
             _ => return Err(StorageError::InvalidCredential),
         };
+        let _wguard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = Connection::open(&self.path)?;
         configure(&conn)?;
         conn.execute(
@@ -149,6 +203,7 @@ impl SqliteWalStore {
         now: DateTime<Utc>,
         log_retention_hours: i64,
     ) -> Result<RetentionReport> {
+        let _wguard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = Connection::open(&self.path)?;
         configure(&conn)?;
         let log_hours = log_retention_hours.clamp(24, 168);
@@ -190,6 +245,7 @@ impl SqliteWalStore {
     }
     /// 磁盘低余量触发日志裁剪后，执行 WAL 检查点与 VACUUM 以实际回收磁盘空间。
     pub fn compact(&self) -> Result<()> {
+        let _wguard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = Connection::open(&self.path)?;
         configure(&conn)?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
@@ -269,7 +325,7 @@ impl Repository for SqliteWalStore {
             })
             .map_err(|_| StorageError::WriterStopped)?;
         let rev = rx.recv().map_err(|_| StorageError::WriterStopped)??;
-        *self.revision.lock().unwrap() = rev;
+        self.revision.fetch_max(rev, Ordering::SeqCst);
         Ok(rev)
     }
     fn delete(&self, key: &str) -> Result<()> {
@@ -282,11 +338,11 @@ impl Repository for SqliteWalStore {
             })
             .map_err(|_| StorageError::WriterStopped)?;
         let rev = rx.recv().map_err(|_| StorageError::WriterStopped)??;
-        *self.revision.lock().unwrap() = rev;
+        self.revision.fetch_max(rev, Ordering::SeqCst);
         Ok(())
     }
     fn revision(&self) -> Result<u64> {
-        Ok(*self.revision.lock().unwrap())
+        Ok(self.revision.load(Ordering::SeqCst))
     }
 }
 

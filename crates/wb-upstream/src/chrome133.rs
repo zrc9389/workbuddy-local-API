@@ -525,6 +525,15 @@ where
                                         }
                                         break;
                                     }
+                                    if let Some(err) =
+                                        crate::live_client::extract_sse_business_error(data)
+                                    {
+                                        finished = true;
+                                        return Some((
+                                            Err(err),
+                                            (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
+                                        ));
+                                    }
                                     for ev in parse_fn(data) {
                                         if matches!(ev, CanonicalEvent::Finish { .. }) {
                                             sent_finish = true;
@@ -555,6 +564,15 @@ where
                             for frame in tail_frames {
                                 let data = frame.data.trim();
                                 if data != "[DONE]" && !data.is_empty() {
+                                    if let Some(err) =
+                                        crate::live_client::extract_sse_business_error(data)
+                                    {
+                                        finished = true;
+                                        return Some((
+                                            Err(err),
+                                            (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
+                                        ));
+                                    }
                                     for ev in parse_fn(data) {
                                         if matches!(ev, CanonicalEvent::Finish { .. }) {
                                             sent_finish = true;

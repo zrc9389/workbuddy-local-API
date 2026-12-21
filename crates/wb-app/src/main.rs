@@ -446,7 +446,7 @@ async fn async_main() -> ExitCode {
                                 a.apply_user_resource(res, now);
                             }
                             rt.sync_account_pool();
-                            rt.reevaluate_low_quota();
+                            rt.reevaluate_low_quota(now);
                             rt.refresh_queue.succeeded(ticket, now);
                             rt.evaluate_task_windows(now);
                             rt.upsert_daily_task_pinned_log(now);
@@ -485,6 +485,8 @@ async fn async_main() -> ExitCode {
             std::collections::HashMap::new();
         let mut token_fail_counts: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
+        let mut token_last_exp: std::collections::HashMap<String, Option<i64>> =
+            std::collections::HashMap::new();
         let mut sub_retry_after: std::collections::HashMap<String, chrono::DateTime<Utc>> =
             std::collections::HashMap::new();
         ticker.tick().await;
@@ -509,22 +511,48 @@ async fn async_main() -> ExitCode {
                 let (token_candidate, token_skipped_changed): (Option<(wb_api::state::ManagedAccount, Option<String>, Option<String>, String)>, bool) = {
                     let mut rt = worker_state.runtime.write();
                     let override_ep = rt.data.settings.app.upstream_endpoint.clone();
+                    let in_token_win = wb_api::state::task_window_state("token", now).0;
+                    let allow_normal_renew = !rt.data.tasks_paused && rt.data.settings.daily_tasks && in_token_win;
+                    let token_due_uids: std::collections::HashSet<String> = rt
+                        .data
+                        .tasks
+                        .iter()
+                        .find(|t| t.key == "token")
+                        .map(|t| {
+                            t.schedule_slots
+                                .iter()
+                                .filter(|s| {
+                                    matches!(s.state.as_str(), "planned" | "pending")
+                                        && s.scheduled_at <= now
+                                })
+                                .map(|s| s.uid.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let mut chosen = None;
                     let mut valid_uids = std::collections::HashSet::new();
                     for acc in &rt.data.accounts {
                         if acc.disabled || acc.status == "locked" || acc.status == "banned" {
                             continue;
                         }
-                        if token_retry_after.get(&acc.uid).is_some_and(|until| *until > now) {
-                            continue;
-                        }
                         if per_acc_next_at.get(&acc.uid).is_some_and(|next| *next > now) {
                             continue;
                         }
                         if let Ok(Some(cred)) = worker_state.creds.load(&acc.uid) {
+                            if let Some(prev_exp) = token_last_exp.insert(acc.uid.clone(), cred.expires_at) {
+                                if prev_exp != cred.expires_at {
+                                    token_retry_after.remove(&acc.uid);
+                                    token_fail_counts.remove(&acc.uid);
+                                }
+                            }
+                            if token_retry_after.get(&acc.uid).is_some_and(|until| *until > now) {
+                                continue;
+                            }
                             let has_refresh = cred.refresh_token.as_deref().is_some_and(|s| !s.is_empty());
+                            let emergency_expiring = cred.expires_at.is_some_and(|exp| exp - now.timestamp() < 2 * 3600);
                             let expiring = cred.expires_at.is_some_and(|exp| exp - now.timestamp() < 24 * 3600);
-                            if has_refresh && expiring {
+                            let slot_due = token_due_uids.contains(&acc.uid);
+                            if has_refresh && (emergency_expiring || (expiring && allow_normal_renew && slot_due)) {
                                 if chosen.is_none() {
                                     let proxy = rt.resolve_account_proxy(acc);
                                     chosen = Some((acc.clone(), override_ep.clone(), proxy, cred.refresh_token.unwrap_or_default()));
@@ -535,7 +563,7 @@ async fn async_main() -> ExitCode {
                         }
                     }
                     let mut skipped_any = false;
-                    if wb_api::state::task_window_state("token", now).0 && !valid_uids.is_empty() {
+                    if allow_normal_renew && !valid_uids.is_empty() {
                         if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token") {
                             for s in &mut t.schedule_slots {
                                 if (s.state == "planned" || s.state == "pending")
@@ -685,6 +713,9 @@ async fn async_main() -> ExitCode {
                                 sub_retry_after.remove(&sub_id);
                                 let _ = worker_state.egress.upsert_nodes_force(parsed.nodes.clone(), true).await;
                                 let mut rt = worker_state.runtime.write();
+                                let fetched_ids: std::collections::HashSet<String> =
+                                    parsed.nodes.iter().map(|ns| ns.id.clone()).collect();
+                                let non_empty = !fetched_ids.is_empty();
                                 for ns in parsed.nodes {
                                     if let Some(existing) = rt.data.nodes.iter_mut().find(|n| n.id == ns.id) {
                                         existing.name = ns.name;
@@ -707,6 +738,26 @@ async fn async_main() -> ExitCode {
                                             node_history: Vec::new(),
                                             sampled_at: None,
                                         });
+                                    }
+                                }
+                                if non_empty {
+                                    rt.data.nodes.retain(|n| {
+                                        if n.subscription_id.as_deref() == Some(sub_id.as_str())
+                                            && !fetched_ids.contains(&n.id)
+                                        {
+                                            n.account_uid.is_some()
+                                        } else {
+                                            true
+                                        }
+                                    });
+                                    for n in &mut rt.data.nodes {
+                                        if n.subscription_id.as_deref() == Some(sub_id.as_str())
+                                            && !fetched_ids.contains(&n.id)
+                                            && n.account_uid.is_some()
+                                        {
+                                            n.subscription_id = None;
+                                            n.revision += 1;
+                                        }
                                     }
                                 }
                                 let count = rt.data.nodes.iter().filter(|n| n.subscription_id.as_deref() == Some(sub_id.as_str())).count();
@@ -748,10 +799,10 @@ async fn async_main() -> ExitCode {
                     }
                 };
                 if gap_ok {
-                    let due_slot: Option<(String, String, wb_api::state::ManagedAccount, Option<String>, Option<String>)> = {
+                    let (due_slot, skipped_any): (Option<(String, String, wb_api::state::ManagedAccount, Option<String>, Option<String>, bool)>, bool) = {
                         let mut rt = worker_state.runtime.write();
                         if rt.data.tasks_paused || !rt.data.settings.daily_tasks {
-                            None
+                            (None, false)
                         } else {
                             let override_ep = rt.data.settings.app.upstream_endpoint.clone();
                             let accs = rt.data.accounts.clone();
@@ -760,6 +811,7 @@ async fn async_main() -> ExitCode {
                                 .map(|a| (a.uid.clone(), rt.resolve_account_proxy(a)))
                                 .collect();
                             let mut picked = None;
+                            let mut skipped_any = false;
                             for t in &mut rt.data.tasks {
                                 if t.key == "token" {
                                     continue;
@@ -768,6 +820,7 @@ async fn async_main() -> ExitCode {
                                 if !(in_sys || (t.key == "travel" && in_rec)) {
                                     continue;
                                 }
+                                let task_kind = wb_api::state::parse_task_kind(&t.key);
                                 for s in &mut t.schedule_slots {
                                     if per_acc_next_at.get(&s.uid).is_some_and(|next| *next > now) {
                                         continue;
@@ -793,18 +846,21 @@ async fn async_main() -> ExitCode {
                                             && a.status != "locked"
                                             && a.status != "banned"
                                     }) {
-                                        if acc.realm != wb_domain::account::AccountRealm::CnPersonal || acc.enterprise_id.is_some() {
+                                        let eligible = task_kind.is_none_or(|k| k.eligible(acc.realm));
+                                        if !eligible || acc.enterprise_id.is_some() {
                                             s.state = "skipped".into();
-                                            s.reason = "国际版/企业账号跳过个人成长任务".into();
+                                            s.reason = "当前账号类型不支持该任务".into();
+                                            skipped_any = true;
                                             continue;
                                         }
+                                        let was_waiting_claim = s.state == "waiting_claim";
                                         if is_retry_due {
                                             s.retry_done = true;
                                             s.retry_at = None;
                                         }
                                         s.state = "running".into();
                                         let px = proxy_map.get(&acc.uid).and_then(|x| x.clone());
-                                        picked = Some((t.key.clone(), s.uid.clone(), acc.clone(), override_ep.clone(), px));
+                                        picked = Some((t.key.clone(), s.uid.clone(), acc.clone(), override_ep.clone(), px, was_waiting_claim));
                                         break;
                                     }
                                 }
@@ -816,11 +872,16 @@ async fn async_main() -> ExitCode {
                                 rt.data.last_auto_dispatch_at = Some(now);
                                 rt.data.next_auto_gap_secs = Some(wb_api::state::random_auto_account_gap_secs());
                                 rt.evaluate_task_windows(now);
+                            } else if skipped_any {
+                                rt.evaluate_task_windows(now);
                             }
-                            picked
+                            (picked, skipped_any)
                         }
                     };
-                    if let Some((tkey, uid, acc, override_ep, eff_proxy)) = due_slot {
+                    if skipped_any && due_slot.is_none() {
+                        let _ = worker_state.persist_runtime();
+                    }
+                    if let Some((tkey, uid, acc, override_ep, eff_proxy, was_waiting_claim)) = due_slot {
                         per_acc_next_at.insert(
                             uid.clone(),
                             now + chrono::Duration::seconds(wb_api::state::random_same_account_gap_secs()),
@@ -962,7 +1023,15 @@ async fn async_main() -> ExitCode {
                                     rt.sync_account_pool();
                                 }
                                 let (_ws, win_end, deadline) = wb_api::state::task_slot_window_bounds(&tkey, now);
-                                let retry_limit = deadline.min(win_end);
+                                let cst_day = wb_domain::cst_date(now);
+                                let rec_cap = (cst_day.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc()
+                                    + chrono::Duration::minutes(23 * 60 + 15);
+                                let in_travel_rec = tkey == "travel" && wb_api::state::task_window_state(&tkey, now).1;
+                                let retry_limit = if in_travel_rec {
+                                    rec_cap
+                                } else {
+                                    deadline.min(win_end)
+                                };
                                 if let Some(task) = rt.data.tasks.iter_mut().find(|t| t.key == tkey) {
                                     task.duration = wb_api::state::format_elapsed_duration(
                                         task_started.elapsed().as_millis(),
@@ -1000,12 +1069,19 @@ async fn async_main() -> ExitCode {
                                             "failed".into()
                                         } else if kind == wb_domain::task::TaskKind::Travel && !outcome.verified {
                                             slot.credits_delta = None;
-                                            if slot.second_at.is_none() {
+                                            slot.reason.clear();
+                                            if was_waiting_claim {
+                                                let seed = (now.timestamp_nanos_opt().unwrap_or(0) ^ uid.bytes().fold(0i64, |a, b| a.wrapping_mul(31).wrapping_add(b as i64))).rem_euclid(16);
+                                                let delay_min = 15 + seed;
+                                                let next_at = (now + chrono::Duration::minutes(delay_min)).min(rec_cap);
+                                                slot.second_at = Some(next_at);
+                                            } else if slot.second_at.is_none() {
                                                 slot.second_at = Some(wb_api::state::compute_travel_second_at(now, now));
                                             }
                                             "waiting_claim".into()
                                         } else {
                                             slot.retry_at = None;
+                                            slot.reason.clear();
                                             slot.credits_delta = Some(slot.credits_delta.unwrap_or(0).max(outcome.credits_delta.max(0)));
                                             "done".into()
                                         };
@@ -1080,11 +1156,20 @@ async fn async_main() -> ExitCode {
     let main_router =
         build_main_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let notify = state.shutdown_notify.clone();
-    if let Err(e) = axum::serve(listener, main_router)
-        .with_graceful_shutdown(shutdown_signal(notify))
-        .await
-    {
-        error!(error = %e, "HTTP server exited with error");
+    let http_server = axum::serve(listener, main_router)
+        .with_graceful_shutdown(shutdown_signal(notify.clone()));
+    tokio::select! {
+        res = http_server => {
+            if let Err(e) = res {
+                error!(error = %e, "HTTP server exited with error");
+            }
+        }
+        _ = async {
+            shutdown_signal(notify).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        } => {
+            warn!("HTTP server graceful shutdown deadline (3s) reached; closing lingering SSE streams");
+        }
     }
 
     state.shutdown_notify.notify_waiters();

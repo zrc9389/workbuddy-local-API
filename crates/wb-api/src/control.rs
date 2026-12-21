@@ -395,7 +395,7 @@ async fn auth_login(
             }))
             .into_response();
             let cookie = format!(
-                "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200",
+                "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400",
                 sess.token
             );
             if let Ok(hv) = HeaderValue::from_str(&cookie) {
@@ -1156,16 +1156,25 @@ async fn bind_account(
                     n.status = "idle".into();
                 }
             }
+            let mut displaced_owner: Option<String> = None;
             if force {
                 if let Some(prev_owner) = rt.data.nodes[node_idx].account_uid.clone() {
+                    if prev_owner != uid {
+                        displaced_owner = Some(prev_owner.clone());
+                    }
                     if let Some(prev_acc) =
                         rt.data.accounts.iter_mut().find(|a| a.uid == prev_owner)
                     {
                         prev_acc.node_id = None;
                         prev_acc.node_name = "默认出口".into();
+                        prev_acc.proxy_url = None;
+                        prev_acc.latency_ms = None;
                         prev_acc.revision += 1;
                     }
                 }
+            }
+            if let Some(prev_uid) = displaced_owner {
+                state.egress.unbind_route(&format!("acct:{prev_uid}"));
             }
             let acc_name = rt.data.accounts[acc_idx].name.clone();
             let node_name = rt.data.nodes[node_idx].name.clone();
@@ -1286,10 +1295,14 @@ async fn delete_account(
             DeleteStage::RemoveStorage => {
                 let mut rt = state.runtime.write();
                 rt.data.accounts.retain(|a| a.uid != uid);
+                rt.pool.sticky.retain(|_, (u, _)| u != &uid);
                 rt.sync_account_pool();
                 rt.record_credit_snapshot(Utc::now());
                 rt.sync_schedule_slots_incremental(Utc::now());
+                rt.evaluate_task_windows(Utc::now());
                 drop(rt);
+                state.egress_probe.invalidate(&uid);
+                let _ = state.persist_sticky();
                 let _ = state.store.delete(&AppState::account_initial_key(&uid));
             }
             DeleteStage::BlacklistTombstone => {
@@ -1346,6 +1359,10 @@ struct ImportAccountItem {
     access_token: Option<String>,
     refresh_token: Option<String>,
     credits: Option<f64>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    enterprise_id: Option<String>,
     restore_deleted: Option<bool>,
 }
 
@@ -1365,45 +1382,60 @@ async fn import_accounts(
     let mut imported = Vec::new();
     let mut overwritten = Vec::new();
     let mut rebinds: Vec<(String, String)> = Vec::new();
+    let mut unbinds: Vec<String> = Vec::new();
+    let mut quarantine_uids: Vec<String> = Vec::new();
     let mut skipped = Vec::new();
-    {
-        let mut rt = state.runtime.write();
-        for item in body.accounts {
-            if validate_uid(&item.uid).is_err() {
-                skipped.push(json!({"uid": item.uid, "reason": "invalid_uid"}));
-                continue;
-            }
-            if rt.data.deleted_blacklist.contains(&item.uid)
-                && !item.restore_deleted.unwrap_or(false)
-            {
-                skipped.push(json!({"uid": item.uid, "reason": "tombstoned_requires_restore"}));
-                continue;
-            }
-            let realm = match item.realm.as_deref() {
-                Some("cn_personal") | Some("CN") => AccountRealm::CnPersonal,
-                _ => AccountRealm::Global,
-            };
-            let jwt_candidates = item
-                .access_token
-                .as_deref()
-                .map(crate::state::extract_jwt_identity_candidates)
-                .unwrap_or_default();
-            let mut name_cands: Vec<Option<&str>> = vec![
-                item.name.as_deref(),
-                item.phone.as_deref(),
-                item.mobile.as_deref(),
-                item.email.as_deref(),
-                item.username.as_deref(),
-                item.nickname.as_deref(),
-            ];
-            for jc in &jwt_candidates {
-                name_cands.push(Some(jc.as_str()));
-            }
-            let clean_name = crate::state::pick_preferred_account_name(&name_cands, &item.uid);
-            let clean_name_trimmed = clean_name.trim().to_string();
+    for item in body.accounts {
+        if validate_uid(&item.uid).is_err() {
+            skipped.push(json!({"uid": item.uid, "reason": "invalid_uid"}));
+            continue;
+        }
+        let realm = match item
+            .realm
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("global") | Some("intl") | Some("international") => AccountRealm::Global,
+            _ => AccountRealm::CnPersonal,
+        };
+        let jwt_candidates = item
+            .access_token
+            .as_deref()
+            .map(crate::state::extract_jwt_identity_candidates)
+            .unwrap_or_default();
+        let mut name_cands: Vec<Option<&str>> = vec![
+            item.name.as_deref(),
+            item.phone.as_deref(),
+            item.mobile.as_deref(),
+            item.email.as_deref(),
+            item.username.as_deref(),
+            item.nickname.as_deref(),
+        ];
+        for jc in &jwt_candidates {
+            name_cands.push(Some(jc.as_str()));
+        }
+        let clean_name = crate::state::pick_preferred_account_name(&name_cands, &item.uid);
+        let clean_name_trimmed = clean_name.trim().to_string();
+        let item_domain = item
+            .domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let item_ent = item
+            .enterprise_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
-            // 名称或 UID 重叠时执行覆盖更新，而不是跳过；优先匹配同 UID，再匹配同名（忽略大小写）
-            let existing_idx = rt
+        // Phase 1: 只读快照决策目标 UID 与 DeviceProfile，避免持写锁落盘
+        let (tombstoned, existing_info, existing_profiles) = {
+            let rt = state.runtime.read();
+            let tombstoned = rt.data.deleted_blacklist.contains(&item.uid)
+                && !item.restore_deleted.unwrap_or(false);
+            let existing_info = rt
                 .data
                 .accounts
                 .iter()
@@ -1417,128 +1449,156 @@ async fn import_accounts(
                             .iter()
                             .position(|a| a.name.trim().eq_ignore_ascii_case(&clean_name_trimmed))
                     }
-                });
-
-            let has_new_token = item
-                .access_token
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-
-            if let Some(idx) = existing_idx {
-                let (old_uid, existing_dp) = {
+                })
+                .map(|idx| {
                     let existing = &rt.data.accounts[idx];
                     (existing.uid.clone(), existing.device_profile.clone())
-                };
-                // 若新导入 JSON 未携带真实 uid（前端生成的 imp_ 占位），覆盖同名账号时保留原真实 uid
-                let target_uid = if old_uid != item.uid && item.uid.starts_with("imp_") {
-                    old_uid.clone()
-                } else {
-                    item.uid.clone()
-                };
-                let dp = if existing_dp.is_some() {
-                    existing_dp
-                } else {
-                    let existing_profiles: Vec<wb_domain::account::DeviceProfile> = rt
-                        .data
-                        .accounts
-                        .iter()
-                        .filter_map(|a| a.device_profile.clone())
-                        .collect();
-                    wb_domain::account::DeviceProfile::generate(&existing_profiles).ok()
-                };
-                if let Some(tok) = item.access_token.filter(|s| !s.trim().is_empty()) {
-                    let cred = Credential {
-                        uid: target_uid.clone(),
-                        access_token: tok,
-                        refresh_token: item.refresh_token,
-                        expires_at: None,
-                        device_profile: dp.clone(),
-                    };
-                    if let Err(e) = state.creds.save(&cred) {
-                        skipped.push(json!({"uid": target_uid, "reason": format!("cred_save: {e}")}));
-                        continue;
-                    }
-                }
-                let (old_node_id, snapshot_acc) = {
-                    let acc = &mut rt.data.accounts[idx];
-                    let old_node_id = acc.node_id.clone();
-                    acc.uid = target_uid.clone();
-                    acc.name = clean_name;
-                    acc.realm = realm;
-                    acc.device_profile = dp.clone();
-                    acc.revision = acc.revision.saturating_add(1);
-                    if has_new_token {
-                        acc.status = "healthy".into();
-                        acc.disabled = false;
-                        acc.cooldown_until = None;
-                        acc.consecutive_fails = 0;
-                        acc.session_dead_streak = 0;
-                    }
-                    if let Some(c) = item.credits {
-                        acc.credits = Some(c);
-                        acc.credits_known = true;
-                        acc.source = "已确认".into();
-                    }
-                    (old_node_id, acc.clone())
-                };
-                if old_uid != target_uid {
-                    if let Some(nid) = old_node_id {
-                        rebinds.push((format!("acct:{target_uid}"), nid));
-                    }
-                }
-                if let Some(ref p) = dp {
-                    state.upstream.register_device_profile(&target_uid, p.clone());
-                }
-                rt.data.deleted_blacklist.remove(&target_uid);
-                overwritten.push((target_uid, old_uid, snapshot_acc));
-                continue;
-            }
-
-            let existing_profiles: Vec<wb_domain::account::DeviceProfile> = rt
+                });
+            let profiles: Vec<wb_domain::account::DeviceProfile> = rt
                 .data
                 .accounts
                 .iter()
                 .filter_map(|a| a.device_profile.clone())
                 .collect();
-            let dp = wb_domain::account::DeviceProfile::generate(&existing_profiles).ok();
-            // Persist credential file atomically if token provided.
-            if let Some(tok) = item.access_token.filter(|s| !s.trim().is_empty()) {
-                let cred = Credential {
-                    uid: item.uid.clone(),
-                    access_token: tok,
-                    refresh_token: item.refresh_token,
-                    expires_at: None,
-                    device_profile: dp.clone(),
-                };
-                if let Err(e) = state.creds.save(&cred) {
-                    skipped.push(json!({"uid": item.uid, "reason": format!("cred_save: {e}")}));
-                    continue;
+            (tombstoned, existing_info, profiles)
+        };
+        if tombstoned {
+            skipped.push(json!({"uid": item.uid, "reason": "tombstoned_requires_restore"}));
+            continue;
+        }
+        let target_uid = if let Some((ref old_uid, _)) = existing_info {
+            if old_uid != &item.uid && item.uid.starts_with("imp_") {
+                old_uid.clone()
+            } else {
+                item.uid.clone()
+            }
+        } else {
+            item.uid.clone()
+        };
+        let dp = existing_info
+            .as_ref()
+            .and_then(|(_, d)| d.clone())
+            .or_else(|| wb_domain::account::DeviceProfile::generate(&existing_profiles).ok());
+        let has_new_token = item
+            .access_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if let Some(tok) = item.access_token.filter(|s| !s.trim().is_empty()) {
+            let cred = Credential {
+                uid: target_uid.clone(),
+                access_token: tok,
+                refresh_token: item.refresh_token,
+                expires_at: None,
+                device_profile: dp.clone(),
+            };
+            if let Err(e) = state.creds.save(&cred) {
+                skipped.push(json!({"uid": target_uid, "reason": format!("cred_save: {e}")}));
+                continue;
+            }
+        }
+        // Phase 2: 写锁内仅做内存状态更新
+        let mut rt = state.runtime.write();
+        let existing_idx = rt
+            .data
+            .accounts
+            .iter()
+            .position(|a| a.uid == target_uid)
+            .or_else(|| {
+                existing_info
+                    .as_ref()
+                    .and_then(|(old_uid, _)| rt.data.accounts.iter().position(|a| a.uid == *old_uid))
+            });
+        if let Some(idx) = existing_idx {
+            let old_uid = rt.data.accounts[idx].uid.clone();
+            let (old_node_id, snapshot_acc) = {
+                let acc = &mut rt.data.accounts[idx];
+                let old_node_id = acc.node_id.clone();
+                acc.uid = target_uid.clone();
+                acc.name = clean_name.clone();
+                acc.realm = realm;
+                if let Some(d) = item_domain {
+                    acc.domain = Some(d);
+                }
+                if let Some(eid) = item_ent {
+                    acc.enterprise_id = Some(eid);
+                }
+                acc.device_profile = dp.clone();
+                acc.revision = acc.revision.saturating_add(1);
+                if has_new_token {
+                    acc.status = "healthy".into();
+                    acc.disabled = false;
+                    acc.cooldown_until = None;
+                    acc.consecutive_fails = 0;
+                    acc.session_dead_streak = 0;
+                }
+                if let Some(c) = item.credits {
+                    acc.credits = Some(c);
+                    acc.credits_known = true;
+                    acc.source = "已确认".into();
+                }
+                (old_node_id, acc.clone())
+            };
+            if old_uid != target_uid {
+                for n in &mut rt.data.nodes {
+                    if n.account_uid.as_deref() == Some(old_uid.as_str()) {
+                        n.account_uid = Some(target_uid.clone());
+                        n.account_name = Some(clean_name.clone());
+                    }
+                }
+                for t in &mut rt.data.tasks {
+                    for s in &mut t.schedule_slots {
+                        if s.uid == old_uid {
+                            s.uid = target_uid.clone();
+                            s.name = clean_name.clone();
+                        }
+                    }
+                }
+                rt.pool.sticky.retain(|_, (u, _)| u != &old_uid);
+                unbinds.push(format!("acct:{old_uid}"));
+                quarantine_uids.push(old_uid.clone());
+                if let Some(nid) = old_node_id {
+                    rebinds.push((format!("acct:{target_uid}"), nid));
                 }
             }
-            let mut acc = ManagedAccount::new(
-                item.uid.clone(),
-                clean_name,
-                realm,
-                "healthy",
-            );
+            if let Some(ref p) = dp {
+                state.upstream.register_device_profile(&target_uid, p.clone());
+            }
+            rt.data.deleted_blacklist.remove(&target_uid);
+            overwritten.push((target_uid, old_uid, snapshot_acc));
+        } else {
+            let mut acc = ManagedAccount::new(target_uid.clone(), clean_name, realm, "healthy");
+            acc.domain = item_domain;
+            acc.enterprise_id = item_ent;
             acc.device_profile = dp.clone();
             if let Some(ref p) = dp {
-                state.upstream.register_device_profile(&item.uid, p.clone());
+                state.upstream.register_device_profile(&target_uid, p.clone());
             }
             if let Some(c) = item.credits {
                 acc.credits = Some(c);
                 acc.credits_known = true;
                 acc.source = "已确认".into();
             }
-            rt.data.deleted_blacklist.remove(&item.uid);
+            rt.data.deleted_blacklist.remove(&target_uid);
             let snapshot_acc = acc.clone();
             rt.data.accounts.push(acc);
-            imported.push((item.uid, snapshot_acc));
+            imported.push((target_uid, snapshot_acc));
         }
+    }
+    {
+        let now = Utc::now();
+        let mut rt = state.runtime.write();
         rt.sync_account_pool();
-        rt.record_credit_snapshot(Utc::now());
-        rt.sync_schedule_slots_incremental(Utc::now());
-        rt.evaluate_task_windows(Utc::now());
+        rt.record_credit_snapshot(now);
+        rt.sync_schedule_slots_incremental(now);
+        rt.evaluate_task_windows(now);
+    }
+    let now = Utc::now();
+    for old_uid in quarantine_uids {
+        let _ = state.creds.quarantine(&old_uid, now);
+        state.egress_probe.invalidate(&old_uid);
+    }
+    for rk in unbinds {
+        state.egress.unbind_route(&rk);
     }
     let mut imported_ids = Vec::with_capacity(imported.len());
     for (uid, acc) in imported {
@@ -1555,6 +1615,7 @@ async fn import_accounts(
     for (rk, nid) in rebinds {
         let _ = state.egress.bind_route(&rk, nid);
     }
+    let _ = state.persist_sticky();
     let rev = state.persist_runtime().unwrap_or(1);
     Json(json!({
         "revision": rev,
@@ -1760,7 +1821,7 @@ async fn oauth_poll(
             Some(tok.refresh_token)
         },
         expires_at,
-        device_profile: existing_dp,
+        device_profile: existing_dp.clone(),
     };
     if let Err(e) = state.creds.save(&cred) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("凭证落盘失败: {e}"));
@@ -1781,6 +1842,12 @@ async fn oauth_poll(
         if let Some(existing) = rt.data.accounts.iter_mut().find(|a| a.uid == acct.uid) {
             existing.disabled = false;
             existing.status = "healthy".into();
+            existing.cooldown_until = None;
+            existing.consecutive_fails = 0;
+            existing.session_dead_streak = 0;
+            if existing_dp.is_some() {
+                existing.device_profile = existing_dp.clone();
+            }
             existing.domain = if tok.domain.is_empty() {
                 existing.domain.clone()
             } else {
@@ -2146,6 +2213,9 @@ async fn refresh_subscription(
     let updated = {
         let mut rt = state.runtime.write();
         if let Some(specs) = fetched_nodes {
+            let fetched_ids: std::collections::HashSet<String> =
+                specs.iter().map(|ns| ns.id.clone()).collect();
+            let non_empty = !fetched_ids.is_empty();
             for ns in specs {
                 if let Some(existing) = rt.data.nodes.iter_mut().find(|n| n.id == ns.id) {
                     existing.name = ns.name;
@@ -2174,6 +2244,26 @@ async fn refresh_subscription(
                         node_history: Vec::new(),
                         sampled_at: None,
                     });
+                }
+            }
+            if non_empty {
+                rt.data.nodes.retain(|n| {
+                    if n.subscription_id.as_deref() == Some(id.as_str())
+                        && !fetched_ids.contains(&n.id)
+                    {
+                        n.account_uid.is_some()
+                    } else {
+                        true
+                    }
+                });
+                for n in &mut rt.data.nodes {
+                    if n.subscription_id.as_deref() == Some(id.as_str())
+                        && !fetched_ids.contains(&n.id)
+                        && n.account_uid.is_some()
+                    {
+                        n.subscription_id = None;
+                        n.revision += 1;
+                    }
                 }
             }
         }
@@ -2476,12 +2566,12 @@ async fn get_maintenance(State(state): State<Arc<AppState>>, headers: HeaderMap)
 }
 
 #[derive(Deserialize)]
-struct RunMaintenanceReq {
-    task: Option<String>,
-    incremental: Option<bool>,
-    only_failed: Option<bool>,
-    exclude: Option<Vec<String>>,
-    live: Option<bool>,
+pub(crate) struct RunMaintenanceReq {
+    pub(crate) task: Option<String>,
+    pub(crate) incremental: Option<bool>,
+    pub(crate) only_failed: Option<bool>,
+    pub(crate) exclude: Option<Vec<String>>,
+    pub(crate) live: Option<bool>,
 }
 
 async fn run_maintenance(
@@ -2492,6 +2582,13 @@ async fn run_maintenance(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
+    run_maintenance_impl(state, body).await
+}
+
+pub(crate) async fn run_maintenance_impl(
+    state: Arc<AppState>,
+    body: RunMaintenanceReq,
+) -> Response {
     let now = Utc::now();
     if let Some(ref t) = body.task {
         if t.eq_ignore_ascii_case("token") {
@@ -2609,8 +2706,8 @@ async fn run_maintenance(
                 if !should_run_acc(key, acc) {
                     continue;
                 }
-                if acc.realm != AccountRealm::CnPersonal || acc.enterprise_id.is_some() {
-                    skip_reasons.insert((key.clone(), acc.uid.clone()), "国际版/企业账号跳过个人成长任务".into());
+                if !kind.eligible(acc.realm) || acc.enterprise_id.is_some() {
+                    skip_reasons.insert((key.clone(), acc.uid.clone()), "当前账号类型不支持该任务".into());
                     continue;
                 }
                 let Ok(Some(cred)) = state.creds.load(&acc.uid) else {
@@ -2633,10 +2730,6 @@ async fn run_maintenance(
                             ..TaskExecutionOutcome::default()
                         },
                     );
-                    continue;
-                }
-                // Only invoke live upstream if explicit live=true OR account has a real domain/override
-                if !body.live.unwrap_or(false) && acc.domain.is_none() && override_ep.is_none() {
                     continue;
                 }
                 let px = proxy_by_uid.get(&acc.uid).and_then(|x| x.clone());
@@ -2812,10 +2905,21 @@ async fn run_maintenance(
                     }
                     let outcome = live_outcomes
                         .remove(&(key.clone(), acc.uid.clone()))
-                        .unwrap_or(TaskExecutionOutcome {
-                            succeeded: true,
-                            verified: true,
-                            ..TaskExecutionOutcome::default()
+                        .unwrap_or(if state.local_gateway_echo {
+                            TaskExecutionOutcome {
+                                succeeded: true,
+                                verified: true,
+                                ..TaskExecutionOutcome::default()
+                            }
+                        } else {
+                            slot_reasons
+                                .entry((key.clone(), acc.uid.clone()))
+                                .or_insert_with(|| "未执行上游任务".into());
+                            TaskExecutionOutcome {
+                                succeeded: false,
+                                verified: false,
+                                ..TaskExecutionOutcome::default()
+                            }
                         });
                     let next_slot_state = if !outcome.succeeded {
                         failed_cnt += 1;
@@ -3065,142 +3169,177 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     }
 
     let mut fetched_live = 0usize;
+    let mut attempted_live = false;
+    let mut any_fetch_ok = false;
     if !state
         .no_auto_upstream
         .load(std::sync::atomic::Ordering::Relaxed)
     {
-        // CN / Global 双域各挑 1 个健康账号分别拉取 /v3/config + 企业端点并集
-        let (cn_cand, global_cand, override_ep) = {
+        // CN / Global 双域各收集健康候选账号并并发拉取 /v3/config + 企业端点并集
+        let (cn_cands, global_cands, override_ep) = {
             let rt = state.runtime.read();
             let ep = rt.data.settings.app.upstream_endpoint.clone();
-            let cn = rt
+            let cn: Vec<_> = rt
                 .data
                 .accounts
                 .iter()
-                .find(|a| {
+                .filter(|a| {
                     !a.disabled
+                        && a.status != "locked"
+                        && a.status != "banned"
                         && a.realm != AccountRealm::Global
-                        && (a.domain.is_some() || ep.is_some())
                 })
-                .map(|a| (a.clone(), rt.resolve_account_proxy(a)));
-            let gl = rt
+                .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
+                .collect();
+            let gl: Vec<_> = rt
                 .data
                 .accounts
                 .iter()
-                .find(|a| {
+                .filter(|a| {
                     !a.disabled
+                        && a.status != "locked"
+                        && a.status != "banned"
                         && a.realm == AccountRealm::Global
-                        && (a.domain.is_some() || ep.is_some())
                 })
-                .map(|a| (a.clone(), rt.resolve_account_proxy(a)));
+                .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
+                .collect();
             (cn, gl, ep)
         };
-        let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
-        for (is_global_realm, cand) in [(false, cn_cand), (true, global_cand)] {
-            let Some((acc, eff_proxy)) = cand else {
-                continue;
-            };
-            let Ok(Some(cred)) = state.creds.load(&acc.uid) else {
-                continue;
-            };
-            if cred.access_token.is_empty() {
-                continue;
-            }
-            let base = acc.upstream_base(override_ep.as_deref());
-            if let Ok(up_models) = state
-                .upstream
-                .fetch_models_for_realm(
-                    &base,
-                    &cred.access_token,
-                    &acc.uid,
-                    is_global_realm,
-                    eff_proxy.as_deref(),
-                )
-                .await
-            {
-                if !up_models.is_empty() {
-                    let realm_lbl = if is_global_realm { "Global" } else { "CN" };
-                    let mut rt = state.runtime.write();
-                    for (i, um) in up_models.into_iter().enumerate() {
-                        fetched_live += 1;
-                        let norm_name = crate::state::format_model_display_name(&um.id, &um.name);
-                        let ctx_str = if um.context_window >= 1_000_000 {
-                            format!("{}M", um.context_window / 1_000_000)
-                        } else if um.context_window > 0 {
-                            format!("{}K", (um.context_window / 1_000).max(1))
-                        } else {
-                            String::new()
-                        };
-                        let out_str = if um.max_tokens > 0 {
-                            format!("{}K", (um.max_tokens / 1_000).max(1))
-                        } else {
-                            String::new()
-                        };
-                        if let Some(existing) = rt
-                            .data
-                            .models
-                            .iter_mut()
-                            .find(|m| m.id == um.id && m.realm.eq_ignore_ascii_case(realm_lbl))
-                        {
-                            if !norm_name.is_empty() {
-                                existing.name = norm_name;
-                            }
-                            if !ctx_str.is_empty() {
-                                existing.ctx = ctx_str;
-                            }
-                            if !out_str.is_empty() {
-                                existing.out = out_str;
-                            }
-                            if !um.supported_efforts.is_empty() {
-                                existing.supported_efforts = um.supported_efforts.clone();
-                            }
-                            if !um.default_effort.is_empty() {
-                                existing.default_effort = um.default_effort.clone();
-                            }
-                            if um.supports_reasoning.is_some() {
-                                existing.supports_reasoning = um.supports_reasoning;
-                            }
-                            if um.only_reasoning {
-                                existing.only_reasoning = true;
-                            }
-                            if um.can_disable_thinking.is_some() {
-                                existing.can_disable_thinking = um.can_disable_thinking;
-                            }
-                            if !um.single_effort.is_empty() {
-                                existing.single_effort = um.single_effort.clone();
-                            }
-                            existing.synced = now.format("%H:%M").to_string();
-                        } else {
-                            rt.data.models.push(crate::state::ManagedModel {
-                                id: um.id.clone(),
-                                name: if norm_name.is_empty() { um.id } else { norm_name },
-                                realm: realm_lbl.into(),
-                                tier: if um.default_effort.is_empty() {
-                                    "Auto".into()
-                                } else {
-                                    um.default_effort.clone()
-                                },
-                                ctx: if ctx_str.is_empty() { "128K".into() } else { ctx_str },
-                                out: if out_str.is_empty() { "16K".into() } else { out_str },
-                                ttft: 0,
-                                color: palette[i % palette.len()].into(),
-                                trend: Vec::new(),
-                                synced: now.format("%H:%M").to_string(),
-                                request_count: 0,
-                                hourly_ttft_24h: Vec::new(),
-                                disabled: false,
-                                context_length_override: None,
-                                supported_efforts: um.supported_efforts,
-                                default_effort: um.default_effort,
-                                supports_reasoning: um.supports_reasoning,
-                                only_reasoning: um.only_reasoning,
-                                can_disable_thinking: um.can_disable_thinking,
-                                single_effort: um.single_effort,
-                            });
+        let fetch_realm = |is_global_realm: bool, cands: Vec<(ManagedAccount, Option<String>)>| {
+            let st = state.clone();
+            let ep = override_ep.clone();
+            async move {
+                let mut tried = false;
+                for (acc, eff_proxy) in cands {
+                    let Ok(Some(cred)) = st.creds.load(&acc.uid) else {
+                        continue;
+                    };
+                    if cred.access_token.is_empty() {
+                        continue;
+                    }
+                    tried = true;
+                    let base = acc.upstream_base(ep.as_deref());
+                    match st
+                        .upstream
+                        .fetch_models_for_realm(
+                            &base,
+                            &cred.access_token,
+                            &acc.uid,
+                            is_global_realm,
+                            eff_proxy.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(up_models) if !up_models.is_empty() => {
+                            return (is_global_realm, tried, true, up_models);
+                        }
+                        Ok(_) => continue,
+                        Err(e) => {
+                            tracing::warn!(uid = %acc.uid, global = is_global_realm, error = %e, "refresh_models attempt failed, trying next account");
                         }
                     }
                 }
+                (is_global_realm, tried, false, Vec::new())
             }
+        };
+        let (cn_res, gl_res) = tokio::join!(
+            fetch_realm(false, cn_cands),
+            fetch_realm(true, global_cands)
+        );
+        let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
+        let cst_hhmm = crate::state::cst_now_dt(now).format("%H:%M").to_string();
+        for (is_global_realm, tried, ok, up_models) in [cn_res, gl_res] {
+            if tried {
+                attempted_live = true;
+            }
+            if ok {
+                any_fetch_ok = true;
+            }
+            if up_models.is_empty() {
+                continue;
+            }
+            let realm_lbl = if is_global_realm { "GLOBAL" } else { "CN" };
+            let mut rt = state.runtime.write();
+            for (i, um) in up_models.into_iter().enumerate() {
+                fetched_live += 1;
+                let norm_name = crate::state::format_model_display_name(&um.id, &um.name);
+                let ctx_str = if um.context_window >= 1_000_000 {
+                    format!("{}M", um.context_window / 1_000_000)
+                } else if um.context_window > 0 {
+                    format!("{}K", (um.context_window / 1_000).max(1))
+                } else {
+                    String::new()
+                };
+                let out_str = if um.max_tokens > 0 {
+                    format!("{}K", (um.max_tokens / 1_000).max(1))
+                } else {
+                    String::new()
+                };
+                if let Some(existing) = rt
+                    .data
+                    .models
+                    .iter_mut()
+                    .find(|m| m.id == um.id && m.realm.eq_ignore_ascii_case(realm_lbl))
+                {
+                    existing.realm = realm_lbl.into();
+                    if !norm_name.is_empty() {
+                        existing.name = norm_name;
+                    }
+                    if !ctx_str.is_empty() {
+                        existing.ctx = ctx_str;
+                    }
+                    if !out_str.is_empty() {
+                        existing.out = out_str;
+                    }
+                    if !um.supported_efforts.is_empty() {
+                        existing.supported_efforts = um.supported_efforts.clone();
+                    }
+                    if !um.default_effort.is_empty() {
+                        existing.default_effort = um.default_effort.clone();
+                    }
+                    if um.supports_reasoning.is_some() {
+                        existing.supports_reasoning = um.supports_reasoning;
+                    }
+                    if um.only_reasoning {
+                        existing.only_reasoning = true;
+                    }
+                    if um.can_disable_thinking.is_some() {
+                        existing.can_disable_thinking = um.can_disable_thinking;
+                    }
+                    if !um.single_effort.is_empty() {
+                        existing.single_effort = um.single_effort.clone();
+                    }
+                    existing.synced = cst_hhmm.clone();
+                } else {
+                    rt.data.models.push(crate::state::ManagedModel {
+                        id: um.id.clone(),
+                        name: if norm_name.is_empty() { um.id } else { norm_name },
+                        realm: realm_lbl.into(),
+                        tier: if um.default_effort.is_empty() {
+                            "Auto".into()
+                        } else {
+                            um.default_effort.clone()
+                        },
+                        ctx: if ctx_str.is_empty() { "128K".into() } else { ctx_str },
+                        out: if out_str.is_empty() { "16K".into() } else { out_str },
+                        ttft: 0,
+                        color: palette[i % palette.len()].into(),
+                        trend: Vec::new(),
+                        synced: cst_hhmm.clone(),
+                        request_count: 0,
+                        hourly_ttft_24h: Vec::new(),
+                        disabled: false,
+                        context_length_override: None,
+                        supported_efforts: um.supported_efforts,
+                        default_effort: um.default_effort,
+                        supports_reasoning: um.supports_reasoning,
+                        only_reasoning: um.only_reasoning,
+                        can_disable_thinking: um.can_disable_thinking,
+                        single_effort: um.single_effort,
+                    });
+                }
+            }
+            rt.sort_models_by_usage();
         }
         if fetched_live > 0 {
             // 新拉取到权威 /v3/config 能力表后清空运行期 11150 降级缓存
@@ -3208,13 +3347,28 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         }
     }
 
+    let cst_hhmm = crate::state::cst_now_dt(now).format("%H:%M").to_string();
     let avail = {
         let mut rt = state.runtime.write();
-        let next = now + chrono::Duration::seconds(MODEL_REFRESH_COOLDOWN_SECS);
-        rt.data.models_refreshed_at = Some(now);
-        rt.data.models_refresh_available_at = Some(next);
-        for m in &mut rt.data.models {
-            m.synced = now.format("%H:%M").to_string();
+        let next = if !attempted_live || any_fetch_ok || fetched_live > 0 {
+            if attempted_live {
+                now + chrono::Duration::seconds(MODEL_REFRESH_COOLDOWN_SECS)
+            } else {
+                now
+            }
+        } else {
+            now
+        };
+        if any_fetch_ok || fetched_live > 0 {
+            rt.data.models_refreshed_at = Some(now);
+            rt.data.models_refresh_available_at = Some(next);
+            for m in &mut rt.data.models {
+                m.synced = cst_hhmm.clone();
+            }
+        } else if !attempted_live {
+            rt.data.models_refresh_available_at = Some(now);
+        } else {
+            rt.data.models_refresh_available_at = Some(now);
         }
         next
     };
@@ -3401,7 +3555,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             hours_ok[h] = v;
         }
     }
-    if today_tokens_only > 0 {
+    if !data.usage_buckets.is_empty() {
         total_tokens_all = today_tokens_only;
     } else if total_tokens_all == 0 {
         total_tokens_all = data.input_tokens_24h;
@@ -3472,14 +3626,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         let mut last_r = 0.0f64;
         let mut seed_found = false;
         let mut r_tr = Vec::with_capacity(24);
-        let now_h_24 = ((Utc::now() + chrono::Duration::hours(8))
-            .format("%H")
-            .to_string()
-            .parse::<usize>()
-            .unwrap_or(0))
-            % 24;
-        for offset in (0..24).rev() {
-            let h = (now_h_24 + 24 - offset) % 24;
+        for h in 0..24 {
             let ok = hours_ok[h];
             let er = hours_fail[h];
             let tot = ok + er;
@@ -3555,7 +3702,12 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             format!("{realm_upper} · {norm_mname}")
         };
         let pts_est = data.usage_buckets.iter().any(|b| {
-            valid_24h_slots.contains(&b.slot)
+            let in_range = if is_6h {
+                valid_6h_slots.contains(&b.slot)
+            } else {
+                valid_24h_slots.contains(&b.slot)
+            };
+            in_range
                 && crate::state::resolve_bucket_model_id(&b.model, &b.uid, &data.accounts, &data.models) == canon_id
                 && (b.credits_estimated || (b.credits_cost <= 0.0 && b.total_tokens > 0))
         });
@@ -3658,7 +3810,6 @@ async fn get_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     };
     if pruned > 0 {
         let _ = state.persist_runtime();
-        let _ = state.store.compact();
     }
     Json(json!({
         "revision": rev,
@@ -3890,7 +4041,7 @@ async fn update_settings(
             rt.evaluate_task_windows(now_ts);
         }
         if threshold_changed {
-            rt.reevaluate_low_quota();
+            rt.reevaluate_low_quota(Utc::now());
         }
         let eff_sticky_hours = rt.data.settings.sticky_session_hours;
         rt.pool.set_sticky_ttl_hours(eff_sticky_hours);
@@ -4648,18 +4799,22 @@ async fn routing_events_sse(
         .to_string()
     };
     let rx = state.routing_tx.subscribe();
+    let shutdown = state.shutdown_notify.clone();
     let init = stream::once(async move {
         Ok::<Event, Infallible>(Event::default().event("snapshot").data(snapshot_json))
     });
-    let updates = stream::unfold(rx, |mut rx| async move {
+    let updates = stream::unfold((rx, shutdown), |(mut rx, shutdown)| async move {
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let data = serde_json::to_string(&ev).unwrap_or_default();
-                    return Some((Ok(Event::default().event("routing").data(data)), rx));
+            tokio::select! {
+                _ = shutdown.notified() => return None,
+                msg = rx.recv() => match msg {
+                    Ok(ev) => {
+                        let data = serde_json::to_string(&ev).unwrap_or_default();
+                        return Some((Ok(Event::default().event("routing").data(data)), (rx, shutdown)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
         }
     });

@@ -88,6 +88,7 @@ struct LockoutState {
 
 pub struct AdminAuth {
     password_path: PathBuf,
+    init_lock: Mutex<()>,
     record: Mutex<Option<PasswordRecord>>,
     sessions: Mutex<HashMap<String, SessionInfo>>,
     lockouts: Mutex<HashMap<String, LockoutState>>,
@@ -114,6 +115,7 @@ impl AdminAuth {
         };
         Ok(Self {
             password_path: path,
+            init_lock: Mutex::new(()),
             record: Mutex::new(record),
             sessions: Mutex::new(HashMap::new()),
             lockouts: Mutex::new(HashMap::new()),
@@ -172,8 +174,9 @@ impl AdminAuth {
         let Ok(expected) = URL_SAFE_NO_PAD.decode(&rec.hash_b64) else {
             return false;
         };
+        let trimmed = password.trim();
         let mut actual = vec![0u8; expected.len()];
-        if pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &salt, rec.iterations, &mut actual)
+        if pbkdf2::pbkdf2::<Hmac<Sha256>>(trimmed.as_bytes(), &salt, rec.iterations, &mut actual)
             .is_err()
         {
             return false;
@@ -276,12 +279,19 @@ impl AdminAuth {
             }
         }
 
-        // First-run password initialization if password.json doesn't exist yet.
-        if !self.is_initialized() {
-            self.set_password(password, now).map_err(|msg| {
-                AuthError::new(400, msg, None, 0, MAX_FAILED_ATTEMPTS)
-            })?;
-        } else if !self.verify_password(password) {
+        // First-run password initialization if password.json doesn't exist yet (serialized with double-check).
+        let initialized = {
+            let _init = self.init_lock.lock();
+            if !self.is_initialized() {
+                self.set_password(password, now).map_err(|msg| {
+                    AuthError::new(400, msg, None, 0, MAX_FAILED_ATTEMPTS)
+                })?;
+                false
+            } else {
+                true
+            }
+        };
+        if initialized && !self.verify_password(password) {
             let mut lockouts = self.lockouts.lock();
             if !lockouts.contains_key(client_ip) {
                 Self::prune_lockouts_if_full(&mut lockouts, now);
@@ -362,7 +372,12 @@ impl AdminAuth {
         if let Some(parent) = self.password_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = self.password_path.with_extension("json.tmp");
+        let mut rand_suffix = [0u8; 6];
+        rand::rng().fill_bytes(&mut rand_suffix);
+        let tmp = self.password_path.with_extension(format!(
+            "json.{}.tmp",
+            URL_SAFE_NO_PAD.encode(rand_suffix)
+        ));
         let bytes = serde_json::to_vec_pretty(rec)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let mut file = fs::File::create(&tmp)?;

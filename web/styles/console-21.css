@@ -514,7 +514,7 @@ svg.fx-svg-redraw {
 .route-metrics-inline b { color: var(--ink); font-family: var(--mono); margin-left: 4px; }
 
 .route-stage-wrap {
-  position: relative; overflow: hidden;
+  position: relative; overflow-x: auto; overflow-y: hidden;
   height: 440px; min-height: 440px; max-height: 440px; flex-shrink: 0;
   background-color: #0b0b0c;
   background-image: radial-gradient(circle, rgba(255, 255, 255, 0.048) 1px, transparent 1px);
@@ -1464,10 +1464,10 @@ dialog#drawer {
   border: 0; border-left: 1px solid var(--border-strong); border-radius: 0;
   padding: 0; overflow: hidden; overscroll-behavior: contain; box-shadow: -20px 0 60px rgba(0, 0, 0, 0.72);
 }
-dialog#drawer[open] { display: flex; flex-direction: column; animation: drawerIn 0.24s var(--spring) both; }
+dialog#drawer[open] { display: flex; flex-direction: column; animation: drawerIn 0.24s var(--spring) backwards; }
 dialog#drawer.closing { animation: drawerOut 0.18s ease-in both; }
 dialog::backdrop { background: rgba(0, 0, 0, 0.72); }
-@keyframes drawerIn { from { transform: translateX(100%); } to { transform: translateX(0); } }
+@keyframes drawerIn { from { transform: translateX(100%); } to { transform: none; } }
 @keyframes drawerOut { to { transform: translateX(100%); } }
 .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; background: var(--surface); border-bottom: 1px solid var(--border); flex: none; }
 .drawer-head-left { display: flex; align-items: center; gap: 12px; min-width: 0; }

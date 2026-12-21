@@ -609,32 +609,37 @@ trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + ?Sized> AsyncIo for T {}
 
 fn build_system_tls_config() -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    for path in [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/ca-bundle.pem",
-        "/etc/ssl/cert.pem",
-    ] {
-        if let Ok(file) = File::open(path) {
-            let mut reader = std::io::BufReader::new(file);
-            for cert in CertificateDer::pem_reader_iter(&mut reader).flatten() {
-                let _ = roots.add(cert);
+    static CACHED: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            for path in [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/ssl/cert.pem",
+            ] {
+                if let Ok(file) = File::open(path) {
+                    let mut reader = std::io::BufReader::new(file);
+                    for cert in CertificateDer::pem_reader_iter(&mut reader).flatten() {
+                        let _ = roots.add(cert);
+                    }
+                    if !roots.is_empty() {
+                        break;
+                    }
+                }
             }
-            if !roots.is_empty() {
-                break;
-            }
-        }
-    }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-    .with_safe_default_protocol_versions()
-    .expect("valid TLS versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(cfg)
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("valid TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(cfg)
+        })
+        .clone()
 }
 
 async fn open_http_stream(

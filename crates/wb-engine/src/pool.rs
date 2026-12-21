@@ -260,6 +260,8 @@ impl AccountPool {
                         && a.routing == RoutingStatus::CoolSoft
                         && a.concurrency < 3
                         && (!req.global || a.global_concurrency < 3)
+                        && (!a.credits_known || a.credits > 0 || a.free_tier)
+                        && !(a.low_balance_floor && a.cost_tier(&model_lc, req.now) == 2)
                         && (model_lc.is_empty()
                             || a.model_cooldowns
                                 .get(&model_lc)
@@ -390,9 +392,13 @@ impl AccountPool {
         }
         if self.sticky_ttl_hours > 0 {
             if let Some(session) = session {
-                self.sticky
-                    .entry(session.to_owned())
-                    .or_insert((uid.clone(), req.now));
+                let ttl = Duration::hours(self.sticky_ttl_hours as i64);
+                let keep_existing = self.sticky.get(session).is_some_and(|(bound_uid, at)| {
+                    req.now - *at < ttl && self.accounts.contains_key(bound_uid)
+                });
+                if !keep_existing {
+                    self.sticky.insert(session.to_owned(), (uid.clone(), req.now));
+                }
             }
         }
         Some(uid)
@@ -702,5 +708,46 @@ mod tests {
         );
         // Should still be alive 5h after t1 (10h after t0) because t1 refreshed it
         assert_eq!(p.sticky_uid("s1", t1 + Duration::hours(5)), Some("a"));
+    }
+
+    #[test]
+    fn r24_coolsoft_floor_and_expired_sticky_rebind() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        p.set_sticky_ttl_hours(2);
+
+        let mut drained = acct("drained");
+        drained.realm = "cn".into();
+        drained.routing = RoutingStatus::CoolSoft;
+        drained.credits_known = true;
+        drained.credits = 0;
+        drained.free_tier = false;
+
+        let mut healthy = acct("healthy");
+        healthy.realm = "cn".into();
+        healthy.credits_known = true;
+        healthy.credits = 500;
+
+        p.accounts.insert("drained".into(), drained);
+        p.accounts.insert("healthy".into(), healthy);
+        p.sticky.insert("sess".into(), ("deleted_uid".into(), t0 - Duration::hours(5)));
+
+        let picked = p.choose_for_model(
+            Some("sess"),
+            RequestProfile { bytes: 10, global: false, now: t0 },
+            "cn:deepseek-v4.1-flash",
+            "cn",
+        );
+        assert_eq!(picked.as_deref(), Some("healthy"));
+        assert_eq!(p.sticky_uid("sess", t0), Some("healthy"));
+
+        p.accounts.get_mut("healthy").unwrap().concurrency = 3;
+        let fallback = p.choose_for_model(
+            None,
+            RequestProfile { bytes: 10, global: false, now: t0 },
+            "cn:deepseek-v4.1-flash",
+            "cn",
+        );
+        assert!(fallback.is_none(), "CoolSoft with credits==0 and !free_tier must not be selected");
     }
 }

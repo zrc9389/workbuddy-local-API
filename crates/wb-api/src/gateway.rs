@@ -336,17 +336,19 @@ async fn handle_inference(
         },
     };
 
-    let (explicit_realm, bare_model_ref) = wb_upstream::split_realm_prefix(&ingested.model);
-    let bare_model = bare_model_ref.to_string();
+    let (explicit_realm, bare_model_raw) = wb_upstream::split_realm_prefix(&ingested.model);
+    let (bare_model_stripped, _) = wb_upstream::strip_model_thinking_suffix(bare_model_raw);
+    let bare_model = bare_model_stripped;
+    let bare_model_lc = bare_model.to_ascii_lowercase();
 
-    // 1. 模型策略门禁（model_policy）：禁用模型立即返回 403，不消耗任何账号额度
+    // 1. 模型策略门禁（model_policy）：先剥离前缀/后缀并大小写无关匹配，严防禁用策略绕过与跨域串联
     let (model_disabled, catalog_is_global) = {
         let rt = state.runtime.read();
         rt.data
             .models
             .iter()
             .find(|m| {
-                m.id == bare_model
+                m.id.eq_ignore_ascii_case(&bare_model)
                     && match explicit_realm {
                         Some(wb_upstream::ExplicitRealm::Global) => {
                             m.realm.eq_ignore_ascii_case("Global")
@@ -357,7 +359,6 @@ async fn handle_inference(
                         None => true,
                     }
             })
-            .or_else(|| rt.data.models.iter().find(|m| m.id == bare_model))
             .map(|m| (m.disabled, m.realm.eq_ignore_ascii_case("Global")))
             .unwrap_or((false, false))
     };
@@ -374,19 +375,25 @@ async fn handle_inference(
     let is_global_model = match explicit_realm {
         Some(wb_upstream::ExplicitRealm::Global) => true,
         Some(wb_upstream::ExplicitRealm::Cn) => false,
-        None => catalog_is_global || bare_model.contains("claude") || bare_model.contains("gpt"),
+        None => {
+            catalog_is_global
+                || bare_model_lc.contains("claude")
+                || bare_model_lc.contains("gpt")
+        }
     };
     let realm_key = if is_global_model { "global" } else { "cn" };
     // 统一与 record_gateway_success / record_gateway_failure 完全一致的小写规范化模型键，确保单模型冷却与实测成本分层命中
-    let canon_model_key = format!("{realm_key}:{}", bare_model.to_ascii_lowercase());
-    // 按最终 (realm_key, bare_model) 精确提取输出上限与思考能力快照（避免 CN/Global 同名模型串联）
+    let canon_model_key = format!("{realm_key}:{bare_model_lc}");
+    // 按最终 (realm_key, bare_model) 严格同域提取输出上限与思考能力快照（绝不跨域回落污染档位白名单）
     let (catalog_max_out, mut thinking_caps) = {
         let rt = state.runtime.read();
-        let realm_match = rt.data.models.iter().find(|m| {
-            m.id == bare_model && (m.realm.eq_ignore_ascii_case("Global") == is_global_model)
-        });
-        realm_match
-            .or_else(|| rt.data.models.iter().find(|m| m.id == bare_model))
+        rt.data
+            .models
+            .iter()
+            .find(|m| {
+                m.id.eq_ignore_ascii_case(&bare_model)
+                    && (m.realm.eq_ignore_ascii_case("Global") == is_global_model)
+            })
             .map(|m| {
                 (
                     parse_catalog_token_limit(&m.out),
@@ -449,18 +456,22 @@ async fn handle_inference(
         let _ = state.persist_sticky();
     }
 
+    // 立即建立 RAII ActiveStreamGuard，确保后续 egress_guard.acquire_for().await 被取消时也能回收并发计数
+    let mut guard = ActiveStreamGuard {
+        state: state.clone(),
+        uid: selected.as_ref().map(|a| a.uid.clone()),
+        total_bytes: ingested.total_bytes,
+        _permit: permit,
+        _egress_permit: None,
+    };
+
     // Acquire per-egress-key anti-concurrency guard when an account is bound to an exit node.
-    let egress_permit = if let Some(ref acc) = selected {
+    if let Some(ref acc) = selected {
         let key = acc.node_id.as_deref().unwrap_or("default");
         match state.egress_guard.acquire_for(key, &acc.uid).await {
-            Ok(p) => Some(p),
+            Ok(p) => guard._egress_permit = Some(p),
             Err(_) => {
-                // Release concurrency before returning 429.
-                let mut rt = state.runtime.write();
-                rt.active_streams = rt.active_streams.saturating_sub(1);
-                if let Some(acc_rt) = rt.pool.accounts.get_mut(&acc.uid) {
-                    acc_rt.concurrency = acc_rt.concurrency.saturating_sub(1);
-                }
+                drop(guard);
                 return error_resp(
                     StatusCode::TOO_MANY_REQUESTS,
                     "egress_guard_timeout",
@@ -468,17 +479,7 @@ async fn handle_inference(
                 );
             }
         }
-    } else {
-        None
-    };
-
-    let mut guard = ActiveStreamGuard {
-        state: state.clone(),
-        uid: selected.as_ref().map(|a| a.uid.clone()),
-        total_bytes: ingested.total_bytes,
-        _permit: permit,
-        _egress_permit: egress_permit,
-    };
+    }
 
     let req_id = format!("wb_{}", Uuid::new_v4().simple());
     let mut failover_from: Option<String> = None;
@@ -535,7 +536,7 @@ async fn handle_inference(
         let mut thinking_strip_retry_used = false;
         let mut refreshed_on_401 = false;
         let mut failover_count = 0usize;
-        let max_attempts = max_failovers + 4;
+        let max_attempts = max_failovers * 2 + 6;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -545,10 +546,15 @@ async fn handle_inference(
                     last_err = Some((None, format!("账号 {} 缺少有效访问令牌", active_acc.uid)));
                     if failover_count < max_failovers {
                         if let Some(next_acc) =
-                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
+                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, Utc::now())
                         {
                             tried_uids.insert(next_acc.uid.clone());
                             guard.switch_uid(&next_acc.uid);
+                            guard._egress_permit = None;
+                            let nk = next_acc.node_id.as_deref().unwrap_or("default");
+                            if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
+                                guard._egress_permit = Some(p);
+                            }
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -660,8 +666,14 @@ async fn handle_inference(
                             break;
                         }
                         Some(Err(err)) => {
-                            record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, None, &err.to_string());
-                            last_err = Some((Some(502), format!("上游流式首帧异常: {err}")));
+                            let err_str = err.to_string();
+                            let err_status = match &err {
+                                LiveClientError::Status { status, .. } => Some(*status),
+                                _ => None,
+                            };
+                            let err_now = Utc::now();
+                            record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, err_status, &err_str);
+                            last_err = Some((err_status.or(Some(502)), format!("上游流式首帧异常: {err_str}")));
                             if failover_count < max_failovers {
                                 if let Some(next_acc) = pick_failover_account_excluding(
                                     &state,
@@ -669,20 +681,25 @@ async fn handle_inference(
                                     is_global_model,
                                     realm_key,
                                     &canon_model_key,
-                                    now,
+                                    err_now,
                                 ) {
                                     emit_routing_attempt_fail(
                                         &state,
                                         protocol,
                                         &canon_model_key,
                                         &active_acc,
-                                        502,
+                                        err_status.unwrap_or(502),
                                         started.elapsed().as_millis().max(1) as u64,
                                         active_count,
                                         failover_from.clone(),
                                     );
                                     tried_uids.insert(next_acc.uid.clone());
                                     guard.switch_uid(&next_acc.uid);
+                                    guard._egress_permit = None;
+                                    let nk = next_acc.node_id.as_deref().unwrap_or("default");
+                                    if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
+                                        guard._egress_permit = Some(p);
+                                    }
                                     failover_from = Some(active_acc.name.clone());
                                     active_acc = next_acc;
                                     failover_count += 1;
@@ -776,11 +793,12 @@ async fn handle_inference(
                             }
                         }
                     }
-                    record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err_str);
+                    let err_now = Utc::now();
+                    record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, status_opt, &err_str);
                     tracing::warn!(
                         protocol = %protocol.display_name(),
                         uid = %active_acc.uid,
-                        model = %ingested.model,
+                        model = %canon_model_key,
                         status = ?status_opt,
                         attempt,
                         shape = %shape_summary,
@@ -788,13 +806,10 @@ async fn handle_inference(
                         "upstream streaming request failed"
                     );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
-                    let retryable = matches!(
-                        status_opt,
-                        None | Some(401) | Some(402) | Some(403) | Some(404) | Some(429) | Some(500..=599)
-                    ) && !err_str.to_ascii_lowercase().contains("content_blocked");
+                    let retryable = is_failover_retryable(status_opt, &err_str);
                     if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
-                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
+                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, err_now)
                         {
                             emit_routing_attempt_fail(
                                 &state,
@@ -808,6 +823,11 @@ async fn handle_inference(
                             );
                             tried_uids.insert(next_acc.uid.clone());
                             guard.switch_uid(&next_acc.uid);
+                            guard._egress_permit = None;
+                            let nk = next_acc.node_id.as_deref().unwrap_or("default");
+                            if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
+                                guard._egress_permit = Some(p);
+                            }
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -824,10 +844,12 @@ async fn handle_inference(
             let (status_opt, err_msg) =
                 last_err.unwrap_or((Some(502), "上游推理请求失败".into()));
             let ttft_ms = started.elapsed().as_millis().max(1) as u64;
+            let fail_now = Utc::now();
+            let qps_now = state.runtime.write().current_qps(fail_now);
             let ev = RoutingEvent {
-                time: Utc::now(),
+                time: fail_now,
                 protocol: protocol.display_name().into(),
-                model: ingested.model.clone(),
+                model: canon_model_key.clone(),
                 uid: active_acc.uid,
                 account: active_acc.name,
                 node_id: active_acc.node_id,
@@ -835,7 +857,7 @@ async fn handle_inference(
                 ttft_ms,
                 status: status_opt.unwrap_or(502),
                 active: active_count.saturating_sub(1),
-                qps: 0.0,
+                qps: qps_now,
                 failover_from,
                 live: true,
                 phase: "result".into(),
@@ -862,7 +884,7 @@ async fn handle_inference(
         // 真首字延迟：收到上游第一帧瞬间落表；若发生故障转移则重绑粘性会话到新成功账号
         if failover_from.is_some() {
             if let Some(ref sess) = session_hint {
-                state.runtime.write().pool.bind_sticky(sess, acc.uid.clone(), now);
+                state.runtime.write().pool.bind_sticky(sess, acc.uid.clone(), Utc::now());
                 let _ = state.persist_sticky();
             }
         }
@@ -870,6 +892,7 @@ async fn handle_inference(
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
         let state_bg = state.clone();
         let model_bg = bare_model.clone();
+        let canon_bg = canon_model_key.clone();
         let req_id_bg = req_id.clone();
         // 流式输出期间不再需要请求体缓存；立即释放 inline_body 与 parsed_json，避免长流驻留内存
         ingested.inline_body = None;
@@ -881,26 +904,37 @@ async fn handle_inference(
             let mut guarded = GuardedStream::new(StreamLimits::default());
             let mut usage_acc: Option<(u64, u64, u64, Option<f64>)> = None;
             let mut reply_acc = String::new();
+            let mut tool_acc: std::collections::BTreeMap<usize, (String, String, String)> =
+                std::collections::BTreeMap::new();
+            let mut mid_stream_err: Option<(Option<u16>, String)> = None;
 
             async fn emit(
                 frames: Vec<(String, String)>,
                 guarded: &mut GuardedStream,
                 tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
-            ) -> bool {
+            ) -> Result<bool, String> {
                 for (ev_name, payload) in frames {
-                    let _ = guarded.account(ev_name.len() + payload.len(), 1);
+                    if let Err(e) = guarded.account(ev_name.len() + payload.len(), 1) {
+                        return Err(e.to_string());
+                    }
                     let mut ev = Event::default().data(payload);
                     if !ev_name.is_empty() {
                         ev = ev.event(ev_name);
                     }
                     if tx.send(Ok(ev)).await.is_err() {
-                        return false;
+                        return Ok(false);
                     }
                 }
-                true
+                Ok(true)
             }
 
-            let mut client_alive = emit(encoder.init_frames(), &mut guarded, &tx).await;
+            let mut client_alive = match emit(encoder.init_frames(), &mut guarded, &tx).await {
+                Ok(alive) => alive,
+                Err(e) => {
+                    mid_stream_err = Some((Some(502), e));
+                    false
+                }
+            };
             if client_alive {
                 if let CanonicalEvent::Usage {
                     prompt_tokens,
@@ -917,20 +951,68 @@ async fn handle_inference(
                         credit.filter(|c| *c >= 0.0 && c.is_finite()),
                     ));
                 }
-                if let CanonicalEvent::TextDelta { ref text } = first_ev {
-                    if responses_base_msgs.is_some() && reply_acc.len() < 512 * 1024 {
-                        reply_acc.push_str(text);
+                if responses_base_msgs.is_some() {
+                    match &first_ev {
+                        CanonicalEvent::TextDelta { text } if reply_acc.len() < 512 * 1024 => {
+                            reply_acc.push_str(text);
+                        }
+                        CanonicalEvent::ToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            arguments_delta,
+                        } => {
+                            let entry = tool_acc
+                                .entry(*index)
+                                .or_insert_with(|| (format!("call_{index}"), String::new(), String::new()));
+                            if let Some(cid) = id.as_deref().filter(|s| !s.is_empty()) {
+                                entry.0 = cid.to_string();
+                            }
+                            if let Some(n) = name.as_deref().filter(|s| !s.is_empty()) {
+                                entry.1 = n.to_string();
+                            }
+                            entry.2.push_str(arguments_delta);
+                        }
+                        _ => {}
                     }
                 }
-                client_alive = emit(encoder.encode_event(&first_ev), &mut guarded, &tx).await;
+                match emit(encoder.encode_event(&first_ev), &mut guarded, &tx).await {
+                    Ok(alive) => client_alive = alive,
+                    Err(e) => {
+                        mid_stream_err = Some((Some(502), e));
+                        client_alive = false;
+                    }
+                }
             }
 
             while client_alive {
                 match upstream_stream.next().await {
                     Some(Ok(ev)) => {
-                        if let CanonicalEvent::TextDelta { ref text } = ev {
-                            if responses_base_msgs.is_some() && reply_acc.len() < 512 * 1024 {
-                                reply_acc.push_str(text);
+                        if responses_base_msgs.is_some() {
+                            match &ev {
+                                CanonicalEvent::TextDelta { text }
+                                    if reply_acc.len() < 512 * 1024 =>
+                                {
+                                    reply_acc.push_str(text);
+                                }
+                                CanonicalEvent::ToolCallDelta {
+                                    index,
+                                    id,
+                                    name,
+                                    arguments_delta,
+                                } => {
+                                    let entry = tool_acc.entry(*index).or_insert_with(|| {
+                                        (format!("call_{index}"), String::new(), String::new())
+                                    });
+                                    if let Some(cid) = id.as_deref().filter(|s| !s.is_empty()) {
+                                        entry.0 = cid.to_string();
+                                    }
+                                    if let Some(n) = name.as_deref().filter(|s| !s.is_empty()) {
+                                        entry.1 = n.to_string();
+                                    }
+                                    entry.2.push_str(arguments_delta);
+                                }
+                                _ => {}
                             }
                         }
                         if let CanonicalEvent::Usage {
@@ -948,10 +1030,54 @@ async fn handle_inference(
                                 credit.filter(|c| *c >= 0.0 && c.is_finite()),
                             ));
                         }
-                        client_alive = emit(encoder.encode_event(&ev), &mut guarded, &tx).await;
+                        match emit(encoder.encode_event(&ev), &mut guarded, &tx).await {
+                            Ok(alive) => client_alive = alive,
+                            Err(e) => {
+                                mid_stream_err = Some((Some(502), e));
+                                client_alive = false;
+                            }
+                        }
                     }
-                    Some(Err(_)) | None => break,
+                    Some(Err(e)) => {
+                        let st = match &e {
+                            LiveClientError::Status { status, .. } => Some(*status),
+                            _ => Some(502),
+                        };
+                        mid_stream_err = Some((st, e.to_string()));
+                        break;
+                    }
+                    None => break,
                 }
+            }
+
+            let done_now = Utc::now();
+            if let Some((st_opt, err_msg)) = mid_stream_err {
+                record_gateway_failure(&state_bg, &acc.uid, &canon_bg, done_now, st_opt, &err_msg);
+                let qps_now = state_bg.runtime.write().current_qps(done_now);
+                let ev = RoutingEvent {
+                    time: done_now,
+                    protocol: protocol.display_name().into(),
+                    model: canon_bg,
+                    uid: acc.uid,
+                    account: acc.name,
+                    node_id: acc.node_id,
+                    node: acc.node_name,
+                    ttft_ms,
+                    status: st_opt.unwrap_or(502),
+                    active: active_count.saturating_sub(1),
+                    qps: qps_now,
+                    failover_from,
+                    live: true,
+                    phase: "result".into(),
+                };
+                state_bg.runtime.write().record_routing_event(ev.clone(), true);
+                if state_bg.routing_tx.receiver_count() > 0 {
+                    let _ = state_bg.routing_tx.send(ev);
+                }
+                let _ = guarded.complete();
+                drop(guard);
+                drop(ingested);
+                return;
             }
 
             if client_alive {
@@ -960,19 +1086,42 @@ async fn handle_inference(
             let _ = guarded.complete();
 
             if let Some(mut conv_msgs) = responses_base_msgs {
-                if !reply_acc.is_empty() {
-                    conv_msgs.push(json!({"role": "assistant", "content": reply_acc}));
+                let mut msg_obj = serde_json::Map::new();
+                msg_obj.insert("role".into(), Value::String("assistant".into()));
+                if !tool_acc.is_empty() {
+                    if reply_acc.is_empty() {
+                        msg_obj.insert("content".into(), Value::Null);
+                    } else {
+                        msg_obj.insert("content".into(), Value::String(reply_acc));
+                    }
+                    let tcs: Vec<Value> = tool_acc
+                        .into_values()
+                        .map(|(cid, name, args)| {
+                            json!({
+                                "id": cid,
+                                "type": "function",
+                                "function": {"name": name, "arguments": args}
+                            })
+                        })
+                        .collect();
+                    msg_obj.insert("tool_calls".into(), Value::Array(tcs));
+                    conv_msgs.push(Value::Object(msg_obj));
+                } else if !reply_acc.is_empty() {
+                    msg_obj.insert("content".into(), Value::String(reply_acc));
+                    conv_msgs.push(Value::Object(msg_obj));
                 }
-                state_bg.conversations.save(&req_id_bg, &model_bg, conv_msgs, now);
+                state_bg
+                    .conversations
+                    .save(&req_id_bg, &model_bg, conv_msgs, done_now);
             }
 
             let (prompt_tok, completion_tok, cached_tok, credit_opt) =
                 usage_acc.unwrap_or(((total_bytes / 4).max(16), 24, 0, None));
             let routing_ev = record_gateway_success(
                 &state_bg,
-                now,
+                done_now,
                 protocol,
-                &model_bg,
+                &canon_bg,
                 &acc.uid,
                 acc.name,
                 acc.node_id,
@@ -1005,6 +1154,7 @@ async fn handle_inference(
         return resp;
     }
 
+    let mut responses_base_msgs_nonstream_holder: Option<Vec<Value>> = None;
     let (uid, account_name, node_id, node_name, events) = if state.local_gateway_echo {
         let (uid, account_name, node_id, node_name) = selected
             .map(|a| (a.uid, a.name, a.node_id, a.node_name))
@@ -1038,7 +1188,7 @@ async fn handle_inference(
         };
         let auto_repair_ctx = true;
         let mut first_parsed = ingested.parsed_json.take();
-        let responses_base_msgs_nonstream = if protocol == GatewayProtocol::Responses {
+        responses_base_msgs_nonstream_holder = if protocol == GatewayProtocol::Responses {
             first_parsed
                 .as_ref()
                 .map(|v| build_responses_messages(&state, v, now))
@@ -1055,7 +1205,7 @@ async fn handle_inference(
         let mut refreshed_on_401 = false;
         let mut failover_count = 0usize;
         let mut starved_rescue_used = false;
-        let max_attempts = max_failovers + 4;
+        let max_attempts = max_failovers * 2 + 6;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -1068,10 +1218,15 @@ async fn handle_inference(
                     ));
                     if failover_count < max_failovers {
                         if let Some(next_acc) =
-                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
+                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, Utc::now())
                         {
                             tried_uids.insert(next_acc.uid.clone());
                             guard.switch_uid(&next_acc.uid);
+                            guard._egress_permit = None;
+                            let nk = next_acc.node_id.as_deref().unwrap_or("default");
+                            if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
+                                guard._egress_permit = Some(p);
+                            }
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -1145,7 +1300,6 @@ async fn handle_inference(
                     now,
                 )
             };
-            let _ = &responses_base_msgs_nonstream;
             if ingested.total_bytes >= 32 * 1024 {
                 crate::state::trigger_heap_trim();
             }
@@ -1188,11 +1342,12 @@ async fn handle_inference(
                         }
                     }
                     if let Some(err_msg) = stream_err {
-                        record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, None, &err_msg);
+                        let err_now = Utc::now();
+                        record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, None, &err_msg);
                         last_err = Some((Some(502), format!("上游流式读取异常: {err_msg}")));
                         if failover_count < max_failovers {
                             if let Some(next_acc) =
-                                pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
+                                pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, err_now)
                             {
                                 emit_routing_attempt_fail(
                                     &state,
@@ -1206,6 +1361,11 @@ async fn handle_inference(
                                 );
                                 tried_uids.insert(next_acc.uid.clone());
                                 guard.switch_uid(&next_acc.uid);
+                                guard._egress_permit = None;
+                                let nk = next_acc.node_id.as_deref().unwrap_or("default");
+                                if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
+                                    guard._egress_permit = Some(p);
+                                }
                                 failover_from = Some(active_acc.name.clone());
                                 active_acc = next_acc;
                                 failover_count += 1;
@@ -1314,11 +1474,12 @@ async fn handle_inference(
                             }
                         }
                     }
-                    record_gateway_failure(&state, &active_acc.uid, &ingested.model, now, status_opt, &err_str);
+                    let err_now = Utc::now();
+                    record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, status_opt, &err_str);
                     tracing::warn!(
                         protocol = %protocol.display_name(),
                         uid = %active_acc.uid,
-                        model = %ingested.model,
+                        model = %canon_model_key,
                         status = ?status_opt,
                         attempt,
                         shape = %shape_summary,
@@ -1326,13 +1487,10 @@ async fn handle_inference(
                         "upstream non-stream request failed"
                     );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
-                    let retryable = matches!(
-                        status_opt,
-                        None | Some(401) | Some(402) | Some(403) | Some(404) | Some(429) | Some(500..=599)
-                    ) && !err_str.to_ascii_lowercase().contains("content_blocked");
+                    let retryable = is_failover_retryable(status_opt, &err_str);
                     if failover_count < max_failovers && retryable {
                         if let Some(next_acc) =
-                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, now)
+                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, err_now)
                         {
                             emit_routing_attempt_fail(
                                 &state,
@@ -1346,6 +1504,11 @@ async fn handle_inference(
                             );
                             tried_uids.insert(next_acc.uid.clone());
                             guard.switch_uid(&next_acc.uid);
+                            guard._egress_permit = None;
+                            let nk = next_acc.node_id.as_deref().unwrap_or("default");
+                            if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
+                                guard._egress_permit = Some(p);
+                            }
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -1362,7 +1525,7 @@ async fn handle_inference(
             Some(collected) => {
                 if failover_from.is_some() {
                     if let Some(ref sess) = session_hint {
-                        state.runtime.write().pool.bind_sticky(sess, active_acc.uid.clone(), now);
+                        state.runtime.write().pool.bind_sticky(sess, active_acc.uid.clone(), Utc::now());
                         let _ = state.persist_sticky();
                     }
                 }
@@ -1378,10 +1541,12 @@ async fn handle_inference(
                 let (status_opt, err_msg) = last_err
                     .unwrap_or((Some(502), "上游推理请求失败".into()));
                 let ttft_ms = started.elapsed().as_millis().max(1) as u64;
+                let fail_now = Utc::now();
+                let qps_now = state.runtime.write().current_qps(fail_now);
                 let ev = RoutingEvent {
-                    time: Utc::now(),
+                    time: fail_now,
                     protocol: protocol.display_name().into(),
-                    model: ingested.model.clone(),
+                    model: canon_model_key.clone(),
                     uid: active_acc.uid,
                     account: active_acc.name,
                     node_id: active_acc.node_id,
@@ -1389,7 +1554,7 @@ async fn handle_inference(
                     ttft_ms,
                     status: status_opt.unwrap_or(502),
                     active: active_count.saturating_sub(1),
-                    qps: 0.0,
+                    qps: qps_now,
                     failover_from,
                     live: true,
                     phase: "result".into(),
@@ -1418,11 +1583,12 @@ async fn handle_inference(
 
     let (prompt_tok, completion_tok, cached_tok, credit_opt) = extract_usage_metrics(&events, ingested.total_bytes);
 
+    let done_now = Utc::now();
     let routing_ev = record_gateway_success(
         &state,
-        now,
+        done_now,
         protocol,
-        &ingested.model,
+        &canon_model_key,
         &uid,
         account_name,
         node_id,
@@ -1442,22 +1608,65 @@ async fn handle_inference(
 
     let headers = resp_headers;
 
-    // /v1/responses 有状态多轮持久化：拼接历史与本轮 assistant 输出并写入 ConversationStore
+    // /v1/responses 有状态多轮持久化：直接复用已解析历史（兼容 >256KB 落盘请求），并保留聚合 tool_calls
     if protocol == GatewayProtocol::Responses {
-        if let Some(ref inline_bytes) = ingested.inline_body {
-            if let Ok(req_v) = serde_json::from_slice::<Value>(inline_bytes) {
-                let mut conv_msgs = build_responses_messages(&state, &req_v, now);
-                let mut reply_text = String::new();
-                for ev in &events {
-                    if let CanonicalEvent::TextDelta { text } = ev {
-                        reply_text.push_str(text);
+        let base_msgs_opt = responses_base_msgs_nonstream_holder.take().or_else(|| {
+            ingested
+                .inline_body
+                .as_ref()
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                .map(|req_v| build_responses_messages(&state, &req_v, done_now))
+        });
+        if let Some(mut conv_msgs) = base_msgs_opt {
+            let mut reply_text = String::new();
+            let mut tool_acc: std::collections::BTreeMap<usize, (String, String, String)> =
+                std::collections::BTreeMap::new();
+            for ev in &events {
+                match ev {
+                    CanonicalEvent::TextDelta { text } => reply_text.push_str(text),
+                    CanonicalEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments_delta,
+                    } => {
+                        let entry = tool_acc.entry(*index).or_insert_with(|| {
+                            (format!("call_{index}"), String::new(), String::new())
+                        });
+                        if let Some(cid) = id.as_deref().filter(|s| !s.is_empty()) {
+                            entry.0 = cid.to_string();
+                        }
+                        if let Some(n) = name.as_deref().filter(|s| !s.is_empty()) {
+                            entry.1 = n.to_string();
+                        }
+                        entry.2.push_str(arguments_delta);
                     }
+                    _ => {}
                 }
-                if !reply_text.is_empty() {
-                    conv_msgs.push(json!({"role": "assistant", "content": reply_text}));
-                }
-                state.conversations.save(&req_id, &bare_model, conv_msgs, now);
             }
+            if !tool_acc.is_empty() {
+                let content_val = if reply_text.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(reply_text)
+                };
+                let tcs: Vec<Value> = tool_acc
+                    .into_values()
+                    .map(|(cid, name, args)| {
+                        json!({
+                            "id": cid,
+                            "type": "function",
+                            "function": {"name": name, "arguments": args}
+                        })
+                    })
+                    .collect();
+                conv_msgs.push(json!({"role": "assistant", "content": content_val, "tool_calls": tcs}));
+            } else if !reply_text.is_empty() {
+                conv_msgs.push(json!({"role": "assistant", "content": reply_text}));
+            }
+            state
+                .conversations
+                .save(&req_id, &bare_model, conv_msgs, done_now);
         }
     }
 
@@ -1515,6 +1724,15 @@ async fn ingest_streaming_body(
     let mut preview_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut spill_file: Option<tokio::fs::File> = None;
     let mut spill_path: Option<PathBuf> = None;
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut spill_guard = TempFileGuard(None);
     let mut has_tools = false;
 
     while let Some(chunk_res) = stream.next().await {
@@ -1527,9 +1745,6 @@ async fn ingest_streaming_body(
         })?;
         total_bytes = total_bytes.saturating_add(chunk.len() as u64);
         if max_body_bytes > 0 && total_bytes > max_body_bytes {
-            if let Some(p) = spill_path.take() {
-                let _ = std::fs::remove_file(p);
-            }
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",
@@ -1562,6 +1777,7 @@ async fn ingest_streaming_body(
                     format!("创建落盘文件失败: {e}"),
                 )
             })?;
+            spill_guard.0 = Some(path.clone());
             if !inline_buf.is_empty() {
                 f.write_all(&inline_buf).await.map_err(|e| {
                     (
@@ -1593,6 +1809,8 @@ async fn ingest_streaming_body(
 
     let mut durable_spool_id: Option<Uuid> = None;
     let mut final_temp_path = spill_path;
+    let _ = spill_guard.0.take();
+    let mut temp_final_guard = TempFileGuard(final_temp_path.clone());
     let mut parsed_json: Option<Value> = None;
     let (model, stream_flag, tools_flag) = if final_temp_path.is_none() {
         if let Ok(v) = serde_json::from_slice::<Value>(&inline_buf) {
@@ -1642,7 +1860,7 @@ async fn ingest_streaming_body(
             spool_id: durable_spool_id,
             spool: durable_spool_id.map(|_| state.spool.clone()),
             dispatched: std::sync::atomic::AtomicBool::new(false),
-            path: final_temp_path,
+            path: temp_final_guard.0.take(),
         },
     })
 }
@@ -1789,7 +2007,7 @@ fn record_gateway_success(
         });
     }
     if effective_credit > 0.0 {
-        rt.reevaluate_low_quota();
+        rt.reevaluate_low_quota(now);
     }
     if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
         acc_rt.peak_ewma_ms = (acc_rt.peak_ewma_ms * 0.75) + (ttft_ms as f64 * 0.25);
@@ -1886,7 +2104,7 @@ fn emit_routing_attempt_fail(
         qps,
         failover_from,
         live: true,
-        phase: "result".into(),
+        phase: "attempt_fail".into(),
     });
 }
 
@@ -1925,8 +2143,14 @@ struct SseStreamEncoder {
     req_id: String,
     model: String,
     finished: bool,
+    chat_finish_sent: bool,
+    chat_usage_sent: bool,
     block_idx: usize,
     active_block: Option<AnthropicBlockKind>,
+    tool_blocks: std::collections::HashMap<usize, (String, String)>,
+    responses_tools: std::collections::BTreeMap<usize, (usize, String, String, bool)>,
+    responses_next_output_idx: usize,
+    responses_usage: Option<(u64, u64, u64)>,
     stop_reason: &'static str,
     out_tokens: u64,
     chat_usage: Option<(u64, u64, u64)>,
@@ -1939,8 +2163,14 @@ impl SseStreamEncoder {
             req_id,
             model,
             finished: false,
+            chat_finish_sent: false,
+            chat_usage_sent: false,
             block_idx: 0,
             active_block: None,
+            tool_blocks: std::collections::HashMap::new(),
+            responses_tools: std::collections::BTreeMap::new(),
+            responses_next_output_idx: 1,
+            responses_usage: None,
             stop_reason: "end_turn",
             out_tokens: 0,
             chat_usage: None,
@@ -1980,6 +2210,53 @@ impl SseStreamEncoder {
                 json!({"type": "content_block_stop", "index": self.block_idx}).to_string(),
             ));
             self.block_idx += 1;
+        }
+    }
+
+    fn flush_responses_open_tools(&mut self, out: &mut Vec<(String, String)>) {
+        for (_idx, (output_idx, cid, name, done)) in self.responses_tools.iter_mut() {
+            if !*done {
+                *done = true;
+                out.push((
+                    "response.output_item.done".into(),
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": *output_idx,
+                        "item": {
+                            "type": "function_call",
+                            "id": cid,
+                            "call_id": cid,
+                            "name": name,
+                            "status": "completed"
+                        }
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+    }
+
+    fn emit_chat_usage_chunk(&mut self, out: &mut Vec<(String, String)>) {
+        if self.chat_usage_sent {
+            return;
+        }
+        if let Some((pt, ct, tt)) = self.chat_usage.take() {
+            self.chat_usage_sent = true;
+            out.push((
+                String::new(),
+                json!({
+                    "id": self.req_id,
+                    "object": "chat.completion.chunk",
+                    "model": self.model,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": pt,
+                        "completion_tokens": ct,
+                        "total_tokens": tt
+                    }
+                })
+                .to_string(),
+            ));
         }
     }
 
@@ -2034,12 +2311,15 @@ impl SseStreamEncoder {
                         prompt_tokens.saturating_add(*completion_tokens)
                     };
                     self.chat_usage = Some((*prompt_tokens, *completion_tokens, tot));
+                    if self.chat_finish_sent {
+                        self.emit_chat_usage_chunk(&mut out);
+                    }
                 }
                 CanonicalEvent::Finish { reason } => {
-                    if self.finished {
+                    if self.chat_finish_sent || self.finished {
                         return out;
                     }
-                    self.finished = true;
+                    self.chat_finish_sent = true;
                     let fr = match reason {
                         FinishReason::ToolCalls => "tool_calls",
                         FinishReason::Length => "length",
@@ -2056,24 +2336,7 @@ impl SseStreamEncoder {
                         })
                         .to_string(),
                     ));
-                    if let Some((pt, ct, tt)) = self.chat_usage.take() {
-                        out.push((
-                            String::new(),
-                            json!({
-                                "id": self.req_id,
-                                "object": "chat.completion.chunk",
-                                "model": self.model,
-                                "choices": [],
-                                "usage": {
-                                    "prompt_tokens": pt,
-                                    "completion_tokens": ct,
-                                    "total_tokens": tt
-                                }
-                            })
-                            .to_string(),
-                        ));
-                    }
-                    out.push((String::new(), "[DONE]".into()));
+                    self.emit_chat_usage_chunk(&mut out);
                 }
                 _ => {}
             },
@@ -2087,11 +2350,90 @@ impl SseStreamEncoder {
                     "response.output_text.delta".into(),
                     json!({"type": "response.output_text.delta", "delta": text}).to_string(),
                 )),
+                CanonicalEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_delta,
+                } => {
+                    let clean_id = id.as_deref().filter(|s| !s.is_empty());
+                    let clean_name = name.as_deref().filter(|s| !s.is_empty());
+                    let is_new = !self.responses_tools.contains_key(index);
+                    let entry = self.responses_tools.entry(*index).or_insert_with(|| {
+                        let oidx = self.responses_next_output_idx;
+                        self.responses_next_output_idx += 1;
+                        (
+                            oidx,
+                            clean_id
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("call_{index}")),
+                            clean_name.unwrap_or("tool").to_string(),
+                            false,
+                        )
+                    });
+                    if let Some(cid) = clean_id {
+                        entry.1 = cid.to_string();
+                    }
+                    if let Some(n) = clean_name {
+                        entry.2 = n.to_string();
+                    }
+                    let (output_idx, cid, fn_name) = (entry.0, entry.1.clone(), entry.2.clone());
+                    if is_new {
+                        out.push((
+                            "response.output_item.added".into(),
+                            json!({
+                                "type": "response.output_item.added",
+                                "output_index": output_idx,
+                                "item": {
+                                    "type": "function_call",
+                                    "id": cid,
+                                    "call_id": cid,
+                                    "name": fn_name,
+                                    "arguments": ""
+                                }
+                            })
+                            .to_string(),
+                        ));
+                    }
+                    if !arguments_delta.is_empty() {
+                        out.push((
+                            "response.function_call_arguments.delta".into(),
+                            json!({
+                                "type": "response.function_call_arguments.delta",
+                                "output_index": output_idx,
+                                "item_id": cid,
+                                "delta": arguments_delta
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+                CanonicalEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    ..
+                } => {
+                    let tot = if *total_tokens > 0 {
+                        *total_tokens
+                    } else {
+                        prompt_tokens.saturating_add(*completion_tokens)
+                    };
+                    self.responses_usage = Some((*prompt_tokens, *completion_tokens, tot));
+                }
                 CanonicalEvent::Finish { .. } => {
+                    if self.finished {
+                        return out;
+                    }
                     self.finished = true;
+                    self.flush_responses_open_tools(&mut out);
+                    let mut resp_obj = json!({"id": self.req_id, "model": self.model, "status": "completed"});
+                    if let Some((pt, ct, tt)) = self.responses_usage.take() {
+                        resp_obj["usage"] = json!({"input_tokens": pt, "output_tokens": ct, "total_tokens": tt});
+                    }
                     out.push((
                         "response.completed".into(),
-                        json!({"type": "response.completed", "response": {"id": self.req_id, "model": self.model, "status": "completed"}}).to_string(),
+                        json!({"type": "response.completed", "response": resp_obj}).to_string(),
                     ));
                 }
                 _ => {}
@@ -2132,6 +2474,23 @@ impl SseStreamEncoder {
                     arguments_delta,
                 } => {
                     self.stop_reason = "tool_use";
+                    let clean_id = id.as_deref().filter(|s| !s.is_empty());
+                    let clean_name = name.as_deref().filter(|s| !s.is_empty());
+                    let meta = self.tool_blocks.entry(*index).or_insert_with(|| {
+                        (
+                            clean_id
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("toolu_{index}")),
+                            clean_name.unwrap_or("tool").to_string(),
+                        )
+                    });
+                    if let Some(cid) = clean_id {
+                        meta.0 = cid.to_string();
+                    }
+                    if let Some(n) = clean_name {
+                        meta.1 = n.to_string();
+                    }
+                    let (tool_id, tool_name) = (meta.0.clone(), meta.1.clone());
                     let kind = AnthropicBlockKind::ToolUse(*index);
                     if self.active_block != Some(kind) {
                         self.close_anthropic_block(&mut out);
@@ -2143,8 +2502,8 @@ impl SseStreamEncoder {
                                 "index": self.block_idx,
                                 "content_block": {
                                     "type": "tool_use",
-                                    "id": id.clone().unwrap_or_else(|| format!("toolu_{index}")),
-                                    "name": name.clone().unwrap_or_else(|| "tool".into()),
+                                    "id": tool_id,
+                                    "name": tool_name,
                                     "input": {}
                                 }
                             })
@@ -2186,26 +2545,35 @@ impl SseStreamEncoder {
         match self.protocol {
             GatewayProtocol::Chat => {
                 if !self.finished {
+                    if !self.chat_finish_sent {
+                        self.chat_finish_sent = true;
+                        out.push((
+                            String::new(),
+                            json!({
+                                "id": self.req_id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                            })
+                            .to_string(),
+                        ));
+                    }
+                    self.emit_chat_usage_chunk(&mut out);
                     self.finished = true;
-                    out.push((
-                        String::new(),
-                        json!({
-                            "id": self.req_id,
-                            "object": "chat.completion.chunk",
-                            "model": self.model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
-                        })
-                        .to_string(),
-                    ));
                     out.push((String::new(), "[DONE]".into()));
                 }
             }
             GatewayProtocol::Responses => {
                 if !self.finished {
                     self.finished = true;
+                    self.flush_responses_open_tools(&mut out);
+                    let mut resp_obj = json!({"id": self.req_id, "model": self.model, "status": "completed"});
+                    if let Some((pt, ct, tt)) = self.responses_usage.take() {
+                        resp_obj["usage"] = json!({"input_tokens": pt, "output_tokens": ct, "total_tokens": tt});
+                    }
                     out.push((
                         "response.completed".into(),
-                        json!({"type": "response.completed", "response": {"id": self.req_id, "model": self.model, "status": "completed"}}).to_string(),
+                        json!({"type": "response.completed", "response": resp_obj}).to_string(),
                     ));
                 }
             }
@@ -2543,6 +2911,31 @@ fn is_client_request_error(status: Option<u16>, _err_msg: &str) -> bool {
     status == Some(400)
 }
 
+fn is_failover_retryable(status: Option<u16>, err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("content_blocked") || lower.contains("11115") {
+        return false;
+    }
+    if lower.contains("6004")
+        || lower.contains("14003")
+        || lower.contains("12153")
+        || lower.contains("11102")
+        || lower.contains("insufficient_quota")
+        || lower.contains("model busy")
+        || lower.contains("model_blocked")
+        || lower.contains("model_rate_limit")
+        || err_msg.contains("余额不足")
+    {
+        return true;
+    }
+    match status {
+        None | Some(401 | 402 | 403 | 404 | 429) => true,
+        Some(500..=599) => true,
+        Some(400) => false,
+        Some(_) => false,
+    }
+}
+
 fn is_non_stream_starved(events: &[CanonicalEvent]) -> bool {
     let mut has_text = false;
     let mut has_tools = false;
@@ -2624,14 +3017,13 @@ fn prepare_upstream_body_from_value(
         }
         // OpenAI 新规范别名 max_completion_tokens -> max_tokens（对齐 Go v3.2.2 translateMaxCompletionTokens）
         if let Some(alias) = obj.remove("max_completion_tokens") {
-            if !obj.contains_key("max_tokens") {
+            if obj.get("max_tokens").is_none_or(Value::is_null) {
                 if let Some(n) = alias.as_i64().filter(|&n| n > 0) {
                     obj.insert("max_tokens".into(), Value::from(n));
                 }
             }
         }
     }
-    clamp_gpt_min_max_tokens(v);
     normalize_tool_choice(v);
     // 上游 role 白名单不含 developer（会返回 HTTP 400 code 11128），统一归一为 system
     normalize_upstream_messages(v);
@@ -2643,6 +3035,7 @@ fn prepare_upstream_body_from_value(
     normalize_thinking_with_caps(v, realm, thinking_caps);
     // 动态目录输出预算补全与高档位下限保护（对齐 Go output_budget.go）
     ensure_min_output_budget(v, catalog_max_out);
+    clamp_gpt_min_max_tokens(v);
     if starved_rescue_disable_thinking {
         let _ = force_disable_thinking_for_starved_rescue(v);
     }
@@ -2852,10 +3245,6 @@ fn record_gateway_failure(
         });
     }
     let lower_err = err_msg.to_ascii_lowercase();
-    // 客户端请求体/内容策略/参数错误/11115（HTTP 400）不属于账号故障，严禁误罚账号或触发 WAF 熔断
-    if is_client_request_error(status, err_msg) || lower_err.contains("11115") {
-        return;
-    }
     let soft_cd = true;
     let threshold = rt.data.settings.threshold;
     let is_hard_credit = status == Some(402)
@@ -2865,6 +3254,16 @@ fn record_gateway_failure(
     let is_model_blocked_11102 = lower_err.contains("11102") || lower_err.contains("model_blocked");
     let is_model_6004 = lower_err.contains("6004") || lower_err.contains("model_rate_limit");
     let is_session_dead = status == Some(401) || lower_err.contains("12153");
+    // 仅在非已知业务/配额/会话错误时，才将 HTTP 400 / 11115 视为纯客户端请求错误豁免惩罚
+    if !is_hard_credit
+        && !is_model_busy_14003
+        && !is_model_blocked_11102
+        && !is_model_6004
+        && !is_session_dead
+        && (is_client_request_error(status, err_msg) || lower_err.contains("11115"))
+    {
+        return;
+    }
     let is_waf_403 = status == Some(403);
     let is_rate_429 = status == Some(429) && !is_model_6004 && !is_model_busy_14003;
     let is_not_found_404 = status == Some(404);
@@ -3046,224 +3445,12 @@ pub fn render_canonical_sse(
     model: &str,
     events: &[CanonicalEvent],
 ) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    match protocol {
-        GatewayProtocol::Chat => {
-            for ev in events {
-                match ev {
-                    CanonicalEvent::ReasoningDelta { text } => {
-                        out.push((
-                            String::new(),
-                            json!({
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "model": model,
-                                "choices": [{"index": 0, "delta": {"reasoning_content": text}, "finish_reason": null}]
-                            })
-                            .to_string(),
-                        ));
-                    }
-                    CanonicalEvent::TextDelta { text } => {
-                        out.push((
-                            String::new(),
-                            json!({
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "model": model,
-                                "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
-                            })
-                            .to_string(),
-                        ));
-                    }
-                    CanonicalEvent::ToolCallDelta {
-                        index,
-                        id,
-                        name,
-                        arguments_delta,
-                    } => {
-                        out.push((
-                            String::new(),
-                            json!({
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "model": model,
-                                "choices": [{"index": 0, "delta": {"tool_calls": [chat_tool_call_delta_json(*index, id, name, arguments_delta)]}, "finish_reason": null}]
-                            })
-                            .to_string(),
-                        ));
-                    }
-                    CanonicalEvent::Finish { reason } => {
-                        let fr = match reason {
-                            FinishReason::ToolCalls => "tool_calls",
-                            FinishReason::Length => "length",
-                            FinishReason::ContentFilter => "content_filter",
-                            FinishReason::Stop => "stop",
-                        };
-                        out.push((
-                            String::new(),
-                            json!({
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "model": model,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": fr}]
-                            })
-                            .to_string(),
-                        ));
-                        out.push((String::new(), "[DONE]".into()));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        GatewayProtocol::Responses => {
-            out.push((
-                "response.created".into(),
-                json!({"type": "response.created", "response": {"id": req_id, "model": model, "status": "in_progress"}}).to_string(),
-            ));
-            for ev in events {
-                match ev {
-                    CanonicalEvent::ReasoningDelta { text } => {
-                        out.push((
-                            "response.reasoning_summary_text.delta".into(),
-                            json!({"type": "response.reasoning_summary_text.delta", "delta": text})
-                                .to_string(),
-                        ));
-                    }
-                    CanonicalEvent::TextDelta { text } => {
-                        out.push((
-                            "response.output_text.delta".into(),
-                            json!({"type": "response.output_text.delta", "delta": text})
-                                .to_string(),
-                        ));
-                    }
-                    CanonicalEvent::Finish { .. } => {
-                        out.push((
-                            "response.completed".into(),
-                            json!({"type": "response.completed", "response": {"id": req_id, "model": model, "status": "completed"}}).to_string(),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        GatewayProtocol::Anthropic => {
-            out.push((
-                "message_start".into(),
-                json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": req_id,
-                        "type": "message",
-                        "role": "assistant",
-                        "model": model,
-                        "content": [],
-                        "stop_reason": null,
-                        "usage": {"input_tokens": 0, "output_tokens": 0}
-                    }
-                })
-                .to_string(),
-            ));
-            let mut block_idx = 0usize;
-            let mut stop_reason = "end_turn";
-            let mut out_tokens = 0u64;
-            for ev in events {
-                match ev {
-                    CanonicalEvent::ReasoningDelta { text } => {
-                        out.push((
-                            "content_block_start".into(),
-                            json!({"type": "content_block_start", "index": block_idx, "content_block": {"type": "thinking", "thinking": ""}}).to_string(),
-                        ));
-                        out.push((
-                            "content_block_delta".into(),
-                            json!({"type": "content_block_delta", "index": block_idx, "delta": {"type": "thinking_delta", "thinking": text}}).to_string(),
-                        ));
-                        out.push((
-                            "content_block_stop".into(),
-                            json!({"type": "content_block_stop", "index": block_idx}).to_string(),
-                        ));
-                        block_idx += 1;
-                    }
-                    CanonicalEvent::TextDelta { text } => {
-                        out.push((
-                            "content_block_start".into(),
-                            json!({"type": "content_block_start", "index": block_idx, "content_block": {"type": "text", "text": ""}}).to_string(),
-                        ));
-                        out.push((
-                            "content_block_delta".into(),
-                            json!({"type": "content_block_delta", "index": block_idx, "delta": {"type": "text_delta", "text": text}}).to_string(),
-                        ));
-                        out.push((
-                            "content_block_stop".into(),
-                            json!({"type": "content_block_stop", "index": block_idx}).to_string(),
-                        ));
-                        block_idx += 1;
-                    }
-                    CanonicalEvent::ToolCallDelta {
-                        id,
-                        name,
-                        arguments_delta,
-                        ..
-                    } => {
-                        stop_reason = "tool_use";
-                        out.push((
-                            "content_block_start".into(),
-                            json!({
-                                "type": "content_block_start",
-                                "index": block_idx,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": id.clone().unwrap_or_else(|| "toolu_0".into()),
-                                    "name": name.clone().unwrap_or_else(|| "tool".into()),
-                                    "input": {}
-                                }
-                            })
-                            .to_string(),
-                        ));
-                        out.push((
-                            "content_block_delta".into(),
-                            json!({
-                                "type": "content_block_delta",
-                                "index": block_idx,
-                                "delta": {"type": "input_json_delta", "partial_json": arguments_delta}
-                            })
-                            .to_string(),
-                        ));
-                        out.push((
-                            "content_block_stop".into(),
-                            json!({"type": "content_block_stop", "index": block_idx}).to_string(),
-                        ));
-                        block_idx += 1;
-                    }
-                    CanonicalEvent::Usage {
-                        completion_tokens, ..
-                    } => {
-                        out_tokens = *completion_tokens;
-                    }
-                    CanonicalEvent::Finish { reason } => {
-                        if matches!(reason, FinishReason::ToolCalls) {
-                            stop_reason = "tool_use";
-                        } else if matches!(reason, FinishReason::Length) {
-                            stop_reason = "max_tokens";
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            out.push((
-                "message_delta".into(),
-                json!({
-                    "type": "message_delta",
-                    "delta": {"stop_reason": stop_reason, "stop_sequence": null},
-                    "usage": {"output_tokens": out_tokens}
-                })
-                .to_string(),
-            ));
-            out.push((
-                "message_stop".into(),
-                json!({"type": "message_stop"}).to_string(),
-            ));
-        }
+    let mut encoder = SseStreamEncoder::new(protocol, req_id.to_string(), model.to_string());
+    let mut out = encoder.init_frames();
+    for ev in events {
+        out.extend(encoder.encode_event(ev));
     }
+    out.extend(encoder.finish_frames());
     out
 }
 
@@ -3384,22 +3571,37 @@ pub fn render_canonical_json(
                 }
             })
         }
-        GatewayProtocol::Responses => json!({
-            "id": req_id,
-            "object": "response",
-            "model": model,
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": text}]
-            }],
-            "usage": {
-                "input_tokens": prompt_tokens,
-                "output_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens
+        GatewayProtocol::Responses => {
+            let mut output_items: Vec<Value> = Vec::new();
+            if !text.is_empty() || !has_tools {
+                output_items.push(json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]
+                }));
             }
-        }),
+            for (id, name, args) in &tools {
+                output_items.push(json!({
+                    "type": "function_call",
+                    "id": id,
+                    "call_id": id,
+                    "name": if name.is_empty() { "tool" } else { name.as_str() },
+                    "arguments": args
+                }));
+            }
+            json!({
+                "id": req_id,
+                "object": "response",
+                "model": model,
+                "status": "completed",
+                "output": output_items,
+                "usage": {
+                    "input_tokens": prompt_tokens,
+                    "output_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens
+                }
+            })
+        }
         GatewayProtocol::Anthropic => {
             let mut content = Vec::new();
             if !thinking.is_empty() {
@@ -4156,5 +4358,36 @@ mod tests {
             "low_quota"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r24_responses_json_includes_tool_calls_and_failover_retryable() {
+        let events = vec![
+            CanonicalEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_9".into()),
+                name: Some("search".into()),
+                arguments_delta: "{\"q\":\"hi\"}".into(),
+            },
+            CanonicalEvent::Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+                cache_read: 0,
+                cache_miss: 0,
+                credit: None,
+            },
+            CanonicalEvent::Finish {
+                reason: FinishReason::ToolCalls,
+            },
+        ];
+        let v = render_canonical_json(GatewayProtocol::Responses, "resp_1", "deepseek-v4.1-flash", &events);
+        let out = v["output"].as_array().unwrap();
+        assert!(out.iter().any(|x| x["type"] == "function_call" && x["call_id"] == "call_9" && x["name"] == "search"));
+
+        assert!(is_failover_retryable(Some(400), "code 6004 model_rate_limit"));
+        assert!(!is_failover_retryable(Some(400), "content_blocked"));
+        assert!(!is_failover_retryable(Some(400), "invalid request param"));
+        assert!(is_failover_retryable(Some(429), "rate limited"));
     }
 }

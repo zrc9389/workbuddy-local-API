@@ -19,6 +19,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use futures::stream::Stream;
 use parking_lot::RwLock;
+use wb_egress::EgressDialer;
 use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData};
 use rustls::{
     ServerConfig,
@@ -59,6 +60,7 @@ impl ResolvesServerCert for DynamicCertResolver {
 
 pub struct MobileTlsManager {
     dir: PathBuf,
+    rotate_lock: parking_lot::Mutex<()>,
     resolver: Arc<DynamicCertResolver>,
 }
 
@@ -86,6 +88,7 @@ impl MobileTlsManager {
 
         Ok(Self {
             dir,
+            rotate_lock: parking_lot::Mutex::new(()),
             resolver: Arc::new(DynamicCertResolver {
                 current: RwLock::new(Arc::new(mat)),
             }),
@@ -102,6 +105,7 @@ impl MobileTlsManager {
 
     /// Hot-rotates the ECDSA P-256 certificate and SPKI pin without restarting the TLS listener.
     pub fn rotate(&self) -> Result<String, String> {
+        let _guard = self.rotate_lock.lock();
         let next = generate_and_save(&self.dir)?;
         let pin = next.spki_base64url.clone();
         *self.resolver.current.write() = Arc::new(next);
@@ -174,7 +178,11 @@ fn build_material(
 }
 
 fn write_atomic(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tls");
+    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut f = fs::File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
     f.write_all(bytes).map_err(|e| format!("write tmp: {e}"))?;
     f.sync_all().map_err(|e| format!("sync tmp: {e}"))?;
@@ -189,8 +197,15 @@ fn write_atomic(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub struct MobileTlsListener {
-    tcp: TcpListener,
-    acceptor: TlsAcceptor,
+    local_addr: SocketAddr,
+    rx: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MobileTlsListener {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
 }
 
 impl MobileTlsListener {
@@ -198,15 +213,48 @@ impl MobileTlsListener {
         let tcp = TcpListener::bind(addr)
             .await
             .map_err(|e| format!("bind mobile tls {addr}: {e}"))?;
-        let cfg = tls.server_config()?;
+        let local_addr = tcp
+            .local_addr()
+            .map_err(|e| format!("mobile tls local_addr: {e}"))?;
+        let acceptor = TlsAcceptor::from(tls.server_config()?);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, addr) = match tcp.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
+                        .await
+                    {
+                        Ok(Ok(tls_stream)) => {
+                            let _ = tx.send((tls_stream, addr)).await;
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(%addr, error = %err, "mobile TLS handshake failed");
+                        }
+                        Err(_) => {
+                            tracing::warn!(%addr, "mobile TLS handshake timed out");
+                        }
+                    }
+                });
+            }
+        });
         Ok(Self {
-            tcp,
-            acceptor: TlsAcceptor::from(cfg),
+            local_addr,
+            rx,
+            accept_task,
         })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.tcp.local_addr()
+        Ok(self.local_addr)
     }
 }
 
@@ -215,29 +263,14 @@ impl axum::serve::Listener for MobileTlsListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (stream, addr) = match self.tcp.accept().await {
-                Ok(pair) => pair,
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
-            match tokio::time::timeout(Duration::from_secs(10), self.acceptor.accept(stream)).await
-            {
-                Ok(Ok(tls_stream)) => return (tls_stream, addr),
-                Ok(Err(err)) => {
-                    tracing::warn!(%addr, error = %err, "mobile TLS handshake failed");
-                }
-                Err(_) => {
-                    tracing::warn!(%addr, "mobile TLS handshake timed out");
-                }
-            }
+        match self.rx.recv().await {
+            Some(pair) => pair,
+            None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.tcp.local_addr()
+        Ok(self.local_addr)
     }
 }
 
@@ -566,14 +599,22 @@ async fn mobile_account_action(
                 for n in &mut rt.data.nodes {
                     if n.account_uid.as_deref() == Some(uid.as_str()) {
                         n.account_uid = None;
+                        n.account_name = None;
                         if n.status == "occupied" {
                             n.status = "idle".into();
                         }
                     }
                 }
                 if let Some((ref nid, ref nname, ref nuri, nlat)) = node_info {
+                    let acc_name = rt
+                        .data
+                        .accounts
+                        .iter()
+                        .find(|a| a.uid == uid)
+                        .map(|a| a.name.clone());
                     if let Some(n) = rt.data.nodes.iter_mut().find(|n| n.id == *nid) {
                         n.account_uid = Some(uid.clone());
+                        n.account_name = acc_name;
                         n.status = "occupied".into();
                     }
                     if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
@@ -586,34 +627,48 @@ async fn mobile_account_action(
                     acc.node_id = None;
                     acc.node_name.clear();
                     acc.proxy_url = None;
+                    acc.latency_ms = None;
                 }
                 rt.sync_account_pool();
             }
+            state.egress_probe.invalidate(&uid);
             state.sync_egress_from_runtime().await;
             let rev = state.persist_runtime().unwrap_or(1);
             Ok(Json(json!({ "ok": true, "uid": uid, "revision": rev })))
         }
         "remove" | "delete" => {
-            {
+            let removed_acc = {
                 let mut rt = state.runtime.write();
-                let before = rt.data.accounts.len();
-                rt.data.accounts.retain(|a| a.uid != uid);
-                if rt.data.accounts.len() == before {
+                let idx = rt.data.accounts.iter().position(|a| a.uid == uid);
+                let Some(i) = idx else {
                     return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "account not found" }))));
-                }
+                };
+                let acc = rt.data.accounts.remove(i);
                 for n in &mut rt.data.nodes {
                     if n.account_uid.as_deref() == Some(uid.as_str()) {
                         n.account_uid = None;
+                        n.account_name = None;
                         if n.status == "occupied" {
                             n.status = "idle".into();
                         }
                     }
                 }
+                rt.data.deleted_blacklist.insert(uid.clone());
+                rt.pool.sticky.retain(|_, (u, _)| u != &uid);
                 rt.sync_account_pool();
                 rt.sync_schedule_slots_incremental(now);
                 rt.evaluate_task_windows(now);
-            }
+                acc
+            };
+            let _ = removed_acc;
             let _ = state.creds.quarantine(&uid, now);
+            let _ = wb_storage::Repository::delete(
+                state.store.as_ref(),
+                &format!("account_initial/{uid}"),
+            );
+            let _ = state.persist_sticky();
+            state.egress_probe.invalidate(&uid);
+            state.egress.unbind_route(&format!("acct:{uid}"));
             state.sync_egress_from_runtime().await;
             let rev = state.persist_runtime().unwrap_or(1);
             Ok(Json(json!({ "ok": true, "uid": uid, "revision": rev })))
@@ -781,13 +836,26 @@ async fn mobile_tasks_run(
             Json(json!({ "error": "current instance started with --no-auto-upstream" })),
         ));
     }
-    let rt = state.runtime.read();
-    Ok(Json(json!({
-        "ok": true,
-        "revision": rt.data.revision,
-        "tasks": rt.data.tasks,
-        "paused": rt.data.tasks_paused
-    })))
+    let resp = crate::control::run_maintenance_impl(
+        state.clone(),
+        crate::control::RunMaintenanceReq {
+            task: None,
+            incremental: Some(true),
+            only_failed: Some(false),
+            exclude: Some(vec!["token".into()]),
+            live: None,
+        },
+    )
+    .await;
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "ok": status.is_success() }));
+    if !status.is_success() {
+        return Err((status, Json(val)));
+    }
+    Ok(Json(val))
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -919,13 +987,18 @@ async fn mobile_save_settings(
         }
         if let Some(th) = req.threshold {
             rt.data.settings.threshold = th.max(0.0);
+            rt.reevaluate_low_quota(now);
         }
         if let Some(rh) = req.refresh_hours {
             rt.data.settings.refresh_hours = rh.clamp(1, 168);
         }
         if let Some(dt) = req.daily_tasks {
+            let was_paused = rt.data.tasks_paused;
             rt.data.settings.daily_tasks = dt;
             rt.data.tasks_paused = !dt;
+            if was_paused && dt {
+                rt.reschedule_missed_on_resume(now);
+            }
         }
         rt.sync_account_pool();
         rt.evaluate_task_windows(now);
@@ -1023,7 +1096,7 @@ fn async_stream_sse(
     let max_duration = Duration::from_secs(120);
     let interval = tokio::time::interval(Duration::from_secs(5));
     let last_payload = String::new();
-    let last_sent = tokio::time::Instant::now() - Duration::from_secs(60);
+    let last_sent: Option<tokio::time::Instant> = None;
 
     futures::stream::unfold(
         (
@@ -1071,12 +1144,14 @@ fn async_stream_sse(
                         "rss_bytes": snap.memory_rss_bytes,
                     })
                     .to_string();
-                    if payload == last_payload && last_sent.elapsed() < Duration::from_secs(60) {
+                    if payload == last_payload
+                        && last_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                    {
                         let ev = Event::default().comment("dedup-keepalive");
                         return Some((Ok(ev), (state, device_id, revoke_rx, ticker, last_payload, last_sent, false)));
                     }
                     last_payload = payload.clone();
-                    last_sent = tokio::time::Instant::now();
+                    last_sent = Some(tokio::time::Instant::now());
                     let ev = Event::default().event("telemetry").data(payload);
                     Some((Ok(ev), (state, device_id, revoke_rx, ticker, last_payload, last_sent, false)))
                 }

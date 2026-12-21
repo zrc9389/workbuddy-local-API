@@ -61,7 +61,7 @@
   /* ========================================================================
      2. DATA & STATE (100% REAL BACKEND HYDRATED — ZERO DEMO DATA)
      ======================================================================== */
-  const STATES = ['正常', '令牌隔离', '限流冷却', '执行中', '已停用', '低额保护'];
+  const STATES = ['正常', '令牌隔离', '限流冷却', '执行中', '已停用', '低额保护', '节点超时'];
   const REGION_GROUP = { '香港': '香港', '东京': '日本', '大阪': '日本', '新加坡': '新加坡', '首尔': '韩国' };
 
   const ALL_NODES = [];
@@ -245,6 +245,7 @@
     if (statusStr === 'running') return 3;
     if (statusStr === 'disabled') return 4;
     if (statusStr === 'low_quota') return 5;
+    if (statusStr === 'node_timeout') return 6;
     return 0;
   }
 
@@ -1258,7 +1259,17 @@
     container._morphRaf = requestAnimationFrame(step);
   }
 
+  function pruneDetachedCharts() {
+    if (chartRegistry.size <= 32) return;
+    for (const key of chartRegistry.keys()) {
+      if (!document.querySelector(`[data-chart-id="${CSS.escape(key)}"]`)) {
+        chartRegistry.delete(key);
+      }
+    }
+  }
+
   function bindInteractiveCharts(root = document) {
+    pruneDetachedCharts();
     root.querySelectorAll('[data-chart-id]').forEach(box => {
       if (!chartRegistry.has(box.dataset.chartId) || box._bound) return;
       box._bound = true;
@@ -1389,6 +1400,10 @@
     state.rtAccUids = [];
     state.rtModelMeta.clear();
     state.rtAccMeta.clear();
+    if (rtEngine.rafId) {
+      cancelAnimationFrame(rtEngine.rafId);
+      rtEngine.rafId = null;
+    }
     rtEngine.beams.forEach(b => { b.bloom?.remove(); b.line?.remove(); b.head?.remove(); });
     rtEngine.beams = [];
 
@@ -1987,11 +2002,12 @@
     if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
 
     const isDispatch = ev.phase === 'dispatch' || Number(ev.status || 0) === 0;
+    const isAttemptFail = ev.phase === 'attempt_fail';
     const wasIdle = !hasLiveRouting() || !!$('rt-stage')?.classList.contains('is-idle');
     const row = formatRoutingRow(ev);
     state.rtFeed.unshift(row);
     if (state.rtFeed.length > MAX_RT_COL_ITEMS) state.rtFeed.length = MAX_RT_COL_ITEMS;
-    if (!isDispatch) {
+    if (!isDispatch && !isAttemptFail) {
       state.rtCache.unshift(row);
       if (state.rtCache.length > MAX_RT_CACHE_ROWS) state.rtCache.length = MAX_RT_CACHE_ROWS;
       state.rtCacheSig = state.rtCache.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
@@ -2398,7 +2414,17 @@
     }
     const hasHist = values.length >= 2;
     const axisLabels = hasHist
-      ? (is30 ? ['30天', '20天', '14天', '7天', '3天', '1天'] : [labels[0], labels[Math.floor(labels.length / 2)], labels.at(-1)])
+      ? (is30
+        ? (() => {
+            const cnt = Math.min(6, labels.length);
+            const idxs = [];
+            for (let k = 0; k < cnt; k++) {
+              const idx = cnt === 1 ? 0 : Math.round((k * (labels.length - 1)) / (cnt - 1));
+              if (!idxs.includes(idx)) idxs.push(idx);
+            }
+            return idxs.map(i => labels[i]);
+          })()
+        : [labels[0], labels[Math.floor(labels.length / 2)], labels.at(-1)])
       : [];
     const color = a?.credit === null ? '#7a8396' : (!hasHist || values.at(-1) >= values[0]) ? '#3fb97a' : '#e09145';
     return { values, labels, axisLabels, hasHist, color };
@@ -2459,6 +2485,9 @@
         if (el._flipAnim) { try { el._flipAnim.cancel(); } catch {} el._flipAnim = null; }
         el.remove();
       }
+    });
+    [...hostEl.children].forEach(ch => {
+      if (ch.getAttribute(keyAttr) == null && !nextNodes.includes(ch)) ch.remove();
     });
 
     const liveEls = [...hostEl.querySelectorAll(`:scope > ${itemSelector}`)];
@@ -2917,16 +2946,17 @@
       if (accTxt) {
         const nowAcc = liveInfo.showLive ? getTaskNowAcc(t) : null;
         const nextAccHtml = liveInfo.showLive
-          ? `${liveInfo.desc} · <b>${esc(nowAcc?.name || '—')}</b>`
+          ? `${liveInfo.desc} · <b class="fade-trunc">${esc(nowAcc?.name || '—')}</b>`
           : liveInfo.desc;
         if (accTxt.dataset.liveSig !== nextAccHtml) {
           accTxt.dataset.liveSig = nextAccHtml;
           accTxt.innerHTML = nextAccHtml;
+          refreshOverflowFades(accTxt);
         }
       }
       const qActions = unit.querySelector('.task-quick-actions');
       if (qActions) {
-        const holdingNow = !!qActions.querySelector('[data-holding="1"], .is-holding');
+        const holdingNow = !!qActions.querySelector('.holding, .is-busy, .done, [data-holding="1"], .is-holding');
         if (!holdingNow) {
           const nextActHtml = buildTaskLiveActionsHtml(t, i, liveInfo.showLive);
           if (qActions.dataset.actSig !== nextActHtml) {
@@ -2958,6 +2988,8 @@
         // 整个右侧执行窗外框永远不亮起；仅在官方执行窗且系统/回收窗点亮时保留小圆点指示
         qWin.classList.remove('is-active', 'is-rec-active');
         if (t.key === 'travel') {
+          const effWin = getEffectiveTravelWin(t);
+          qWin.querySelectorAll('[data-travel-win]').forEach(b => b.classList.toggle('on', b.dataset.travelWin === effWin));
           const execDot = qWin.querySelector('[data-travel-win="exec"] .tq-live-dot');
           const recDot = qWin.querySelector('[data-travel-win="rec"] .tq-live-dot');
           if (execDot) execDot.style.background = (t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)';
@@ -3072,7 +3104,7 @@
           const liveInfo = getTaskLiveStripState(t);
           const nowAcc = liveInfo.showLive ? getTaskNowAcc(t) : null;
           const liveAccHtml = liveInfo.showLive
-            ? `${liveInfo.desc} · <b>${esc(nowAcc?.name || '—')}</b>`
+            ? `${liveInfo.desc} · <b class="fade-trunc">${esc(nowAcc?.name || '—')}</b>`
             : liveInfo.desc;
           const liveActHtml = buildTaskLiveActionsHtml(t, i, liveInfo.showLive);
           const { segs, metaTags } = buildTaskSegsAndMeta(t);
@@ -3313,7 +3345,7 @@
   function renderModels(gridOnly = false, silent = false, slideDir = 0) {
     lastModelSig = computeModelSig();
     const filtered = MODELS
-      .filter(m => state.modelRealm === 'ALL' || m.realm === state.modelRealm)
+      .filter(m => state.modelRealm === 'ALL' || String(m.realm || '').toUpperCase() === String(state.modelRealm || '').toUpperCase())
       .slice()
       .sort((a, b) => (b.request_count - a.request_count) || ((b.ttft > 0) - (a.ttft > 0)));
     const animCls = silent ? '' : (gridOnly ? 'morph-item' : 'stagger');
@@ -3500,6 +3532,15 @@
     positionSegments($('view-pie'));
     animateCountUps($('view-pie'));
     bindInteractiveCharts($('view-pie'));
+    if (is30 && (!Array.isArray(state.creditHistory['30D']) || state.creditHistory['30D'].length < 2) && window.WB_BRIDGE?.isLive && !state._fetching30d) {
+      state._fetching30d = true;
+      window.WB_BRIDGE.getCreditHistory('30D').then(res => {
+        if (Array.isArray(res?.points) && res.points.length >= 2) {
+          state.creditHistory['30D'] = res.points;
+          if (state.page === 'pie' && state.ptsHeroRange === '30D') renderPoints(false);
+        }
+      }).catch(() => {}).finally(() => { state._fetching30d = false; });
+    }
   }
 
   function renderUsage(inPlace = false) {
@@ -3921,7 +3962,7 @@
       const tiles = [
         { id: 's-body', key: 'maxBodyMb', label: '请求体上限', tip: '单次推理请求允许的最大 HTTP 请求体体积，拉至最右端表示不限制。', unit: 'MB', min: 1, max: 128, step: 1, noInf: false },
         { id: 's-con', key: 'maxConcurrent', label: '最大并发流', tip: '网关同时转发至上游的流式推理连接上限，防止瞬时高并发触发限流。', unit: '个', min: 1, max: 64, step: 1, noInf: false },
-        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当日志所在磁盘可用空间低于该值时，系统自动删除早期非置顶日志并回收空间，防止写满系统盘。', unit: 'GB', min: 1, max: 50, step: 0.5, noInf: true },
+        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当日志所在磁盘可用空间低于该值时，系统自动删除早期非置顶日志并回收空间，防止写满系统盘。', unit: 'GB', min: 0.5, max: 50, step: 0.5, noInf: true },
         { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '当并发已满或临时无空闲账号时，新请求在队列中等待的最大秒数。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
         { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
         { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true }
@@ -4268,6 +4309,7 @@
       let targetLeft = vTabs.scrollLeft;
       let wheelRaf = null;
       const stepWheel = () => {
+        if (!vTabs.isConnected || vTabs.offsetParent === null) { wheelRaf = null; return; }
         const diff = targetLeft - vTabs.scrollLeft;
         if (Math.abs(diff) < 0.8) { vTabs.scrollLeft = targetLeft; wheelRaf = null; return; }
         vTabs.scrollLeft += diff * 0.24;
@@ -4291,7 +4333,7 @@
         logCard.style.removeProperty('--ver-card-h');
         return;
       }
-      const h = Math.ceil(mainCard.getBoundingClientRect().height);
+      const h = Math.ceil(mainCard.offsetHeight);
       if (h > 200) logCard.style.setProperty('--ver-card-h', `${h}px`);
     };
     requestAnimationFrame(syncVerHeight);
@@ -4506,12 +4548,14 @@
         const firstRects = new Map(siblings.map(el => [el, el.getBoundingClientRect()]));
         state.accounts = state.accounts.filter(x => x.i !== accId);
         state.pausedMap.delete(accId);
+        if (accId >= 0 && accId < PACKAGES.length) PACKAGES.splice(accId, 1);
+        state.accounts.forEach((x, ni) => { x.i = ni; });
         TASKS.forEach(t => {
           t.done = t.done.filter(id => id !== accId);
           t.skipped = t.skipped.filter(id => id !== accId);
           t.failed = t.failed.filter(id => id !== accId);
           t.waiting = t.waiting.filter(id => id !== accId);
-          t.total = Math.max(1, state.accounts.length);
+          t.total = Math.max(0, state.accounts.length);
           t.processed = Math.min(t.total, t.done.length + t.waiting.length + t.skipped.length);
         });
         if (card) card.remove();
@@ -4543,7 +4587,7 @@
         }
         const t = totals();
         if ($('people-avail-chip')) $('people-avail-chip').textContent = `${t.available}/${state.accounts.length}`;
-        if ($('people-credit-chip')) $('people-credit-chip').textContent = `已知积分 ${fmt(t.credit)}`;
+        if ($('people-credit-chip')) $('people-credit-chip').textContent = `已知积分 ${fmtTotalCredit(t.credit)}`;
         if ($('people-all-btn')) $('people-all-btn').textContent = `全部 ${state.accounts.length}`;
         if ($('people-issue-btn')) $('people-issue-btn').textContent = `需关注 ${state.accounts.length - t.available}`;
         if ($('people-ok-btn')) $('people-ok-btn').textContent = `正常 ${t.available}`;
@@ -4725,12 +4769,14 @@
             <div class="oauth-node-chips">${nodeChips}</div>
           </div>
           <button type="button" class="btn-primary" data-action="gen-oauth-link">${icon('link', 14)}获取授权登录链接</button>
-          ${state.oauthLink ? `
+          ${state.oauthLink ? (() => {
+            const safeUrl = /^https?:\/\//i.test(String(state.oauthLink).trim()) ? String(state.oauthLink).trim() : '';
+            return `
             <div class="d-notice" style="margin:0;display:grid;gap:8px">
               <div style="display:flex;justify-content:space-between;align-items:center"><b style="color:var(--accent);font-size:12px">授权链接已生成${state.oauthStatus ? ' · ' + esc(state.oauthStatus) : ''}</b><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(state.oauthLink)}">复制链接</button></div>
-              <a href="${esc(state.oauthLink)}" target="_blank" rel="noopener" class="mono" style="font-size:11.5px;color:var(--sky);word-break:break-all;text-decoration:underline">${esc(state.oauthLink)}</a>
-            </div>
-          ` : ''}
+              ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" class="mono" style="font-size:11.5px;color:var(--sky);word-break:break-all;text-decoration:underline">${esc(safeUrl)}</a>` : `<span class="mono" style="font-size:11.5px;color:var(--muted);word-break:break-all">${esc(state.oauthLink)}</span>`}
+            </div>`;
+          })() : ''}
         </div>`;
     }
     const isoAccounts = state.accounts.filter(a => a.s === 1 && a.uid);
@@ -4965,10 +5011,14 @@
     `, {
       pill: pill(t.state, t.tone),
       replace,
-      foot: t.key === 'token' ? '' : `
+      foot: t.key === 'token' ? '' : (() => {
+        const liveStrip = getTaskLiveStripState(t);
+        if (!liveStrip.showLive) return '';
+        return `
         ${t.failed?.length ? `<button class="btn btn-sm" data-retry-task="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>仅重试失败 (${t.failed.length})</button>` : ''}
         <button type="button" class="hold-btn hold-btn-sm" data-hold-action="run-task:${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}><svg class="hold-ring" viewBox="0 0 18 18"><circle class="bg" cx="9" cy="9" r="6.5"/><circle class="fg" cx="9" cy="9" r="6.5"/></svg><span>长按执行</span></button>
-      `
+      `;
+      })()
     });
     if (focusAccIdx >= 0 && !replace) {
       requestAnimationFrame(() => {
@@ -5040,7 +5090,7 @@
         <div class="d-stat"><span>统计窗口</span><b id="usage-m-win">${is6 ? '6 小时' : '24 小时'}</b></div>
         <div class="d-stat"><span>窗口调用</span><b class="green" id="usage-m-calls">${fmt(totalCalls)} 次</b></div>
         <div class="d-stat"><span>消耗 Token</span><b class="sky" id="usage-m-tok">${esc(fmtTok(m.tokens_raw || 0))}</b></div>
-        <div class="d-stat"><span>估算积分</span><b id="usage-m-pts">${fmtPts(m.points || 0)}</b></div>
+        <div class="d-stat"><span>估算积分</span><b id="usage-m-pts">${m.points_estimated ? '≈' : ''}${fmtPts(m.points || 0)}</b></div>
       </div>
       <div class="d-card">
         <div class="d-card-head">
@@ -5060,11 +5110,11 @@
     });
   }
 
-  function openNodeDrawer(idx) {
+  function openNodeDrawer(idx, replace = false) {
     const entry = ALL_NODES[idx];
     if (!entry) return;
     const [name, basePing, _uri, nodeId, _subId, _region, protocol, nodeHistory] = entry;
-    const bound = state.accounts.find(a => (a.nodeId && nodeId && a.nodeId === nodeId) || a.node === name);
+    const bound = state.accounts.find(a => (nodeId && a.nodeId) ? a.nodeId === nodeId : (!a.nodeId && a.node === name));
     const ping = bound && bound.ping != null ? bound.ping : basePing;
     const rawHist = Array.isArray(nodeHistory)
       ? nodeHistory
@@ -5118,7 +5168,8 @@
       </div>
     `, {
       avatar: icon('node', 16),
-      pill: ping === null ? pill('超时', 's1') : bound ? pill('已占用', 's2') : pill('空闲', 's0')
+      pill: ping === null ? pill('超时', 's1') : bound ? pill('已占用', 's2') : pill('空闲', 's0'),
+      replace
     });
   }
 
@@ -5180,7 +5231,7 @@
         ` : ''}
         <div class="sub-card-meta">
           <span>上次刷新<b class="mono">${fmtSubTime(s.updated_at)}</b></span>
-          <span>下次刷新<b class="mono">${fmtSubTime(s.next_refresh_at)}</b></span>
+          <span>下次刷新<b class="mono">${s.url ? fmtSubTime(s.next_refresh_at) : '—'}</b></span>
           <span>剩余时间<b class="mono" data-sub-remain="${esc(s.id)}">${fmtSubRemaining(s)}</b></span>
         </div>
         ${isEditing ? '' : `
@@ -5258,7 +5309,7 @@
             : Number(t.fail || 0);
           const tIso = slots.length
             ? slots.filter(s => s.state === 'isolated' || s.state === 'banned').length
-            : Number(t.isolated || 0);
+            : Number(t.isolated_count ?? t.isolated?.length ?? 0);
           const tWait = t.key === 'travel' ? Number(t.waiting_claim ?? 0) : 0;
           const pOk = Math.min(100, (Number(t.processed || 0) / total) * 100);
           const pWait = Math.min(100 - pOk, (tWait / total) * 100);
@@ -5457,6 +5508,7 @@
     RENDERERS[key]();
     refreshOverflowFades($('view-' + key));
     if (changed) {
+      drawerSavedScrollY = 0;
       triggerChartSweepLTR($('view-' + key));
       window.scrollTo({ top: 0, behavior: 'instant' });
     }
@@ -5954,7 +6006,7 @@
       const next = st.dataset.setTab;
       if (state.settingsTab === next) return;
       const dir = next === 'mobile' ? 'right' : 'left';
-      state.settingsTab = next; state.settingsDirty = false; renderSettings(dir); return;
+      state.settingsTab = next; renderSettings(dir); return;
     }
     const swToggle = e.target.closest('[data-toggle-setting]');
     if (swToggle) {
@@ -5994,7 +6046,11 @@
       const act = actEl.dataset.action;
       if (act === 'refresh-ov') {
         sonarPing(e.clientX, e.clientY);
-        if (window.WB_BRIDGE?.isLive) { window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => renderHostCharts(true, false)).catch(() => {}); }
+        if (window.WB_BRIDGE?.isLive) {
+          window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => {
+            if (state.page === 'overview') renderOverview();
+          }).catch(() => {});
+        }
         animateCountUps($('view-overview'));
         morphActionBtn(actEl, '已刷新本地快照');
       }
@@ -6024,7 +6080,7 @@
         sonarPing(e.clientX, e.clientY);
         if (window.WB_BRIDGE?.isLive) {
           window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => {
-            if (state.page === 'pie') renderPoints(true);
+            if (state.page === 'pie') renderPoints(false);
           }).catch(() => {});
         }
         morphActionBtn(actEl, '已刷新积分构成');
@@ -6034,6 +6090,7 @@
         if (window.WB_BRIDGE?.isLive) {
           window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => {
             if (act === 'refresh-exit' && computeExitSig() !== lastExitSig) renderExit(true, true);
+            else if (act === 'refresh-usage' && state.page === 'bar') renderUsage(true);
             else if (act === 'refresh-logs' && computeLogSig() !== lastLogSig) renderLogs(true, true);
           }).catch(() => {});
         }
@@ -6112,7 +6169,7 @@
           burstSparks(e.clientX, e.clientY);
           hydrateFromRust().then(() => {
             const nextIdx = ALL_NODES.findIndex(x => x[3] === nid);
-            if ($('drawer').open && nextIdx >= 0) openNodeDrawer(nextIdx);
+            if ($('drawer').open && nextIdx >= 0) openNodeDrawer(nextIdx, true);
           });
           sonner(`已绑定账号「${acc.name}」`);
         }).catch(err => sonner(err.message || '节点绑定失败', 'error'));
@@ -6424,10 +6481,20 @@
       }
       else if (act === 'delete-account') {
         const delAcc = getAcc(+actEl.dataset.accId);
-        if (delAcc && window.WB_BRIDGE?.isLive) {
-          window.WB_BRIDGE.deleteAccount(delAcc.uid).catch(() => {});
+        if (!delAcc) return;
+        const delUid = delAcc.uid;
+        if (window.WB_BRIDGE?.isLive) {
+          actEl.disabled = true;
+          window.WB_BRIDGE.deleteAccount(delUid).then(() => {
+            const cur = state.accounts.find(a => a.uid === delUid);
+            if (cur) deleteAccountWithParticles(cur.i);
+          }).catch(err => {
+            actEl.disabled = false;
+            sonner(err.message || '删除账号失败', 'error');
+          });
+        } else {
+          deleteAccountWithParticles(delAcc.i);
         }
-        deleteAccountWithParticles(+actEl.dataset.accId);
       }
       else if (act === 'toggle-hide-timeout') {
         const next = !state.hideTimeoutNodes;
@@ -6831,7 +6898,7 @@
       disp.innerHTML = `${clamped} <small>${tile.dataset.unit}</small>`;
       return;
     }
-    const isInf = !isNaN(num) && num >= maxVal;
+    const isInf = !isNaN(num) && (num <= 0 || num >= maxVal);
     const wasInf = tile.classList.contains('unlimited');
     tile.classList.toggle('unlimited', isInf);
     if (isInf) {
@@ -6891,25 +6958,27 @@
   }
 
   function syncHoldBtnUi(act) {
-    const btn = document.querySelector(`[data-hold-action="${act}"]`);
-    if (!btn) return;
-    const lbl = btn.querySelector('span');
-    if (lbl && !btn.dataset.origLabel) btn.dataset.origLabel = lbl.textContent;
+    const btns = document.querySelectorAll(`[data-hold-action="${CSS.escape(act)}"]`);
+    if (!btns.length) return;
     const st = holdStates.get(act);
-    if (!st) {
-      if (!btn.classList.contains('holding')) restoreHoldBtn(btn);
-      return;
-    }
-    if (st.phase === 'busy') {
-      btn.classList.remove('holding', 'done', 'hold-cancel');
-      btn.classList.add('is-busy');
-      if (lbl) lbl.textContent = st.label || '处理中…';
-    } else if (st.phase === 'done') {
-      ensureHoldCheckIcon(btn);
-      btn.classList.remove('holding', 'is-busy', 'hold-cancel');
-      btn.classList.add('done');
-      if (lbl) lbl.textContent = st.label || '已完成';
-    }
+    btns.forEach(btn => {
+      const lbl = btn.querySelector('span');
+      if (lbl && !btn.dataset.origLabel) btn.dataset.origLabel = lbl.textContent;
+      if (!st) {
+        if (!btn.classList.contains('holding')) restoreHoldBtn(btn);
+        return;
+      }
+      if (st.phase === 'busy') {
+        btn.classList.remove('holding', 'done', 'hold-cancel');
+        btn.classList.add('is-busy');
+        if (lbl) lbl.textContent = st.label || '处理中…';
+      } else if (st.phase === 'done') {
+        ensureHoldCheckIcon(btn);
+        btn.classList.remove('holding', 'is-busy', 'hold-cancel');
+        btn.classList.add('done');
+        if (lbl) lbl.textContent = st.label || '已完成';
+      }
+    });
   }
 
   function markHoldDone(act, viewId, seq) {
@@ -6920,8 +6989,7 @@
     setTimeout(() => {
       if (holdStates.get(act)?.seq === curSeq) {
         holdStates.delete(act);
-        const btn = document.querySelector(`[data-hold-action="${act}"]`);
-        if (btn) restoreHoldBtn(btn);
+        document.querySelectorAll(`[data-hold-action="${CSS.escape(act)}"]`).forEach(restoreHoldBtn);
       }
     }, 1500);
     if (viewId && $(viewId) && act !== 'pull-models' && act !== 'reset-basic') {
@@ -6971,8 +7039,7 @@
       burstSparks(rect.left + rect.width / 2, rect.top + rect.height / 2);
       const failHold = (errMsg) => {
         if (holdStates.get(act)?.seq === seq) holdStates.delete(act);
-        const curBtn = document.querySelector(`[data-hold-action="${act}"]`);
-        if (curBtn) restoreHoldBtn(curBtn);
+        document.querySelectorAll(`[data-hold-action="${CSS.escape(act)}"]`).forEach(restoreHoldBtn);
         sonner(errMsg, 'error');
       };
       if (act.startsWith('run-task:')) {
@@ -7023,22 +7090,28 @@
           sonner(`模型目录已同步 · ${MODELS.length} 个模型${res.fetched_live ? ` (拉取 ${res.fetched_live})` : ''}`);
         }).catch(err => failHold(err.message || '模型目录刷新受限'));
       } else if (act === 'reset-basic') {
-        state.settings.threshold = 100; state.settings.refreshHours = 12; state.settings.dailyTasks = true;
-        state.settings.maxBodyMb = 16; state.settings.maxConcurrent = 4; state.settings.minDiskFreeGb = 1; state.settings.queueTimeoutSec = 60; state.settings.stickySessionHours = 12;
-        state.settings.autoFailoverRetries = 2; state.settings.logRetentionDays = 1; state.settings.lockSearchInputs = false; state.lockSearchInputs = false;
-        state.settings.soft_cooldown = true; state.settings.autoRepairContext = true; state.settings.starvedRescue = true; state.settings.logging_enabled = true;
-        captureSettingsBaseline();
+        const defaults = {
+          threshold: 100, refreshHours: 12, dailyTasks: true,
+          maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
+          autoFailoverRetries: 2, logRetentionDays: 1, lockSearchInputs: false,
+          soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
+        };
+        const commitLocal = () => {
+          Object.assign(state.settings, defaults);
+          state.lockSearchInputs = false;
+          captureSettingsBaseline();
+          renderSettings();
+          markHoldDone(act, 'view-settings', seq);
+          sonner('设置已恢复默认并持久化');
+        };
         if (window.WB_BRIDGE?.isLive) {
-          window.WB_BRIDGE.saveSettings({
-            threshold: 100, refreshHours: 12, dailyTasks: true,
-            maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
-            autoFailoverRetries: 2, logRetentionDays: 1, lockSearchInputs: false,
-            soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
-          }).catch(err => sonner(err.message || '恢复默认落盘失败', 'error'));
+          window.WB_BRIDGE.saveSettings(defaults)
+            .then(() => Promise.resolve(persistPreferences()))
+            .then(commitLocal)
+            .catch(err => failHold(err.message || '恢复默认落盘失败'));
+        } else {
+          commitLocal();
         }
-        renderSettings();
-        markHoldDone(act, 'view-settings', seq);
-        sonner('设置已恢复默认并持久化');
       }
     }, 400);
   });
@@ -7162,6 +7235,7 @@
     });
   };
   const openLogin = () => {
+    stopRoutingEngine(true);
     const ov = $('login-overlay');
     if ($('login-hud-host')) $('login-hud-host').textContent = location.host || 'localhost';
     ov.classList.remove('splitting');
@@ -7408,9 +7482,13 @@
           const liveEvs = filterFreshLiveRoutingEvents(ov.routing.recent, state.rtActiveCount);
           if (!liveEvs.length && state.rtActiveCount === 0) {
             clearRoutingStageIfIdle();
+          } else if (state.rtActiveCount === 0 || state.rtFeed.length === 0) {
+            if (liveEvs.length) {
+              state.rtFeed = liveEvs.slice(0, MAX_RT_COL_ITEMS).map(formatRoutingRow);
+              syncRoutingEntitiesFromEvents(liveEvs, state.page === 'overview' && state.ovTab === 'core');
+            }
+            syncRoutingIdleState();
           } else {
-            state.rtFeed = liveEvs.slice(0, MAX_RT_COL_ITEMS).map(formatRoutingRow);
-            syncRoutingEntitiesFromEvents(liveEvs, state.page === 'overview' && state.ovTab === 'core');
             syncRoutingIdleState();
           }
         } else {
@@ -7457,6 +7535,18 @@
         });
       }
 
+      if (Array.isArray(snap.egress?.subscriptions)) {
+        SUB_DETAILS.length = 0;
+        SUB_LINKS.length = 0;
+        SUB_LINKS.push({ id: 'all', name: '全部订阅' });
+        snap.egress.subscriptions.forEach(s => {
+          SUB_DETAILS.push(s);
+          SUB_LINKS.push({ id: s.id, name: `${s.name} (${s.node_count ?? 0})` });
+        });
+        if (state.nodeSub !== 'all' && !SUB_LINKS.some(x => x.id === state.nodeSub)) {
+          state.nodeSub = 'all';
+        }
+      }
       if (snap.egress?.nodes && Array.isArray(snap.egress.nodes)) {
         ALL_NODES.length = 0;
         snap.egress.nodes.forEach(n => {
@@ -7466,7 +7556,13 @@
       if (snap.models?.models && Array.isArray(snap.models.models)) {
         MODELS.length = 0;
         snap.models.models.forEach(m => {
-          MODELS.push({ id: m.id, name: m.name || m.id, realm: m.realm || 'CN', tier: m.tier || 'Auto', ctx: m.ctx || '—', out: m.out || '—', ttft: m.ttft || 0, color: m.color || '#6b9bd2', trend: Array.isArray(m.trend) && m.trend.length ? m.trend : [m.ttft || 0], synced: m.synced || '', request_count: Number(m.request_count || 0) });
+          MODELS.push({
+            id: m.id, name: m.name || m.id, realm: m.realm || 'CN', tier: m.tier || 'Auto',
+            ctx: m.ctx || '—', out: m.out || '—', ttft: m.ttft || 0, color: m.color || '#6b9bd2',
+            trend: Array.isArray(m.trend) && m.trend.length ? m.trend : [m.ttft || 0],
+            synced: m.synced || '', request_count: Number(m.request_count || 0),
+            hourly_ttft_24h: Array.isArray(m.hourly_ttft_24h) ? m.hourly_ttft_24h : []
+          });
         });
         MODELS.sort((a, b) => (b.request_count - a.request_count) || ((b.ttft > 0) - (a.ttft > 0)));
       }
@@ -7481,6 +7577,44 @@
 
       // Silent in-place refresh for current page (never interrupts typing/open drawers)
       const isTyping = !!document.activeElement?.matches?.('input, textarea, select');
+      if (snap.settings && snap.settings.threshold != null && !state.settingsDirty && !isTyping) {
+        const st = snap.settings;
+        state.settings.threshold = st.threshold;
+        state.settings.refreshHours = st.refreshHours ?? state.settings.refreshHours;
+        state.settings.dailyTasks = st.dailyTasks ?? state.settings.dailyTasks;
+        state.settings.maxBodyMb = st.maxBodyMb ?? state.settings.maxBodyMb;
+        state.settings.maxConcurrent = st.maxConcurrent ?? state.settings.maxConcurrent;
+        state.settings.minDiskFreeGb = st.minDiskFreeGb ?? state.settings.minDiskFreeGb;
+        state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
+        state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
+        if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
+        if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));
+        if (typeof st.lockSearchInputs === 'boolean') {
+          state.settings.lockSearchInputs = st.lockSearchInputs;
+          state.lockSearchInputs = st.lockSearchInputs;
+        }
+        state.settings.soft_cooldown = true;
+        state.settings.autoRepairContext = true;
+        if (st.starvedRescue != null) state.settings.starvedRescue = !!st.starvedRescue;
+        if (st.logging_enabled != null) state.settings.logging_enabled = !!st.logging_enabled;
+        captureSettingsBaseline();
+      }
+      if (snap.pairing && snap.pairing.spki) {
+        const pr = snap.pairing;
+        state.settings.spki = pr.spki;
+        state.settings.endpoint = pr.endpoint || state.settings.endpoint;
+        state.settings.autoEndpointUrl = pr.auto_endpoint || state.settings.autoEndpointUrl;
+        if (pr.pair_code) state.settings.pairCode = pr.pair_code;
+        if (Array.isArray(pr.devices)) {
+          state.settings.devices = pr.devices.map(d => ({
+            id: d.id,
+            name: d.name,
+            platform: d.platform || 'Android',
+            maskedIp: d.masked_ip || '127.0.*.*',
+            lastSeen: d.last_seen ? new Date(d.last_seen).toLocaleString('zh-CN', { hour12: false }).slice(5, 16) : '刚刚'
+          }));
+        }
+      }
       if (snap.maintenance) {
         if (typeof snap.maintenance.paused === 'boolean') state.maintMeta.paused = snap.maintenance.paused;
         if (typeof snap.maintenance.night_window_active === 'boolean') state.maintMeta.night_window_active = snap.maintenance.night_window_active;
@@ -7581,17 +7715,46 @@
         setTxtDiff('ov-inp-tok', fmtTok(inpTok));
         setTxtDiff('ov-hit-tok', fmtTok(hitTok));
         setTxtDiff('ov-cache-pts', fmtOverviewSpentPts());
+        const volTb = $('ov-vol-tbody');
+        if (volTb && ov.usage) {
+          const bks = (USAGE_SETS[state.ovVolRange] || USAGE_SETS['24H'])?.buckets || [];
+          const maxB = Math.max(1, ...bks.map(b => Number(b[1] || 0)));
+          const nextVolHtml = bks.length ? bks.map(([slot, sum, ok, fail]) => `
+              <tr>
+                <td class="mono muted">${slot}</td>
+                <td><div class="stacked-meter thin"><span class="sm-seg" style="width:${(ok / maxB * 100).toFixed(1)}%;background:var(--accent)"></span>${fail ? `<span class="sm-seg" style="width:${(fail / maxB * 100).toFixed(1)}%;background:var(--err)"></span>` : ''}</div></td>
+                <td class="mono"><b>${sum}</b></td>
+                <td class="mono green">${ok}</td>
+                <td class="mono ${fail ? 'red' : 'muted'}">${fail}</td>
+              </tr>
+            `).join('') : '<tr><td colspan="5" class="muted" style="text-align:center;padding:18px 0">暂无分布统计</td></tr>';
+          if (volTb.dataset.sig !== nextVolHtml) {
+            volTb.dataset.sig = nextVolHtml;
+            volTb.innerHTML = nextVolHtml;
+          }
+        }
       } else if (state.page === 'tasks') {
         updateTasksLiveInPlace(true);
       } else if (state.page === 'people' && !isTyping) {
         const t = totals();
         setTxtDiff('people-avail-chip', `${t.available}/${state.accounts.length}`);
         setTxtDiff('people-credit-chip', `已知积分 ${fmtTotalCredit(t.credit)}`);
+        setTxtDiff('people-all-btn', `全部 ${state.accounts.length}`);
+        setTxtDiff('people-issue-btn', `需关注 ${state.accounts.length - t.available}`);
+        setTxtDiff('people-ok-btn', `正常 ${t.available}`);
         const nextSig = computeAccSig();
         if (nextSig !== lastAccSig) {
           renderPeople(true, true);
         }
       } else if (state.page === 'exit' && !isTyping && snap.egress) {
+        const pillWrap = document.querySelector('#view-exit .sub-link-pills');
+        if (pillWrap && Array.isArray(snap.egress.subscriptions)) {
+          const nextPills = SUB_LINKS.map(s => `<button type="button" class="s-chip ${state.nodeSub === s.id ? 'on' : ''}" data-node-sub="${esc(s.id)}">${icon('link', 13)}${esc(s.name)}</button>`).join('');
+          if (pillWrap.dataset.sig !== nextPills) {
+            pillWrap.dataset.sig = nextPills;
+            pillWrap.innerHTML = nextPills;
+          }
+        }
         if (computeExitSig() !== lastExitSig) {
           renderExit(true, true);
         }

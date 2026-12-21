@@ -67,6 +67,7 @@ impl SseDecoder {
         if self.failed {
             return Err(SseError::Poisoned);
         }
+        const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
         self.pending.extend_from_slice(chunk);
         let mut events = Vec::new();
         let mut start = self.line_start;
@@ -104,11 +105,19 @@ impl SseDecoder {
                 _ => {
                     self.saw_cr = false;
                     index += 1;
+                    if index - start > MAX_SSE_LINE_BYTES {
+                        self.failed = true;
+                        return Err(SseError::StreamLimitExceeded);
+                    }
                 }
             }
         }
         if start > 0 {
             self.pending.drain(..start);
+        }
+        if self.pending.len() > MAX_SSE_LINE_BYTES {
+            self.failed = true;
+            return Err(SseError::StreamLimitExceeded);
         }
         self.line_start = 0;
         Ok(events)
@@ -170,7 +179,15 @@ impl SseDecoder {
         let (field, raw_value) = line.split_once(':').unwrap_or((line, ""));
         let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
         match field {
-            "data" => self.data.push(value.to_owned()),
+            "data" => {
+                const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+                let cur: usize = self.data.iter().map(String::len).sum();
+                if cur.saturating_add(value.len()).saturating_add(1) > MAX_SSE_EVENT_BYTES {
+                    self.failed = true;
+                    return Err(SseError::StreamLimitExceeded);
+                }
+                self.data.push(value.to_owned());
+            }
             "event" => self.event_type = Some(value.to_owned()),
             "id" if !value.contains('\0') => self.event_id = Some(value.to_owned()),
             "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {

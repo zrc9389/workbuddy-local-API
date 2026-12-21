@@ -37,7 +37,8 @@
     } catch (fetchErr) {
       if (timer) clearTimeout(timer);
       if (fetchErr && fetchErr.name === 'AbortError') {
-        const te = new Error('认证或接口请求超时，请检查网关连接');
+        const isAuth = String(path || '').startsWith('/auth/');
+        const te = new Error(isAuth ? '认证请求超时，请检查网关连接' : `接口请求超时（${path}），请稍后重试`);
         te.isTimeout = true;
         throw te;
       }
@@ -128,7 +129,7 @@
       return { overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7, preferences };
     },
     async refreshSnapshot() {
-      return api('/panel/api/refresh', { method: 'POST', body: {} });
+      return api('/panel/api/refresh', { method: 'POST', body: {}, timeoutMs: 45000 });
     },
     async pollLive(page) {
       const jobs = [
@@ -153,20 +154,23 @@
         )
       );
       if (authExpired) return { __authExpired: true };
-      return Object.fromEntries(entries);
+      const out = Object.fromEntries(entries);
+      if (out.settings && out.settings.revision != null) settingsRevision = out.settings.revision;
+      if (out.pairing && out.pairing.revision != null) pairingRevision = out.pairing.revision;
+      return out;
     },
     async importAccountsBatch(items) {
       return api('/panel/api/accounts/import', { method: 'POST', body: { accounts: items } });
     },
     async refreshAccountCredits(uid) {
-      return api(`/panel/api/accounts/${encodeURIComponent(uid)}/refresh`, { method: 'POST', body: {} });
+      return api(`/panel/api/accounts/${encodeURIComponent(uid)}/refresh`, { method: 'POST', body: {}, timeoutMs: 30000 });
     },
     async startOAuth(payload = 'cn_personal') {
       const body = typeof payload === 'string' ? { realm: payload } : payload;
-      return api('/panel/api/login/start', { method: 'POST', body });
+      return api('/panel/api/login/start', { method: 'POST', body, timeoutMs: 25000 });
     },
     async pollOAuth(id) {
-      return api(`/panel/api/login/poll?id=${encodeURIComponent(id)}`);
+      return api(`/panel/api/login/poll?id=${encodeURIComponent(id)}`, { timeoutMs: 25000 });
     },
     async testNode(id) {
       return api(`/panel/api/egress/nodes/${encodeURIComponent(id)}/test`, { method: 'POST', body: {}, timeoutMs: 25000 });
@@ -179,7 +183,7 @@
       });
     },
     async addSubscription(payload) {
-      return api('/panel/api/egress/subscriptions', { method: 'POST', body: payload });
+      return api('/panel/api/egress/subscriptions', { method: 'POST', body: payload, timeoutMs: 45000 });
     },
     async updateSubscription(id, patch, rev) {
       return api(`/panel/api/egress/subscriptions/${encodeURIComponent(id)}`, {
@@ -195,7 +199,7 @@
       });
     },
     async refreshSubscription(id) {
-      return api(`/panel/api/egress/subscriptions/${encodeURIComponent(id)}/refresh`, { method: 'POST', body: {} });
+      return api(`/panel/api/egress/subscriptions/${encodeURIComponent(id)}/refresh`, { method: 'POST', body: {}, timeoutMs: 45000 });
     },
     async savePreferences(prefs) {
       const res = await api('/panel/api/preferences', {
@@ -213,10 +217,10 @@
       return api('/panel/api/version');
     },
     async checkVersion() {
-      return api('/panel/api/version/check');
+      return api('/panel/api/version/check', { timeoutMs: 25000 });
     },
     async applyVersionUpdate() {
-      return api('/panel/api/version/update', { method: 'POST', body: {} });
+      return api('/panel/api/version/update', { method: 'POST', body: {}, timeoutMs: 120000 });
     },
     connectRoutingEvents({ onSnapshot, onRouting, onError } = {}) {
       if (typeof EventSource === 'undefined') return { close() {} };
@@ -300,7 +304,7 @@
       });
     },
     async refreshModels() {
-      return api('/panel/api/models/refresh', { method: 'POST', body: {} });
+      return api('/panel/api/models/refresh', { method: 'POST', body: {}, timeoutMs: 45000 });
     },
     async saveSettings(patch) {
       const res = await api('/panel/api/settings', {

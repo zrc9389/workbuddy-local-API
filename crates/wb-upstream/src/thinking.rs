@@ -126,11 +126,14 @@ pub fn is_known_non_reasoning_model(realm: &str, bare: &str) -> bool {
     )
 }
 
-/// DeepSeek 可通过 `thinking: {type: "enabled"|"disabled"}` 开关思维链的系列（排除 v3 非思考与 r1 老纯推理）。
+/// 严格校验 `deepseek` 可切换思维链（`thinking: {"type":"enabled"|"disabled"}`）的系列，
+/// 排除无开关的 `deepseek-v3` 非思考模型与 `deepseek-r1` 老纯推理模型。
 pub fn is_deepseek_toggleable(bare: &str) -> bool {
     let key = bare.trim().to_ascii_lowercase();
     key.starts_with("deepseek")
+        && key != "deepseek-v3"
         && !key.starts_with("deepseek-v3-")
+        && key != "deepseek-r1"
         && !key.starts_with("deepseek-r1-")
 }
 
@@ -393,7 +396,12 @@ fn is_zero_value(v: &Value) -> bool {
 
 /// 谨慎剥离模型名中的显式标签后缀（括号档位、`:thinking`、`:nothinking`、`-nothinking`、`-no-thinking`）。
 /// 绝不破坏 `kimi-k2-thinking` 等真实上游模型 ID。
-fn strip_model_thinking_suffix(model: &str) -> (String, ThinkingIntent) {
+pub fn strip_model_thinking_suffix(model: &str) -> (String, bool) {
+    let (base, intent) = parse_model_thinking_suffix(model);
+    (base, intent != ThinkingIntent::Unset)
+}
+
+fn parse_model_thinking_suffix(model: &str) -> (String, ThinkingIntent) {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         return (String::new(), ThinkingIntent::Unset);
@@ -514,7 +522,7 @@ pub fn normalize_thinking_with_caps(
     let mut suffix_intent = ThinkingIntent::Unset;
     if let Some(raw_model) = obj.get("model").and_then(Value::as_str).map(str::to_owned) {
         let (prefix_opt, bare_raw) = split_realm_prefix(&raw_model);
-        let (stripped_bare, parsed_suffix) = strip_model_thinking_suffix(bare_raw);
+        let (stripped_bare, parsed_suffix) = parse_model_thinking_suffix(bare_raw);
         if parsed_suffix != ThinkingIntent::Unset && stripped_bare != bare_raw {
             suffix_intent = parsed_suffix;
             let rebuilt = match prefix_opt {
@@ -720,6 +728,9 @@ pub fn normalize_thinking_with_caps(
         }
     }
 
+    // 所有来源采集完成后统一清除上游不认的 `enable_thinking`，避免与 thinking/reasoning_effort 冲突
+    obj.remove("enable_thinking");
+
     // 清理驼峰双键与布尔 thinking（非合法对象形态）
     obj.remove("reasoningEffort");
     if obj.get("thinking").is_some_and(Value::is_boolean) {
@@ -812,9 +823,19 @@ pub fn normalize_thinking_with_caps(
 
     // 分支 A：明确关闭意图（`off` / `none` / `disabled` / `0` / `false`）
     if is_off_intent {
-        if is_deepseek {
+        if effective_can_disable == Some(false) || caps.only_reasoning {
+            // 明确不支持 off 的思考模型：删除关闭开关，降级到白名单最低可用思考档
+            obj.remove("enable_thinking");
+            obj.remove("thinking");
+            if let Some(lowest) = lowest_non_none_effort(&supported_refs) {
+                obj.insert("reasoning_effort".into(), Value::String(lowest.into()));
+            } else {
+                obj.remove("reasoning_effort");
+            }
+        } else if is_deepseek {
             if let Some(th) = obj.get_mut("thinking").and_then(Value::as_object_mut) {
                 th.insert("type".into(), Value::String("disabled".into()));
+                th.remove("budget_tokens");
             } else {
                 obj.insert("thinking".into(), json!({"type": "disabled"}));
             }
@@ -831,15 +852,7 @@ pub fn normalize_thinking_with_caps(
                 {
                     th.insert("type".into(), Value::String("disabled".into()));
                 }
-            }
-        } else if effective_can_disable == Some(false) || caps.only_reasoning {
-            // 明确不支持 off 的思考模型：删除关闭开关，降级到白名单最低可用思考档
-            obj.remove("enable_thinking");
-            obj.remove("thinking");
-            if let Some(lowest) = lowest_non_none_effort(&supported_refs) {
-                obj.insert("reasoning_effort".into(), Value::String(lowest.into()));
-            } else {
-                obj.remove("reasoning_effort");
+                th.remove("budget_tokens");
             }
         } else {
             // canDisableThinking=true（非 none 词表）或未知新模型：绝不发 "none"/"off"
@@ -852,6 +865,7 @@ pub fn normalize_thinking_with_caps(
                 {
                     th.insert("type".into(), Value::String("disabled".into()));
                 }
+                th.remove("budget_tokens");
             }
         }
     } else if !supported_refs.is_empty() {
@@ -929,18 +943,20 @@ pub fn normalize_thinking_with_caps(
         }
     }
 
-    if is_deepseek {
-        backfill_deepseek_reasoning_content(obj);
+    let is_ds_r1 = bare_owned.to_ascii_lowercase().starts_with("deepseek-r1");
+    if is_deepseek || is_ds_r1 {
+        backfill_deepseek_reasoning_content(obj, is_ds_r1);
     }
 }
 
-fn backfill_deepseek_reasoning_content(obj: &mut Map<String, Value>) {
-    let thinking_enabled = obj
-        .get("thinking")
-        .and_then(Value::as_object)
-        .and_then(|t| t.get("type"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("enabled"));
+fn backfill_deepseek_reasoning_content(obj: &mut Map<String, Value>, always_reasoning: bool) {
+    let thinking_enabled = always_reasoning
+        || obj
+            .get("thinking")
+            .and_then(Value::as_object)
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("enabled"));
     let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
@@ -948,7 +964,9 @@ fn backfill_deepseek_reasoning_content(obj: &mut Map<String, Value>) {
         m.get("reasoning")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty())
-            || m.get("reasoning_content").is_some()
+            || m.get("reasoning_content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
     });
     if !thinking_enabled && !has_trace {
         return;
@@ -1215,5 +1233,32 @@ mod tests {
         let mut body3 = json!({"model": "hunyuan-new-1", "reasoning_effort": "xhigh"});
         normalize_thinking_with_caps(&mut body3, "cn", &caps_single);
         assert_eq!(body3["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn r24_enable_thinking_null_reasoning_and_deepseek_r1_guards() {
+        let mut r1 = json!({
+            "model": "deepseek-r1",
+            "reasoning_effort": "off",
+            "enable_thinking": false,
+            "messages": [
+                {"role": "assistant", "reasoning_content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+            ]
+        });
+        normalize_thinking_with_caps(&mut r1, "cn", &ModelThinkingCaps::default());
+        assert!(r1.get("enable_thinking").is_none());
+        assert_ne!(r1.pointer("/thinking/type").and_then(Value::as_str), Some("disabled"));
+        assert!(r1["messages"][0].get("reasoning_content").and_then(Value::as_str).is_some());
+
+        let mut ds_off = json!({
+            "model": "deepseek-v4.1-flash",
+            "enable_thinking": false,
+            "thinking": {"type": "enabled", "budget_tokens": 2048}
+        });
+        normalize_thinking_with_caps(&mut ds_off, "cn", &ModelThinkingCaps::default());
+        assert!(ds_off.get("enable_thinking").is_none());
+        assert_eq!(ds_off["thinking"]["type"], "disabled");
+        assert!(ds_off["thinking"].get("budget_tokens").is_none());
     }
 }

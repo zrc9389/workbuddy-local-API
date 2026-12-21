@@ -49,7 +49,39 @@ mod integration_tests {
 
     #[tokio::test]
     async fn control_plane_auth_csrf_revision_409_token_403_and_zero_upstream_refresh() {
-        let (dir, state) = test_state();
+        let (dir, base) = test_state();
+        let state = std::sync::Arc::new(AppState {
+            data_dir: base.data_dir.clone(),
+            web_dir: base.web_dir.clone(),
+            started_at: base.started_at,
+            store: base.store.clone(),
+            creds: base.creds.clone(),
+            egress: base.egress.clone(),
+            egress_guard: base.egress_guard.clone(),
+            spool: base.spool.clone(),
+            auth: base.auth.clone(),
+            pairing: base.pairing.clone(),
+            sysmon: base.sysmon.clone(),
+            mobile_tls: base.mobile_tls.clone(),
+            runtime: base.runtime.clone(),
+            routing_tx: base.routing_tx.clone(),
+            mobile_revoke_tx: base.mobile_revoke_tx.clone(),
+            gateway_sem: parking_lot::RwLock::new(base.gateway_sem.read().clone()),
+            auth_sem: base.auth_sem.clone(),
+            upstream: base.upstream.clone(),
+            no_auto_upstream: base.no_auto_upstream.clone(),
+            panel_upstream_calls: std::sync::atomic::AtomicU64::new(0),
+            local_gateway_echo: true,
+            binary_sha256: base.binary_sha256.clone(),
+            restart_requested: base.restart_requested.clone(),
+            shutdown_notify: base.shutdown_notify.clone(),
+            verified_update: base.verified_update.clone(),
+            egress_probe: base.egress_probe.clone(),
+            conversations: base.conversations.clone(),
+            harness_steps: base.harness_steps.clone(),
+            thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            persist_lock: parking_lot::Mutex::new(()),
+        });
         let app = build_main_router(state.clone());
 
         // 1. Unauthenticated overview returns 401
@@ -573,6 +605,7 @@ mod integration_tests {
             conversations: base.conversations.clone(),
             harness_steps: base.harness_steps.clone(),
             thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            persist_lock: parking_lot::Mutex::new(()),
         });
         let app = build_main_router(state);
 
@@ -1390,6 +1423,7 @@ mod integration_tests {
             conversations: base.conversations.clone(),
             harness_steps: base.harness_steps.clone(),
             thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            persist_lock: parking_lot::Mutex::new(()),
         });
         {
             let mut rt = state.runtime.write();

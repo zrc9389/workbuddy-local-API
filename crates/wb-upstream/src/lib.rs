@@ -28,6 +28,7 @@ pub use thinking::{
     is_deepseek_toggleable, is_known_non_reasoning_model, is_thinking_param_rejected_400,
     normalize_deepseek_thinking_and_backfill, normalize_thinking_and_effort,
     normalize_thinking_with_caps, static_can_disable_thinking, static_effort_cap,
+    strip_model_thinking_suffix,
 };
 
 pub use fingerprint::{

@@ -354,10 +354,12 @@ fn replace_injected_identity(input: &str) -> String {
 
         // 在 after_prefix 之后最多 60 个非 '.' / '\n' 字符内寻找 "identity"
         let mut count1 = 0usize;
+        let in_bytes = input.as_bytes();
         for (rel, ch) in input[after_prefix..].char_indices() {
             let pos = after_prefix + rel;
-            if pos + IDENT_WORD.len() <= input.len()
-                && input[pos..pos + IDENT_WORD.len()].eq_ignore_ascii_case(IDENT_WORD)
+            if in_bytes
+                .get(pos..pos + IDENT_WORD.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(IDENT_WORD.as_bytes()))
             {
                 let after_ident = pos + IDENT_WORD.len();
                 // 在 after_ident 之后最多 60 个非 '.' / '\n' 字符内寻找 ",\s*identify yourself as\s+[^.\n]{1,80}\."
@@ -370,8 +372,9 @@ fn replace_injected_identity(input: &str) -> String {
                         while p < bytes.len() && is_re2_space(bytes[p]) {
                             p += 1;
                         }
-                        if p + PHRASE.len() <= bytes.len()
-                            && input[p..p + PHRASE.len()].eq_ignore_ascii_case(PHRASE)
+                        if bytes
+                            .get(p..p + PHRASE.len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(PHRASE.as_bytes()))
                         {
                             let mut q = p + PHRASE.len();
                             let ws_start = q;
@@ -445,15 +448,20 @@ fn strip_model_identity_tags(input: &str) -> String {
     let mut changed = false;
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            let rest = &input[i..];
-            if rest.len() >= OPEN_TAG.len() && rest[..OPEN_TAG.len()].eq_ignore_ascii_case(OPEN_TAG) {
+            if bytes
+                .get(i..i + OPEN_TAG.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(OPEN_TAG.as_bytes()))
+            {
                 out.push_str(&input[cursor..i]);
                 i += OPEN_TAG.len();
                 cursor = i;
                 changed = true;
                 continue;
             }
-            if rest.len() >= CLOSE_TAG.len() && rest[..CLOSE_TAG.len()].eq_ignore_ascii_case(CLOSE_TAG) {
+            if bytes
+                .get(i..i + CLOSE_TAG.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(CLOSE_TAG.as_bytes()))
+            {
                 out.push_str(&input[cursor..i]);
                 i += CLOSE_TAG.len();
                 cursor = i;
@@ -477,8 +485,9 @@ fn match_identity_tail(input: &str, pos: usize) -> Option<usize> {
     let mut n_starts = 1usize;
     // 尝试跳过可选角色词
     for role in IDENTITY_ROLES {
-        if pos + role.len() <= bytes.len()
-            && input[pos..pos + role.len()].eq_ignore_ascii_case(role)
+        if bytes
+            .get(pos..pos + role.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(role.as_bytes()))
         {
             starts[1] = pos + role.len();
             n_starts = 2;
@@ -492,8 +501,9 @@ fn match_identity_tail(input: &str, pos: usize) -> Option<usize> {
             p += 1;
         }
         for verb in IDENTITY_VERBS {
-            if p + verb.len() <= bytes.len()
-                && input[p..p + verb.len()].eq_ignore_ascii_case(verb)
+            if bytes
+                .get(p..p + verb.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(verb.as_bytes()))
             {
                 let mut q = p + verb.len();
                 while q < bytes.len() && bytes[q] != b'\n' {
@@ -518,8 +528,10 @@ fn match_identity_tail(input: &str, pos: usize) -> Option<usize> {
 fn match_identity_sentence_at(input: &str, start: usize) -> Option<(usize, &str)> {
     const PREFIX: &str = "you are";
     let bytes = input.as_bytes();
-    if start + PREFIX.len() >= bytes.len()
-        || !input[start..start + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    if bytes
+        .get(start..start + PREFIX.len())
+        .is_none_or(|s| !s.eq_ignore_ascii_case(PREFIX.as_bytes()))
+        || start + PREFIX.len() >= bytes.len()
     {
         return None;
     }
@@ -540,7 +552,9 @@ fn match_identity_sentence_at(input: &str, start: usize) -> Option<(usize, &str)
     let mut n_articles = 1usize;
     for art in IDENTITY_ARTICLES {
         if p + art.len() < bytes.len()
-            && input[p..p + art.len()].eq_ignore_ascii_case(art)
+            && bytes
+                .get(p..p + art.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(art.as_bytes()))
             && is_re2_space(bytes[p + art.len()])
         {
             let mut q = p + art.len();
@@ -671,12 +685,29 @@ fn strip_kv_fingerprint_pass(input: &str) -> String {
     let mut i = 0usize;
     let mut changed = false;
     while i < bytes.len() {
-        let rest = &input[i..];
-        let lower_match_hdr = rest.len() >= 27
-            && rest[..27].eq_ignore_ascii_case("x-anthropic-billing-header:");
+        let lower_match_hdr = bytes
+            .get(i..i + 27)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"x-anthropic-billing-header:"));
         if lower_match_hdr {
             let mut j = i + 27;
             while j < bytes.len() && bytes[j] != b';' && bytes[j] != b'\n' {
+                if bytes[j] == b'"' {
+                    if j > i + 27 && bytes[j - 1] == b'=' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j] != b'"' {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if j < bytes.len() {
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    break;
+                }
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b';' {
@@ -690,14 +721,36 @@ fn strip_kv_fingerprint_pass(input: &str) -> String {
             continue;
         }
         let at_word_start = i == 0 || !is_re2_word(bytes[i - 1]);
-        if at_word_start && rest.len() >= 4 && rest[..3].eq_ignore_ascii_case("cc_") {
+        if at_word_start
+            && i + 4 <= bytes.len()
+            && bytes
+                .get(i..i + 3)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"cc_"))
+        {
             let mut k = i + 3;
             while k < bytes.len() && is_re2_word(bytes[k]) {
                 k += 1;
             }
             if k > i + 3 && k < bytes.len() && bytes[k] == b'=' {
                 let mut j = k + 1;
-                while j < bytes.len() && bytes[j] != b';' && bytes[j] != b'\n' {
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j] != b'"' {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if j < bytes.len() {
+                        j += 1;
+                    }
+                }
+                while j < bytes.len()
+                    && bytes[j] != b';'
+                    && bytes[j] != b'\n'
+                    && bytes[j] != b'"'
+                {
                     j += 1;
                 }
                 if j < bytes.len() && bytes[j] == b';' {
@@ -711,6 +764,7 @@ fn strip_kv_fingerprint_pass(input: &str) -> String {
                 continue;
             }
         }
+        let rest = &input[i..];
         let ch = rest.chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -796,8 +850,9 @@ pub fn replace_workspace_root_phrase(input: &str) -> String {
                 p += 1;
             }
             if p > after_w1
-                && p + W2.len() <= bytes.len()
-                && input[p..p + W2.len()].eq_ignore_ascii_case(W2)
+                && bytes
+                    .get(p..p + W2.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(W2.as_bytes()))
             {
                 let end = p + W2.len();
                 let right_ok = end == bytes.len() || !is_re2_word(bytes[end]);
@@ -1071,16 +1126,54 @@ pub fn sanitize_messages(val: &mut Value) -> bool {
                     .and_then(Value::as_object_mut)
                     .and_then(|f| f.get_mut("arguments"))
                 {
-                    let cleaned = sanitize_text(args);
-                    if cleaned != *args {
-                        *args = cleaned;
-                        changed = true;
+                    if let Ok(mut parsed) = serde_json::from_str::<Value>(args) {
+                        if sanitize_json_strings_recursive(&mut parsed) {
+                            if let Ok(encoded) = serde_json::to_string(&parsed) {
+                                *args = encoded;
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        let cleaned = sanitize_text(args);
+                        if cleaned != *args {
+                            *args = cleaned;
+                            changed = true;
+                        }
                     }
                 }
             }
         }
     }
     changed
+}
+
+fn sanitize_json_strings_recursive(val: &mut Value) -> bool {
+    match val {
+        Value::String(s) => {
+            let cleaned = sanitize_text(s);
+            if cleaned != *s {
+                *s = cleaned;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(arr) => {
+            let mut changed = false;
+            for item in arr.iter_mut() {
+                changed |= sanitize_json_strings_recursive(item);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for (_k, v) in map.iter_mut() {
+                changed |= sanitize_json_strings_recursive(v);
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 /// 净化 `tools[].function.description`。
@@ -1473,5 +1566,31 @@ mod tests {
                 .contains("Custom rules")
         );
         assert_eq!(v_arr["messages"][1]["content"][1]["text"], "look");
+    }
+
+    #[test]
+    fn sanitize_handles_multibyte_utf8_and_tool_call_arguments_json() {
+        let mut v = serde_json::json!({
+            "messages": [{
+                "role": "assistant",
+                "content": "中文前缀 🚀 Code 11128 x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; 保留\"cc_entrypoint=literal\"",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "run",
+                        "arguments": "{\"cmd\":\"You are Claude Code, Anthropic's official CLI for Claude.\",\"note\":\"你好世界\"}"
+                    }
+                }]
+            }]
+        });
+        sanitize_value(&mut v);
+        let content = v["messages"][0]["content"].as_str().unwrap();
+        assert!(content.contains("中文前缀"));
+        assert!(content.contains("11-128"));
+        let args = v["messages"][0]["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(args).unwrap();
+        assert_eq!(parsed["note"], "你好世界");
+        assert!(parsed["cmd"].as_str().unwrap().contains("official CLI tool for Claude"));
     }
 }

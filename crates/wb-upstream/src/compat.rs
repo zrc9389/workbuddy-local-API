@@ -16,17 +16,17 @@ pub enum ExplicitRealm {
     Global,
 }
 
-/// 解析模型名中的 `cn:` / `global:` 显式前缀，返回 `(Option<ExplicitRealm>, bare_model)`。
+/// 解析模型名中的 `cn:` / `global:` / `intl:` 显式前缀（大小写无关），返回 `(Option<ExplicitRealm>, bare_model)`。
 pub fn split_realm_prefix(model: &str) -> (Option<ExplicitRealm>, &str) {
     let trimmed = model.trim();
-    if let Some(rest) = trimmed.strip_prefix("cn:").or_else(|| trimmed.strip_prefix("CN:")) {
-        return (Some(ExplicitRealm::Cn), rest.trim());
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("global:")
-        .or_else(|| trimmed.strip_prefix("GLOBAL:"))
-    {
-        return (Some(ExplicitRealm::Global), rest.trim());
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let pl = prefix.trim().to_ascii_lowercase();
+        if pl == "cn" {
+            return (Some(ExplicitRealm::Cn), rest.trim());
+        }
+        if pl == "global" || pl == "intl" {
+            return (Some(ExplicitRealm::Global), rest.trim());
+        }
     }
     (None, trimmed)
 }
@@ -343,7 +343,20 @@ fn repack_tool_result_blocks(messages: Vec<Value>) -> Vec<Value> {
                 i += 1;
                 continue;
             }
-            if results.is_empty() || has_non_empty_tool_calls(&messages[i]) {
+            if results.is_empty() {
+                let has_later_match = messages[i..]
+                    .iter()
+                    .take_while(|m| !has_non_empty_tool_calls(m))
+                    .any(|m| {
+                        m.get("role").and_then(Value::as_str) == Some("tool")
+                            && m.get("tool_call_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| want.contains(id))
+                    });
+                if !has_later_match {
+                    break;
+                }
+            } else if has_non_empty_tool_calls(&messages[i]) {
                 break;
             }
             between.push(messages[i].clone());
@@ -418,6 +431,23 @@ fn cleanup_orphan_tool_calls(messages: Vec<Value>) -> Vec<Value> {
                     });
                     if tcs.is_empty() {
                         obj.remove("tool_calls");
+                        let has_reasoning = obj
+                            .get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                            || obj
+                                .get("reasoning")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty());
+                        let is_empty_content = match obj.get("content") {
+                            None | Some(Value::Null) => true,
+                            Some(Value::String(s)) => s.is_empty(),
+                            Some(Value::Array(a)) => a.is_empty(),
+                            _ => false,
+                        };
+                        if is_empty_content && !has_reasoning {
+                            continue;
+                        }
                     }
                 }
             }
@@ -446,6 +476,12 @@ pub fn normalize_tool_choice(payload: &mut Value) {
         "any" => Some(Value::String("required".into())),
         "none" => Some(Value::String("none".into())),
         "tool" => tc_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| json!({"type": "function", "function": {"name": name}})),
+        "function" if !tc_obj.contains_key("function") => tc_obj
             .get("name")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -708,7 +744,12 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
     };
     if let Some(reasoning) = obj.remove("reasoning") {
         if !obj.contains_key("reasoning_effort") && !obj.contains_key("reasoningEffort") {
-            if let Some(eff) = reasoning.get("effort") {
+            let eff_valid = reasoning.get("effort").filter(|v| match v {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                _ => true,
+            });
+            if let Some(eff) = eff_valid {
                 obj.insert("reasoning_effort".into(), eff.clone());
             } else if reasoning.get("enabled").and_then(Value::as_bool) == Some(false) {
                 obj.insert("reasoning_effort".into(), Value::String("none".into()));
@@ -730,7 +771,7 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
         }
     }
     if let Some(max_out) = obj.remove("max_output_tokens") {
-        if !obj.contains_key("max_tokens") {
+        if obj.get("max_tokens").is_none_or(Value::is_null) {
             if let Some(n) = max_out.as_i64().filter(|&n| n > 0) {
                 obj.insert("max_tokens".into(), Value::from(n));
             }
@@ -815,6 +856,9 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
                         "content": content
                     }));
                 }
+                Some("reasoning") if !iobj.contains_key("role") => {
+                    // Responses API 独立 reasoning 回显项不含 role，不可直接透传为 Chat message
+                }
                 _ => {
                     let mut cloned = iobj.clone();
                     if let Some(Value::Array(parts)) = cloned.get_mut("content") {
@@ -898,7 +942,7 @@ pub fn ensure_min_output_budget(payload: &mut Value, catalog_max_out: Option<i64
         return;
     };
     let cap = catalog_max_out.filter(|&c| c > 0);
-    if !obj.contains_key("max_tokens") {
+    if obj.get("max_tokens").is_none_or(Value::is_null) {
         if let Some(c) = cap {
             obj.insert("max_tokens".into(), Value::from(c));
         }
@@ -963,6 +1007,7 @@ pub fn force_disable_thinking_for_starved_rescue(payload: &mut Value) -> bool {
     obj.insert("thinking".into(), json!({"type": "disabled"}));
     obj.remove("reasoning_effort");
     obj.remove("reasoningEffort");
+    obj.remove("enable_thinking");
     if let Some(cur) = obj.get("max_tokens").and_then(Value::as_i64) {
         if (16..4096).contains(&cur) {
             obj.insert("max_tokens".into(), Value::from(4096));

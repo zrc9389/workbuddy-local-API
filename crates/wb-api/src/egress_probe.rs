@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     net::IpAddr,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -120,10 +120,19 @@ impl EgressProbeService {
             return None;
         }
         let checked = entry.result.checked_at?;
-        if (now - checked).num_seconds() > PROBE_CACHE_TTL_SECS {
+        let ttl = if entry.result.status == "error" {
+            30
+        } else {
+            PROBE_CACHE_TTL_SECS
+        };
+        if (now - checked).num_seconds() > ttl {
             return None;
         }
         Some(entry.result.clone())
+    }
+
+    pub fn invalidate(&self, uid: &str) {
+        self.cache.lock().remove(uid);
     }
 
     pub fn store_result(&self, uid: &str, proxy_uri: &str, res: EgressProbeResult) {
@@ -428,7 +437,7 @@ pub async fn probe_public_ip_via_tunnel(uri: &str, total_timeout: Duration) -> R
             .connect(sni, raw)
             .await
             .map_err(|e| format!("TLS 握手失败: {e}"))?;
-        let req = "GET /?format=json HTTP/1.1\r\nHost: api.ipify.org\r\nUser-Agent: WorkBuddy-EgressProbe/4.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+        let req = "GET /?format=json HTTP/1.0\r\nHost: api.ipify.org\r\nUser-Agent: WorkBuddy-EgressProbe/4.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
         tls.write_all(req.as_bytes())
             .await
             .map_err(|e| format!("发送探测请求失败: {e}"))?;
@@ -481,32 +490,37 @@ pub async fn probe_public_ip_via_tunnel(uri: &str, total_timeout: Duration) -> R
 }
 
 fn build_probe_tls_config() -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    for path in [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/ca-bundle.pem",
-        "/etc/ssl/cert.pem",
-    ] {
-        if let Ok(file) = File::open(path) {
-            let mut reader = std::io::BufReader::new(file);
-            for cert in CertificateDer::pem_reader_iter(&mut reader).flatten() {
-                let _ = roots.add(cert);
+    static CACHED: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            for path in [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/ssl/cert.pem",
+            ] {
+                if let Ok(file) = File::open(path) {
+                    let mut reader = std::io::BufReader::new(file);
+                    for cert in CertificateDer::pem_reader_iter(&mut reader).flatten() {
+                        let _ = roots.add(cert);
+                    }
+                    if !roots.is_empty() {
+                        break;
+                    }
+                }
             }
-            if !roots.is_empty() {
-                break;
-            }
-        }
-    }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-    .with_safe_default_protocol_versions()
-    .expect("valid TLS versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(cfg)
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("valid TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(cfg)
+        })
+        .clone()
 }
 
 pub fn subnet_of_ip(ip_str: &str) -> Option<String> {

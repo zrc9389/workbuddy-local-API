@@ -567,45 +567,46 @@ impl PairingManager {
 
         // Look up by session_id (Rust clients) or pairing_id (Go v3.2.2 / Android APK parity).
         let lookup_key = if let Some(sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if inner.pending.contains_key(sid) {
-                Some(sid.to_string())
-            } else {
-                None
-            }
+            inner
+                .pending
+                .get(sid)
+                .filter(|s| s.client_ip == client_ip)
+                .map(|_| sid.to_string())
         } else if let Some(pid) = req.pairing_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             inner
                 .pending
                 .iter()
-                .filter(|(_, s)| s.pairing_id == pid && s.client_ip == client_ip)
+                .find(|(_, s)| s.pairing_id == pid && s.client_ip == client_ip)
                 .map(|(k, _)| k.clone())
-                .next()
-                .or_else(|| {
-                    inner
-                        .pending
-                        .iter()
-                        .find(|(_, s)| s.pairing_id == pid)
-                        .map(|(k, _)| k.clone())
-                })
         } else {
             return Err((400, "missing pairing_id or session_id".into()));
         };
 
         let Some(key) = lookup_key else {
+            record_pair_failure(&mut inner, client_ip, now);
             return Err((404, "pairing session not found".into()));
         };
         let Some(sess) = inner.pending.remove(&key) else {
             return Err((404, "pairing session not found".into()));
         };
-        if now >= sess.expires_at || sess.client_ip != client_ip {
+        if now >= sess.expires_at {
             record_pair_failure(&mut inner, client_ip, now);
             return Err((401, "pairing session expired or IP changed".into()));
         }
-        let cb_bytes = URL_SAFE_NO_PAD
-            .decode(&req.channel_binding)
-            .map_err(|_| (400, "invalid channel_binding".into()))?;
-        let confirm_bytes = URL_SAFE_NO_PAD
-            .decode(&req.client_confirm)
-            .map_err(|_| (400, "invalid client_confirm".into()))?;
+        let cb_bytes = match URL_SAFE_NO_PAD.decode(&req.channel_binding) {
+            Ok(b) => b,
+            Err(_) => {
+                record_pair_failure(&mut inner, client_ip, now);
+                return Err((400, "invalid channel_binding".into()));
+            }
+        };
+        let confirm_bytes = match URL_SAFE_NO_PAD.decode(&req.client_confirm) {
+            Ok(b) => b,
+            Err(_) => {
+                record_pair_failure(&mut inner, client_ip, now);
+                return Err((400, "invalid client_confirm".into()));
+            }
+        };
         let cb_ok =
             cb_bytes.len() == 32 && bool::from(cb_bytes.as_slice().ct_eq(&sess.channel_binding));
         let mac_ok = confirm_bytes.len() == 32
@@ -740,6 +741,16 @@ fn check_ip_lockout(
 }
 
 fn record_pair_failure(inner: &mut PairingInner, ip: &str, now: DateTime<Utc>) {
+    if inner.ip_fails.len() >= 1024 && !inner.ip_fails.contains_key(ip) {
+        inner
+            .ip_fails
+            .retain(|_, st| st.locked_until.is_some_and(|u| u > now));
+        if inner.ip_fails.len() >= 1024 {
+            if let Some(first_key) = inner.ip_fails.keys().next().cloned() {
+                inner.ip_fails.remove(&first_key);
+            }
+        }
+    }
     let st = inner.ip_fails.entry(ip.to_string()).or_default();
     st.consecutive_fails += 1;
     if st.consecutive_fails >= 3 {
