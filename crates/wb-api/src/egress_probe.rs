@@ -379,52 +379,88 @@ impl EgressProbeService {
 /// 真实经由 `wb-proxy-core` 加密隧道探测节点端到端 HTTP 延迟（ms）。
 /// 覆盖 VLESS/XTLS-REALITY、Hysteria2(QUIC/UDP)、Trojan、SS/SS-2022、VMess、SOCKS5、HTTP CONNECT。
 pub async fn probe_node_via_tunnel(uri: &str) -> Option<u64> {
-    if !wb_proxy_core::is_supported_proxy_uri(uri) {
-        return None;
+    match probe_node_via_tunnel_diag(uri).await {
+        Ok(ms) => Some(ms),
+        Err(reason) => {
+            tracing::debug!(reason = %reason, "node tunnel probe failed");
+            None
+        }
     }
-    let probe_host = std::env::var("WB_PROBE_HOST")
+}
+
+/// 真实隧道测速并返回失败诊断原因（主探针失败自动切换备用 204 探针）。
+pub async fn probe_node_via_tunnel_diag(uri: &str) -> Result<u64, String> {
+    if !wb_proxy_core::is_supported_proxy_uri(uri) {
+        return Err("unsupported_or_redacted_uri".into());
+    }
+    let custom_host = std::env::var("WB_PROBE_HOST")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "connectivitycheck.gstatic.com".to_string());
-    let probe_port: u16 = std::env::var("WB_PROBE_PORT")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let custom_port: u16 = std::env::var("WB_PROBE_PORT")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(80);
-    let probe_path = std::env::var("WB_PROBE_PATH")
+    let custom_path = std::env::var("WB_PROBE_PATH")
         .ok()
         .filter(|s| s.starts_with('/'))
         .unwrap_or_else(|| "/generate_204".to_string());
 
-    let total_timeout = Duration::from_secs(5);
-    let started = Instant::now();
-    let res = timeout(total_timeout, async move {
-        let mut stream =
-            wb_proxy_core::dial_proxy(uri, &probe_host, probe_port, Duration::from_secs(4))
+    let targets: Vec<(String, u16, String)> = if let Some(h) = custom_host {
+        vec![(h, custom_port, custom_path)]
+    } else {
+        vec![
+            ("connectivitycheck.gstatic.com".into(), 80, "/generate_204".into()),
+            ("cp.cloudflare.com".into(), 80, "/generate_204".into()),
+        ]
+    };
+
+    let mut last_err = String::from("timeout");
+    for (idx, (probe_host, probe_port, probe_path)) in targets.into_iter().enumerate() {
+        let dial_secs = if idx == 0 { 5 } else { 4 };
+        let total_secs = if idx == 0 { 7 } else { 6 };
+        let started = Instant::now();
+        let attempt = timeout(Duration::from_secs(total_secs), async {
+            let mut stream =
+                wb_proxy_core::dial_proxy(uri, &probe_host, probe_port, Duration::from_secs(dial_secs))
+                    .await
+                    .map_err(|e| format!("dial:{e}"))?;
+            let req = format!(
+                "GET {probe_path} HTTP/1.1\r\nHost: {probe_host}\r\nUser-Agent: WorkBuddy-Probe/4.0\r\nConnection: close\r\n\r\n"
+            );
+            stream
+                .write_all(req.as_bytes())
                 .await
-                .ok()?;
-        let req = format!(
-            "GET {probe_path} HTTP/1.1\r\nHost: {probe_host}\r\nUser-Agent: WorkBuddy-Probe/4.0\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await.ok()?;
-        stream.flush().await.ok()?;
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        let n = reader.read_line(&mut status_line).await.ok()?;
-        if n == 0 {
-            return None;
+                .map_err(|e| format!("write:{e}"))?;
+            stream.flush().await.map_err(|e| format!("flush:{e}"))?;
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            let n = reader
+                .read_line(&mut status_line)
+                .await
+                .map_err(|e| format!("read:{e}"))?;
+            if n == 0 {
+                return Err("empty_probe_response".to_string());
+            }
+            let code = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if (200..400).contains(&code) {
+                Ok(started.elapsed().as_millis().max(1) as u64)
+            } else {
+                Err(format!("http_{code}"))
+            }
+        })
+        .await;
+        match attempt {
+            Ok(Ok(ms)) => return Ok(ms),
+            Ok(Err(e)) => last_err = e,
+            Err(_) => last_err = format!("probe_timeout_{total_secs}s"),
         }
-        let code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())?;
-        if (200..400).contains(&code) {
-            Some(started.elapsed().as_millis().max(1) as u64)
-        } else {
-            None
-        }
-    })
-    .await;
-    res.ok().flatten()
+    }
+    Err(last_err)
 }
 
 /// 经由 `wb-proxy-core` 隧道 + TLS 1.2/1.3 请求 `api.ipify.org/?format=json` 获取出口公网 IP。

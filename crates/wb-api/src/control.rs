@@ -2531,7 +2531,8 @@ async fn test_all_nodes(
         })
         .map(|n| (n.id.clone(), n.uri.clone()))
         .collect();
-    // Bounded concurrent real-tunnel probe (concurrency 24); skip redacted snapshot nodes so existing VPS latencies are never clobbered.
+    // Bounded concurrent real-tunnel probe (concurrency 10 + 1 retry pass at concurrency 4)
+    // to prevent saturating the 2-core runtime or triggering airport UDP/QUIC burst limits.
     let mut probeable = Vec::new();
     let mut skipped_readonly = 0usize;
     for (id, uri) in nodes {
@@ -2541,20 +2542,54 @@ async fn test_all_nodes(
             skipped_readonly += 1;
         }
     }
-    let sem = Arc::new(tokio::sync::Semaphore::new(24));
+    let sem = Arc::new(tokio::sync::Semaphore::new(10));
     let mut handles = Vec::with_capacity(probeable.len());
     for (id, uri) in probeable {
         let sem = sem.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            let latency = crate::egress_probe::probe_node_via_tunnel(&uri).await;
-            (id, latency)
+            let res = crate::egress_probe::probe_node_via_tunnel_diag(&uri).await;
+            (id, uri, res)
         }));
     }
     let mut results = Vec::with_capacity(handles.len());
+    let mut retry_list = Vec::new();
+    let mut fail_reasons: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for h in handles {
-        if let Ok(r) = h.await {
-            results.push(r);
+        if let Ok((id, uri, res)) = h.await {
+            match res {
+                Ok(ms) => results.push((id, Some(ms))),
+                Err(_) => retry_list.push((id, uri)),
+            }
+        }
+    }
+    let mut retried_recovered = 0usize;
+    if !retry_list.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let retry_sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut r_handles = Vec::with_capacity(retry_list.len());
+        for (id, uri) in retry_list {
+            let retry_sem = retry_sem.clone();
+            r_handles.push(tokio::spawn(async move {
+                let _permit = retry_sem.acquire_owned().await.ok();
+                let res = crate::egress_probe::probe_node_via_tunnel_diag(&uri).await;
+                (id, res)
+            }));
+        }
+        for h in r_handles {
+            if let Ok((id, res)) = h.await {
+                match res {
+                    Ok(ms) => {
+                        retried_recovered += 1;
+                        results.push((id, Some(ms)));
+                    }
+                    Err(reason) => {
+                        let key = reason.split(':').take(2).collect::<Vec<_>>().join(":");
+                        *fail_reasons.entry(key).or_insert(0) += 1;
+                        results.push((id, None));
+                    }
+                }
+            }
         }
     }
     let now = Utc::now();
@@ -2611,12 +2646,22 @@ async fn test_all_nodes(
             } else {
                 format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt}（共 {tested}）")
             };
+            let top_reason = fail_reasons
+                .iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(k, c)| format!("；主要原因：{k} ({c})"))
+                .unwrap_or_default();
+            let retry_note = if retried_recovered > 0 {
+                format!("；复测恢复 {retried_recovered} 个")
+            } else {
+                String::new()
+            };
             rt.push_log(
                 "节点订阅",
                 msg,
                 if ok_cnt == 0 && timeout_cnt > 0 { "告警" } else { "完成" },
                 if ok_cnt == 0 && timeout_cnt > 0 { "s2" } else { "s0" },
-                "已按并发上限 24 执行 TCP 连通性探测；只读脱敏快照节点（端口 0）已自动跳过以保留原 VPS 延迟。",
+                format!("已按并发上限 10（失败节点自动复测 1 次，并发 4）执行真实加密隧道双探针探测；只读脱敏快照节点（端口 0）已自动跳过{retry_note}{top_reason}。"),
                 vec![
                     ("正常".into(), ok_cnt.to_string()),
                     ("超时".into(), timeout_cnt.to_string()),

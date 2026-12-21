@@ -22,8 +22,9 @@ use std::io;
 use std::pin::Pin;
 use std::time::Duration;
 
+use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::time::timeout;
 use url::Url;
 
@@ -114,6 +115,76 @@ pub async fn dial_proxy(
     Ok(Box::pin(stream))
 }
 
+/// Interleaves IPv4/IPv6 addresses and races TCP connects with a 200ms stagger (Happy Eyeballs)
+/// so a single unreachable IPv6/IPv4 record cannot burn the entire `connect_timeout`.
+pub(crate) async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> io::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let resolved: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
+        if resolved.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "cannot resolve proxy host",
+            ));
+        }
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for a in resolved {
+            if a.is_ipv4() {
+                v4.push(a);
+            } else {
+                v6.push(a);
+            }
+        }
+        let mut mixed = Vec::with_capacity(v4.len() + v6.len());
+        let max_len = v4.len().max(v6.len());
+        for i in 0..max_len {
+            if i < v4.len() {
+                mixed.push(v4[i]);
+            }
+            if i < v6.len() {
+                mixed.push(v6[i]);
+            }
+        }
+        mixed.truncate(6);
+        mixed
+    };
+    if addrs.len() == 1 {
+        let tcp = TcpStream::connect(addrs[0]).await?;
+        let _ = tcp.set_nodelay(true);
+        return Ok(tcp);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<TcpStream>>(addrs.len());
+    let mut handles = Vec::with_capacity(addrs.len());
+    for (idx, addr) in addrs.into_iter().enumerate() {
+        let tx = tx.clone();
+        handles.push(tokio::spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis((idx as u64) * 200)).await;
+            }
+            let res = TcpStream::connect(addr).await;
+            let _ = tx.send(res).await;
+        }));
+    }
+    drop(tx);
+    let mut last_err = None;
+    while let Some(res) = rx.recv().await {
+        match res {
+            Ok(tcp) => {
+                for h in handles {
+                    h.abort();
+                }
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "proxy tcp connect failed")))
+}
+
 async fn dial_proxy_inner(
     trimmed: &str,
     target_host: &str,
@@ -122,8 +193,7 @@ async fn dial_proxy_inner(
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("vmess://") {
         let cfg = vmess::parse_vmess_uri(trimmed)?;
-        let tcp = TcpStream::connect((cfg.server.as_str(), cfg.port)).await?;
-        let _ = tcp.set_nodelay(true);
+        let tcp = connect_tcp_happy_eyeballs(cfg.server.as_str(), cfg.port).await?;
         return vmess::dial_vmess(&cfg, Box::new(tcp), target_host, target_port).await;
     }
 
@@ -146,8 +216,7 @@ async fn dial_proxy_inner(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "proxy port is 0"));
     }
 
-    let tcp = TcpStream::connect((host, port)).await?;
-    let _ = tcp.set_nodelay(true);
+    let tcp = connect_tcp_happy_eyeballs(host, port).await?;
     let tcp_box: Box<dyn AsyncStream> = Box::new(tcp);
 
     match url.scheme() {

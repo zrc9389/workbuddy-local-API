@@ -710,6 +710,7 @@ async fn handle_inference(
     // 生产真实上游 + 流式请求路径：首帧预检后立即真流式透传（绝不缓冲整段响应）
     if !state.local_gateway_echo && ingested.stream {
         let Some(first_acc) = selected else {
+            log_upstream_unavailable(&state, &canon_model_key, realm_key, is_global_model);
             drop(guard);
             return error_resp(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -747,7 +748,8 @@ async fn handle_inference(
         let mut thinking_strip_retry_used = false;
         let mut refreshed_on_401 = false;
         let mut failover_count = 0usize;
-        let max_attempts = max_failovers * 2 + 6;
+        let mut dead_401_skips = 0usize;
+        let max_attempts = max_failovers * 2 + 10;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -1054,7 +1056,8 @@ async fn handle_inference(
                     );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
                     let retryable = is_failover_retryable(status_opt, &err_str);
-                    if failover_count < max_failovers && retryable {
+                    let is_dead_401_skip = status_opt == Some(401) && dead_401_skips < 4;
+                    if (failover_count < max_failovers || is_dead_401_skip) && retryable {
                         let prev_acc = active_acc.clone();
                         if let Some(next_acc) = try_switch_failover(
                             &state,
@@ -1079,7 +1082,11 @@ async fn handle_inference(
                             );
                             failover_from = Some(prev_acc.name);
                             active_acc = next_acc;
-                            failover_count += 1;
+                            if is_dead_401_skip {
+                                dead_401_skips += 1;
+                            } else {
+                                failover_count += 1;
+                            }
                             refreshed_on_401 = false;
                             continue;
                         }
@@ -1440,6 +1447,7 @@ async fn handle_inference(
         (uid, account_name, node_id, node_name, events)
     } else {
         let Some(first_acc) = selected else {
+            log_upstream_unavailable(&state, &canon_model_key, realm_key, is_global_model);
             drop(guard);
             return error_resp(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1474,8 +1482,9 @@ async fn handle_inference(
         let mut thinking_strip_retry_used = false;
         let mut refreshed_on_401 = false;
         let mut failover_count = 0usize;
+        let mut dead_401_skips = 0usize;
         let mut starved_rescue_used = false;
-        let max_attempts = max_failovers * 2 + 6;
+        let max_attempts = max_failovers * 2 + 10;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -1799,7 +1808,8 @@ async fn handle_inference(
                     );
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
                     let retryable = is_failover_retryable(status_opt, &err_str);
-                    if failover_count < max_failovers && retryable {
+                    let is_dead_401_skip = status_opt == Some(401) && dead_401_skips < 4;
+                    if (failover_count < max_failovers || is_dead_401_skip) && retryable {
                         let prev_acc = active_acc.clone();
                         if let Some(next_acc) = try_switch_failover(
                             &state,
@@ -1824,7 +1834,11 @@ async fn handle_inference(
                             );
                             failover_from = Some(prev_acc.name);
                             active_acc = next_acc;
-                            failover_count += 1;
+                            if is_dead_401_skip {
+                                dead_401_skips += 1;
+                            } else {
+                                failover_count += 1;
+                            }
                             refreshed_on_401 = false;
                             continue;
                         }
@@ -3778,6 +3792,44 @@ fn extract_usage_metrics(events: &[CanonicalEvent], total_bytes: u64) -> (u64, u
     ((total_bytes / 4).max(16), 24, 0, None)
 }
 
+fn log_upstream_unavailable(state: &AppState, model: &str, realm: &str, global: bool) {
+    let rt = state.runtime.read();
+    let mut healthy = 0usize;
+    let mut cool_soft = 0usize;
+    let mut cool_hard = 0usize;
+    let mut quarantined = 0usize;
+    let mut disabled = 0usize;
+    let mut unbound = 0usize;
+    let mut realm_match = 0usize;
+    for a in rt.pool.accounts.values() {
+        if a.matches_realm(realm) {
+            realm_match += 1;
+        }
+        match a.routing {
+            wb_engine::pool::RoutingStatus::Healthy => healthy += 1,
+            wb_engine::pool::RoutingStatus::CoolSoft => cool_soft += 1,
+            wb_engine::pool::RoutingStatus::CoolHard => cool_hard += 1,
+            wb_engine::pool::RoutingStatus::Quarantined => quarantined += 1,
+            wb_engine::pool::RoutingStatus::Disabled => disabled += 1,
+            wb_engine::pool::RoutingStatus::Unbound => unbound += 1,
+        }
+    }
+    tracing::warn!(
+        model = %model,
+        realm = %realm,
+        global,
+        total = rt.pool.accounts.len(),
+        realm_match,
+        healthy,
+        cool_soft,
+        cool_hard,
+        quarantined,
+        disabled,
+        unbound,
+        "503 upstream_unavailable: no eligible healthy account"
+    );
+}
+
 fn pick_failover_account_excluding(
     state: &AppState,
     tried: &HashSet<String>,
@@ -3793,13 +3845,18 @@ fn pick_failover_account_excluding(
         .values()
         .filter(|a| !tried.contains(&a.uid) && a.eligible_for_model_realm(global, model_key, realm, now))
         .min_by(|a, b| {
+            let a_proven = a.peak_ewma_ms > 0.0;
+            let b_proven = b.peak_ewma_ms > 0.0;
             a.concurrency
                 .cmp(&b.concurrency)
+                // 已验证延迟 >0 的健康号优先于从未跑通的 0.0ms 未验证号，防止回退连踩坏号
+                .then_with(|| b_proven.cmp(&a_proven))
                 .then_with(|| {
                     a.peak_ewma_ms
                         .partial_cmp(&b.peak_ewma_ms)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
+                .then_with(|| b.credits.cmp(&a.credits))
         })
         .map(|a| a.uid.clone())?;
     if let Some(acc_rt) = rt.pool.accounts.get_mut(&best_uid) {
@@ -5219,6 +5276,34 @@ mod tests {
         let v = load_ingested_json(&ingested).await.unwrap();
         assert_eq!(v["model"], "cn:deepseek-v4.1-flash");
         drop(ingested);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r29_failover_prefers_proven_healthy_over_untested_zero_ewma() {
+        let tmp = std::env::temp_dir().join(format!("wb-r29-fo-{}", Uuid::new_v4()));
+        let state = AppState::open(tmp.clone(), None, wb_domain::config::AppConfig::default(), 27864).unwrap();
+        let now = Utc::now();
+        {
+            let mut rt = state.runtime.write();
+            for (uid, credits) in [("u_failed", 500.0), ("u_untested", 900.0), ("u_proven", 600.0)] {
+                let mut a = crate::state::ManagedAccount::new(
+                    uid.into(),
+                    uid.into(),
+                    wb_domain::account::AccountRealm::CnPersonal,
+                    "healthy",
+                );
+                a.credits = Some(credits);
+                a.credits_known = true;
+                rt.data.accounts.push(a);
+            }
+            rt.sync_account_pool();
+            rt.pool.accounts.get_mut("u_untested").unwrap().peak_ewma_ms = 0.0;
+            rt.pool.accounts.get_mut("u_proven").unwrap().peak_ewma_ms = 1850.0;
+        }
+        let tried = HashSet::from(["u_failed".to_string()]);
+        let picked = pick_failover_account_excluding(&state, &tried, false, "cn", "cn:deepseek-v4.1-flash", now).unwrap();
+        assert_eq!(picked.uid, "u_proven", "failover must prefer proven >0ms healthy account over untested 0.0ms account");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

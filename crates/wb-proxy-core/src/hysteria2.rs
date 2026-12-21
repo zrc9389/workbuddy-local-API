@@ -162,64 +162,95 @@ pub async fn dial_hysteria2(
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
     client_cfg.transport_config(Arc::new(transport));
 
-    let mut last_err: Option<io::Error> = None;
-    let mut connected: Option<(quinn::Endpoint, quinn::Connection)> = None;
-    'outer: for try_port in candidate_ports {
-        for &base_remote in &base_remotes {
-        let mut remote_addr = base_remote;
-        remote_addr.set_port(try_port);
-        let bind_addr = match remote_addr {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let std_udp = StdUdpSocket::bind(bind_addr)?;
-        std_udp.set_nonblocking(true)?;
-
-        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-        let udp_sock: Arc<dyn quinn::AsyncUdpSocket> = runtime.wrap_udp_socket(std_udp)?;
-        let final_sock = if obfs_name.is_some_and(|o| o.eq_ignore_ascii_case("salamander")) {
-            let op = obfs_pass.clone().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "missing salamander password")
-            })?;
-            Salamander::wrap(udp_sock, Secret(op))
-        } else {
-            udp_sock
-        };
-
-        let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            None,
-            final_sock,
-            runtime,
-        )?;
-        endpoint.set_default_client_config(client_cfg.clone());
-
-        let connecting = match endpoint.connect(remote_addr, sni) {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = Some(io::Error::other(format!("hy2 connect init: {e}")));
-                continue;
+    // 交错组合 (ip, port) 并以 220ms 错峰竞速（Happy Eyeballs），防止单端口/单 IP 丢包耗尽拨号超时
+    let mut pairs: Vec<SocketAddr> = Vec::new();
+    let max_rounds = candidate_ports.len().max(base_remotes.len());
+    for round in 0..max_rounds {
+        for (p_idx, &try_port) in candidate_ports.iter().enumerate() {
+            let ip_idx = (round + p_idx) % base_remotes.len();
+            let mut addr = base_remotes[ip_idx];
+            addr.set_port(try_port);
+            if !pairs.contains(&addr) {
+                pairs.push(addr);
             }
-        };
-        let res = if multi_port {
-            match tokio::time::timeout(std::time::Duration::from_secs(2), connecting).await {
-                Ok(inner) => inner.map_err(|e| io::Error::other(format!("hy2 quic handshake: {e}"))),
-                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "hy2 port handshake timeout")),
-            }
-        } else {
-            connecting
-                .await
-                .map_err(|e| io::Error::other(format!("hy2 quic handshake: {e}")))
-        };
-        match res {
-            Ok(conn) => {
-                connected = Some((endpoint, conn));
-                break 'outer;
-            }
-            Err(e) => {
-                last_err = Some(e);
+            if pairs.len() >= 4 {
+                break;
             }
         }
+        if pairs.len() >= 4 {
+            break;
+        }
+    }
+
+    let sni_owned = sni.to_string();
+    let obfs_is_salamander = obfs_name.is_some_and(|o| o.eq_ignore_ascii_case("salamander"));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<(quinn::Endpoint, quinn::Connection)>>(pairs.len().max(1));
+    let mut handles = Vec::with_capacity(pairs.len());
+    for (idx, remote_addr) in pairs.into_iter().enumerate() {
+        let tx = tx.clone();
+        let client_cfg = client_cfg.clone();
+        let sni_owned = sni_owned.clone();
+        let obfs_pass = obfs_pass.clone();
+        handles.push(tokio::spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 220)).await;
+            }
+            let bind_addr = match remote_addr {
+                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            };
+            let res: io::Result<(quinn::Endpoint, quinn::Connection)> = async {
+                let std_udp = StdUdpSocket::bind(bind_addr)?;
+                std_udp.set_nonblocking(true)?;
+                let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+                let udp_sock: Arc<dyn quinn::AsyncUdpSocket> = runtime.wrap_udp_socket(std_udp)?;
+                let final_sock = if obfs_is_salamander {
+                    let op = obfs_pass.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "missing salamander password")
+                    })?;
+                    Salamander::wrap(udp_sock, Secret(op))
+                } else {
+                    udp_sock
+                };
+                let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    final_sock,
+                    runtime,
+                )?;
+                endpoint.set_default_client_config(client_cfg);
+                let connecting = endpoint
+                    .connect(remote_addr, &sni_owned)
+                    .map_err(|e| io::Error::other(format!("hy2 connect init: {e}")))?;
+                let conn = if multi_port {
+                    match tokio::time::timeout(std::time::Duration::from_millis(2600), connecting).await {
+                        Ok(inner) => inner.map_err(|e| io::Error::other(format!("hy2 quic handshake: {e}")))?,
+                        Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "hy2 port handshake timeout")),
+                    }
+                } else {
+                    connecting
+                        .await
+                        .map_err(|e| io::Error::other(format!("hy2 quic handshake: {e}")))?
+                };
+                Ok((endpoint, conn))
+            }
+            .await;
+            let _ = tx.send(res).await;
+        }));
+    }
+    drop(tx);
+    let mut last_err: Option<io::Error> = None;
+    let mut connected: Option<(quinn::Endpoint, quinn::Connection)> = None;
+    while let Some(res) = rx.recv().await {
+        match res {
+            Ok(pair) => {
+                for h in handles {
+                    h.abort();
+                }
+                connected = Some(pair);
+                break;
+            }
+            Err(e) => last_err = Some(e),
         }
     }
     let (endpoint, conn) = connected
