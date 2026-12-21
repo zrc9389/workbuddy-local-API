@@ -1355,13 +1355,12 @@
   const MAX_RT_CACHE_ROWS = 4;
   const LIVE_ROUTE_TTL_MS = 20 * 1000;
   let rtIdleTimer = null;
-  // 严格实时显示：上方拓扑仅保留并发中或近 20 秒内真实调用（每列最多 8 项），空闲后整框内容（含网关方块）粒子消散；下方最近调用区均匀保留 4 条
-  const filterFreshLiveRoutingEvents = (events, activeStreams = 0) => {
+  // 严格实时显示：上方拓扑仅保留近 20 秒内真实调用（不再因 activeStreams > 0 拉出几小时前的历史账号）
+  const filterFreshLiveRoutingEvents = (events) => {
     if (!Array.isArray(events)) return [];
     const nowMs = Date.now();
     return events.filter(ev => {
       if (!ev || ev.live !== true) return false;
-      if (activeStreams > 0) return true;
       const ts = ev.time ? Date.parse(ev.time) : NaN;
       return Number.isFinite(ts) && (nowMs - ts) <= LIVE_ROUTE_TTL_MS;
     }).slice(0, MAX_RT_COL_ITEMS);

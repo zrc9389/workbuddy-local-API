@@ -507,12 +507,11 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         );
     }
     let qps = rt.current_qps(now);
-    let active_streams = rt.active_streams;
     let recent_routes: Vec<_> = rt
         .data
         .recent_routing_events
         .iter()
-        .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
+        .filter(|e| e.live && (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS)
         .take(MAX_CACHED_LIVE_ROUTES)
         .cloned()
         .collect();
@@ -4272,7 +4271,7 @@ async fn get_routing_recent(State(state): State<Arc<AppState>>, headers: HeaderM
         .data
         .recent_routing_events
         .iter()
-        .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
+        .filter(|e| e.live && (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS)
         .take(MAX_CACHED_LIVE_ROUTES)
         .cloned()
         .collect();
@@ -4550,7 +4549,7 @@ async fn routing_events_sse(
             .data
             .recent_routing_events
             .iter()
-            .filter(|e| e.live && (active_streams > 0 || (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS))
+            .filter(|e| e.live && (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS)
             .take(MAX_CACHED_LIVE_ROUTES)
             .cloned()
             .collect();
