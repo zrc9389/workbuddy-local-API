@@ -107,6 +107,10 @@ impl JsonScanner {
                 message: "scanner is poisoned after an earlier parse error".into(),
             });
         }
+        const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+        if self.pending.len().saturating_add(chunk.len()) > MAX_PENDING_BYTES {
+            return self.fail(self.offset(), "JSON stream frame exceeds 16 MiB limit");
+        }
         self.pending.extend_from_slice(chunk);
         self.scan_available(false)
     }
@@ -132,7 +136,7 @@ impl JsonScanner {
                         self.cursor += 1;
                     }
                     if self.cursor == self.pending.len() {
-                        if eof {
+                        if eof || self.cursor > 0 {
                             self.discard_prefix(self.cursor);
                         }
                         break;
@@ -191,8 +195,24 @@ impl JsonScanner {
                         }
                         match byte {
                             b'"' => *in_string = true,
-                            b'{' => stack.push(b'}'),
-                            b'[' => stack.push(b']'),
+                            b'{' => {
+                                if stack.len() >= 256 {
+                                    return self.fail(
+                                        self.base_offset + (self.cursor - 1) as u64,
+                                        "JSON container nesting exceeds limit",
+                                    );
+                                }
+                                stack.push(b'}');
+                            }
+                            b'[' => {
+                                if stack.len() >= 256 {
+                                    return self.fail(
+                                        self.base_offset + (self.cursor - 1) as u64,
+                                        "JSON container nesting exceeds limit",
+                                    );
+                                }
+                                stack.push(b']');
+                            }
                             b'}' | b']' => {
                                 if stack.pop() != Some(byte) {
                                     return self.fail(

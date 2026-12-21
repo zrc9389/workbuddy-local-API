@@ -8,7 +8,7 @@ use std::{
 
 use base64::{
     Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -108,9 +108,22 @@ impl SubscriptionStore {
             if let Some(parent) = cache_path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            let temp_path = cache_path.with_extension("subscription.tmp");
-            tokio::fs::write(&temp_path, text.as_bytes()).await?;
-            tokio::fs::rename(&temp_path, &cache_path).await?;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let temp_path = cache_path.with_extension(format!(
+                "subscription.{}-{nonce}.tmp",
+                std::process::id()
+            ));
+            if let Err(err) = tokio::fs::write(&temp_path, text.as_bytes()).await {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(err.into());
+            }
+            if let Err(err) = tokio::fs::rename(&temp_path, &cache_path).await {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(err.into());
+            }
             return Ok(parsed);
         }
         Err(EgressError::Subscription(
@@ -192,7 +205,15 @@ impl SubscriptionStore {
             report.renamed.push((old_id, new_id));
         }
 
+        let mut seen_batch: HashMap<NodeId, NodeSpec> = HashMap::new();
         for node in parsed.nodes {
+            if let Some(prev) = seen_batch.get(&node.id) {
+                if *prev != node && !force {
+                    return Err(EgressError::NodeConflict(node.id));
+                }
+                continue;
+            }
+            seen_batch.insert(node.id.clone(), node.clone());
             if let Some(existing) = staged.nodes.get(&node.id) {
                 if existing.spec == node {
                     report.unchanged += 1;
@@ -241,16 +262,24 @@ async fn validate_fetch_target(url: &Url, allowed_hosts: &HashSet<String>) -> Re
         ));
     }
     if let Some(host) = url.host_str() {
+        let bare = strip_ipv6_brackets(host);
         if !allowed_hosts.is_empty()
             && !allowed_hosts
                 .iter()
-                .any(|allowed| host.eq_ignore_ascii_case(allowed))
+                .any(|allowed| bare.eq_ignore_ascii_case(strip_ipv6_brackets(allowed)))
         {
             return Err(EgressError::Subscription(format!(
                 "subscription host {host} is outside allowlist"
             )));
         }
-        if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_obfuscated_ipv4(bare) {
+            return Err(EgressError::PrivateAddress(host.into()));
+        }
+        let norm = bare.trim_end_matches('.').to_ascii_lowercase();
+        if norm == "localhost" || norm.ends_with(".localhost") || norm.ends_with(".local") {
+            return Err(EgressError::PrivateAddress(host.into()));
+        }
+        if let Ok(ip) = bare.parse::<IpAddr>() {
             if !is_public_address(ip) || is_fake_ip(ip) {
                 return Err(EgressError::PrivateAddress(host.into()));
             }
@@ -260,7 +289,7 @@ async fn validate_fetch_target(url: &Url, allowed_hosts: &HashSet<String>) -> Re
                 .ok_or_else(|| EgressError::Subscription("subscription URL has no port".into()))?;
             let addrs = tokio::time::timeout(
                 Duration::from_secs(5),
-                tokio::net::lookup_host((host, port)),
+                tokio::net::lookup_host((bare, port)),
             )
             .await
             .map_err(|_| EgressError::Timeout)??
@@ -291,12 +320,16 @@ async fn fetch_once(url: &Url, config: &SubscriptionLoadConfig) -> Result<FetchR
     let host = url
         .host_str()
         .ok_or_else(|| EgressError::Subscription("subscription URL has no host".into()))?;
+    let bare = strip_ipv6_brackets(host);
+    if is_obfuscated_ipv4(bare) {
+        return Err(EgressError::PrivateAddress(host.to_owned()));
+    }
     let port = url
         .port_or_known_default()
         .ok_or_else(|| EgressError::Subscription("subscription URL has no port".into()))?;
     let addrs = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::net::lookup_host((host, port)),
+        tokio::net::lookup_host((bare, port)),
     )
     .await
     .map_err(|_| EgressError::Timeout)??
@@ -382,7 +415,18 @@ async fn fetch_once(url: &Url, config: &SubscriptionLoadConfig) -> Result<FetchR
             .filter(|(name, _)| name.eq_ignore_ascii_case("location"))
             .map(|(_, value)| value.trim().to_owned())
     });
-    let body = bytes[split + 4..].to_vec();
+    let is_chunked = headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let raw_body = &bytes[split + 4..];
+    let body = if is_chunked {
+        decode_chunked_body(raw_body, MAX_SUBSCRIPTION_BYTES)?
+    } else {
+        raw_body.to_vec()
+    };
     if body.len() > MAX_SUBSCRIPTION_BYTES {
         return Err(EgressError::Subscription(
             "subscription body exceeds 4 MiB".into(),
@@ -448,15 +492,16 @@ fn decode_subscription(input: &str) -> Result<String> {
     let trimmed = input.trim().trim_start_matches('\u{feff}');
     let first_nonempty = trimmed
         .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_default()
-        .trim();
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or_default();
     if is_clash_yaml(trimmed) || first_nonempty.starts_with("---") || is_uri_line(first_nonempty) {
         return Ok(trimmed.to_owned());
     }
     let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
     let decoded = STANDARD
         .decode(compact.as_bytes())
+        .or_else(|_| STANDARD_NO_PAD.decode(compact.as_bytes()))
         .or_else(|_| URL_SAFE_NO_PAD.decode(compact.as_bytes()))
         .or_else(|_| URL_SAFE.decode(compact.as_bytes()))
         .map_err(|_| {
@@ -554,27 +599,30 @@ fn parse_uri_node(provider: &str, value: &str) -> Result<NodeSpec> {
 
 fn parse_vmess(provider: &str, value: &str) -> Result<NodeSpec> {
     let trimmed = value.trim();
-    let encoded = trimmed
+    let body = trimmed
         .strip_prefix("vmess://")
         .or_else(|| trimmed.strip_prefix("VMESS://"))
         .ok_or_else(|| EgressError::Subscription("invalid vmess URI".into()))?;
+    let encoded = body.split('#').next().unwrap_or("").trim();
     let decoded = STANDARD
-        .decode(encoded.trim())
-        .or_else(|_| URL_SAFE_NO_PAD.decode(encoded.trim()))
-        .or_else(|_| URL_SAFE.decode(encoded.trim()))
+        .decode(encoded)
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
+        .or_else(|_| URL_SAFE.decode(encoded))
         .map_err(|_| EgressError::Subscription("invalid vmess base64".into()))?;
     let json: Value = serde_json::from_slice(&decoded)
         .map_err(|_| EgressError::Subscription("invalid vmess JSON".into()))?;
     let host = json
         .get("add")
         .and_then(Value::as_str)
+        .map(str::trim)
         .ok_or_else(|| EgressError::Subscription("vmess node has no address".into()))?;
     validate_subscription_host(host)?;
     let _port = json
         .get("port")
         .and_then(|v| {
             v.as_str()
-                .and_then(|s| s.parse::<u16>().ok())
+                .and_then(|s| s.trim().parse::<u16>().ok())
                 .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
         })
         .filter(|port| *port != 0)
@@ -597,19 +645,39 @@ fn parse_ssr(provider: &str, value: &str) -> Result<NodeSpec> {
     let encoded = value
         .get(6..)
         .ok_or_else(|| EgressError::Subscription("invalid ssr URI".into()))?
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
         .trim_end_matches('/');
     let decoded = STANDARD
         .decode(encoded)
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
         .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
+        .or_else(|_| URL_SAFE.decode(encoded))
         .map_err(|_| EgressError::Subscription("invalid ssr base64".into()))?;
     let decoded = String::from_utf8(decoded)
         .map_err(|_| EgressError::Subscription("ssr data is not UTF-8".into()))?;
     let base = decoded.split('?').next().unwrap_or_default();
-    let mut fields = base.split(':');
-    let host = fields.next().unwrap_or_default();
-    let port = fields
-        .next()
-        .and_then(|port| port.parse::<u16>().ok())
+    let (host, port_str) = if let Some(rest) = base.strip_prefix('[') {
+        let (h, after) = rest
+            .split_once(']')
+            .ok_or_else(|| EgressError::Subscription("ssr invalid IPv6 host".into()))?;
+        let p = after
+            .strip_prefix(':')
+            .and_then(|s| s.split(':').next())
+            .unwrap_or_default();
+        (h, p)
+    } else {
+        let mut fields = base.split(':');
+        (
+            fields.next().unwrap_or_default(),
+            fields.next().unwrap_or_default(),
+        )
+    };
+    let port = port_str
+        .parse::<u16>()
+        .ok()
         .filter(|port| *port != 0)
         .ok_or_else(|| EgressError::Subscription("ssr node has invalid port".into()))?;
     validate_subscription_host(host)?;
@@ -617,7 +685,14 @@ fn parse_ssr(provider: &str, value: &str) -> Result<NodeSpec> {
         .split("remarks=")
         .nth(1)
         .and_then(|value| value.split('&').next())
-        .and_then(|value| STANDARD.decode(value).ok())
+        .and_then(|value| {
+            STANDARD
+                .decode(value)
+                .or_else(|_| STANDARD_NO_PAD.decode(value))
+                .or_else(|_| URL_SAFE_NO_PAD.decode(value))
+                .or_else(|_| URL_SAFE.decode(value))
+                .ok()
+        })
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .unwrap_or_else(|| format!("{host}:{port}"));
     Ok(NodeSpec {
@@ -1138,14 +1213,105 @@ fn unquote_yaml(value: &str) -> String {
         let first = value.as_bytes()[0];
         if (first == b'\'' || first == b'"') && value.as_bytes().last() == Some(&first) {
             let inner = &value[1..value.len() - 1];
-            return if first == b'\'' {
-                inner.replace("''", "'")
-            } else {
-                inner.replace("\\\"", "\"").replace("\\\\", "\\")
-            };
+            if first == b'\'' {
+                return inner.replace("''", "'");
+            }
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some('"') => out.push('"'),
+                        Some('\\') => out.push('\\'),
+                        Some('/') => out.push('/'),
+                        Some(other) => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            return out;
         }
     }
     value.to_owned()
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    let h = host.trim();
+    h.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|inner| inner.contains(':'))
+        .unwrap_or(h)
+}
+
+fn is_obfuscated_ipv4(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.is_empty() || h.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    let all_numeric_or_hex = parts.iter().all(|p| {
+        if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+        }
+    });
+    if !all_numeric_or_hex {
+        return false;
+    }
+    if parts.len() < 4 {
+        return true;
+    }
+    parts.iter().any(|p| {
+        p.starts_with("0x")
+            || p.starts_with("0X")
+            || (p.len() > 1 && p.starts_with('0'))
+    })
+}
+
+fn decode_chunked_body(raw: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let rem = &raw[pos..];
+        let Some(crlf) = rem.windows(2).position(|w| w == b"\r\n") else {
+            return Err(EgressError::Protocol("incomplete chunked size line".into()));
+        };
+        let line = std::str::from_utf8(&rem[..crlf])
+            .map_err(|_| EgressError::Protocol("invalid chunk size encoding".into()))?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| EgressError::Protocol("invalid chunk size".into()))?;
+        pos += crlf + 2;
+        if size == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(size) > limit {
+            return Err(EgressError::Subscription(
+                "subscription body exceeds 4 MiB".into(),
+            ));
+        }
+        let end = pos
+            .checked_add(size)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| EgressError::Protocol("chunk length overflow".into()))?;
+        if end > raw.len() || &raw[pos + size..end] != b"\r\n" {
+            return Err(EgressError::Protocol("truncated chunked body".into()));
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos = end;
+    }
 }
 
 fn strip_yaml_comment(value: &str) -> &str {
@@ -1212,7 +1378,8 @@ fn hex(value: u8) -> Option<u8> {
 }
 
 fn validate_subscription_host(host: &str) -> Result<()> {
-    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    let bare = strip_ipv6_brackets(host);
+    let normalized = bare.trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty()
         || normalized == "localhost"
         || normalized.ends_with(".localhost")
@@ -1222,11 +1389,12 @@ fn validate_subscription_host(host: &str) -> Result<()> {
         || normalized.ends_with(".test")
         || normalized.ends_with(".example")
         || normalized.ends_with(".invalid")
+        || is_obfuscated_ipv4(bare)
     {
         return Err(EgressError::PrivateAddress(host.to_owned()));
     }
-    if let Ok(ip) = host.parse::<IpAddr>()
-        && !is_public_address(ip)
+    if let Ok(ip) = bare.parse::<IpAddr>()
+        && (!is_public_address(ip) || is_fake_ip(ip))
     {
         return Err(EgressError::PrivateAddress(host.to_owned()));
     }
@@ -1257,12 +1425,12 @@ pub fn is_public_address(ip: IpAddr) -> bool {
                 || ip.is_multicast()
                 || a == 0
                 || (a == 100 && (64..=127).contains(&b))
-                || (a == 192 && b == 0)
+                || (a == 192 && b == 0 && c == 0)
                 || (a == 192 && b == 0 && c == 2)
                 || (a == 192 && b == 88 && c == 99)
-                || (a == 198 && (b == 18 || b == 19 || b == 51))
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
                 || (a == 203 && b == 0 && c == 113)
-                || (a == 255 && b == 255 && c == 255)
                 || a >= 224)
         }
         IpAddr::V6(ip) => is_public_v6(ip),
@@ -1275,7 +1443,9 @@ pub fn is_fake_ip(ip: IpAddr) -> bool {
             let [a, b, _, _] = ip.octets();
             a == 198 && (b == 18 || b == 19)
         }
-        IpAddr::V6(_) => false,
+        IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_fake_ip(IpAddr::V4(v4))),
     }
 }
 
@@ -1287,7 +1457,9 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     let global_unicast = segments[0] & 0xe000 == 0x2000;
     let docs = segments[0] == 0x2001 && segments[1] == 0x0db8;
     let special_2001 = segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0;
-    global_unicast && !docs && !special_2001 && !ip.is_multicast()
+    let is_6to4 = segments[0] == 0x2002;
+    let is_nat64 = segments[0] == 0x0064 && segments[1] == 0xff9b;
+    global_unicast && !docs && !special_2001 && !is_6to4 && !is_nat64 && !ip.is_multicast()
 }
 
 fn find_renames(

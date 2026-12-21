@@ -130,7 +130,7 @@ pub async fn connect_tls(
     insecure: bool,
 ) -> io::Result<Box<dyn AsyncStream>> {
     let cfg = build_tls_client_config(alpn, insecure)?;
-    let server_name = ServerName::try_from(sni.to_string())
+    let server_name = ServerName::try_from(crate::strip_ipv6_brackets(sni).to_string())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS SNI: {sni}")))?;
     let tls = TlsConnector::from(cfg)
         .connect(server_name, stream)

@@ -263,10 +263,14 @@ impl EgressProbeService {
             let binding_name = bound_node
                 .map(|n| n.name.clone())
                 .or_else(|| (!acc.node_name.is_empty()).then(|| acc.node_name.clone()));
-            let effective_uri = bound_node
-                .map(|n| n.uri.as_str())
-                .or(acc.proxy_url.as_deref())
-                .unwrap_or("");
+            let effective_uri = if binding_missing {
+                ""
+            } else {
+                bound_node
+                    .map(|n| n.uri.as_str())
+                    .or(acc.proxy_url.as_deref())
+                    .unwrap_or("")
+            };
 
             if binding_missing {
                 warnings.push(EgressWarning {
@@ -437,7 +441,7 @@ pub async fn probe_public_ip_via_tunnel(uri: &str, total_timeout: Duration) -> R
             .connect(sni, raw)
             .await
             .map_err(|e| format!("TLS 握手失败: {e}"))?;
-        let req = "GET /?format=json HTTP/1.0\r\nHost: api.ipify.org\r\nUser-Agent: WorkBuddy-EgressProbe/4.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+        let req = "GET /?format=json HTTP/1.1\r\nHost: api.ipify.org\r\nUser-Agent: WorkBuddy-EgressProbe/4.0\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
         tls.write_all(req.as_bytes())
             .await
             .map_err(|e| format!("发送探测请求失败: {e}"))?;
@@ -446,11 +450,7 @@ pub async fn probe_public_ip_via_tunnel(uri: &str, total_timeout: Duration) -> R
             .map_err(|e| format!("刷新探测请求失败: {e}"))?;
 
         let mut reader = BufReader::new(tls);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .await
-            .map_err(|e| format!("读取响应头失败: {e}"))?;
+        let status_line = read_probe_line(&mut reader, 4096).await?;
         let code = status_line
             .split_whitespace()
             .nth(1)
@@ -459,22 +459,73 @@ pub async fn probe_public_ip_via_tunnel(uri: &str, total_timeout: Duration) -> R
         if code != 200 {
             return Err(format!("出口探针返回 HTTP {code}"));
         }
-        loop {
-            let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
-                .await
-                .map_err(|e| format!("读取响应头失败: {e}"))?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+        let mut is_chunked = false;
+        let mut content_len: Option<usize> = None;
+        for _ in 0..64 {
+            let line = read_probe_line(&mut reader, 4096).await?;
+            if line.is_empty() || line == "\r\n" || line == "\n" {
                 break;
             }
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vl = v.trim();
+                if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                } else if kl == "content-length" {
+                    content_len = vl.parse::<usize>().ok();
+                } else if kl == "content-encoding" && !vl.eq_ignore_ascii_case("identity") {
+                    return Err("出口探针返回压缩响应，已拒绝".to_string());
+                }
+            }
         }
-        let mut body = Vec::new();
-        reader
-            .take(4096)
-            .read_to_end(&mut body)
-            .await
-            .map_err(|e| format!("读取探针响应失败: {e}"))?;
+        let body = if is_chunked {
+            let mut decoded = Vec::new();
+            loop {
+                let sz_line = read_probe_line(&mut reader, 128).await?;
+                if sz_line.is_empty() {
+                    break;
+                }
+                let hex = sz_line.split(';').next().unwrap_or("").trim();
+                let sz = usize::from_str_radix(hex, 16)
+                    .map_err(|_| "出口探针 chunk 长度非法".to_string())?;
+                if sz == 0 {
+                    break;
+                }
+                if decoded.len().saturating_add(sz) > 4096 {
+                    return Err("出口探针响应体过大".to_string());
+                }
+                let start = decoded.len();
+                decoded.resize(start + sz, 0);
+                reader
+                    .read_exact(&mut decoded[start..])
+                    .await
+                    .map_err(|e| format!("读取探针 chunk 失败: {e}"))?;
+                let mut crlf = [0u8; 2];
+                reader
+                    .read_exact(&mut crlf)
+                    .await
+                    .map_err(|e| format!("读取探针 chunk 结束符失败: {e}"))?;
+            }
+            decoded
+        } else if let Some(len) = content_len {
+            if len > 4096 {
+                return Err("出口探针响应体过大".to_string());
+            }
+            let mut b = vec![0u8; len];
+            reader
+                .read_exact(&mut b)
+                .await
+                .map_err(|e| format!("读取探针响应失败: {e}"))?;
+            b
+        } else {
+            let mut b = Vec::new();
+            reader
+                .take(4096)
+                .read_to_end(&mut b)
+                .await
+                .map_err(|e| format!("读取探针响应失败: {e}"))?;
+            b
+        };
         let v: serde_json::Value =
             serde_json::from_slice(&body).map_err(|_| "出口探针返回非法 JSON".to_string())?;
         let ip = v
@@ -523,9 +574,45 @@ fn build_probe_tls_config() -> Arc<ClientConfig> {
         .clone()
 }
 
+async fn read_probe_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<String, String> {
+    let mut out = Vec::with_capacity(128);
+    loop {
+        let avail = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("读取响应头失败: {e}"))?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_len {
+                return Err("出口探针响应行过长".to_string());
+            }
+            out.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = avail.len();
+        if out.len().saturating_add(take) > max_len {
+            return Err("出口探针响应行过长".to_string());
+        }
+        out.extend_from_slice(avail);
+        reader.consume(take);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 pub fn subnet_of_ip(ip_str: &str) -> Option<String> {
     let ip: IpAddr = ip_str.parse().ok()?;
-    match ip {
+    let norm = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    match norm {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             Some(format!("{}.{}.{}.0/24", o[0], o[1], o[2]))

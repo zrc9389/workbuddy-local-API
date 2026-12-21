@@ -198,37 +198,46 @@ pub fn normalize_payload(
 }
 
 fn strip_thinking_fields(value: &mut Value) {
-    match value {
-        Value::Object(object) => {
-            object.retain(|key, _| {
-                !matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "thinking" | "reasoning" | "analysis" | "internal_thought"
-                )
-            });
-            for child in object.values_mut() {
-                strip_thinking_fields(child);
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    object.retain(|key, _| {
+        !matches!(
+            key.to_ascii_lowercase().as_str(),
+            "thinking" | "reasoning" | "analysis" | "internal_thought"
+        )
+    });
+    if let Some(Value::Array(messages)) = object.get_mut("messages") {
+        for message in messages.iter_mut() {
+            if let Some(mobj) = message.as_object_mut() {
+                mobj.retain(|key, _| {
+                    !matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "thinking" | "reasoning" | "analysis" | "internal_thought"
+                    )
+                });
             }
         }
-        Value::Array(items) => {
-            for child in items {
-                strip_thinking_fields(child);
-            }
-        }
-        _ => {}
     }
 }
 
 fn truncate_value_strings(value: &mut Value, max_bytes: usize) {
     match value {
-        Value::String(text) => truncate_utf8(text, max_bytes),
+        Value::String(text) => {
+            if !text.starts_with("data:") {
+                truncate_utf8(text, max_bytes);
+            }
+        }
         Value::Array(items) => {
             for child in items {
                 truncate_value_strings(child, max_bytes);
             }
         }
         Value::Object(object) => {
-            for child in object.values_mut() {
+            for (k, child) in object.iter_mut() {
+                if matches!(k.as_str(), "type" | "role" | "tool_call_id" | "id" | "model") {
+                    continue;
+                }
                 truncate_value_strings(child, max_bytes);
             }
         }
@@ -250,7 +259,9 @@ fn truncate_utf8(text: &mut String, max_bytes: usize) {
 fn replace_strings(value: &mut Value, automaton: &AhoCorasick, replacements: &[&str]) {
     match value {
         Value::String(text) => {
-            *text = automaton.replace_all(text, replacements);
+            if !text.starts_with("data:") {
+                *text = automaton.replace_all(text, replacements);
+            }
         }
         Value::Array(items) => {
             for child in items {
@@ -258,7 +269,10 @@ fn replace_strings(value: &mut Value, automaton: &AhoCorasick, replacements: &[&
             }
         }
         Value::Object(object) => {
-            for child in object.values_mut() {
+            for (k, child) in object.iter_mut() {
+                if matches!(k.as_str(), "role" | "tool_call_id" | "id" | "model" | "type" | "parameters" | "input_schema") {
+                    continue;
+                }
                 replace_strings(child, automaton, replacements);
             }
         }
@@ -322,7 +336,7 @@ fn pair_tool_calls(messages: &mut Vec<Value>) {
 
 fn flush_pending(
     pending: &mut HashMap<String, (usize, Value)>,
-    output: &mut [Value],
+    output: &mut Vec<Value>,
     matched: &HashSet<String>,
 ) {
     if pending.is_empty() {
@@ -337,6 +351,7 @@ fn flush_pending(
                 .insert(id);
         }
     }
+    let mut drop_indices: HashSet<usize> = HashSet::new();
     for (message_index, ids) in unmatched_by_message {
         if let Some(message) = output.get_mut(message_index) {
             if let Some(object) = message.as_object_mut() {
@@ -351,8 +366,30 @@ fn flush_pending(
                         object.remove("tool_calls");
                     }
                 }
+                let no_calls = object.get("tool_calls").is_none();
+                let no_content = match object.get("content") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.trim().is_empty(),
+                    Some(Value::Array(a)) => a.is_empty(),
+                    _ => false,
+                };
+                let no_reasoning = object
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty());
+                if no_calls && no_content && no_reasoning {
+                    drop_indices.insert(message_index);
+                }
             }
         }
+    }
+    if !drop_indices.is_empty() {
+        let mut idx = 0usize;
+        output.retain(|_| {
+            let keep = !drop_indices.contains(&idx);
+            idx += 1;
+            keep
+        });
     }
 }
 

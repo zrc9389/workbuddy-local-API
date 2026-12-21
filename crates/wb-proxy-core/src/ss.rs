@@ -112,9 +112,12 @@ pub async fn dial_shadowsocks(
 }
 
 fn decode_ss2022_psk(raw: &str, expected_len: usize) -> io::Result<Vec<u8>> {
+    let s = raw.trim();
     let bytes = general_purpose::STANDARD
-        .decode(raw.trim())
-        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(raw.trim()))
+        .decode(s)
+        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(s))
+        .or_else(|_| general_purpose::URL_SAFE.decode(s))
+        .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(s))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid ss2022 base64 psk"))?;
     if bytes.len() != expected_len {
         return Err(io::Error::new(

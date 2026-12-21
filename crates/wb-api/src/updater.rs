@@ -167,25 +167,36 @@ fn is_valid_repo_part(s: &str) -> bool {
 }
 
 fn is_prerelease_tag(tag: &str) -> bool {
-    let lower = tag.to_ascii_lowercase();
-    lower.contains("alpha")
-        || lower.contains("beta")
-        || lower.contains("rc")
-        || lower.contains("preview")
-        || lower.contains("pre")
-        || lower.contains("dev")
-        || lower.contains("nightly")
+    let base = tag.split('+').next().unwrap_or(tag).trim();
+    let lower = base.to_ascii_lowercase();
+    let Some((_, tail)) = lower.split_once('-') else {
+        return false;
+    };
+    tail.split(['-', '.', '_']).any(|seg| {
+        matches!(
+            seg,
+            "alpha" | "beta" | "rc" | "preview" | "pre" | "dev" | "nightly"
+        ) || seg.starts_with("rc") && seg[2..].bytes().all(|b| b.is_ascii_digit())
+            || seg.starts_with("alpha") && seg[5..].bytes().all(|b| b.is_ascii_digit())
+            || seg.starts_with("beta") && seg[4..].bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 pub fn is_allowed_update_url(raw: &str, allowed_test_origin: Option<&str>) -> bool {
-    if let Some(origin) = allowed_test_origin {
-        if raw.starts_with(origin) {
-            return true;
-        }
-    }
     let Ok(u) = Url::parse(raw) else {
         return false;
     };
+    if let Some(origin) = allowed_test_origin {
+        if let Ok(o) = Url::parse(origin) {
+            if u.scheme() == o.scheme()
+                && u.host_str().map(|h| h.to_ascii_lowercase())
+                    == o.host_str().map(|h| h.to_ascii_lowercase())
+                && u.port_or_known_default() == o.port_or_known_default()
+            {
+                return true;
+            }
+        }
+    }
     if u.scheme() != "https" {
         return false;
     }
@@ -283,23 +294,27 @@ pub fn select_update_asset_for(
 
 pub fn parse_checksum_text(text: &str, target_name: &str, single: bool) -> Option<String> {
     for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.is_empty() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if fields.len() == 1 && !single {
+        let (raw_hash, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((h, r)) => (h, Some(r.trim())),
+            None => (trimmed, None),
+        };
+        if rest.is_none() && !single {
             continue;
         }
-        if fields.len() > 1 {
-            let fname = fields[1].trim_start_matches('*').trim_start_matches("./");
+        if let Some(r) = rest {
+            let fname = r.trim_start_matches('*').trim_start_matches("./");
             if fname != target_name {
                 continue;
             }
         }
-        let sum = fields[0]
-            .to_ascii_lowercase()
+        let lower_hash = raw_hash.to_ascii_lowercase();
+        let sum = lower_hash
             .strip_prefix("sha256:")
-            .unwrap_or(&fields[0].to_ascii_lowercase())
+            .unwrap_or(&lower_hash)
             .to_string();
         if sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(sum);
@@ -475,7 +490,13 @@ pub async fn download_and_install_artifact(
             "update URL must use allowed HTTPS origin",
         ));
     }
-    if !artifact.current_version.is_empty() {
+    if artifact.current_version.trim().is_empty() {
+        return Err(UpdateError::new(
+            "version_rejected",
+            "missing current version on update artifact",
+        ));
+    }
+    {
         let old = parse_semver(&artifact.current_version)
             .map_err(|_| UpdateError::new("version_rejected", "invalid current version"))?;
         let newer = parse_semver(&artifact.version)
@@ -526,24 +547,30 @@ pub async fn download_and_install_artifact(
 
 /// 原子替换运行二进制：拒绝符号链接/目录备份、轮转 `.bak` -> `.bak.prev`、替换失败自动回滚。
 pub fn atomic_replace_with_backup(staged_tmp: &Path, executable: &Path) -> Result<(), UpdateError> {
-    let st = fs::metadata(executable).map_err(|_| {
+    let st = fs::symlink_metadata(executable).map_err(|_| {
         UpdateError::new("executable_unavailable", "current executable is unavailable")
     })?;
-    if st.is_dir() {
+    if st.file_type().is_symlink() || st.is_dir() || !st.is_file() {
         return Err(UpdateError::new(
             "executable_unavailable",
-            "current executable path is a directory",
+            "current executable path must be a regular file",
         ));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(staged_tmp, fs::Permissions::from_mode(0o755))
+        let mode = st.permissions().mode() & 0o777;
+        let target_mode = if mode & 0o111 != 0 { mode } else { 0o755 };
+        fs::set_permissions(staged_tmp, fs::Permissions::from_mode(target_mode))
             .map_err(|_| UpdateError::new("disk_error", "could not set update permissions"))?;
     }
 
-    let backup = PathBuf::from(format!("{}.bak", executable.display()));
-    let old_backup = PathBuf::from(format!("{}.bak.prev", executable.display()));
+    let mut backup_os = executable.as_os_str().to_os_string();
+    backup_os.push(".bak");
+    let backup = PathBuf::from(backup_os);
+    let mut old_backup_os = executable.as_os_str().to_os_string();
+    old_backup_os.push(".bak.prev");
+    let old_backup = PathBuf::from(old_backup_os);
     let mut staged_old_backup = false;
 
     if let Ok(meta) = fs::symlink_metadata(&backup) {
@@ -598,6 +625,12 @@ pub fn atomic_replace_with_backup(staged_tmp: &Path, executable: &Path) -> Resul
     if staged_old_backup {
         let _ = fs::remove_file(&old_backup);
     }
+    #[cfg(unix)]
+    if let Some(parent) = executable.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -648,6 +681,12 @@ async fn open_http_stream(
 ) -> Result<Box<dyn AsyncIo>, UpdateError> {
     let host = parsed
         .host_str()
+        .map(|h| {
+            h.strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h)
+        })
+        .filter(|h| !h.is_empty())
         .ok_or_else(|| UpdateError::new("invalid_url", "missing host"))?;
     let port = parsed
         .port_or_known_default()
@@ -882,44 +921,80 @@ async fn http_download_to_file(
     Err(UpdateError::new("download_failed", "too many redirects"))
 }
 
+async fn read_update_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_len: usize,
+) -> Result<String, UpdateError> {
+    let mut out = Vec::with_capacity(128);
+    loop {
+        let avail = reader
+            .fill_buf()
+            .await
+            .map_err(|e| UpdateError::new("network_error", format!("read header: {e}")))?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_len {
+                return Err(UpdateError::new("network_error", "HTTP header line too long"));
+            }
+            out.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = avail.len();
+        if out.len().saturating_add(take) > max_len {
+            return Err(UpdateError::new("network_error", "HTTP header line too long"));
+        }
+        out.extend_from_slice(avail);
+        reader.consume(take);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 async fn read_http_head<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<(u16, bool, Option<String>), UpdateError> {
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|e| UpdateError::new("network_error", format!("read status: {e}")))?;
-    if n == 0 {
-        return Err(UpdateError::new("network_error", "empty HTTP response"));
-    }
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| UpdateError::new("network_error", "malformed HTTP status line"))?;
-    let mut chunked = false;
-    let mut location = None;
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| UpdateError::new("network_error", format!("read header: {e}")))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
+    for _ in 0..4 {
+        let status_line = read_update_line(reader, 8192).await?;
+        if status_line.is_empty() {
+            return Err(UpdateError::new("network_error", "empty HTTP response"));
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let vv = v.trim();
-            if kl == "transfer-encoding" && vv.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            } else if kl == "location" {
-                location = Some(vv.to_string());
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&c| (100..=599).contains(&c))
+            .ok_or_else(|| UpdateError::new("network_error", "malformed HTTP status line"))?;
+        let mut chunked = false;
+        let mut location = None;
+        let mut count = 0usize;
+        loop {
+            let line = read_update_line(reader, 8192).await?;
+            if line.is_empty() || line == "\r\n" || line == "\n" {
+                break;
+            }
+            count += 1;
+            if count > 128 {
+                return Err(UpdateError::new("network_error", "too many HTTP headers"));
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vv = v.trim();
+                if kl == "transfer-encoding" && vv.to_ascii_lowercase().contains("chunked") {
+                    chunked = true;
+                } else if kl == "location" {
+                    location = Some(vv.to_string());
+                }
             }
         }
+        if (100..200).contains(&status) && status != 101 {
+            continue;
+        }
+        return Ok((status, chunked, location));
     }
-    Ok((status, chunked, location))
+    Err(UpdateError::new("network_error", "too many 1xx responses"))
 }
 
 async fn read_http_body_vec<R: AsyncRead + Unpin>(

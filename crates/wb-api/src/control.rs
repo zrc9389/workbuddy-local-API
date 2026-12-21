@@ -12,7 +12,7 @@ use axum::{
     },
     routing::{delete, get, patch, post},
 };
-use chrono::Utc;
+use chrono::{Timelike, Utc};
 use futures::stream;
 use rand::{Rng, seq::SliceRandom};
 use serde::Deserialize;
@@ -816,8 +816,15 @@ async fn export_accounts_zip(
     if body.uids.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "请至少选择一个需要导出的账号");
     }
+    const MAX_EXPORT_UIDS: usize = 256;
+    const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+    if body.uids.len() > MAX_EXPORT_UIDS {
+        return json_err(StatusCode::BAD_REQUEST, "单次最多导出 256 个账号");
+    }
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen_uids = std::collections::HashSet::new();
+    let mut seen_fnames = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
     for raw_uid in &body.uids {
         let uid = raw_uid.trim();
         if uid.is_empty() || !seen_uids.insert(uid.to_string()) {
@@ -828,14 +835,44 @@ async fn export_accounts_zip(
         };
         if let Some(files) = payload.get("files").and_then(Value::as_array) {
             for f in files {
-                let fname = f
+                let raw_fname = f
                     .get("filename")
                     .and_then(Value::as_str)
+                    .unwrap_or("account.json");
+                let base_name: String = raw_fname
+                    .rsplit(['/', '\\'])
+                    .next()
                     .unwrap_or("account.json")
-                    .to_string();
+                    .chars()
+                    .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+                    .collect();
+                let mut clean_name = base_name.trim_matches('.').trim().to_string();
+                if clean_name.is_empty() {
+                    clean_name = "account.json".into();
+                }
+                let unique_name = if seen_fnames.insert(clean_name.to_ascii_lowercase()) {
+                    clean_name
+                } else {
+                    let (stem, ext) = clean_name
+                        .rsplit_once('.')
+                        .map(|(s, e)| (s.to_string(), format!(".{e}")))
+                        .unwrap_or_else(|| (clean_name.clone(), String::new()));
+                    let mut n = 2usize;
+                    loop {
+                        let cand = format!("{stem}-{n}{ext}");
+                        if seen_fnames.insert(cand.to_ascii_lowercase()) {
+                            break cand;
+                        }
+                        n += 1;
+                    }
+                };
                 let content = f.get("content").cloned().unwrap_or(Value::Null);
                 let bytes = serde_json::to_vec_pretty(&content).unwrap_or_else(|_| b"{}".to_vec());
-                entries.push((fname, bytes));
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if total_bytes > MAX_EXPORT_BYTES {
+                    return json_err(StatusCode::PAYLOAD_TOO_LARGE, "导出归档超出 32 MiB 上限，请分批导出");
+                }
+                entries.push((unique_name, bytes));
             }
         }
     }
@@ -1195,6 +1232,8 @@ async fn bind_account(
             }
             if crate::state::ControlRuntime::is_usable_proxy_uri(&node_uri) {
                 rt.data.accounts[acc_idx].proxy_url = Some(node_uri);
+            } else {
+                rt.data.accounts[acc_idx].proxy_url = None;
             }
             rt.data.accounts[acc_idx].revision += 1;
             rt.sync_account_pool();
@@ -1466,8 +1505,12 @@ async fn import_accounts(
             skipped.push(json!({"uid": item.uid, "reason": "tombstoned_requires_restore"}));
             continue;
         }
+        let has_new_token = item
+            .access_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let target_uid = if let Some((ref old_uid, _)) = existing_info {
-            if old_uid != &item.uid && item.uid.starts_with("imp_") {
+            if old_uid != &item.uid && (item.uid.starts_with("imp_") || !has_new_token) {
                 old_uid.clone()
             } else {
                 item.uid.clone()
@@ -1479,15 +1522,23 @@ async fn import_accounts(
             .as_ref()
             .and_then(|(_, d)| d.clone())
             .or_else(|| wb_domain::account::DeviceProfile::generate(&existing_profiles).ok());
-        let has_new_token = item
+        let trimmed_tok = item
             .access_token
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        if let Some(tok) = item.access_token.filter(|s| !s.trim().is_empty()) {
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let trimmed_refresh = item
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(tok) = trimmed_tok {
             let cred = Credential {
                 uid: target_uid.clone(),
                 access_token: tok,
-                refresh_token: item.refresh_token,
+                refresh_token: trimmed_refresh,
                 expires_at: None,
                 device_profile: dp.clone(),
             };
@@ -1496,8 +1547,16 @@ async fn import_accounts(
                 continue;
             }
         }
-        // Phase 2: 写锁内仅做内存状态更新
+        // Phase 2: 写锁内重新校验墓碑黑名单，防止并发删除后复活
         let mut rt = state.runtime.write();
+        if (rt.data.deleted_blacklist.contains(&item.uid)
+            || rt.data.deleted_blacklist.contains(&target_uid))
+            && !item.restore_deleted.unwrap_or(false)
+        {
+            skipped.push(json!({"uid": item.uid, "reason": "tombstoned_requires_restore"}));
+            continue;
+        }
+        let valid_credits = item.credits.filter(|c| c.is_finite() && *c >= 0.0);
         let existing_idx = rt
             .data
             .accounts
@@ -1510,10 +1569,16 @@ async fn import_accounts(
             });
         if let Some(idx) = existing_idx {
             let old_uid = rt.data.accounts[idx].uid.clone();
+            let switch_uid = old_uid != target_uid && has_new_token;
+            let eff_uid = if switch_uid {
+                target_uid.clone()
+            } else {
+                old_uid.clone()
+            };
             let (old_node_id, snapshot_acc) = {
                 let acc = &mut rt.data.accounts[idx];
                 let old_node_id = acc.node_id.clone();
-                acc.uid = target_uid.clone();
+                acc.uid = eff_uid.clone();
                 acc.name = clean_name.clone();
                 acc.realm = realm;
                 if let Some(d) = item_domain {
@@ -1531,24 +1596,24 @@ async fn import_accounts(
                     acc.consecutive_fails = 0;
                     acc.session_dead_streak = 0;
                 }
-                if let Some(c) = item.credits {
+                if let Some(c) = valid_credits {
                     acc.credits = Some(c);
                     acc.credits_known = true;
                     acc.source = "已确认".into();
                 }
                 (old_node_id, acc.clone())
             };
-            if old_uid != target_uid {
+            if switch_uid {
                 for n in &mut rt.data.nodes {
                     if n.account_uid.as_deref() == Some(old_uid.as_str()) {
-                        n.account_uid = Some(target_uid.clone());
+                        n.account_uid = Some(eff_uid.clone());
                         n.account_name = Some(clean_name.clone());
                     }
                 }
                 for t in &mut rt.data.tasks {
                     for s in &mut t.schedule_slots {
                         if s.uid == old_uid {
-                            s.uid = target_uid.clone();
+                            s.uid = eff_uid.clone();
                             s.name = clean_name.clone();
                         }
                     }
@@ -1557,14 +1622,14 @@ async fn import_accounts(
                 unbinds.push(format!("acct:{old_uid}"));
                 quarantine_uids.push(old_uid.clone());
                 if let Some(nid) = old_node_id {
-                    rebinds.push((format!("acct:{target_uid}"), nid));
+                    rebinds.push((format!("acct:{eff_uid}"), nid));
                 }
             }
             if let Some(ref p) = dp {
-                state.upstream.register_device_profile(&target_uid, p.clone());
+                state.upstream.register_device_profile(&eff_uid, p.clone());
             }
-            rt.data.deleted_blacklist.remove(&target_uid);
-            overwritten.push((target_uid, old_uid, snapshot_acc));
+            rt.data.deleted_blacklist.remove(&eff_uid);
+            overwritten.push((eff_uid, old_uid, snapshot_acc));
         } else {
             let mut acc = ManagedAccount::new(target_uid.clone(), clean_name, realm, "healthy");
             acc.domain = item_domain;
@@ -1573,7 +1638,7 @@ async fn import_accounts(
             if let Some(ref p) = dp {
                 state.upstream.register_device_profile(&target_uid, p.clone());
             }
-            if let Some(c) = item.credits {
+            if let Some(c) = valid_credits {
                 acc.credits = Some(c);
                 acc.credits_known = true;
                 acc.source = "已确认".into();
@@ -1659,18 +1724,37 @@ async fn oauth_start(
     } else {
         "cn"
     };
+    let req_node_id = body
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let proxy_opt = {
         let rt = state.runtime.read();
-        body.node_id
-            .as_deref()
-            .and_then(|nid| rt.resolve_node_proxy(nid))
-            .or_else(|| {
-                rt.data
-                    .settings
-                    .default_node_id
-                    .as_deref()
-                    .and_then(|nid| rt.resolve_node_proxy(nid))
-            })
+        if let Some(ref nid) = req_node_id {
+            let Some(node) = rt.data.nodes.iter().find(|n| n.id == *nid) else {
+                return json_err(StatusCode::NOT_FOUND, "指定出口节点不存在");
+            };
+            if let Some(ref owner) = node.account_uid {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "node_occupied",
+                        "message": format!("节点 {nid} 已被账号 {owner} 绑定（1:1 独占冲突）"),
+                        "occupied_by": owner
+                    })),
+                )
+                    .into_response();
+            }
+            rt.resolve_node_proxy(nid)
+        } else {
+            rt.data
+                .settings
+                .default_node_id
+                .as_deref()
+                .and_then(|nid| rt.resolve_node_proxy(nid))
+        }
     };
     let Some(proxy) = proxy_opt else {
         return json_err(
@@ -1694,7 +1778,7 @@ async fn oauth_start(
         status: "pending".into(),
         created_at: Utc::now(),
         completed_uid: None,
-        node_id: body.node_id.filter(|s| !s.is_empty()),
+        node_id: req_node_id,
         proxy_url: Some(proxy),
         custom_name: body.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
     };
@@ -1703,6 +1787,17 @@ async fn oauth_start(
         let now = Utc::now();
         rt.oauth_sessions
             .retain(|_, v| (now - v.created_at).num_seconds() < 900);
+        while rt.oauth_sessions.len() >= 64 {
+            let Some(oldest_k) = rt
+                .oauth_sessions
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            rt.oauth_sessions.remove(&oldest_k);
+        }
         rt.oauth_sessions.insert(id.clone(), sess);
     }
     Json(json!({
@@ -1740,6 +1835,10 @@ async fn oauth_poll(
     let Some(sess) = sess else {
         return json_err(StatusCode::NOT_FOUND, "OAuth 会话不存在或已过期");
     };
+    if (Utc::now() - sess.created_at).num_seconds() >= 900 {
+        state.runtime.write().oauth_sessions.remove(&key);
+        return json_err(StatusCode::NOT_FOUND, "OAuth 会话已过期，请重新发起登录");
+    }
     if sess.status == "done" {
         return Json(json!({
             "id": sess.id,
@@ -1836,7 +1935,7 @@ async fn oauth_poll(
         &acct.uid,
     );
     let bind_node_id = sess.node_id.clone();
-    {
+    let bound_node = {
         let mut rt = state.runtime.write();
         rt.data.deleted_blacklist.remove(&acct.uid);
         if let Some(existing) = rt.data.accounts.iter_mut().find(|a| a.uid == acct.uid) {
@@ -1880,26 +1979,45 @@ async fn oauth_poll(
                 Some(acct.enterprise_id.clone())
             };
             acc.proxy_url = Some(proxy.clone());
+            acc.device_profile = existing_dp.clone();
             rt.data.accounts.push(acc);
         }
+        let mut bound_node: Option<String> = None;
         if let Some(ref nid) = bind_node_id {
             if let Some(node_idx) = rt.data.nodes.iter().position(|n| n.id == *nid) {
-                let nname = rt.data.nodes[node_idx].name.clone();
-                let nlat = rt.data.nodes[node_idx].latency_ms;
-                for n in &mut rt.data.nodes {
-                    if n.account_uid.as_deref() == Some(acct.uid.as_str()) {
-                        n.account_uid = None;
-                        n.account_name = None;
-                        n.status = "idle".into();
+                let conflict_owner = rt.data.nodes[node_idx]
+                    .account_uid
+                    .as_deref()
+                    .filter(|o| *o != acct.uid.as_str())
+                    .map(str::to_string);
+                if let Some(owner) = conflict_owner {
+                    rt.push_log(
+                        "节点订阅",
+                        format!("OAuth 完成后目标节点 {nid} 已被账号 {owner} 占用，跳过自动绑定"),
+                        "告警",
+                        "s2",
+                        "请在账号管理中手动选择其他空闲出口节点。",
+                        vec![("节点".into(), nid.clone()), ("占用者".into(), owner)],
+                    );
+                } else {
+                    let nname = rt.data.nodes[node_idx].name.clone();
+                    let nlat = rt.data.nodes[node_idx].latency_ms;
+                    for n in &mut rt.data.nodes {
+                        if n.account_uid.as_deref() == Some(acct.uid.as_str()) {
+                            n.account_uid = None;
+                            n.account_name = None;
+                            n.status = "idle".into();
+                        }
                     }
-                }
-                rt.data.nodes[node_idx].account_uid = Some(acct.uid.clone());
-                rt.data.nodes[node_idx].account_name = Some(display_name.clone());
-                rt.data.nodes[node_idx].status = "occupied".into();
-                if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == acct.uid) {
-                    a.node_id = Some(nid.clone());
-                    a.node_name = nname;
-                    a.latency_ms = nlat;
+                    rt.data.nodes[node_idx].account_uid = Some(acct.uid.clone());
+                    rt.data.nodes[node_idx].account_name = Some(display_name.clone());
+                    rt.data.nodes[node_idx].status = "occupied".into();
+                    if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == acct.uid) {
+                        a.node_id = Some(nid.clone());
+                        a.node_name = nname;
+                        a.latency_ms = nlat;
+                    }
+                    bound_node = Some(nid.clone());
                 }
             }
         }
@@ -1918,8 +2036,9 @@ async fn oauth_poll(
             "新凭证已原子落盘并热加入账号池与任务排程。",
             vec![("账号".into(), acct.uid.clone())],
         );
-    }
-    if let Some(nid) = bind_node_id {
+        bound_node
+    };
+    if let Some(nid) = bound_node {
         let _ = state.egress.bind_route(&format!("acct:{}", acct.uid), nid);
     }
     if let Some(saved_acc) = state.runtime.read().data.accounts.iter().find(|a| a.uid == acct.uid).cloned() {
@@ -1943,13 +2062,15 @@ async fn get_egress(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     }
     let rt = state.runtime.read();
     let stats = state.egress.snapshot_stats();
-    let refresh_hours = rt.data.settings.refresh_hours.max(1);
+    let refresh_hours = rt.data.settings.refresh_hours.clamp(1, 8760);
     let subs: Vec<Value> = rt
         .data
         .subscriptions
         .iter()
         .map(|s| {
-            let next_refresh_at = s.updated_at + chrono::Duration::hours(refresh_hours as i64);
+            let next_refresh_at = chrono::Duration::try_hours(refresh_hours as i64)
+                .and_then(|d| s.updated_at.checked_add_signed(d))
+                .unwrap_or(s.updated_at);
             json!({
                 "id": s.id,
                 "name": s.name,
@@ -2200,18 +2321,24 @@ async fn refresh_subscription(
             );
         }
         match state.upstream.fetch_subscription_body(&sub_url).await {
-            Ok(txt) => match parse_subscription(&id, &txt) {
-                Ok(parsed) => {
-                    let _ = state.egress.upsert_nodes_force(parsed.nodes.clone(), true).await;
-                    fetched_nodes = Some(parsed.nodes);
+        Ok(txt) => match parse_subscription(&id, &txt) {
+            Ok(parsed) => {
+                if !state.runtime.read().data.subscriptions.iter().any(|s| s.id == id) {
+                    return json_err(StatusCode::NOT_FOUND, "订阅已被删除");
                 }
-                Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("订阅解析失败: {e}")),
-            },
+                let _ = state.egress.upsert_nodes_force(parsed.nodes.clone(), true).await;
+                fetched_nodes = Some(parsed.nodes);
+            }
+            Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("订阅解析失败: {e}")),
+        },
             Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("拉取订阅失败: {e}")),
         }
     }
     let updated = {
         let mut rt = state.runtime.write();
+        if !rt.data.subscriptions.iter().any(|s| s.id == id) {
+            return json_err(StatusCode::NOT_FOUND, "订阅不存在");
+        }
         if let Some(specs) = fetched_nodes {
             let fetched_ids: std::collections::HashSet<String> =
                 specs.iter().map(|ns| ns.id.clone()).collect();
@@ -2489,7 +2616,7 @@ async fn test_all_nodes(
                 msg,
                 if ok_cnt == 0 && timeout_cnt > 0 { "告警" } else { "完成" },
                 if ok_cnt == 0 && timeout_cnt > 0 { "s2" } else { "s0" },
-                "已按并发上限 12 执行 TCP 连通性探测；只读脱敏快照节点（端口 0）已自动跳过以保留原 VPS 延迟。",
+                "已按并发上限 24 执行 TCP 连通性探测；只读脱敏快照节点（端口 0）已自动跳过以保留原 VPS 延迟。",
                 vec![
                     ("正常".into(), ok_cnt.to_string()),
                     ("超时".into(), timeout_cnt.to_string()),
@@ -2696,7 +2823,20 @@ pub(crate) async fn run_maintenance_impl(
     let mut task_elapsed_ms: HashMap<String, u128> = HashMap::new();
     let run_started = std::time::Instant::now();
     if allow_live && !state.local_gateway_echo {
+        struct TaskSlotGuard {
+            state: Arc<AppState>,
+            keys: Vec<(String, String)>,
+        }
+        impl Drop for TaskSlotGuard {
+            fn drop(&mut self) {
+                let mut set = self.state.running_task_slots.lock();
+                for k in self.keys.drain(..) {
+                    set.remove(&k);
+                }
+            }
+        }
         let mut live_jobs: Vec<(String, TaskKind, ManagedAccount, String, Option<String>)> = Vec::new();
+        let mut acquired_slots: Vec<(String, String)> = Vec::new();
         for key in &target_keys {
             let Some(kind) = parse_task_kind(key) else { continue };
             if kind == TaskKind::Token {
@@ -2710,6 +2850,12 @@ pub(crate) async fn run_maintenance_impl(
                     skip_reasons.insert((key.clone(), acc.uid.clone()), "当前账号类型不支持该任务".into());
                     continue;
                 }
+                let slot_key = (key.clone(), acc.uid.clone());
+                if !state.running_task_slots.lock().insert(slot_key.clone()) {
+                    skip_reasons.insert(slot_key, "该任务槽位正在执行中，已跳过重入".into());
+                    continue;
+                }
+                acquired_slots.push(slot_key);
                 let Ok(Some(cred)) = state.creds.load(&acc.uid) else {
                     live_outcomes.insert(
                         (key.clone(), acc.uid.clone()),
@@ -2736,6 +2882,10 @@ pub(crate) async fn run_maintenance_impl(
                 live_jobs.push((key.clone(), kind, acc.clone(), cred.access_token, px));
             }
         }
+        let _task_slot_guard = TaskSlotGuard {
+            state: state.clone(),
+            keys: acquired_slots,
+        };
         // 打散手动批处理顺序并加随机错峰间隔（单任务单账号仍保持 0ms 即时响应）
         if live_jobs.len() > 1 {
             live_jobs.shuffle(&mut rand::rng());
@@ -3096,6 +3246,8 @@ async fn get_model_policy(State(state): State<Arc<AppState>>, headers: HeaderMap
 struct UpdateModelPolicyReq {
     id: String,
     #[serde(default)]
+    realm: Option<String>,
+    #[serde(default)]
     disabled: Option<bool>,
     #[serde(default)]
     context_length: Option<u64>,
@@ -3113,9 +3265,18 @@ async fn update_model_policy(
     if target_id.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "模型 ID 不能为空");
     }
+    let req_realm = req
+        .realm
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.eq_ignore_ascii_case("global"));
     let models = {
         let mut rt = state.runtime.write();
-        let Some(m) = rt.data.models.iter_mut().find(|m| m.id == target_id) else {
+        let Some(m) = rt.data.models.iter_mut().find(|m| {
+            m.id.eq_ignore_ascii_case(target_id)
+                && req_realm.is_none_or(|is_g| m.realm.eq_ignore_ascii_case("Global") == is_g)
+        }) else {
             return json_err(StatusCode::NOT_FOUND, "模型不存在");
         };
         if let Some(dis) = req.disabled {
@@ -3489,6 +3650,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     let mut total_tokens_all = 0u64;
 
     let now_cst = Utc::now() + chrono::Duration::hours(8);
+    let now_h = (now_cst.hour() as usize) % 24;
     let today_prefix = format!("h:{}", now_cst.format("%Y-%m-%d"));
     let valid_24h_slots: std::collections::HashSet<String> = (0..24)
         .map(|off| format!("h:{}", (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")))
@@ -3521,8 +3683,8 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             if let Some(h_str) = b.slot.rsplit('T').next() {
                 if let Ok(h) = h_str.parse::<usize>() {
                     if h < 24 {
-                        hours_ok[h] += ok;
-                        hours_fail[h] += b.errors;
+                        hours_ok[h] = hours_ok[h].saturating_add(ok);
+                        hours_fail[h] = hours_fail[h].saturating_add(b.errors);
                         hours_tokens[h] = hours_tokens[h].saturating_add(b.total_tokens);
                         h_idx = Some(h);
                     }
@@ -3533,21 +3695,27 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 today_tokens_only = today_tokens_only.saturating_add(b.total_tokens);
             }
             if let Some(h) = h_idx {
-                per_model_hours.entry(canon_m.clone()).or_insert([0u64; 24])[h] += b.requests;
+                let slot_ref = per_model_hours.entry(canon_m.clone()).or_insert([0u64; 24]);
+                slot_ref[h] = slot_ref[h].saturating_add(b.requests);
             }
             let in_selected_range = !is_6h || valid_6h_slots.contains(&b.slot);
             if in_selected_range {
-                range_points += b.credits_cost;
-                if b.credits_estimated || (b.credits_cost <= 0.0 && b.total_tokens > 0) {
+                let safe_cost = if b.credits_cost.is_finite() && b.credits_cost >= 0.0 {
+                    b.credits_cost
+                } else {
+                    0.0
+                };
+                range_points += safe_cost;
+                if b.credits_estimated || (safe_cost <= 0.0 && b.total_tokens > 0) {
                     range_points_estimated = true;
                 }
                 let entry = per_model.entry(canon_m).or_default();
-                entry.0 += b.requests;
-                entry.1 += b.errors;
-                entry.2 += b.total_tokens;
-                entry.3 += b.latency_sum_ms;
-                entry.4 += b.latency_count;
-                entry.5 += b.credits_cost;
+                entry.0 = entry.0.saturating_add(b.requests);
+                entry.1 = entry.1.saturating_add(b.errors);
+                entry.2 = entry.2.saturating_add(b.total_tokens);
+                entry.3 = entry.3.saturating_add(b.latency_sum_ms);
+                entry.4 = entry.4.saturating_add(b.latency_count);
+                entry.5 += safe_cost;
             }
         }
     } else if data.hourly_requests_24h.len() == 24 {
@@ -3562,18 +3730,20 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     }
 
     let (total_req, total_ok) = if !data.usage_buckets.is_empty() {
-        let ok_sum = hours_ok.iter().sum::<u64>();
-        let fail_sum = hours_fail.iter().sum::<u64>();
-        (ok_sum + fail_sum, ok_sum)
+        let ok_sum = hours_ok.iter().copied().fold(0u64, u64::saturating_add);
+        let fail_sum = hours_fail.iter().copied().fold(0u64, u64::saturating_add);
+        (ok_sum.saturating_add(fail_sum), ok_sum)
     } else if data.requests_24h > 0 {
         (data.requests_24h, data.success_24h)
     } else {
-        let ok_sum = hours_ok.iter().sum::<u64>();
-        (ok_sum + hours_fail.iter().sum::<u64>(), ok_sum)
+        let ok_sum = hours_ok.iter().copied().fold(0u64, u64::saturating_add);
+        let fail_sum = hours_fail.iter().copied().fold(0u64, u64::saturating_add);
+        (ok_sum.saturating_add(fail_sum), ok_sum)
     };
     let fail = total_req.saturating_sub(total_ok);
 
-    let (labels, trend, token_trend, rate_trend, buckets, range_req, range_ok, range_fail): (
+    let (labels, hour_labels, trend, token_trend, rate_trend, buckets, range_req, range_ok, range_fail): (
+        Vec<String>,
         Vec<String>,
         Vec<u64>,
         Vec<u64>,
@@ -3583,13 +3753,8 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         u64,
         u64,
     ) = if range == "6H" {
-        let now_h = ((Utc::now() + chrono::Duration::hours(8))
-            .format("%H")
-            .to_string()
-            .parse::<usize>()
-            .unwrap_or(0))
-            % 24;
         let mut lbls = Vec::with_capacity(6);
+        let mut h_lbls = Vec::with_capacity(6);
         let mut tr = Vec::with_capacity(6);
         let mut tok_tr = Vec::with_capacity(6);
         let mut r_tr = Vec::with_capacity(6);
@@ -3601,13 +3766,15 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
             let h = (now_h + 24 - offset) % 24;
             let ok = hours_ok[h];
             let er = hours_fail[h];
-            let tot = ok + er;
+            let tot = ok.saturating_add(er);
             if tot > 0 {
                 last_r = ((ok as f64 / tot as f64) * 1000.0).round() / 10.0;
             }
-            r_ok += ok;
-            r_fail += er;
-            lbls.push(format!("{h:02}:00"));
+            r_ok = r_ok.saturating_add(ok);
+            r_fail = r_fail.saturating_add(er);
+            let hl = format!("{h:02}:00");
+            lbls.push(hl.clone());
+            h_lbls.push(hl);
             tr.push(tot);
             tok_tr.push(hours_tokens[h]);
             r_tr.push(last_r);
@@ -3618,18 +3785,24 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 er
             ]));
         }
-        (lbls, tr, tok_tr, r_tr, bks, r_ok + r_fail, r_ok, r_fail)
+        (lbls, h_lbls, tr, tok_tr, r_tr, bks, r_ok.saturating_add(r_fail), r_ok, r_fail)
     } else {
-        let lbls: Vec<String> = (0..6).map(|g| format!("{:02}:00", g * 4)).collect();
-        let tr: Vec<u64> = (0..24).map(|h| hours_ok[h] + hours_fail[h]).collect();
-        let tok_tr: Vec<u64> = hours_tokens.to_vec();
+        // 滚动 24 小时时间序：最右点永远对应当前小时 now_h
+        let ordered_h: Vec<usize> = (0..24).rev().map(|off| (now_h + 24 - off) % 24).collect();
+        let h_lbls: Vec<String> = ordered_h.iter().map(|h| format!("{h:02}:00")).collect();
+        let lbls: Vec<String> = (0..6).map(|g| format!("{:02}:00", ordered_h[g * 4])).collect();
+        let tr: Vec<u64> = ordered_h
+            .iter()
+            .map(|&h| hours_ok[h].saturating_add(hours_fail[h]))
+            .collect();
+        let tok_tr: Vec<u64> = ordered_h.iter().map(|&h| hours_tokens[h]).collect();
         let mut last_r = 0.0f64;
         let mut seed_found = false;
         let mut r_tr = Vec::with_capacity(24);
-        for h in 0..24 {
+        for &h in &ordered_h {
             let ok = hours_ok[h];
             let er = hours_fail[h];
-            let tot = ok + er;
+            let tot = ok.saturating_add(er);
             if tot > 0 {
                 let rate = ((ok as f64 / tot as f64) * 1000.0).round() / 10.0;
                 if !seed_found {
@@ -3644,27 +3817,27 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         }
         let mut bks = Vec::with_capacity(6);
         for g in 0..6 {
-            let ok: u64 = hours_ok[g * 4..(g + 1) * 4].iter().sum();
-            let er: u64 = hours_fail[g * 4..(g + 1) * 4].iter().sum();
+            let slice = &ordered_h[g * 4..(g + 1) * 4];
+            let ok: u64 = slice.iter().map(|&h| hours_ok[h]).fold(0u64, u64::saturating_add);
+            let er: u64 = slice.iter().map(|&h| hours_fail[h]).fold(0u64, u64::saturating_add);
+            let start_h = slice[0];
+            let end_h = (slice[3] + 1) % 24;
             bks.push(json!([
-                format!("{:02}:00 – {:02}:00", g * 4, (g + 1) * 4),
-                ok + er,
+                format!("{start_h:02}:00 – {end_h:02}:00"),
+                ok.saturating_add(er),
                 ok,
                 er
             ]));
         }
-        (lbls, tr, tok_tr, r_tr, bks, total_req, total_ok, fail)
+        (lbls, h_lbls, tr, tok_tr, r_tr, bks, total_req, total_ok, fail)
     };
 
-    let now_h = ((Utc::now() + chrono::Duration::hours(8))
-        .format("%H")
-        .to_string()
-        .parse::<usize>()
-        .unwrap_or(0))
-        % 24;
     let build_model_hours = |mid: &str| -> (Vec<u64>, Vec<u64>) {
         let arr = per_model_hours.get(mid).copied().unwrap_or([0u64; 24]);
-        let h24 = arr.to_vec();
+        let h24: Vec<u64> = (0..24)
+            .rev()
+            .map(|offset| arr[(now_h + 24 - offset) % 24])
+            .collect();
         let h6 = (0..6)
             .rev()
             .map(|offset| arr[(now_h + 24 - offset) % 24])
@@ -3780,6 +3953,7 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         "prompt_tokens_24h": prompt_tokens_24h,
         "cached_tokens_24h": cached_tokens_24h,
         "labels": labels,
+        "hour_labels": hour_labels,
         "trend": trend,
         "token_trend": token_trend,
         "rate_trend": rate_trend,
@@ -3894,7 +4068,10 @@ async fn update_settings(
         {
             let s = &mut rt.data.settings;
             if let Some(v) = body.threshold {
-                let nv = v.max(0.0);
+                if !v.is_finite() || v < 0.0 || v > 1_000_000_000.0 {
+                    return json_err(StatusCode::BAD_REQUEST, "低额阈值需为 0 ~ 1e9 之间的有限数值");
+                }
+                let nv = v.clamp(0.0, 1_000_000_000.0);
                 if (s.threshold - nv).abs() > f64::EPSILON {
                     s.threshold = nv;
                     threshold_changed = true;
@@ -3902,7 +4079,7 @@ async fn update_settings(
                 }
             }
             if let Some(v) = body.refresh_hours {
-                let nv = v.max(1);
+                let nv = v.clamp(1, 8760);
                 if s.refresh_hours != nv {
                     s.refresh_hours = nv;
                     changed_labels.push(format!("订阅周期 {nv}h"));
@@ -3926,6 +4103,9 @@ async fn update_settings(
                 }
             }
             if let Some(v) = body.min_disk_free_gb {
+                if !v.is_finite() {
+                    return json_err(StatusCode::BAD_REQUEST, "磁盘预留阈值需为有限数值");
+                }
                 let nv = v.clamp(0.5, 512.0);
                 if (s.min_disk_free_gb - nv).abs() > f64::EPSILON {
                     s.min_disk_free_gb = nv;
@@ -4083,7 +4263,8 @@ async fn update_settings(
     let _ = state.persist_runtime();
     let _ = state.persist_sticky();
     if pruned_logs > 0 {
-        let _ = state.store.compact();
+        let store_c = state.store.clone();
+        let _ = tokio::task::spawn_blocking(move || store_c.compact()).await;
     }
     let mut val = serde_json::to_value(updated).unwrap_or_default();
     if let Some(obj) = val.as_object_mut() {
@@ -4274,6 +4455,7 @@ async fn rotate_spki(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             format!("证书轮换失败: {e}"),
         );
     }
+    state.pairing.close_window();
     {
         let mut rt = state.runtime.write();
         rt.data.pairing_config.revision += 1;
@@ -4299,9 +4481,12 @@ async fn revoke_device(
         return e;
     }
     let removed = state.pairing.revoke_device(&id);
-    if removed {
-        let _ = state.mobile_revoke_tx.send(id.clone());
-        let _ = state.persist_devices();
+    if !removed {
+        return json_err(StatusCode::NOT_FOUND, "设备不存在或已被吊销");
+    }
+    let _ = state.mobile_revoke_tx.send(id.clone());
+    let _ = state.persist_devices();
+    {
         let mut rt = state.runtime.write();
         rt.data.pairing_config.revision += 1;
         rt.push_log(
@@ -4690,13 +4875,39 @@ async fn apply_version_update(State(state): State<Arc<AppState>>, headers: Heade
     };
 
     if let Some(local_path) = art.url.strip_prefix("file://") {
+        let allow_local = std::env::var("WB_ALLOW_LOCAL_UPDATE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if !allow_local {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "已拒绝未经授权的本地 file:// 更新源",
+            );
+        }
         let src = std::path::Path::new(local_path);
-        if !src.exists() {
-            return json_err(StatusCode::BAD_REQUEST, "未找到待更新本地二进制包");
+        let meta = match std::fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(_) => return json_err(StatusCode::BAD_REQUEST, "未找到待更新本地二进制包"),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return json_err(StatusCode::BAD_REQUEST, "本地更新包必须是普通文件（拒绝符号链接）");
+        }
+        let bytes = match std::fs::read(src) {
+            Ok(b) => b,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("读取更新包失败: {e}")),
+        };
+        if !art.sha256.trim().is_empty() {
+            use sha2::Digest;
+            let got = sha2::Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            if !got.eq_ignore_ascii_case(art.sha256.trim()) {
+                return json_err(StatusCode::BAD_REQUEST, "本地更新包 SHA-256 校验不匹配");
+            }
         }
         let tmp = cur.with_extension(format!("wb-update-{}", uuid::Uuid::new_v4().simple()));
-        if let Err(e) = std::fs::copy(src, &tmp) {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("复制更新包失败: {e}"));
+        if let Err(e) = std::fs::write(&tmp, &bytes) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("写入更新包失败: {e}"));
         }
         if let Err(e) = crate::updater::atomic_replace_with_backup(&tmp, &cur) {
             let _ = std::fs::remove_file(&tmp);
@@ -4904,5 +5115,8 @@ mod zip_tests {
             let x = v.as_f64().unwrap();
             (0.0..=100.0).contains(&x)
         }));
+        let hl = view["hour_labels"].as_array().unwrap();
+        assert_eq!(hl.len(), 24);
+        assert_eq!(hl[23].as_str().unwrap(), format!("{:02}:00", now_cst.hour()));
     }
 }

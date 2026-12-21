@@ -125,7 +125,7 @@ impl RefreshIntent {
                     | TravelOutcome::ClaimedAndDeparted
                     | TravelOutcome::AlreadyDoneInPeriod,
                 ) => Self::OncePerDay(task),
-                None if outcome.succeeded || outcome.credits_delta > 0 => {
+                None | Some(TravelOutcome::None) if outcome.succeeded || outcome.credits_delta > 0 => {
                     if outcome.verified {
                         Self::OncePerDay(task)
                     } else {

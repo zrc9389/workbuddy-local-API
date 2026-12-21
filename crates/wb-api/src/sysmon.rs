@@ -334,34 +334,17 @@ fn read_load_avg_1m() -> f64 {
 
 #[cfg(target_os = "linux")]
 fn read_cpu_usage_usec() -> Option<u64> {
-    if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
-        for line in cg.lines() {
-            if let Some(rel) = line.strip_prefix("0::") {
-                let rel = rel.trim_start_matches('/');
-                let stat_path = if rel.is_empty() {
-                    PathBuf::from("/sys/fs/cgroup/cpu.stat")
-                } else {
-                    PathBuf::from("/sys/fs/cgroup").join(rel).join("cpu.stat")
-                };
-                if let Ok(stat) = std::fs::read_to_string(stat_path) {
-                    for sline in stat.lines() {
-                        if let Some(val) = sline.strip_prefix("usage_usec ") {
-                            if let Ok(us) = val.trim().parse::<u64>() {
-                                return Some(us);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     let rparen = stat.rfind(')')?;
-    let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+    let tail = stat.get(rparen + 2..)?;
+    let fields: Vec<&str> = tail.split_whitespace().collect();
     if fields.len() > 13 {
         let utime: u64 = fields[11].parse().ok()?;
         let stime: u64 = fields[12].parse().ok()?;
-        return Some((utime + stime).saturating_mul(10_000));
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let clk_tck = if ticks > 0 { ticks as u64 } else { 100 };
+        let total_ticks = utime.saturating_add(stime);
+        return Some(total_ticks.saturating_mul(1_000_000) / clk_tck);
     }
     None
 }
@@ -395,7 +378,10 @@ fn read_rss_bytes() -> u64 {
 fn read_disk_stats(path: &Path) -> (u64, u64) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let target = if path.exists() { path } else { Path::new("/") };
+    let target = path
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| Path::new("/"));
     let Ok(cpath) = CString::new(target.as_os_str().as_bytes()) else {
         return (0, 0);
     };

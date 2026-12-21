@@ -48,6 +48,7 @@ pub struct SseEvent {
 pub struct SseDecoder {
     pending: Vec<u8>,
     data: Vec<String>,
+    data_bytes: usize,
     event_type: Option<String>,
     event_id: Option<String>,
     last_event_id: Option<String>,
@@ -132,6 +133,7 @@ impl SseDecoder {
         self.line_start = 0;
         self.saw_cr = false;
         self.data.clear();
+        self.data_bytes = 0;
         self.event_type = None;
         self.event_id = None;
         Ok(Vec::new())
@@ -152,8 +154,8 @@ impl SseDecoder {
             line
         };
         if line.is_empty() {
-            self.last_event_id = self.event_id.take().or_else(|| self.last_event_id.clone());
             if !self.data.is_empty() {
+                self.last_event_id = self.event_id.take().or_else(|| self.last_event_id.clone());
                 let data = self.data.join("\n");
                 let event = self
                     .event_type
@@ -171,6 +173,7 @@ impl SseDecoder {
                 self.event_id = None;
             }
             self.data.clear();
+            self.data_bytes = 0;
             return Ok(());
         }
         if line.starts_with(':') {
@@ -181,11 +184,15 @@ impl SseDecoder {
         match field {
             "data" => {
                 const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
-                let cur: usize = self.data.iter().map(String::len).sum();
-                if cur.saturating_add(value.len()).saturating_add(1) > MAX_SSE_EVENT_BYTES {
+                let next_bytes = self
+                    .data_bytes
+                    .saturating_add(value.len())
+                    .saturating_add(1);
+                if next_bytes > MAX_SSE_EVENT_BYTES {
                     self.failed = true;
                     return Err(SseError::StreamLimitExceeded);
                 }
+                self.data_bytes = next_bytes;
                 self.data.push(value.to_owned());
             }
             "event" => self.event_type = Some(value.to_owned()),
@@ -204,6 +211,7 @@ impl Default for SseDecoder {
         Self {
             pending: Vec::new(),
             data: Vec::new(),
+            data_bytes: 0,
             event_type: None,
             event_id: None,
             last_event_id: None,
@@ -293,9 +301,11 @@ impl SseNormalizer {
         out.extend_from_slice(event.event.as_bytes());
         out.push(b'\n');
         for line in event.data.split('\n') {
-            out.extend_from_slice(b"data: ");
-            out.extend_from_slice(line.as_bytes());
-            out.push(b'\n');
+            for sub in line.split('\r') {
+                out.extend_from_slice(b"data: ");
+                out.extend_from_slice(sub.as_bytes());
+                out.push(b'\n');
+            }
         }
         out.push(b'\n');
         Ok(CanonicalFrame {

@@ -24,19 +24,26 @@ impl RestrictGate {
         }
     }
     pub fn allow(&mut self, now: DateTime<Utc>) -> bool {
+        self.allow_with_probe(now).0
+    }
+    pub fn allow_with_probe(&mut self, now: DateTime<Utc>) -> (bool, bool) {
         if self.state == GateState::Paused && self.until.is_some_and(|t| now >= t) {
             self.state = GateState::HalfOpenProbe;
         }
         match self.state {
-            GateState::Open => true,
+            GateState::Open => (true, false),
             GateState::HalfOpenProbe if !self.probe_in_flight => {
                 self.probe_in_flight = true;
-                true
+                (true, true)
             }
-            _ => false,
+            _ => (false, false),
         }
     }
     pub fn observe_11140(&mut self, uid: &str, now: DateTime<Utc>) {
+        if self.state == GateState::HalfOpenProbe {
+            self.pause(now);
+            return;
+        }
         self.events.push_back((now, uid.into()));
         while self
             .events
@@ -68,6 +75,11 @@ impl RestrictGate {
             self.probe_in_flight = false;
         }
     }
+    pub fn release_probe(&mut self) {
+        if self.state == GateState::HalfOpenProbe {
+            self.probe_in_flight = false;
+        }
+    }
     pub fn probe_11140(&mut self, now: DateTime<Utc>) {
         self.pause(now);
     }
@@ -81,23 +93,26 @@ pub struct WafIpGate {
 }
 impl WafIpGate {
     pub fn allow(&mut self, now: DateTime<Utc>) -> bool {
+        self.allow_with_probe(now).0
+    }
+    pub fn allow_with_probe(&mut self, now: DateTime<Utc>) -> (bool, bool) {
         match self.state {
-            GateState::Open => true,
+            GateState::Open => (true, false),
             GateState::Paused | GateState::Blocked => {
                 if self.until.is_some_and(|t| now >= t) {
                     self.state = GateState::HalfOpenProbe;
                     self.probe_in_flight = true;
-                    true
+                    (true, true)
                 } else {
-                    false
+                    (false, false)
                 }
             }
             GateState::HalfOpenProbe => {
                 if self.probe_in_flight {
-                    false
+                    (false, false)
                 } else {
                     self.probe_in_flight = true;
-                    true
+                    (true, true)
                 }
             }
         }
@@ -131,9 +146,16 @@ impl WafIpGate {
         }
     }
     pub fn probe_succeeded(&mut self) {
-        self.until = None;
-        self.state = GateState::Open;
-        self.probe_in_flight = false;
+        if self.state == GateState::HalfOpenProbe {
+            self.until = None;
+            self.state = GateState::Open;
+            self.probe_in_flight = false;
+        }
+    }
+    pub fn release_probe(&mut self) {
+        if self.state == GateState::HalfOpenProbe {
+            self.probe_in_flight = false;
+        }
     }
 }
 #[derive(Debug, Default)]
@@ -196,10 +218,19 @@ mod tests {
         g.observe_11140("a", n());
         g.observe_11140("b", n());
         assert!(!g.allow(n()));
-        assert!(g.allow(n() + Duration::minutes(30)));
+        let (ok, is_probe) = g.allow_with_probe(n() + Duration::minutes(30));
+        assert!(ok && is_probe);
         assert!(!g.allow(n() + Duration::minutes(30)));
+        // release_probe on cancelled/failed probe allows retry instead of permanent deadlock
+        g.release_probe();
+        let (ok2, is_probe2) = g.allow_with_probe(n() + Duration::minutes(30));
+        assert!(ok2 && is_probe2);
+        // 11140 during half-open re-pauses immediately
+        g.observe_11140("c", n() + Duration::minutes(30));
+        assert!(!g.allow(n() + Duration::minutes(31)));
+        assert!(g.allow_with_probe(n() + Duration::minutes(60)).0);
         g.probe_succeeded();
-        assert!(g.allow(n() + Duration::minutes(30)));
+        assert!(g.allow_with_probe(n() + Duration::minutes(60)) == (true, false));
     }
     #[test]
     fn waf_probe_recovers() {
@@ -207,7 +238,16 @@ mod tests {
         g.observe_403("a", n());
         g.observe_403("b", n());
         assert!(!g.allow(n()));
-        assert!(g.allow(n() + Duration::seconds(60)));
+        let (ok, is_probe) = g.allow_with_probe(n() + Duration::seconds(60));
+        assert!(ok && is_probe);
+        assert!(!g.allow(n() + Duration::seconds(60)));
+        g.release_probe();
+        assert!(g.allow_with_probe(n() + Duration::seconds(60)).0);
+        // stale probe_succeeded when newly paused must NOT reopen gate
+        g.observe_403("c", n() + Duration::seconds(60));
+        g.probe_succeeded();
+        assert!(!g.allow(n() + Duration::seconds(61)));
+        assert!(g.allow_with_probe(n() + Duration::seconds(120)).0);
         g.probe_succeeded();
         assert!(g.allow(n()));
     }

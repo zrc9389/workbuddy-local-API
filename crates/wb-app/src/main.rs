@@ -330,18 +330,32 @@ async fn async_main() -> ExitCode {
                 let rt = bg_state.runtime.read();
                 (rt.data.settings.log_retention_days.clamp(1, 7) as i64) * 24
             };
-            if let Err(e) = bg_state.store.retain_with_window(now, retention_hours) {
-                warn!(error = %e, "sqlite retention sweep error");
-            }
-            if let Err(e) = bg_state.creds.prune_quarantine(now) {
-                warn!(error = %e, "credential quarantine prune error");
-            }
-            if tick_count % 10 == 0 {
-                let conv_pruned = bg_state.conversations.prune_expired(now);
+            let bg_io = bg_state.clone();
+            let sweep_res = tokio::task::spawn_blocking(move || {
+                let r1 = bg_io.store.retain_with_window(now, retention_hours);
+                let r2 = bg_io.creds.prune_quarantine(now);
+                let (conv_pruned, cp_res) = if tick_count % 10 == 0 {
+                    (
+                        bg_io.conversations.prune_expired(now),
+                        Some(bg_io.store.checkpoint_passive()),
+                    )
+                } else {
+                    (0, None)
+                };
+                (r1, r2, conv_pruned, cp_res)
+            })
+            .await;
+            if let Ok((r1, r2, conv_pruned, cp_res)) = sweep_res {
+                if let Err(e) = r1 {
+                    warn!(error = %e, "sqlite retention sweep error");
+                }
+                if let Err(e) = r2 {
+                    warn!(error = %e, "credential quarantine prune error");
+                }
                 if conv_pruned > 0 {
                     info!(pruned = conv_pruned, "pruned expired conversation records");
                 }
-                if let Err(e) = bg_state.store.checkpoint_passive() {
+                if let Some(Err(e)) = cp_res {
                     warn!(error = %e, "sqlite passive wal checkpoint error");
                 }
             }
@@ -354,8 +368,13 @@ async fn async_main() -> ExitCode {
                 rt.enforce_log_disk_guard(disk_free, now)
             };
             if pruned_for_disk > 0 {
-                let _ = bg_state.persist_runtime();
-                if let Err(e) = bg_state.store.compact() {
+                let bg_c = bg_state.clone();
+                let compact_res = tokio::task::spawn_blocking(move || {
+                    let _ = bg_c.persist_runtime();
+                    bg_c.store.compact()
+                })
+                .await;
+                if let Ok(Err(e)) = compact_res {
                     warn!(error = %e, "sqlite compact after disk-guard prune error");
                 }
             }
@@ -509,7 +528,7 @@ async fn async_main() -> ExitCode {
             if auto_upstream {
                 // 0. Automatic Token Keepalive (expiring < 24h; valid tokens due in slot are marked skipped)
                 let (token_candidate, token_skipped_changed): (Option<(wb_api::state::ManagedAccount, Option<String>, Option<String>, String)>, bool) = {
-                    let mut rt = worker_state.runtime.write();
+                    let rt = worker_state.runtime.read();
                     let override_ep = rt.data.settings.app.upstream_endpoint.clone();
                     let in_token_win = wb_api::state::task_window_state("token", now).0;
                     let allow_normal_renew = !rt.data.tasks_paused && rt.data.settings.daily_tasks && in_token_win;
@@ -531,13 +550,20 @@ async fn async_main() -> ExitCode {
                         .unwrap_or_default();
                     let mut chosen = None;
                     let mut valid_uids = std::collections::HashSet::new();
-                    for acc in &rt.data.accounts {
-                        if acc.disabled || acc.status == "locked" || acc.status == "banned" {
-                            continue;
-                        }
-                        if per_acc_next_at.get(&acc.uid).is_some_and(|next| *next > now) {
-                            continue;
-                        }
+                    let acc_candidates: Vec<(wb_api::state::ManagedAccount, Option<String>)> = rt
+                        .data
+                        .accounts
+                        .iter()
+                        .filter(|acc| {
+                            !acc.disabled
+                                && acc.status != "locked"
+                                && acc.status != "banned"
+                                && !per_acc_next_at.get(&acc.uid).is_some_and(|next| *next > now)
+                        })
+                        .map(|acc| (acc.clone(), rt.resolve_account_proxy(acc)))
+                        .collect();
+                    drop(rt);
+                    for (acc, proxy) in acc_candidates {
                         if let Ok(Some(cred)) = worker_state.creds.load(&acc.uid) {
                             if let Some(prev_exp) = token_last_exp.insert(acc.uid.clone(), cred.expires_at) {
                                 if prev_exp != cred.expires_at {
@@ -554,7 +580,6 @@ async fn async_main() -> ExitCode {
                             let slot_due = token_due_uids.contains(&acc.uid);
                             if has_refresh && (emergency_expiring || (expiring && allow_normal_renew && slot_due)) {
                                 if chosen.is_none() {
-                                    let proxy = rt.resolve_account_proxy(acc);
                                     chosen = Some((acc.clone(), override_ep.clone(), proxy, cred.refresh_token.unwrap_or_default()));
                                 }
                             } else if cred.expires_at.is_some_and(|exp| exp - now.timestamp() >= 24 * 3600) {
@@ -564,6 +589,7 @@ async fn async_main() -> ExitCode {
                     }
                     let mut skipped_any = false;
                     if allow_normal_renew && !valid_uids.is_empty() {
+                        let mut rt = worker_state.runtime.write();
                         if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token") {
                             for s in &mut t.schedule_slots {
                                 if (s.state == "planned" || s.state == "pending")
@@ -695,7 +721,7 @@ async fn async_main() -> ExitCode {
                 // 0.5 Periodic Subscription Auto-Refresh (honoring settings.refreshHours, with 15m failure backoff)
                 let due_sub: Option<(String, String, String)> = {
                     let rt = worker_state.runtime.read();
-                    let interval_secs = (rt.data.settings.refresh_hours.max(1) as i64) * 3600;
+                    let interval_secs = (rt.data.settings.refresh_hours.clamp(1, 8760) as i64) * 3600;
                     rt.data
                         .subscriptions
                         .iter()
@@ -711,8 +737,14 @@ async fn async_main() -> ExitCode {
                         Ok(txt) => match wb_egress::parse_subscription(&sub_id, &txt) {
                             Ok(parsed) => {
                                 sub_retry_after.remove(&sub_id);
+                                if !worker_state.runtime.read().data.subscriptions.iter().any(|s| s.id == sub_id) {
+                                    continue;
+                                }
                                 let _ = worker_state.egress.upsert_nodes_force(parsed.nodes.clone(), true).await;
                                 let mut rt = worker_state.runtime.write();
+                                if !rt.data.subscriptions.iter().any(|s| s.id == sub_id) {
+                                    continue;
+                                }
                                 let fetched_ids: std::collections::HashSet<String> =
                                     parsed.nodes.iter().map(|ns| ns.id.clone()).collect();
                                 let non_empty = !fetched_ids.is_empty();

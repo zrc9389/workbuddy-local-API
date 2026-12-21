@@ -75,10 +75,16 @@ impl MobileTlsManager {
             let cert_der = fs::read(&cert_path).map_err(|e| format!("read cert.der: {e}"))?;
             let key_der = fs::read(&key_path).map_err(|e| format!("read key.der: {e}"))?;
             let spki_raw = fs::read(&spki_path).map_err(|e| format!("read spki.sha256: {e}"))?;
-            if spki_raw.len() == 32 {
+            if spki_raw.len() == 32 && cert_der.first() == Some(&0x30) {
                 let mut spki_sha256 = [0u8; 32];
                 spki_sha256.copy_from_slice(&spki_raw);
-                build_material(cert_der, key_der, spki_sha256)?
+                match build_material(cert_der, key_der, spki_sha256) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "stored mobile TLS material invalid; regenerating");
+                        generate_and_save(&dir)?
+                    }
+                }
             } else {
                 generate_and_save(&dir)?
             }
@@ -183,16 +189,29 @@ fn write_atomic(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("tls");
     let tmp = path.with_file_name(format!(".{fname}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut f = fs::File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
-    f.write_all(bytes).map_err(|e| format!("write tmp: {e}"))?;
-    f.sync_all().map_err(|e| format!("sync tmp: {e}"))?;
-    drop(f);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    fs::rename(&tmp, path).map_err(|e| format!("rename tmp: {e}"))?;
+    let mut f = opts.open(&tmp).map_err(|e| format!("create tmp: {e}"))?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write tmp: {e}"));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename tmp: {e}"));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -218,6 +237,7 @@ impl MobileTlsListener {
             .map_err(|e| format!("mobile tls local_addr: {e}"))?;
         let acceptor = TlsAcceptor::from(tls.server_config()?);
         let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let handshake_sem = Arc::new(tokio::sync::Semaphore::new(32));
         let accept_task = tokio::spawn(async move {
             loop {
                 let (stream, addr) = match tcp.accept().await {
@@ -227,9 +247,14 @@ impl MobileTlsListener {
                         continue;
                     }
                 };
+                let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                    tracing::warn!(%addr, "mobile TLS handshake concurrency limit reached; dropping connection");
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
                         .await
                     {
@@ -447,7 +472,14 @@ async fn mobile_pair_finish(
                 Json(json!({ "ok": false, "code": err_code, "error": msg })),
             )
         })?;
-    let _ = state.persist_devices();
+    if let Err(e) = state.persist_devices() {
+        tracing::error!(error = %e, "mobile pair/finish persist_devices failed");
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            HeaderMap::new(),
+            Json(json!({ "ok": false, "code": "persist_failed", "error": "设备持久化失败" })),
+        ));
+    }
     tracing::info!(peer = %peer_ip, device_id = %res.device_id, "mobile pair/finish succeeded");
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
@@ -986,7 +1018,13 @@ async fn mobile_save_settings(
             }
         }
         if let Some(th) = req.threshold {
-            rt.data.settings.threshold = th.max(0.0);
+            if !th.is_finite() || th < 0.0 || th > 1_000_000_000.0 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "threshold must be a finite number in [0, 1e9]" })),
+                ));
+            }
+            rt.data.settings.threshold = th;
             rt.reevaluate_low_quota(now);
         }
         if let Some(rh) = req.refresh_hours {
@@ -1075,8 +1113,9 @@ async fn mobile_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
-    let device_id = verify_device(&state, &headers)?;
+    // 先订阅撤销广播再校验令牌，消除校验后、订阅前的 TOCTOU 竞争窗口
     let revoke_rx = state.mobile_revoke_tx.subscribe();
+    let device_id = verify_device(&state, &headers)?;
     let st = state.clone();
 
     let stream = async_stream_sse(st, device_id, revoke_rx);
@@ -1122,16 +1161,37 @@ fn async_stream_sse(
             }
             tokio::select! {
                 rev = revoke_rx.recv() => {
-                    if let Ok(revoked_id) = rev {
-                        if revoked_id == device_id {
+                    match rev {
+                        Ok(revoked_id) if revoked_id == device_id => {
                             let ev = Event::default().event("revoked").data("{\"revoked\":true}");
                             return Some((Ok(ev), (state, device_id, revoke_rx, ticker, last_payload, last_sent, true)));
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let still_valid = state
+                                .pairing
+                                .list_devices(Utc::now())
+                                .iter()
+                                .any(|d| d.id == device_id);
+                            if !still_valid {
+                                let ev = Event::default().event("revoked").data("{\"revoked\":true}");
+                                return Some((Ok(ev), (state, device_id, revoke_rx, ticker, last_payload, last_sent, true)));
+                            }
+                        }
+                        _ => {}
                     }
                     let ev = Event::default().comment("sync");
                     return Some((Ok(ev), (state, device_id, revoke_rx, ticker, last_payload, last_sent, false)));
                 }
                 _ = ticker.tick() => {
+                    let still_valid = state
+                        .pairing
+                        .list_devices(Utc::now())
+                        .iter()
+                        .any(|d| d.id == device_id);
+                    if !still_valid {
+                        let ev = Event::default().event("revoked").data("{\"revoked\":true}");
+                        return Some((Ok(ev), (state, device_id, revoke_rx, ticker, last_payload, last_sent, true)));
+                    }
                     if started.elapsed() >= max_duration {
                         let ev = Event::default().event("stream_end").data("{\"reason\":\"max_duration\"}");
                         return Some((Ok(ev), (state, device_id, revoke_rx, ticker, last_payload, last_sent, true)));

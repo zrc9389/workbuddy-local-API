@@ -88,11 +88,27 @@ pub fn import_vps_snapshot(
         }
     }
 
-    // 3. Hydrate real unredacted proxy URIs from meta/providers/*.txt (read-only)
+    // 2.5 Pre-load deleted-accounts-blacklist.json before building/saving any credentials
+    let mut preloaded_blacklist: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(bytes) = fs::read(var.join("deleted-accounts-blacklist.json")) {
+        if let Ok(bl) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(arr) = bl.get("accounts").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(uid) = item["uid"].as_str().filter(|s| !s.is_empty()) {
+                        preloaded_blacklist.insert(uid.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Hydrate real unredacted proxy URIs from meta/providers/*.txt (read-only, traversal-safe)
     let mut uri_by_prov_raw: HashMap<(String, String), String> = HashMap::new();
     let mut uri_by_prov_clean: HashMap<(String, String), String> = HashMap::new();
     let mut uri_by_raw: HashMap<String, String> = HashMap::new();
     let mut uri_by_clean: HashMap<String, String> = HashMap::new();
+    let meta_dir = var.join("meta");
+    let meta_canonical = fs::canonicalize(&meta_dir).ok();
     if let Some(providers) = meta_json.get("providers").and_then(Value::as_array) {
         for p in providers {
             let Some(pid) = p.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
@@ -101,7 +117,29 @@ pub fn import_vps_snapshot(
             let Some(rel) = p.get("file").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let file_path = var.join("meta").join(rel);
+            let rel_path = Path::new(rel);
+            if rel_path.is_absolute()
+                || rel_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+            {
+                continue;
+            }
+            let file_path = meta_dir.join(rel_path);
+            let Ok(meta) = fs::symlink_metadata(&file_path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if let Some(ref base_canon) = meta_canonical {
+                let Ok(file_canon) = fs::canonicalize(&file_path) else {
+                    continue;
+                };
+                if !file_canon.starts_with(base_canon) {
+                    continue;
+                }
+            }
             let Ok(raw_text) = fs::read_to_string(&file_path) else {
                 continue;
             };
@@ -280,7 +318,7 @@ pub fn import_vps_snapshot(
             let account = &doc["account"];
             let auth = &doc["auth"];
             let Some(uid) = account["uid"].as_str() else { continue };
-            if wb_domain::account::validate_uid(uid).is_err() {
+            if wb_domain::account::validate_uid(uid).is_err() || preloaded_blacklist.contains(uid) {
                 continue;
             }
             let nickname = crate::state::pick_preferred_account_name(
@@ -583,10 +621,10 @@ pub fn import_vps_snapshot(
                         })
                         .unwrap_or(0.0);
 
-                    total_req += q;
-                    total_ok += q.saturating_sub(e);
-                    total_prompt += p;
-                    total_cached += ch;
+                    total_req = total_req.saturating_add(q);
+                    total_ok = total_ok.saturating_add(q.saturating_sub(e));
+                    total_prompt = total_prompt.saturating_add(p);
+                    total_cached = total_cached.saturating_add(ch);
                     if let Some(hour_str) = slot.rsplit('T').next() {
                         if let Ok(h) = hour_str.parse::<usize>() {
                             if h < 24 {
@@ -645,8 +683,8 @@ pub fn import_vps_snapshot(
                         prompt_tokens: p,
                         completion_tokens: c,
                         total_tokens: t,
-                        credits_cost: cost,
-                        cached_tokens: 0,
+                        credits_cost: if cost.is_finite() && cost >= 0.0 { cost } else { 0.0 },
+                        cached_tokens: ch,
                         credits_estimated: false,
                     });
                 }
@@ -1040,18 +1078,10 @@ pub fn import_vps_snapshot(
             }
         }
 
-        // Import deleted-accounts-blacklist.json
-        if let Ok(bytes) = fs::read(var.join("deleted-accounts-blacklist.json")) {
-            if let Ok(bl) = serde_json::from_slice::<Value>(&bytes) {
-                if let Some(arr) = bl.get("accounts").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(uid) = item["uid"].as_str() {
-                            if rt.data.deleted_blacklist.insert(uid.to_string()) {
-                                report.tombstones_imported += 1;
-                            }
-                        }
-                    }
-                }
+        // Merge preloaded deleted-accounts-blacklist.json
+        for uid in preloaded_blacklist {
+            if rt.data.deleted_blacklist.insert(uid) {
+                report.tombstones_imported += 1;
             }
         }
 

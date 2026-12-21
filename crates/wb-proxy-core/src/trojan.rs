@@ -26,22 +26,27 @@ pub async fn dial_trojan(
         .query_pairs()
         .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
         .collect();
-    let server = url.host_str().unwrap_or("");
+    let server = crate::strip_ipv6_brackets(url.host_str().unwrap_or(""));
     let sni = query
         .get("sni")
         .or_else(|| query.get("peer"))
+        .map(|s| crate::strip_ipv6_brackets(s))
         .filter(|s| !s.is_empty())
-        .map(String::as_str)
         .unwrap_or(server);
-    let insecure = matches!(
-        query
-            .get("allowinsecure")
-            .or_else(|| query.get("insecure"))
-            .or_else(|| query.get("skip-cert-verify"))
-            .map(String::as_str),
-        Some("1" | "true" | "TRUE")
-    );
+    let insecure = query
+        .get("allowinsecure")
+        .or_else(|| query.get("insecure"))
+        .or_else(|| query.get("skip-cert-verify"))
+        .is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        });
     let net = query.get("type").map(String::as_str).unwrap_or("tcp");
+    if !net.is_empty() && !net.eq_ignore_ascii_case("tcp") && !net.eq_ignore_ascii_case("ws") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported trojan transport type: {net}"),
+        ));
+    }
     let alpn: &[&[u8]] = if net.eq_ignore_ascii_case("ws") {
         &[b"http/1.1"]
     } else {

@@ -113,10 +113,14 @@ pub async fn dial_hysteria2(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "hysteria2 missing password"));
     }
 
-    let server = url
-        .host_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "hysteria2 missing host"))?;
-    let port = url.port_or_known_default().unwrap_or(443);
+    let server = crate::strip_ipv6_brackets(
+        url.host_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "hysteria2 missing host"))?,
+    );
+    if url.port() == Some(0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "hysteria2 port is 0"));
+    }
+    let port = url.port().unwrap_or(443);
 
     let query: HashMap<String, String> = url
         .query_pairs()
@@ -124,26 +128,31 @@ pub async fn dial_hysteria2(
         .collect();
     let sni = query
         .get("sni")
+        .map(|s| crate::strip_ipv6_brackets(s))
         .filter(|s| !s.is_empty())
-        .map(String::as_str)
         .unwrap_or(server);
-    let insecure = matches!(
-        query
-            .get("insecure")
-            .or_else(|| query.get("allowinsecure"))
-            .or_else(|| query.get("skip-cert-verify"))
-            .map(String::as_str),
-        Some("1" | "true" | "TRUE")
-    );
+    let insecure = query
+        .get("insecure")
+        .or_else(|| query.get("allowinsecure"))
+        .or_else(|| query.get("skip-cert-verify"))
+        .is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        });
 
-    let base_remote = lookup_host((server, port))
-        .await?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "cannot resolve hy2 server"))?;
+    let base_remotes: Vec<SocketAddr> = lookup_host((server, port)).await?.collect();
+    if base_remotes.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "cannot resolve hy2 server"));
+    }
     let candidate_ports = pick_hy2_ports(port, query.get("mport").map(String::as_str));
-    let multi_port = candidate_ports.len() > 1;
-    let obfs_name = query.get("obfs").map(String::as_str);
+    let multi_port = candidate_ports.len() > 1 || base_remotes.len() > 1;
+    let obfs_name = query.get("obfs").map(|s| s.trim());
     let obfs_pass = query.get("obfs-password").filter(|s| !s.is_empty()).cloned();
+    if obfs_name.is_some_and(|o| o.eq_ignore_ascii_case("salamander")) && obfs_pass.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hysteria2 salamander obfs requires non-empty obfs-password",
+        ));
+    }
 
     let tls_cfg = build_tls_client_config(&[b"h3"], insecure)?;
     let quic_tls = QuicClientConfig::try_from(tls_cfg)
@@ -155,7 +164,8 @@ pub async fn dial_hysteria2(
 
     let mut last_err: Option<io::Error> = None;
     let mut connected: Option<(quinn::Endpoint, quinn::Connection)> = None;
-    for try_port in candidate_ports {
+    'outer: for try_port in candidate_ports {
+        for &base_remote in &base_remotes {
         let mut remote_addr = base_remote;
         remote_addr.set_port(try_port);
         let bind_addr = match remote_addr {
@@ -167,12 +177,11 @@ pub async fn dial_hysteria2(
 
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
         let udp_sock: Arc<dyn quinn::AsyncUdpSocket> = runtime.wrap_udp_socket(std_udp)?;
-        let final_sock = if obfs_name == Some("salamander") {
-            if let Some(op) = obfs_pass.clone() {
-                Salamander::wrap(udp_sock, Secret(op))
-            } else {
-                udp_sock
-            }
+        let final_sock = if obfs_name.is_some_and(|o| o.eq_ignore_ascii_case("salamander")) {
+            let op = obfs_pass.clone().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "missing salamander password")
+            })?;
+            Salamander::wrap(udp_sock, Secret(op))
         } else {
             udp_sock
         };
@@ -205,11 +214,12 @@ pub async fn dial_hysteria2(
         match res {
             Ok(conn) => {
                 connected = Some((endpoint, conn));
-                break;
+                break 'outer;
             }
             Err(e) => {
                 last_err = Some(e);
             }
+        }
         }
     }
     let (endpoint, conn) = connected

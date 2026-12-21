@@ -321,10 +321,15 @@ fn replace_dsh_paths(input: &str) -> String {
             (None, None) => None,
         };
         if let Some((_, end)) = best {
-            out.push_str(&input[cursor..start]);
-            out.push_str(DSH_PATHS_REPLACEMENT);
-            cursor = end;
-            changed = true;
+            let span = &input[search_from..end];
+            if span.len() <= 1200 && !span.contains("\n\n") && !span.contains("\r\n\r\n") {
+                out.push_str(&input[cursor..start]);
+                out.push_str(DSH_PATHS_REPLACEMENT);
+                cursor = end;
+                changed = true;
+            } else {
+                break;
+            }
         } else {
             break;
         }
@@ -694,14 +699,14 @@ fn strip_kv_fingerprint_pass(input: &str) -> String {
                 if bytes[j] == b'"' {
                     if j > i + 27 && bytes[j - 1] == b'=' {
                         j += 1;
-                        while j < bytes.len() && bytes[j] != b'"' {
-                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        while j < bytes.len() && bytes[j] != b'"' && bytes[j] != b'\n' {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() && bytes[j + 1] != b'\n' {
                                 j += 2;
                             } else {
                                 j += 1;
                             }
                         }
-                        if j < bytes.len() {
+                        if j < bytes.len() && bytes[j] == b'"' {
                             j += 1;
                         }
                         continue;
@@ -728,21 +733,21 @@ fn strip_kv_fingerprint_pass(input: &str) -> String {
                 .is_some_and(|s| s.eq_ignore_ascii_case(b"cc_"))
         {
             let mut k = i + 3;
-            while k < bytes.len() && is_re2_word(bytes[k]) {
+            while k < bytes.len() && is_re2_word(bytes[k]) && k - (i + 3) <= 32 {
                 k += 1;
             }
-            if k > i + 3 && k < bytes.len() && bytes[k] == b'=' {
+            if k > i + 3 && k - (i + 3) <= 32 && k < bytes.len() && bytes[k] == b'=' {
                 let mut j = k + 1;
                 if j < bytes.len() && bytes[j] == b'"' {
                     j += 1;
-                    while j < bytes.len() && bytes[j] != b'"' {
-                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    while j < bytes.len() && bytes[j] != b'"' && bytes[j] != b'\n' {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() && bytes[j + 1] != b'\n' {
                             j += 2;
                         } else {
                             j += 1;
                         }
                     }
-                    if j < bytes.len() {
+                    if j < bytes.len() && bytes[j] == b'"' {
                         j += 1;
                     }
                 }
@@ -778,7 +783,7 @@ fn strip_kv_fingerprint_pass(input: &str) -> String {
 /// 特征预检：对齐 Go `hasFingerprint`，常规文本零分配快速放行。
 pub fn has_fingerprint(text: &str) -> bool {
     for feat in SANITIZE_FEATURES {
-        if text.contains(feat) {
+        if contains_ascii_ci(text, feat) {
             return true;
         }
     }
@@ -821,7 +826,7 @@ pub fn sanitize_text(text: &str) -> String {
         s = replace_bare_billing_header(&s);
     }
     if s != text {
-        s.trim().to_string()
+        s
     } else {
         text.to_string()
     }
@@ -1028,6 +1033,8 @@ pub fn relocate_system_to_user_fallback(v: &mut Value) -> bool {
                     "content": block.trim_end()
                 }));
             }
+            changed = true;
+        } else if had_non_neutral_system {
             changed = true;
         }
 

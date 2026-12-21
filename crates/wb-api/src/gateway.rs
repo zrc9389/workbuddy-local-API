@@ -29,8 +29,8 @@ use wb_upstream::{
     ensure_min_output_budget, force_disable_thinking_for_starved_rescue, guard_empty_text_parts,
     is_thinking_param_rejected_400, normalize_thinking_with_caps, normalize_tool_choice,
     parse_catalog_token_limit, relocate_system_to_user_fallback, repair_tool_pairing,
-    sanitize_metadata_and_inject_cache_key, sanitize_value, sanitize_workbuddy_body,
-    sse::StreamLimits,
+    sanitize_metadata_and_inject_cache_key, sanitize_tool_schemas, sanitize_value,
+    sanitize_workbuddy_body, sse::StreamLimits,
 };
 
 use crate::state::{AppState, RoutingEvent, UsageBucketRecord};
@@ -100,6 +100,168 @@ impl Drop for SpoolFileGuard {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+struct GateProbeGuard {
+    state: Arc<AppState>,
+    restrict_probe: bool,
+    waf_probe: bool,
+    resolved: bool,
+}
+
+impl GateProbeGuard {
+    fn mark_succeeded(&mut self) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        if !self.restrict_probe && !self.waf_probe {
+            return;
+        }
+        let mut rt = self.state.runtime.write();
+        if self.restrict_probe {
+            rt.restrict_gate.probe_succeeded();
+        }
+        if self.waf_probe {
+            rt.waf_gate.probe_succeeded();
+        }
+    }
+}
+
+impl Drop for GateProbeGuard {
+    fn drop(&mut self) {
+        if self.resolved || (!self.restrict_probe && !self.waf_probe) {
+            return;
+        }
+        let mut rt = self.state.runtime.write();
+        if self.restrict_probe {
+            rt.restrict_gate.release_probe();
+        }
+        if self.waf_probe {
+            rt.waf_gate.release_probe();
+        }
+    }
+}
+
+fn has_code_token(text: &str, code: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = code.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = text[start..].find(code) {
+        let pos = start + rel;
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_digit();
+        let end = pos + needle.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+async fn refresh_token_singleflight(
+    state: &Arc<AppState>,
+    uid: &str,
+    failed_access_token: &str,
+    fallback_refresh_token: &str,
+    device_profile: Option<wb_domain::account::DeviceProfile>,
+    base: &str,
+    enterprise_id: Option<&str>,
+    is_global: bool,
+    proxy: Option<&str>,
+) -> Result<Option<wb_storage::Credential>, (bool, String)> {
+    let lock = {
+        let mut map = state.refresh_locks.lock();
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(uid.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = lock.lock().await;
+    if let Ok(Some(latest)) = state.creds.load(uid) {
+        if !latest.access_token.is_empty() && latest.access_token != failed_access_token {
+            return Ok(Some(latest));
+        }
+    }
+    let rt_tok = state
+        .creds
+        .load(uid)
+        .ok()
+        .flatten()
+        .and_then(|c| c.refresh_token)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_refresh_token.to_string());
+    if rt_tok.is_empty() {
+        return Err((false, "缺少 refresh_token".into()));
+    }
+    match state
+        .upstream
+        .refresh_token_for(base, &rt_tok, uid, enterprise_id, is_global, proxy)
+        .await
+    {
+        Ok(tr) if !tr.access_token.is_empty() => {
+            let new_cred = wb_storage::Credential {
+                uid: uid.to_string(),
+                access_token: tr.access_token,
+                refresh_token: if tr.refresh_token.is_empty() {
+                    Some(rt_tok)
+                } else {
+                    Some(tr.refresh_token)
+                },
+                expires_at: tr.expires_at,
+                device_profile,
+            };
+            let _ = state.creds.save(&new_cred);
+            Ok(Some(new_cred))
+        }
+        Ok(_) => Err((true, "刷新接口返回空 access_token".into())),
+        Err(LiveClientError::Status { status, body })
+            if matches!(status, 400 | 401 | 403) =>
+        {
+            Err((false, format!("HTTP {status}: {body}")))
+        }
+        Err(e) => Err((true, e.to_string())),
+    }
+}
+
+async fn try_switch_failover(
+    state: &Arc<AppState>,
+    guard: &mut ActiveStreamGuard,
+    tried_uids: &mut HashSet<String>,
+    is_global_model: bool,
+    realm_key: &str,
+    canon_model_key: &str,
+    now: chrono::DateTime<Utc>,
+) -> Option<crate::state::ManagedAccount> {
+    guard._egress_permit = None;
+    while let Some(next_acc) = pick_failover_account_excluding(
+        state,
+        tried_uids,
+        is_global_model,
+        realm_key,
+        canon_model_key,
+        now,
+    ) {
+        tried_uids.insert(next_acc.uid.clone());
+        let nk = next_acc.node_id.as_deref().unwrap_or("default");
+        match state.egress_guard.acquire_for(nk, &next_acc.uid).await {
+            Ok(p) => {
+                guard.switch_uid(&next_acc.uid);
+                guard._egress_permit = Some(p);
+                return Some(next_acc);
+            }
+            Err(_) => {
+                continue;
+            }
+        }
+    }
+    None
 }
 
 struct ActiveStreamGuard {
@@ -249,24 +411,37 @@ async fn handle_inference(
     }
 
     let now = Utc::now();
-    // Global anti-ban admission gates (RestrictGate 11140 + WafIpGate 403).
-    {
+    // Global anti-ban admission gates (RestrictGate 11140 + WafIpGate 403) with RAII probe release.
+    let mut probe_guard = {
         let mut rt = state.runtime.write();
-        if !rt.restrict_gate.allow(now) {
+        let (r_ok, r_probe) = rt.restrict_gate.allow_with_probe(now);
+        if !r_ok {
             return error_resp(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "restrict_gate_paused",
                 "上游 11140 熔断保护触发中，等待半开探针恢复",
             );
         }
-        if !rt.waf_gate.allow(now) {
+        let guard_r = GateProbeGuard {
+            state: state.clone(),
+            restrict_probe: r_probe,
+            waf_probe: false,
+            resolved: false,
+        };
+        let (w_ok, w_probe) = rt.waf_gate.allow_with_probe(now);
+        if !w_ok {
+            drop(rt);
+            drop(guard_r);
             return error_resp(
                 StatusCode::TOO_MANY_REQUESTS,
                 "waf_gate_paused",
                 "出口 WAF 403 限流保护中，等待自动恢复",
             );
         }
-    }
+        let mut g = guard_r;
+        g.waf_probe = w_probe;
+        g
+    };
 
     let explicit_session_hint = req
         .headers()
@@ -275,24 +450,49 @@ async fn handle_inference(
         .or_else(|| req.headers().get("x-conversation-id"))
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && s.len() <= 256)
         .map(str::to_owned);
 
     let mut ingested = match ingest_streaming_body(&state, req.into_body(), max_body_bytes).await {
         Ok(v) => v,
         Err((code, kind, msg)) => return error_resp(code, kind, &msg),
     };
-    let derived_session = if explicit_session_hint.is_none() {
-        ingested
+    let mut responses_prev_session: Option<String> = None;
+    if protocol == GatewayProtocol::Responses {
+        if let Some(pid) = ingested
             .parsed_json
             .as_ref()
-            .and_then(extract_body_session_key)
-            .or_else(|| {
-                ingested
-                    .inline_body
-                    .as_deref()
-                    .and_then(extract_body_session_key_bytes)
-            })
+            .and_then(|v| v.get("previous_response_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match state.conversations.load(pid, now) {
+                Some(prev) => responses_prev_session = prev.session_key,
+                None => {
+                    tracing::warn!(previous_response_id = pid, "responses previous_response_id not found or expired");
+                    return error_resp(
+                        StatusCode::NOT_FOUND,
+                        "response_not_found",
+                        "未找到或已过期的 previous_response_id",
+                    );
+                }
+            }
+        }
+    }
+    let derived_session = if explicit_session_hint.is_none() {
+        responses_prev_session.clone().or_else(|| {
+            ingested
+                .parsed_json
+                .as_ref()
+                .and_then(extract_body_session_key)
+                .or_else(|| {
+                    ingested
+                        .inline_body
+                        .as_deref()
+                        .and_then(extract_body_session_key_bytes)
+                })
+        })
     } else {
         None
     };
@@ -545,16 +745,17 @@ async fn handle_inference(
                 _ => {
                     last_err = Some((None, format!("账号 {} 缺少有效访问令牌", active_acc.uid)));
                     if failover_count < max_failovers {
-                        if let Some(next_acc) =
-                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, Utc::now())
+                        if let Some(next_acc) = try_switch_failover(
+                            &state,
+                            &mut guard,
+                            &mut tried_uids,
+                            is_global_model,
+                            realm_key,
+                            &canon_model_key,
+                            Utc::now(),
+                        )
+                        .await
                         {
-                            tried_uids.insert(next_acc.uid.clone());
-                            guard.switch_uid(&next_acc.uid);
-                            guard._egress_permit = None;
-                            let nk = next_acc.node_id.as_deref().unwrap_or("default");
-                            if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
-                                guard._egress_permit = Some(p);
-                            }
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -662,6 +863,7 @@ async fn handle_inference(
                     // 首帧预检：仅等待第一个事件到达即确定 TTFT 并允许故障切换；不阻塞后续流
                     match upstream_stream.next().await {
                         Some(Ok(first_ev)) => {
+                            probe_guard.mark_succeeded();
                             ready_stream = Some((active_acc.clone(), first_ev, upstream_stream));
                             break;
                         }
@@ -675,32 +877,29 @@ async fn handle_inference(
                             record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, err_status, &err_str);
                             last_err = Some((err_status.or(Some(502)), format!("上游流式首帧异常: {err_str}")));
                             if failover_count < max_failovers {
-                                if let Some(next_acc) = pick_failover_account_excluding(
+                                let prev_acc = active_acc.clone();
+                                if let Some(next_acc) = try_switch_failover(
                                     &state,
-                                    &tried_uids,
+                                    &mut guard,
+                                    &mut tried_uids,
                                     is_global_model,
                                     realm_key,
                                     &canon_model_key,
                                     err_now,
-                                ) {
+                                )
+                                .await
+                                {
                                     emit_routing_attempt_fail(
                                         &state,
                                         protocol,
                                         &canon_model_key,
-                                        &active_acc,
+                                        &prev_acc,
                                         err_status.unwrap_or(502),
                                         started.elapsed().as_millis().max(1) as u64,
                                         active_count,
                                         failover_from.clone(),
                                     );
-                                    tried_uids.insert(next_acc.uid.clone());
-                                    guard.switch_uid(&next_acc.uid);
-                                    guard._egress_permit = None;
-                                    let nk = next_acc.node_id.as_deref().unwrap_or("default");
-                                    if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
-                                        guard._egress_permit = Some(p);
-                                    }
-                                    failover_from = Some(active_acc.name.clone());
+                                    failover_from = Some(prev_acc.name);
                                     active_acc = next_acc;
                                     failover_count += 1;
                                     refreshed_on_401 = false;
@@ -710,6 +909,7 @@ async fn handle_inference(
                             break;
                         }
                         None => {
+                            probe_guard.mark_succeeded();
                             ready_stream = Some((
                                 active_acc.clone(),
                                 CanonicalEvent::Finish {
@@ -758,43 +958,43 @@ async fn handle_inference(
                         cache_thinking_strip(&state, &canon_model_key, now);
                         continue;
                     }
-                    // 401 按需续期重放：持有 refresh_token 时先刷新一次并立即重发当前账号
+                    // 401 按需续期重放：per-UID singleflight 防并发刷新冲突；临时网络失败不计入 session_dead_streak
+                    let mut transient_refresh_err = false;
                     if status_opt == Some(401) && !refreshed_on_401 {
                         if let Some(rt_tok) = cred.refresh_token.clone().filter(|s| !s.is_empty()) {
                             refreshed_on_401 = true;
-                            if let Ok(tr) = state
-                                .upstream
-                                .refresh_token_for(
-                                    &base,
-                                    &rt_tok,
-                                    &active_acc.uid,
-                                    active_acc.enterprise_id.as_deref(),
-                                    active_acc.realm == wb_domain::account::AccountRealm::Global,
-                                    eff_proxy.as_deref(),
-                                )
-                                .await
+                            match refresh_token_singleflight(
+                                &state,
+                                &active_acc.uid,
+                                &cred.access_token,
+                                &rt_tok,
+                                cred.device_profile.clone(),
+                                &base,
+                                active_acc.enterprise_id.as_deref(),
+                                active_acc.realm == wb_domain::account::AccountRealm::Global,
+                                eff_proxy.as_deref(),
+                            )
+                            .await
                             {
-                                if !tr.access_token.is_empty() {
-                                    let new_cred = wb_storage::Credential {
-                                        uid: active_acc.uid.clone(),
-                                        access_token: tr.access_token,
-                                        refresh_token: if tr.refresh_token.is_empty() {
-                                            Some(rt_tok)
-                                        } else {
-                                            Some(tr.refresh_token)
-                                        },
-                                        expires_at: tr.expires_at,
-                                        device_profile: cred.device_profile.clone(),
-                                    };
-                                    let _ = state.creds.save(&new_cred);
-                                    tracing::info!(uid = %active_acc.uid, "refreshed token on 401 and replaying streaming request");
+                                Ok(Some(_)) => {
+                                    tracing::info!(uid = %active_acc.uid, "refreshed token on 401 (singleflight) and replaying streaming request");
                                     continue;
                                 }
+                                Err((is_transient, _)) => transient_refresh_err = is_transient,
+                                Ok(None) => {}
                             }
                         }
                     }
                     let err_now = Utc::now();
-                    record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, status_opt, &err_str);
+                    record_gateway_failure_with_opts(
+                        &state,
+                        &active_acc.uid,
+                        &canon_model_key,
+                        err_now,
+                        status_opt,
+                        &err_str,
+                        !transient_refresh_err,
+                    );
                     tracing::warn!(
                         protocol = %protocol.display_name(),
                         uid = %active_acc.uid,
@@ -808,27 +1008,29 @@ async fn handle_inference(
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
                     let retryable = is_failover_retryable(status_opt, &err_str);
                     if failover_count < max_failovers && retryable {
-                        if let Some(next_acc) =
-                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, err_now)
+                        let prev_acc = active_acc.clone();
+                        if let Some(next_acc) = try_switch_failover(
+                            &state,
+                            &mut guard,
+                            &mut tried_uids,
+                            is_global_model,
+                            realm_key,
+                            &canon_model_key,
+                            err_now,
+                        )
+                        .await
                         {
                             emit_routing_attempt_fail(
                                 &state,
                                 protocol,
                                 &canon_model_key,
-                                &active_acc,
+                                &prev_acc,
                                 status_opt.unwrap_or(502),
                                 started.elapsed().as_millis().max(1) as u64,
                                 active_count,
                                 failover_from.clone(),
                             );
-                            tried_uids.insert(next_acc.uid.clone());
-                            guard.switch_uid(&next_acc.uid);
-                            guard._egress_permit = None;
-                            let nk = next_acc.node_id.as_deref().unwrap_or("default");
-                            if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
-                                guard._egress_permit = Some(p);
-                            }
-                            failover_from = Some(active_acc.name.clone());
+                            failover_from = Some(prev_acc.name);
                             active_acc = next_acc;
                             failover_count += 1;
                             refreshed_on_401 = false;
@@ -894,6 +1096,7 @@ async fn handle_inference(
         let model_bg = bare_model.clone();
         let canon_bg = canon_model_key.clone();
         let req_id_bg = req_id.clone();
+        let resp_sess_bg = session_hint.clone();
         // 流式输出期间不再需要请求体缓存；立即释放 inline_body 与 parsed_json，避免长流驻留内存
         ingested.inline_body = None;
         ingested.parsed_json = None;
@@ -1080,9 +1283,13 @@ async fn handle_inference(
                 return;
             }
 
-            if client_alive {
-                let _ = emit(encoder.finish_frames(), &mut guarded, &tx).await;
+            if !client_alive {
+                // 客户端已断开：不记 200 OK 计费，不保存残缺的 /v1/responses 对话快照
+                drop(guard);
+                drop(ingested);
+                return;
             }
+            let _ = emit(encoder.finish_frames(), &mut guarded, &tx).await;
             let _ = guarded.complete();
 
             if let Some(mut conv_msgs) = responses_base_msgs {
@@ -1110,9 +1317,16 @@ async fn handle_inference(
                     msg_obj.insert("content".into(), Value::String(reply_acc));
                     conv_msgs.push(Value::Object(msg_obj));
                 }
+                let mut norm_wrap = json!({"messages": conv_msgs});
+                convert_responses_request_to_chat(&mut norm_wrap);
+                let norm_msgs = norm_wrap
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 state_bg
                     .conversations
-                    .save(&req_id_bg, &model_bg, conv_msgs, done_now);
+                    .save_with_session(&req_id_bg, &model_bg, resp_sess_bg, norm_msgs, done_now);
             }
 
             let (prompt_tok, completion_tok, cached_tok, credit_opt) =
@@ -1217,16 +1431,17 @@ async fn handle_inference(
                         format!("账号 {} 缺少有效访问令牌", active_acc.uid),
                     ));
                     if failover_count < max_failovers {
-                        if let Some(next_acc) =
-                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, Utc::now())
+                        if let Some(next_acc) = try_switch_failover(
+                            &state,
+                            &mut guard,
+                            &mut tried_uids,
+                            is_global_model,
+                            realm_key,
+                            &canon_model_key,
+                            Utc::now(),
+                        )
+                        .await
                         {
-                            tried_uids.insert(next_acc.uid.clone());
-                            guard.switch_uid(&next_acc.uid);
-                            guard._egress_permit = None;
-                            let nk = next_acc.node_id.as_deref().unwrap_or("default");
-                            if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
-                                guard._egress_permit = Some(p);
-                            }
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -1346,27 +1561,29 @@ async fn handle_inference(
                         record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, None, &err_msg);
                         last_err = Some((Some(502), format!("上游流式读取异常: {err_msg}")));
                         if failover_count < max_failovers {
-                            if let Some(next_acc) =
-                                pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, err_now)
+                            let prev_acc = active_acc.clone();
+                            if let Some(next_acc) = try_switch_failover(
+                                &state,
+                                &mut guard,
+                                &mut tried_uids,
+                                is_global_model,
+                                realm_key,
+                                &canon_model_key,
+                                err_now,
+                            )
+                            .await
                             {
                                 emit_routing_attempt_fail(
                                     &state,
                                     protocol,
                                     &canon_model_key,
-                                    &active_acc,
+                                    &prev_acc,
                                     502,
                                     started.elapsed().as_millis().max(1) as u64,
                                     active_count,
                                     failover_from.clone(),
                                 );
-                                tried_uids.insert(next_acc.uid.clone());
-                                guard.switch_uid(&next_acc.uid);
-                                guard._egress_permit = None;
-                                let nk = next_acc.node_id.as_deref().unwrap_or("default");
-                                if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
-                                    guard._egress_permit = Some(p);
-                                }
-                                failover_from = Some(active_acc.name.clone());
+                                failover_from = Some(prev_acc.name);
                                 active_acc = next_acc;
                                 failover_count += 1;
                                 refreshed_on_401 = false;
@@ -1402,6 +1619,7 @@ async fn handle_inference(
                             continue;
                         }
                     }
+                    probe_guard.mark_succeeded();
                     final_events = Some(collected);
                     break;
                 }
@@ -1440,42 +1658,42 @@ async fn handle_inference(
                         cache_thinking_strip(&state, &canon_model_key, now);
                         continue;
                     }
+                    let mut transient_refresh_err = false;
                     if status_opt == Some(401) && !refreshed_on_401 {
                         if let Some(rt_tok) = cred.refresh_token.clone().filter(|s| !s.is_empty()) {
                             refreshed_on_401 = true;
-                            if let Ok(tr) = state
-                                .upstream
-                                .refresh_token_for(
-                                    &base,
-                                    &rt_tok,
-                                    &active_acc.uid,
-                                    active_acc.enterprise_id.as_deref(),
-                                    active_acc.realm == wb_domain::account::AccountRealm::Global,
-                                    eff_proxy.as_deref(),
-                                )
-                                .await
+                            match refresh_token_singleflight(
+                                &state,
+                                &active_acc.uid,
+                                &cred.access_token,
+                                &rt_tok,
+                                cred.device_profile.clone(),
+                                &base,
+                                active_acc.enterprise_id.as_deref(),
+                                active_acc.realm == wb_domain::account::AccountRealm::Global,
+                                eff_proxy.as_deref(),
+                            )
+                            .await
                             {
-                                if !tr.access_token.is_empty() {
-                                    let new_cred = wb_storage::Credential {
-                                        uid: active_acc.uid.clone(),
-                                        access_token: tr.access_token,
-                                        refresh_token: if tr.refresh_token.is_empty() {
-                                            Some(rt_tok)
-                                        } else {
-                                            Some(tr.refresh_token)
-                                        },
-                                        expires_at: tr.expires_at,
-                                        device_profile: cred.device_profile.clone(),
-                                    };
-                                    let _ = state.creds.save(&new_cred);
-                                    tracing::info!(uid = %active_acc.uid, "refreshed token on 401 and replaying non-stream request");
+                                Ok(Some(_)) => {
+                                    tracing::info!(uid = %active_acc.uid, "refreshed token on 401 (singleflight) and replaying non-stream request");
                                     continue;
                                 }
+                                Err((is_transient, _)) => transient_refresh_err = is_transient,
+                                Ok(None) => {}
                             }
                         }
                     }
                     let err_now = Utc::now();
-                    record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, status_opt, &err_str);
+                    record_gateway_failure_with_opts(
+                        &state,
+                        &active_acc.uid,
+                        &canon_model_key,
+                        err_now,
+                        status_opt,
+                        &err_str,
+                        !transient_refresh_err,
+                    );
                     tracing::warn!(
                         protocol = %protocol.display_name(),
                         uid = %active_acc.uid,
@@ -1489,27 +1707,29 @@ async fn handle_inference(
                     last_err = Some((status_opt, format!("上游推理请求失败: {err_str}")));
                     let retryable = is_failover_retryable(status_opt, &err_str);
                     if failover_count < max_failovers && retryable {
-                        if let Some(next_acc) =
-                            pick_failover_account_excluding(&state, &tried_uids, is_global_model, realm_key, &canon_model_key, err_now)
+                        let prev_acc = active_acc.clone();
+                        if let Some(next_acc) = try_switch_failover(
+                            &state,
+                            &mut guard,
+                            &mut tried_uids,
+                            is_global_model,
+                            realm_key,
+                            &canon_model_key,
+                            err_now,
+                        )
+                        .await
                         {
                             emit_routing_attempt_fail(
                                 &state,
                                 protocol,
                                 &canon_model_key,
-                                &active_acc,
+                                &prev_acc,
                                 status_opt.unwrap_or(502),
                                 started.elapsed().as_millis().max(1) as u64,
                                 active_count,
                                 failover_from.clone(),
                             );
-                            tried_uids.insert(next_acc.uid.clone());
-                            guard.switch_uid(&next_acc.uid);
-                            guard._egress_permit = None;
-                            let nk = next_acc.node_id.as_deref().unwrap_or("default");
-                            if let Ok(p) = state.egress_guard.acquire_for(nk, &next_acc.uid).await {
-                                guard._egress_permit = Some(p);
-                            }
-                            failover_from = Some(active_acc.name.clone());
+                            failover_from = Some(prev_acc.name);
                             active_acc = next_acc;
                             failover_count += 1;
                             refreshed_on_401 = false;
@@ -1664,9 +1884,16 @@ async fn handle_inference(
             } else if !reply_text.is_empty() {
                 conv_msgs.push(json!({"role": "assistant", "content": reply_text}));
             }
+            let mut norm_wrap = json!({"messages": conv_msgs});
+            convert_responses_request_to_chat(&mut norm_wrap);
+            let norm_msgs = norm_wrap
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             state
                 .conversations
-                .save(&req_id, &bare_model, conv_msgs, done_now);
+                .save_with_session(&req_id, &bare_model, session_hint.clone(), norm_msgs, done_now);
         }
     }
 
@@ -1735,6 +1962,7 @@ async fn ingest_streaming_body(
     let mut spill_guard = TempFileGuard(None);
     let mut has_tools = false;
 
+    let mut last_disk_check_bytes: u64 = 0;
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| {
             (
@@ -1759,6 +1987,16 @@ async fn ingest_streaming_body(
             has_tools = true;
         }
         if let Some(f) = spill_file.as_mut() {
+            if total_bytes.saturating_sub(last_disk_check_bytes) >= 1024 * 1024 {
+                last_disk_check_bytes = total_bytes;
+                if !state.sysmon.sample(Utc::now().timestamp()).disk_guard_ok {
+                    return Err((
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        "insufficient_storage",
+                        "可用磁盘空间低于保护阈值，已终止大请求落盘".into(),
+                    ));
+                }
+            }
             f.write_all(&chunk).await.map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1767,6 +2005,14 @@ async fn ingest_streaming_body(
                 )
             })?;
         } else if inline_buf.len() + chunk.len() > INLINE_BODY_LIMIT {
+            if !state.sysmon.sample(Utc::now().timestamp()).disk_guard_ok {
+                return Err((
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "insufficient_storage",
+                    "可用磁盘空间低于保护阈值，已拒绝大请求落盘".into(),
+                ));
+            }
+            last_disk_check_bytes = total_bytes;
             let tmp_dir = state.data_dir.join("tmp");
             let _ = std::fs::create_dir_all(&tmp_dir);
             let path = tmp_dir.join(format!("req-{}.spool", Uuid::new_v4().simple()));
@@ -1813,32 +2059,67 @@ async fn ingest_streaming_body(
     let mut temp_final_guard = TempFileGuard(final_temp_path.clone());
     let mut parsed_json: Option<Value> = None;
     let (model, stream_flag, tools_flag) = if final_temp_path.is_none() {
-        if let Ok(v) = serde_json::from_slice::<Value>(&inline_buf) {
-            let meta = extract_meta_from_value(&v, has_tools);
-            if !state.local_gateway_echo {
-                parsed_json = Some(v);
-            }
-            meta
-        } else {
-            extract_preview_fields(&preview_buf, has_tools)
+        if inline_buf.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "请求体不能为空".into(),
+            ));
         }
+        if std::str::from_utf8(&inline_buf).is_err() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_utf8",
+                "请求体包含非法 UTF-8 字节序列".into(),
+            ));
+        }
+        let v = serde_json::from_slice::<Value>(&inline_buf).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                format!("请求体 JSON 格式错误: {e}"),
+            )
+        })?;
+        let meta = extract_meta_from_value(&v, has_tools);
+        if !state.local_gateway_echo {
+            parsed_json = Some(v);
+        }
+        meta
     } else {
         let mut parsed_meta = None;
         if let Some(ref p) = final_temp_path {
-            if let Ok(bytes) = tokio::fs::read(p).await {
-                // 大请求（> 256KB）只做一次完整 JSON 解析，同时供给 model/stream/tools、会话种子与上游转换
-                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                    parsed_meta = Some(extract_meta_from_value(&v, has_tools));
-                    if !state.local_gateway_echo {
-                        parsed_json = Some(v);
-                    }
-                }
-                if let Ok(id) = state.spool.enqueue(&bytes) {
-                    durable_spool_id = Some(id);
-                    let _ = std::fs::remove_file(p);
-                    final_temp_path = None;
-                }
+            let bytes = tokio::fs::read(p).await.map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "spool_read_failed",
+                    format!("读取落盘请求体失败: {e}"),
+                )
+            })?;
+            if std::str::from_utf8(&bytes).is_err() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_utf8",
+                    "请求体包含非法 UTF-8 字节序列".into(),
+                ));
             }
+            // 大请求（> 256KB）只做一次完整 JSON 解析，并在入队完成后立即释放 bytes 缓冲
+            let v = serde_json::from_slice::<Value>(&bytes).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    format!("请求体 JSON 格式错误: {e}"),
+                )
+            })?;
+            parsed_meta = Some(extract_meta_from_value(&v, has_tools));
+            if !state.local_gateway_echo {
+                parsed_json = Some(v);
+            }
+            if let Ok(id) = state.spool.enqueue(&bytes) {
+                durable_spool_id = Some(id);
+                let _ = std::fs::remove_file(p);
+                final_temp_path = None;
+            }
+            drop(bytes);
         }
         parsed_meta.unwrap_or_else(|| extract_preview_fields(&preview_buf, has_tools))
     };
@@ -1906,12 +2187,13 @@ fn record_gateway_success(
     let cst_now = now + chrono::Duration::hours(8);
     let cst_hour = (cst_now.hour() as usize) % 24;
     let slot_key = format!("h:{}", cst_now.format("%Y-%m-%dT%H"));
-    rt.data.requests_24h += 1;
-    rt.data.success_24h += 1;
-    rt.data.input_tokens_24h += prompt_tok;
-    rt.data.cached_tokens_24h += cached_tok;
+    rt.data.requests_24h = rt.data.requests_24h.saturating_add(1);
+    rt.data.success_24h = rt.data.success_24h.saturating_add(1);
+    rt.data.input_tokens_24h = rt.data.input_tokens_24h.saturating_add(prompt_tok);
+    rt.data.cached_tokens_24h = rt.data.cached_tokens_24h.saturating_add(cached_tok);
     if rt.data.hourly_requests_24h.len() == 24 {
-        rt.data.hourly_requests_24h[cst_hour] += 1;
+        rt.data.hourly_requests_24h[cst_hour] =
+            rt.data.hourly_requests_24h[cst_hour].saturating_add(1);
     }
     let acc_realm = rt
         .data
@@ -1978,14 +2260,16 @@ fn record_gateway_success(
         .find(|b| b.slot == slot_key && crate::state::canonical_model_bucket_id(&b.model, acc_realm) == canon_model && b.uid == uid)
     {
         bucket.model = canon_model.clone();
-        bucket.requests += 1;
-        bucket.latency_sum_ms += ttft_ms;
-        bucket.latency_count += 1;
-        bucket.prompt_tokens += prompt_tok;
-        bucket.completion_tokens += completion_tok;
-        bucket.total_tokens += total_tok;
+        bucket.requests = bucket.requests.saturating_add(1);
+        bucket.latency_sum_ms = bucket.latency_sum_ms.saturating_add(ttft_ms);
+        bucket.latency_count = bucket.latency_count.saturating_add(1);
+        bucket.prompt_tokens = bucket.prompt_tokens.saturating_add(prompt_tok);
+        bucket.completion_tokens = bucket.completion_tokens.saturating_add(completion_tok);
+        bucket.total_tokens = bucket.total_tokens.saturating_add(total_tok);
         bucket.cached_tokens = bucket.cached_tokens.saturating_add(cached_tok);
-        bucket.credits_cost += effective_credit;
+        if effective_credit.is_finite() && effective_credit > 0.0 {
+            bucket.credits_cost += effective_credit;
+        }
         if bucket_estimated {
             bucket.credits_estimated = true;
         }
@@ -2012,8 +2296,9 @@ fn record_gateway_success(
     if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
         acc_rt.peak_ewma_ms = (acc_rt.peak_ewma_ms * 0.75) + (ttft_ms as f64 * 0.25);
     }
-    let cost_per_1k = if total_tok > 0 {
-        (effective_credit * 1000.0) / (total_tok as f64)
+    let cost_per_1k = if total_tok > 0 && effective_credit.is_finite() && effective_credit >= 0.0 {
+        let v = (effective_credit * 1000.0) / (total_tok as f64);
+        if v.is_finite() { v } else { 0.0 }
     } else {
         0.0
     };
@@ -2145,13 +2430,19 @@ struct SseStreamEncoder {
     finished: bool,
     chat_finish_sent: bool,
     chat_usage_sent: bool,
+    saw_tool_calls: bool,
     block_idx: usize,
     active_block: Option<AnthropicBlockKind>,
     tool_blocks: std::collections::HashMap<usize, (String, String)>,
-    responses_tools: std::collections::BTreeMap<usize, (usize, String, String, bool)>,
+    anthropic_pending_tools: std::collections::BTreeMap<usize, (String, String, String)>,
+    anthropic_saw_tool_use: bool,
+    responses_tools: std::collections::BTreeMap<usize, (usize, String, String, String, bool)>,
+    responses_text: String,
+    responses_seq: u64,
     responses_next_output_idx: usize,
     responses_usage: Option<(u64, u64, u64)>,
     stop_reason: &'static str,
+    in_tokens: u64,
     out_tokens: u64,
     chat_usage: Option<(u64, u64, u64)>,
 }
@@ -2165,25 +2456,40 @@ impl SseStreamEncoder {
             finished: false,
             chat_finish_sent: false,
             chat_usage_sent: false,
+            saw_tool_calls: false,
             block_idx: 0,
             active_block: None,
             tool_blocks: std::collections::HashMap::new(),
+            anthropic_pending_tools: std::collections::BTreeMap::new(),
+            anthropic_saw_tool_use: false,
             responses_tools: std::collections::BTreeMap::new(),
+            responses_text: String::new(),
+            responses_seq: 0,
             responses_next_output_idx: 1,
             responses_usage: None,
             stop_reason: "end_turn",
+            in_tokens: 0,
             out_tokens: 0,
             chat_usage: None,
         }
     }
 
-    fn init_frames(&self) -> Vec<(String, String)> {
+    fn next_seq(&mut self) -> u64 {
+        let s = self.responses_seq;
+        self.responses_seq = self.responses_seq.saturating_add(1);
+        s
+    }
+
+    fn init_frames(&mut self) -> Vec<(String, String)> {
         match self.protocol {
             GatewayProtocol::Chat => Vec::new(),
-            GatewayProtocol::Responses => vec![(
-                "response.created".into(),
-                json!({"type": "response.created", "response": {"id": self.req_id, "model": self.model, "status": "in_progress"}}).to_string(),
-            )],
+            GatewayProtocol::Responses => {
+                let seq = self.next_seq();
+                vec![(
+                    "response.created".into(),
+                    json!({"type": "response.created", "sequence_number": seq, "response": {"id": self.req_id, "model": self.model, "status": "in_progress"}}).to_string(),
+                )]
+            }
             GatewayProtocol::Anthropic => vec![(
                 "message_start".into(),
                 json!({
@@ -2213,20 +2519,76 @@ impl SseStreamEncoder {
         }
     }
 
+    fn flush_anthropic_pending_tools(&mut self, out: &mut Vec<(String, String)>) {
+        let pending = std::mem::take(&mut self.anthropic_pending_tools);
+        for (idx, (tool_id, tool_name, args)) in pending {
+            self.close_anthropic_block(out);
+            self.active_block = Some(AnthropicBlockKind::ToolUse(idx));
+            out.push((
+                "content_block_start".into(),
+                json!({
+                    "type": "content_block_start",
+                    "index": self.block_idx,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": tool_id,
+                        "name": tool_name,
+                        "input": {}
+                    }
+                })
+                .to_string(),
+            ));
+            if !args.is_empty() {
+                out.push((
+                    "content_block_delta".into(),
+                    json!({
+                        "type": "content_block_delta",
+                        "index": self.block_idx,
+                        "delta": {"type": "input_json_delta", "partial_json": args}
+                    })
+                    .to_string(),
+                ));
+            }
+            self.close_anthropic_block(out);
+        }
+    }
+
     fn flush_responses_open_tools(&mut self, out: &mut Vec<(String, String)>) {
-        for (_idx, (output_idx, cid, name, done)) in self.responses_tools.iter_mut() {
-            if !*done {
-                *done = true;
+        let keys: Vec<usize> = self.responses_tools.keys().copied().collect();
+        for k in keys {
+            let (output_idx, cid, name, args, already_done) = match self.responses_tools.get(&k) {
+                Some(entry) => (entry.0, entry.1.clone(), entry.2.clone(), entry.3.clone(), entry.4),
+                None => continue,
+            };
+            if !already_done {
+                if let Some(entry) = self.responses_tools.get_mut(&k) {
+                    entry.4 = true;
+                }
+                let seq_args = self.next_seq();
+                out.push((
+                    "response.function_call_arguments.done".into(),
+                    json!({
+                        "type": "response.function_call_arguments.done",
+                        "sequence_number": seq_args,
+                        "output_index": output_idx,
+                        "item_id": cid,
+                        "arguments": args
+                    })
+                    .to_string(),
+                ));
+                let seq_done = self.next_seq();
                 out.push((
                     "response.output_item.done".into(),
                     json!({
                         "type": "response.output_item.done",
-                        "output_index": *output_idx,
+                        "sequence_number": seq_done,
+                        "output_index": output_idx,
                         "item": {
                             "type": "function_call",
                             "id": cid,
                             "call_id": cid,
                             "name": name,
+                            "arguments": args,
                             "status": "completed"
                         }
                     })
@@ -2234,6 +2596,28 @@ impl SseStreamEncoder {
                 ));
             }
         }
+    }
+
+    fn build_responses_output_items(&self) -> Vec<Value> {
+        let mut items = Vec::new();
+        if !self.responses_text.is_empty() || self.responses_tools.is_empty() {
+            items.push(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": self.responses_text}]
+            }));
+        }
+        for (_, cid, name, args, _) in self.responses_tools.values() {
+            items.push(json!({
+                "type": "function_call",
+                "id": cid,
+                "call_id": cid,
+                "name": name,
+                "arguments": args,
+                "status": "completed"
+            }));
+        }
+        items
     }
 
     fn emit_chat_usage_chunk(&mut self, out: &mut Vec<(String, String)>) {
@@ -2289,16 +2673,19 @@ impl SseStreamEncoder {
                     id,
                     name,
                     arguments_delta,
-                } => out.push((
-                    String::new(),
-                    json!({
-                        "id": self.req_id,
-                        "object": "chat.completion.chunk",
-                        "model": self.model,
-                        "choices": [{"index": 0, "delta": {"tool_calls": [chat_tool_call_delta_json(*index, id, name, arguments_delta)]}, "finish_reason": null}]
-                    })
-                    .to_string(),
-                )),
+                } => {
+                    self.saw_tool_calls = true;
+                    out.push((
+                        String::new(),
+                        json!({
+                            "id": self.req_id,
+                            "object": "chat.completion.chunk",
+                            "model": self.model,
+                            "choices": [{"index": 0, "delta": {"tool_calls": [chat_tool_call_delta_json(*index, id, name, arguments_delta)]}, "finish_reason": null}]
+                        })
+                        .to_string(),
+                    ));
+                }
                 CanonicalEvent::Usage {
                     prompt_tokens,
                     completion_tokens,
@@ -2320,10 +2707,14 @@ impl SseStreamEncoder {
                         return out;
                     }
                     self.chat_finish_sent = true;
+                    if matches!(reason, FinishReason::ToolCalls) {
+                        self.saw_tool_calls = true;
+                    }
                     let fr = match reason {
                         FinishReason::ToolCalls => "tool_calls",
                         FinishReason::Length => "length",
                         FinishReason::ContentFilter => "content_filter",
+                        FinishReason::Stop if self.saw_tool_calls => "tool_calls",
                         FinishReason::Stop => "stop",
                     };
                     out.push((
@@ -2341,15 +2732,24 @@ impl SseStreamEncoder {
                 _ => {}
             },
             GatewayProtocol::Responses => match ev {
-                CanonicalEvent::ReasoningDelta { text } => out.push((
-                    "response.reasoning_summary_text.delta".into(),
-                    json!({"type": "response.reasoning_summary_text.delta", "delta": text})
-                        .to_string(),
-                )),
-                CanonicalEvent::TextDelta { text } => out.push((
-                    "response.output_text.delta".into(),
-                    json!({"type": "response.output_text.delta", "delta": text}).to_string(),
-                )),
+                CanonicalEvent::ReasoningDelta { text } => {
+                    let seq = self.next_seq();
+                    out.push((
+                        "response.reasoning_summary_text.delta".into(),
+                        json!({"type": "response.reasoning_summary_text.delta", "sequence_number": seq, "delta": text})
+                            .to_string(),
+                    ));
+                }
+                CanonicalEvent::TextDelta { text } => {
+                    if self.responses_text.len() < 512 * 1024 {
+                        self.responses_text.push_str(text);
+                    }
+                    let seq = self.next_seq();
+                    out.push((
+                        "response.output_text.delta".into(),
+                        json!({"type": "response.output_text.delta", "sequence_number": seq, "delta": text}).to_string(),
+                    ));
+                }
                 CanonicalEvent::ToolCallDelta {
                     index,
                     id,
@@ -2368,21 +2768,28 @@ impl SseStreamEncoder {
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("call_{index}")),
                             clean_name.unwrap_or("tool").to_string(),
+                            String::new(),
                             false,
                         )
                     });
-                    if let Some(cid) = clean_id {
-                        entry.1 = cid.to_string();
+                    // 仅在首次 emitted 前确定 item_id/call_id，后续分片保持一致不漂移
+                    if is_new {
+                        if let Some(cid) = clean_id {
+                            entry.1 = cid.to_string();
+                        }
                     }
                     if let Some(n) = clean_name {
                         entry.2 = n.to_string();
                     }
+                    entry.3.push_str(arguments_delta);
                     let (output_idx, cid, fn_name) = (entry.0, entry.1.clone(), entry.2.clone());
                     if is_new {
+                        let seq = self.next_seq();
                         out.push((
                             "response.output_item.added".into(),
                             json!({
                                 "type": "response.output_item.added",
+                                "sequence_number": seq,
                                 "output_index": output_idx,
                                 "item": {
                                     "type": "function_call",
@@ -2396,10 +2803,12 @@ impl SseStreamEncoder {
                         ));
                     }
                     if !arguments_delta.is_empty() {
+                        let seq = self.next_seq();
                         out.push((
                             "response.function_call_arguments.delta".into(),
                             json!({
                                 "type": "response.function_call_arguments.delta",
+                                "sequence_number": seq,
                                 "output_index": output_idx,
                                 "item_id": cid,
                                 "delta": arguments_delta
@@ -2427,13 +2836,20 @@ impl SseStreamEncoder {
                     }
                     self.finished = true;
                     self.flush_responses_open_tools(&mut out);
-                    let mut resp_obj = json!({"id": self.req_id, "model": self.model, "status": "completed"});
+                    let output_items = self.build_responses_output_items();
+                    let mut resp_obj = json!({
+                        "id": self.req_id,
+                        "model": self.model,
+                        "status": "completed",
+                        "output": output_items
+                    });
                     if let Some((pt, ct, tt)) = self.responses_usage.take() {
                         resp_obj["usage"] = json!({"input_tokens": pt, "output_tokens": ct, "total_tokens": tt});
                     }
+                    let seq = self.next_seq();
                     out.push((
                         "response.completed".into(),
-                        json!({"type": "response.completed", "response": resp_obj}).to_string(),
+                        json!({"type": "response.completed", "sequence_number": seq, "response": resp_obj}).to_string(),
                     ));
                 }
                 _ => {}
@@ -2473,6 +2889,7 @@ impl SseStreamEncoder {
                     name,
                     arguments_delta,
                 } => {
+                    self.anthropic_saw_tool_use = true;
                     self.stop_reason = "tool_use";
                     let clean_id = id.as_deref().filter(|s| !s.is_empty());
                     let clean_name = name.as_deref().filter(|s| !s.is_empty());
@@ -2492,46 +2909,69 @@ impl SseStreamEncoder {
                     }
                     let (tool_id, tool_name) = (meta.0.clone(), meta.1.clone());
                     let kind = AnthropicBlockKind::ToolUse(*index);
-                    if self.active_block != Some(kind) {
-                        self.close_anthropic_block(&mut out);
-                        self.active_block = Some(kind);
-                        out.push((
-                            "content_block_start".into(),
-                            json!({
-                                "type": "content_block_start",
-                                "index": self.block_idx,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": tool_id,
-                                    "name": tool_name,
-                                    "input": {}
-                                }
-                            })
-                            .to_string(),
-                        ));
-                    }
-                    if !arguments_delta.is_empty() {
-                        out.push((
-                            "content_block_delta".into(),
-                            json!({
-                                "type": "content_block_delta",
-                                "index": self.block_idx,
-                                "delta": {"type": "input_json_delta", "partial_json": arguments_delta}
-                            })
-                            .to_string(),
-                        ));
+                    match self.active_block {
+                        Some(AnthropicBlockKind::ToolUse(cur_idx)) if cur_idx != *index => {
+                            // 交错工具分片先按 index 缓存，待当前块完成后整块输出，避免反复关/开同 index
+                            let p = self
+                                .anthropic_pending_tools
+                                .entry(*index)
+                                .or_insert_with(|| (tool_id, tool_name, String::new()));
+                            if let Some(cid) = clean_id {
+                                p.0 = cid.to_string();
+                            }
+                            if let Some(n) = clean_name {
+                                p.1 = n.to_string();
+                            }
+                            p.2.push_str(arguments_delta);
+                        }
+                        _ => {
+                            if self.active_block != Some(kind) {
+                                self.close_anthropic_block(&mut out);
+                                self.active_block = Some(kind);
+                                out.push((
+                                    "content_block_start".into(),
+                                    json!({
+                                        "type": "content_block_start",
+                                        "index": self.block_idx,
+                                        "content_block": {
+                                            "type": "tool_use",
+                                            "id": tool_id,
+                                            "name": tool_name,
+                                            "input": {}
+                                        }
+                                    })
+                                    .to_string(),
+                                ));
+                            }
+                            if !arguments_delta.is_empty() {
+                                out.push((
+                                    "content_block_delta".into(),
+                                    json!({
+                                        "type": "content_block_delta",
+                                        "index": self.block_idx,
+                                        "delta": {"type": "input_json_delta", "partial_json": arguments_delta}
+                                    })
+                                    .to_string(),
+                                ));
+                            }
+                        }
                     }
                 }
                 CanonicalEvent::Usage {
-                    completion_tokens, ..
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
                 } => {
+                    self.in_tokens = *prompt_tokens;
                     self.out_tokens = *completion_tokens;
                 }
                 CanonicalEvent::Finish { reason } => {
-                    if matches!(reason, FinishReason::ToolCalls) {
+                    if matches!(reason, FinishReason::ToolCalls) || self.anthropic_saw_tool_use {
                         self.stop_reason = "tool_use";
                     } else if matches!(reason, FinishReason::Length) {
                         self.stop_reason = "max_tokens";
+                    } else if matches!(reason, FinishReason::ContentFilter) {
+                        self.stop_reason = "refusal";
                     }
                 }
                 _ => {}
@@ -2547,13 +2987,14 @@ impl SseStreamEncoder {
                 if !self.finished {
                     if !self.chat_finish_sent {
                         self.chat_finish_sent = true;
+                        let fr = if self.saw_tool_calls { "tool_calls" } else { "stop" };
                         out.push((
                             String::new(),
                             json!({
                                 "id": self.req_id,
                                 "object": "chat.completion.chunk",
                                 "model": self.model,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": fr}]
                             })
                             .to_string(),
                         ));
@@ -2567,13 +3008,20 @@ impl SseStreamEncoder {
                 if !self.finished {
                     self.finished = true;
                     self.flush_responses_open_tools(&mut out);
-                    let mut resp_obj = json!({"id": self.req_id, "model": self.model, "status": "completed"});
+                    let output_items = self.build_responses_output_items();
+                    let mut resp_obj = json!({
+                        "id": self.req_id,
+                        "model": self.model,
+                        "status": "completed",
+                        "output": output_items
+                    });
                     if let Some((pt, ct, tt)) = self.responses_usage.take() {
                         resp_obj["usage"] = json!({"input_tokens": pt, "output_tokens": ct, "total_tokens": tt});
                     }
+                    let seq = self.next_seq();
                     out.push((
                         "response.completed".into(),
-                        json!({"type": "response.completed", "response": resp_obj}).to_string(),
+                        json!({"type": "response.completed", "sequence_number": seq, "response": resp_obj}).to_string(),
                     ));
                 }
             }
@@ -2581,12 +3029,13 @@ impl SseStreamEncoder {
                 if !self.finished {
                     self.finished = true;
                     self.close_anthropic_block(&mut out);
+                    self.flush_anthropic_pending_tools(&mut out);
                     out.push((
                         "message_delta".into(),
                         json!({
                             "type": "message_delta",
                             "delta": {"stop_reason": self.stop_reason, "stop_sequence": null},
-                            "usage": {"output_tokens": self.out_tokens}
+                            "usage": {"input_tokens": self.in_tokens, "output_tokens": self.out_tokens}
                         })
                         .to_string(),
                     ));
@@ -3031,12 +3480,14 @@ fn prepare_upstream_body_from_value(
     if auto_repair_context {
         repair_tool_pairing(v);
     }
+    // 清理 RE2 不兼容正则并内联有界本地 $defs/definitions 引用，减少上游工具 schema 400
+    sanitize_tool_schemas(v);
     // 全模型思考开关归一化、按域支持档位裁剪与 DeepSeek 多轮 reasoning_content 回填
     normalize_thinking_with_caps(v, realm, thinking_caps);
     // 动态目录输出预算补全与高档位下限保护（对齐 Go output_budget.go）
     ensure_min_output_budget(v, catalog_max_out);
     clamp_gpt_min_max_tokens(v);
-    if starved_rescue_disable_thinking {
+    if starved_rescue_disable_thinking && !thinking_caps.force_strip_thinking {
         let _ = force_disable_thinking_for_starved_rescue(v);
     }
     // 按 JSON 字段语义安全脱敏（仅改写字符串值，避免破坏数值与键名）
@@ -3198,6 +3649,18 @@ fn record_gateway_failure(
     status: Option<u16>,
     err_msg: &str,
 ) {
+    record_gateway_failure_with_opts(state, uid, model_id, now, status, err_msg, true);
+}
+
+fn record_gateway_failure_with_opts(
+    state: &AppState,
+    uid: &str,
+    model_id: &str,
+    now: chrono::DateTime<Utc>,
+    status: Option<u16>,
+    err_msg: &str,
+    bump_session_dead: bool,
+) {
     let mut rt = state.runtime.write();
     rt.data.requests_24h += 1;
     let cst_now = now + chrono::Duration::hours(8);
@@ -3290,10 +3753,12 @@ fn record_gateway_failure(
         } else if is_model_busy_14003 || is_model_blocked_11102 || is_model_6004 {
             // 仅模型级冷却，豁免同账号其他模型
         } else if is_session_dead {
-            acc.session_dead_streak = acc.session_dead_streak.saturating_add(1);
-            if acc.session_dead_streak >= 3 {
-                acc.status = "locked".into();
-                acc.cooldown_until = None;
+            if bump_session_dead {
+                acc.session_dead_streak = acc.session_dead_streak.saturating_add(1);
+                if acc.session_dead_streak >= 3 {
+                    acc.status = "locked".into();
+                    acc.cooldown_until = None;
+                }
             }
         } else if is_waf_403 {
             // WAF 403 仅施加 60s 软冷却，绝不永久禁用/隔离
@@ -3352,10 +3817,13 @@ fn record_gateway_failure(
         rt.pool
             .note_model_cooldown(uid, &canon_model, chrono::Duration::minutes(5), now);
     }
-    if is_waf_403 {
-        rt.waf_gate.observe_403(uid, now);
-    } else if is_rate_429 {
+    let is_restrict_11140 = has_code_token(&lower_err, "11140")
+        || lower_err.contains("unusual activity")
+        || lower_err.contains("account restricted");
+    if is_restrict_11140 {
         rt.restrict_gate.observe_11140(uid, now);
+    } else if is_waf_403 {
+        rt.waf_gate.observe_403(uid, now);
     }
     rt.sync_account_pool();
 }
@@ -4389,5 +4857,131 @@ mod tests {
         assert!(!is_failover_retryable(Some(400), "content_blocked"));
         assert!(!is_failover_retryable(Some(400), "invalid request param"));
         assert!(is_failover_retryable(Some(429), "rate limited"));
+    }
+
+    #[test]
+    fn r25_sse_encoders_tool_calls_responses_seq_and_anthropic_interleaved() {
+        // 1. Chat SSE finish_frames preserves tool_calls when upstream omits Finish event
+        let mut chat_enc = SseStreamEncoder::new(GatewayProtocol::Chat, "c1".into(), "m".into());
+        let _ = chat_enc.encode_event(&CanonicalEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call_t1".into()),
+            name: Some("lookup".into()),
+            arguments_delta: "{}".into(),
+        });
+        let chat_fin = chat_enc.finish_frames();
+        assert!(chat_fin.iter().any(|(_, d)| d.contains("\"finish_reason\":\"tool_calls\"")));
+
+        // 2. Responses SSE emits sequence_number, stable item_id, arguments.done, output_item.done.arguments & completed.output
+        let mut resp_enc = SseStreamEncoder::new(GatewayProtocol::Responses, "r1".into(), "m".into());
+        let mut r_frames = resp_enc.init_frames();
+        r_frames.extend(resp_enc.encode_event(&CanonicalEvent::TextDelta { text: "hi".into() }));
+        r_frames.extend(resp_enc.encode_event(&CanonicalEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call_a".into()),
+            name: Some("fn_a".into()),
+            arguments_delta: "{\"x\":".into(),
+        }));
+        r_frames.extend(resp_enc.encode_event(&CanonicalEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call_drift_ignored".into()),
+            name: None,
+            arguments_delta: "1}".into(),
+        }));
+        r_frames.extend(resp_enc.finish_frames());
+        let seqs: Vec<u64> = r_frames
+            .iter()
+            .filter_map(|(_, d)| serde_json::from_str::<Value>(d).ok()?.get("sequence_number")?.as_u64())
+            .collect();
+        assert_eq!(seqs.len(), r_frames.len());
+        assert!(seqs.windows(2).all(|w| w[1] > w[0]));
+        assert!(r_frames.iter().any(|(e, d)| e == "response.function_call_arguments.done" && d.contains("\"item_id\":\"call_a\"") && d.contains("\"arguments\":\"{\\\"x\\\":1}\"")));
+        assert!(r_frames.iter().any(|(e, d)| e == "response.output_item.done" && d.contains("\"arguments\":\"{\\\"x\\\":1}\"")));
+        let completed = r_frames.iter().find(|(e, _)| e == "response.completed").unwrap();
+        let cv: Value = serde_json::from_str(&completed.1).unwrap();
+        let out = cv["response"]["output"].as_array().unwrap();
+        assert!(out.iter().any(|i| i["type"] == "message"));
+        assert!(out.iter().any(|i| i["type"] == "function_call" && i["call_id"] == "call_a" && i["arguments"] == "{\"x\":1}"));
+
+        // 3. Anthropic SSE keeps tool_use priority, handles ContentFilter -> refusal, and buffers interleaved tool deltas
+        let mut anth_enc = SseStreamEncoder::new(GatewayProtocol::Anthropic, "a1".into(), "m".into());
+        let mut a_frames = anth_enc.init_frames();
+        a_frames.extend(anth_enc.encode_event(&CanonicalEvent::ToolCallDelta {
+            index: 0,
+            id: Some("tu_0".into()),
+            name: Some("t0".into()),
+            arguments_delta: "{\"a\":".into(),
+        }));
+        a_frames.extend(anth_enc.encode_event(&CanonicalEvent::ToolCallDelta {
+            index: 1,
+            id: Some("tu_1".into()),
+            name: Some("t1".into()),
+            arguments_delta: "{\"b\":2}".into(),
+        }));
+        a_frames.extend(anth_enc.encode_event(&CanonicalEvent::ToolCallDelta {
+            index: 0,
+            id: None,
+            name: None,
+            arguments_delta: "1}".into(),
+        }));
+        a_frames.extend(anth_enc.encode_event(&CanonicalEvent::Usage {
+            prompt_tokens: 42,
+            completion_tokens: 9,
+            total_tokens: 51,
+            cache_read: 0,
+            cache_miss: 42,
+            credit: None,
+        }));
+        a_frames.extend(anth_enc.encode_event(&CanonicalEvent::Finish {
+            reason: FinishReason::Stop,
+        }));
+        a_frames.extend(anth_enc.finish_frames());
+        let starts: Vec<&str> = a_frames
+            .iter()
+            .filter(|(e, _)| e == "content_block_start")
+            .map(|(_, d)| d.as_str())
+            .collect();
+        assert_eq!(starts.len(), 2, "interleaved tool deltas must not reopen closed block");
+        let md = a_frames.iter().find(|(e, _)| e == "message_delta").unwrap();
+        assert!(md.1.contains("\"stop_reason\":\"tool_use\""));
+        assert!(md.1.contains("\"input_tokens\":42"));
+
+        let mut cf_enc = SseStreamEncoder::new(GatewayProtocol::Anthropic, "a2".into(), "m".into());
+        cf_enc.encode_event(&CanonicalEvent::Finish { reason: FinishReason::ContentFilter });
+        assert!(cf_enc.finish_frames().iter().any(|(e, d)| e == "message_delta" && d.contains("\"stop_reason\":\"refusal\"")));
+    }
+
+    #[test]
+    fn r25_code_token_boundary_and_ordinary_429_does_not_trip_restrict_gate() {
+        assert!(has_code_token("code:11140 limit", "11140"));
+        assert!(!has_code_token("code:111400 limit", "11140"));
+        assert!(!has_code_token("x911140 limit", "11140"));
+        let tmp = std::env::temp_dir().join(format!("wb_gw_r25_{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::open(tmp.clone(), None, wb_domain::config::AppConfig::default(), 0).unwrap();
+        let now = Utc::now();
+        record_gateway_failure(&state, "u1", "cn:deepseek-v4.1-flash", now, Some(429), "rate limited");
+        record_gateway_failure(&state, "u2", "cn:deepseek-v4.1-flash", now, Some(429), "rate limited");
+        assert!(state.runtime.write().restrict_gate.allow(now), "ordinary 429 must not pause RestrictGate");
+        record_gateway_failure(&state, "u1", "cn:deepseek-v4.1-flash", now, Some(403), "code 11140 unusual activity");
+        record_gateway_failure(&state, "u2", "cn:deepseek-v4.1-flash", now, Some(403), "code 11140 unusual activity");
+        assert!(!state.runtime.write().restrict_gate.allow(now), "real 11140 on 2 accounts must pause RestrictGate");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r25_ingest_rejects_invalid_utf8_and_malformed_json() {
+        let tmp = std::env::temp_dir().join(format!("wb_ing_r25_{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::open(tmp.clone(), None, wb_domain::config::AppConfig::default(), 0).unwrap();
+        let bad_utf8 = vec![0x7b, 0xff, 0x7d];
+        let err1 = ingest_streaming_body(&state, Body::from(bad_utf8), 0).await.unwrap_err();
+        assert_eq!(err1.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err1.1, "invalid_utf8");
+        let bad_json = Body::from("{not json");
+        let err2 = ingest_streaming_body(&state, bad_json, 0).await.unwrap_err();
+        assert_eq!(err2.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err2.1, "invalid_json");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

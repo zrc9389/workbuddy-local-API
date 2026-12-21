@@ -80,6 +80,8 @@ mod integration_tests {
             conversations: base.conversations.clone(),
             harness_steps: base.harness_steps.clone(),
             thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
             persist_lock: parking_lot::Mutex::new(()),
         });
         let app = build_main_router(state.clone());
@@ -605,6 +607,8 @@ mod integration_tests {
             conversations: base.conversations.clone(),
             harness_steps: base.harness_steps.clone(),
             thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
             persist_lock: parking_lot::Mutex::new(()),
         });
         let app = build_main_router(state);
@@ -1423,6 +1427,8 @@ mod integration_tests {
             conversations: base.conversations.clone(),
             harness_steps: base.harness_steps.clone(),
             thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
             persist_lock: parking_lot::Mutex::new(()),
         });
         {

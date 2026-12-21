@@ -752,6 +752,9 @@ impl AsyncWrite for ShadowsocksStream {
         // TODO: This might not be optimal because we always immediately packetize `buf`, should we
         // do something smarter?
         let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
 
         if this.is_initial_write {
             let handled_len = this.process_write_header(buf)?;
@@ -826,6 +829,7 @@ impl AsyncWrite for ShadowsocksStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }

@@ -15,7 +15,9 @@ use url::Url;
 use wb_domain::NodeSpec;
 
 use crate::{
-    EgressError, Result, TargetAddr, engine::OutboundFactory, subscription::is_public_address,
+    EgressError, Result, TargetAddr,
+    engine::OutboundFactory,
+    subscription::{is_fake_ip, is_public_address},
     types::BoxedAsyncStream,
 };
 
@@ -203,6 +205,12 @@ pub(crate) fn parse_proxy_url(value: &str, schemes: &[&str]) -> Result<ProxyUrl>
     }
     let host = url
         .host_str()
+        .map(|h| {
+            h.strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h)
+        })
+        .filter(|h| !h.is_empty())
         .ok_or_else(|| EgressError::InvalidTarget("proxy host is empty".into()))?
         .to_owned();
     let port = url
@@ -267,13 +275,20 @@ async fn connect_proxy(proxy: &ProxyUrl) -> Result<TcpStream> {
             "proxy host resolved to no addresses".into(),
         ));
     }
-    let local_explicit = proxy
-        .host
+    let norm_host = proxy.host.trim_end_matches('.');
+    let local_explicit = norm_host
         .parse::<IpAddr>()
         .is_ok_and(|ip| ip.is_loopback())
-        || proxy.host.eq_ignore_ascii_case("localhost")
-        || proxy.host.to_ascii_lowercase().ends_with(".localhost");
-    if !local_explicit && addresses.iter().any(|addr| !is_public_address(addr.ip())) {
+        || norm_host.eq_ignore_ascii_case("localhost")
+        || norm_host.to_ascii_lowercase().ends_with(".localhost");
+    if local_explicit {
+        if addresses.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err(EgressError::PrivateAddress(proxy.host.clone()));
+        }
+    } else if addresses
+        .iter()
+        .any(|addr| !is_public_address(addr.ip()) || is_fake_ip(addr.ip()))
+    {
         return Err(EgressError::PrivateAddress(proxy.host.clone()));
     }
     connect_any(&addresses).await
@@ -296,9 +311,10 @@ async fn resolve_target(target: &TargetAddr) -> Result<Vec<SocketAddr>> {
 async fn connect_any(addresses: &[SocketAddr]) -> Result<TcpStream> {
     let mut last = None;
     for address in addresses {
-        match TcpStream::connect(address).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last = Some(error),
+        match timeout(Duration::from_secs(10), TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => last = Some(error),
+            Err(_) => last = Some(io::Error::new(io::ErrorKind::TimedOut, "connect timeout")),
         }
     }
     Err(last
@@ -307,22 +323,26 @@ async fn connect_any(addresses: &[SocketAddr]) -> Result<TcpStream> {
 }
 
 async fn read_header_block(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
-    let mut header = Vec::with_capacity(256);
-    let mut previous = [0u8; 3];
-    while header.len() < limit {
-        let byte = stream.read_u8().await?;
-        header.push(byte);
-        previous = [previous[1], previous[2], byte];
-        if previous == *b"\r\n\r" {
-            let end = stream.read_u8().await?;
-            header.push(end);
-            if end == b'\n' {
-                return Ok(header);
+    timeout(Duration::from_secs(10), async {
+        let mut header = Vec::with_capacity(256);
+        let mut previous = [0u8; 3];
+        while header.len() < limit {
+            let byte = stream.read_u8().await?;
+            header.push(byte);
+            previous = [previous[1], previous[2], byte];
+            if previous == *b"\r\n\r" {
+                let end = stream.read_u8().await?;
+                header.push(end);
+                if end == b'\n' {
+                    return Ok(header);
+                }
+                previous = [previous[1], previous[2], end];
             }
-            previous = [previous[1], previous[2], end];
         }
-    }
-    Err(EgressError::Protocol(
-        "HTTP CONNECT response headers exceed limit".into(),
-    ))
+        Err(EgressError::Protocol(
+            "HTTP CONNECT response headers exceed limit".into(),
+        ))
+    })
+    .await
+    .map_err(|_| EgressError::Timeout)?
 }

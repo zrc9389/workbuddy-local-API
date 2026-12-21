@@ -11,6 +11,66 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::vendor::async_stream::{AsyncPing, AsyncStream};
 
+const MAX_WS_FRAME_LEN: usize = 16 * 1024 * 1024;
+const MAX_WS_RAW_BUF: usize = MAX_WS_FRAME_LEN + 64;
+const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x67452301;
+    let mut h1: u32 = 0xEFCDAB89;
+    let mut h2: u32 = 0x98BADCFE;
+    let mut h3: u32 = 0x10325476;
+    let mut h4: u32 = 0xC3D2E1F0;
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn has_ctrl_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 pub struct WsClientStream {
     inner: Box<dyn AsyncStream>,
     read_raw: BytesMut,
@@ -29,6 +89,9 @@ impl WsClientStream {
         rand::rng().fill_bytes(&mut key_raw);
         let ws_key = BASE64_STD.encode(key_raw);
         let req_path = if path.is_empty() { "/" } else { path };
+        if !req_path.starts_with('/') || has_ctrl_chars(req_path) || has_ctrl_chars(host_header) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid ws host or path"));
+        }
         let req = format!(
             "GET {req_path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
@@ -47,12 +110,34 @@ impl WsClientStream {
                 break;
             }
         }
-        let first_line = String::from_utf8_lossy(&head);
-        if !first_line.starts_with("HTTP/1.1 101") && !first_line.starts_with("HTTP/1.0 101") {
+        if !head.ends_with(b"\r\n\r\n") {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "ws handshake headers incomplete or too large"));
+        }
+        let head_str = String::from_utf8_lossy(&head);
+        let status_ok = head_str.starts_with("HTTP/1.1 101 ")
+            || head_str.starts_with("HTTP/1.1 101\r\n")
+            || head_str.starts_with("HTTP/1.0 101 ")
+            || head_str.starts_with("HTTP/1.0 101\r\n");
+        if !status_ok {
             return Err(io::Error::other(format!(
                 "ws upgrade rejected: {}",
-                first_line.lines().next().unwrap_or("")
+                head_str.lines().next().unwrap_or("")
             )));
+        }
+        let mut accept_in = Vec::with_capacity(ws_key.len() + WS_GUID.len());
+        accept_in.extend_from_slice(ws_key.as_bytes());
+        accept_in.extend_from_slice(WS_GUID);
+        let expected_accept = BASE64_STD.encode(sha1_digest(&accept_in));
+        let got_accept = head_str.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("sec-websocket-accept") {
+                Some(v.trim())
+            } else {
+                None
+            }
+        });
+        if got_accept != Some(expected_accept.as_str()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "ws invalid Sec-WebSocket-Accept"));
         }
 
         Ok(Box::new(Self {
@@ -87,11 +172,23 @@ impl WsClientStream {
                 }
                 let mut arr = [0u8; 8];
                 arr.copy_from_slice(&self.read_raw[2..10]);
-                len = u64::from_be_bytes(arr) as usize;
+                let raw_len = u64::from_be_bytes(arr);
+                if (raw_len & (1u64 << 63)) != 0 || raw_len > MAX_WS_FRAME_LEN as u64 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "ws frame exceeds limit"));
+                }
+                len = usize::try_from(raw_len)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ws frame length overflow"))?;
                 off = 10;
             }
+            if len > MAX_WS_FRAME_LEN {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "ws frame exceeds limit"));
+            }
             let mask_len = if masked { 4 } else { 0 };
-            if self.read_raw.len() < off + mask_len + len {
+            let total = off
+                .checked_add(mask_len)
+                .and_then(|v| v.checked_add(len))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ws frame offset overflow"))?;
+            if self.read_raw.len() < total {
                 return Ok(());
             }
             let mut mask = [0u8; 4];
@@ -106,12 +203,29 @@ impl WsClientStream {
                 }
             }
             match opcode {
-                0x00 | 0x01 | 0x02 => self.read_plain.extend_from_slice(&payload),
+                0x00 | 0x01 | 0x02 => {
+                    if self.read_plain.len().saturating_add(payload.len()) > MAX_WS_FRAME_LEN {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "ws read buffer overflow"));
+                    }
+                    self.read_plain.extend_from_slice(&payload);
+                }
                 0x08 => {
                     self.eof = true;
                     return Ok(());
                 }
-                0x09 | 0x0a => {}
+                0x09 => {
+                    if self.write_buf.len() < 4096 {
+                        let p = &payload[..payload.len().min(125)];
+                        let mut pm = [0u8; 4];
+                        rand::rng().fill_bytes(&mut pm);
+                        self.write_buf.extend_from_slice(&[0x8a, 0x80 | (p.len() as u8)]);
+                        self.write_buf.extend_from_slice(&pm);
+                        for (i, &byte) in p.iter().enumerate() {
+                            self.write_buf.extend_from_slice(&[byte ^ pm[i & 3]]);
+                        }
+                    }
+                }
+                0x0a => {}
                 _ => {}
             }
         }
@@ -145,9 +259,21 @@ impl AsyncRead for WsClientStream {
                         this.eof = true;
                         return Poll::Ready(Ok(()));
                     }
+                    if this.read_raw.len().saturating_add(n) > MAX_WS_RAW_BUF {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ws raw buffer exceeded limit",
+                        )));
+                    }
                     this.read_raw.extend_from_slice(rbuf.filled());
                     if let Err(e) = this.decode_frames() {
                         return Poll::Ready(Err(e));
+                    }
+                    while !this.write_buf.is_empty() {
+                        match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                            Poll::Ready(Ok(w)) if w > 0 => this.write_buf.advance(w),
+                            _ => break,
+                        }
                     }
                 }
             }
@@ -223,6 +349,11 @@ impl AsyncWrite for WsClientStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

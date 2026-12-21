@@ -139,6 +139,9 @@ impl CreditState {
         self.spent = 0.0;
         self.credits = remain;
         self.credits_known = true;
+        if !self.balance_below_guard() {
+            self.force_enabled = false;
+        }
         self.recompute_expiry(None);
     }
     pub fn add_credits(&mut self, delta: i64) {
@@ -158,21 +161,25 @@ impl CreditState {
             return 0.0;
         }
         let before = self.credits;
-        let charge = if has_credit && credit > 0.0 {
+        let safe_credit = if credit.is_finite() { credit } else { 0.0 };
+        let charge = if has_credit && safe_credit > 0.0 {
             if usage_tokens > 0 {
                 self.priced_tokens = self.priced_tokens.saturating_add(usage_tokens);
-                self.priced_credits += credit;
+                self.priced_credits += safe_credit;
             }
-            credit
+            safe_credit
         } else if usage_tokens > 0 && self.priced_tokens > 0 {
-            self.priced_credits / self.priced_tokens as f64 * usage_tokens as f64
+            let est = self.priced_credits / self.priced_tokens as f64 * usage_tokens as f64;
+            if est.is_finite() && est > 0.0 { est } else { 0.0 }
         } else {
             if usage_tokens > 0 {
-                self.credits_unpriced += 1;
+                self.credits_unpriced = self.credits_unpriced.saturating_add(1);
             }
             0.0
         };
-        self.spent += charge;
+        if charge.is_finite() && charge > 0.0 {
+            self.spent += charge;
+        }
         self.recompute();
         let amount = before.saturating_sub(self.credits);
         if amount > 0 {
@@ -181,12 +188,17 @@ impl CreditState {
         charge
     }
     pub fn recompute(&mut self) {
-        self.credits = (self.credits_calibrated as f64 - self.spent)
+        let spent = if self.spent.is_finite() && self.spent >= 0.0 {
+            self.spent
+        } else {
+            self.spent = 0.0;
+            0.0
+        };
+        self.credits = (self.credits_calibrated as f64 - spent)
             .floor()
             .max(0.0) as i64;
         if !self.balance_below_guard() {
             self.force_enabled = false;
-            self.low_guard_notified = false;
         }
     }
     pub fn credits_estimated(&self) -> bool {
@@ -255,9 +267,9 @@ impl CreditState {
                 break;
             }
             let take = amount.min(self.packages[i].remaining.max(0));
-            self.packages[i].remaining -= take;
-            self.packages[i].used += take;
-            amount -= take;
+            self.packages[i].remaining = self.packages[i].remaining.saturating_sub(take);
+            self.packages[i].used = self.packages[i].used.saturating_add(take);
+            amount = amount.saturating_sub(take);
         }
         self.recompute_expiry(Some(now));
     }
@@ -295,20 +307,24 @@ pub fn calc_round_credits_gained(
     after: &[(String, i64)],
     explicit: &[(String, i64)],
 ) -> i64 {
-    let mut sum = 0;
+    let mut sum: i64 = 0;
     let mut uids = std::collections::BTreeSet::new();
     for (u, _) in before.iter().chain(after).chain(explicit) {
         uids.insert(u);
     }
     for u in uids {
-        let b = before.iter().find(|x| x.0 == *u).map(|x| x.1).unwrap_or(0);
-        let a = after.iter().find(|x| x.0 == *u).map(|x| x.1).unwrap_or(b);
         let e = explicit
             .iter()
             .filter(|x| x.0 == *u)
-            .map(|x| x.1)
-            .sum::<i64>();
-        sum += e.max((a - b).max(0));
+            .fold(0i64, |acc, x| acc.saturating_add(x.1.max(0)));
+        let delta = match before.iter().find(|x| x.0 == *u) {
+            Some((_, b)) => {
+                let a = after.iter().find(|x| x.0 == *u).map(|x| x.1).unwrap_or(*b);
+                a.saturating_sub(*b).max(0)
+            }
+            None => 0,
+        };
+        sum = sum.saturating_add(e.max(delta));
     }
     sum
 }

@@ -24,6 +24,8 @@ const CONV_TTL_HOURS: i64 = 24;
 pub struct StoredConversation {
     pub response_id: String,
     pub model: String,
+    #[serde(default)]
+    pub session_key: Option<String>,
     pub messages: Vec<Value>,
     pub expires_at: DateTime<Utc>,
 }
@@ -81,7 +83,9 @@ impl ConversationStore {
             let _ = self.store.delete(&key);
             return None;
         }
-        self.insert_hot(conv.clone(), bytes.len());
+        if bytes.len() <= 8 * 1024 * 1024 {
+            self.insert_hot(conv.clone(), bytes.len());
+        }
         Some(conv)
     }
 
@@ -92,6 +96,17 @@ impl ConversationStore {
         messages: Vec<Value>,
         now: DateTime<Utc>,
     ) {
+        self.save_with_session(response_id, model, None, messages, now);
+    }
+
+    pub fn save_with_session(
+        &self,
+        response_id: &str,
+        model: &str,
+        session_key: Option<String>,
+        messages: Vec<Value>,
+        now: DateTime<Utc>,
+    ) {
         let id = response_id.trim();
         if id.is_empty() || id.len() > 128 || messages.is_empty() {
             return;
@@ -99,6 +114,7 @@ impl ConversationStore {
         let conv = StoredConversation {
             response_id: id.to_string(),
             model: model.to_string(),
+            session_key: session_key.filter(|s| !s.is_empty() && s.len() <= 256),
             messages,
             expires_at: now + Duration::hours(CONV_TTL_HOURS),
         };
@@ -106,10 +122,12 @@ impl ConversationStore {
             return;
         };
         if bytes.len() > 8 * 1024 * 1024 {
+            tracing::warn!(response_id = id, bytes = bytes.len(), "conversation snapshot exceeds 8 MiB limit; skipped");
             return;
         }
-        let _ = self.store.put(&Self::kv_key(id), &bytes);
-        self.insert_hot(conv, bytes.len());
+        if self.store.put(&Self::kv_key(id), &bytes).is_ok() {
+            self.insert_hot(conv, bytes.len());
+        }
     }
 
     /// 定期清理热缓存与 SQLite `kv` 表中已过期的 `conv/*` 记录（返回 SQLite 删除条数）。
@@ -132,9 +150,13 @@ impl ConversationStore {
         let mut deleted = 0usize;
         if let Ok(entries) = self.store.list_prefix("conv/") {
             for (key, bytes) in entries {
-                let expired = match serde_json::from_slice::<StoredConversation>(&bytes) {
-                    Ok(conv) => conv.expires_at <= now,
-                    Err(_) => true,
+                let expired = if bytes.len() > 8 * 1024 * 1024 {
+                    true
+                } else {
+                    match serde_json::from_slice::<StoredConversation>(&bytes) {
+                        Ok(conv) => conv.expires_at <= now,
+                        Err(_) => true,
+                    }
                 };
                 if expired && self.store.delete(&key).is_ok() {
                     deleted += 1;

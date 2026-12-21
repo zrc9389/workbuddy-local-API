@@ -32,6 +32,8 @@ use crate::{CanonicalEvent, FinishReason, LiveClientError, RawHeader, SseDecoder
 
 /// 每账号隔离 TLS Session Ticket LRU 容量（对齐 Go `chrome133SessionCacheSize`）。
 pub const CHROME133_SESSION_CACHE_SIZE: usize = 32;
+const MAX_CACHED_ACCOUNTS: usize = 256;
+const MAX_H2_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Chrome 133 HTTP/2 SETTINGS 常量（对齐 Go `chrome133.go`）。
 pub const CHROME133_H2_HEADER_TABLE_SIZE: u32 = 65_536;
 pub const CHROME133_H2_INITIAL_WINDOW_SIZE: u32 = 6_291_456;
@@ -92,6 +94,11 @@ impl AccountTlsSessionCache {
             return;
         }
         let mut map = self.per_account.lock();
+        if !map.contains_key(uid) && map.len() >= MAX_CACHED_ACCOUNTS {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                map.remove(&evict_key);
+            }
+        }
         let queue = map.entry(uid.to_string()).or_default();
         if let Some(pos) = queue.iter().position(|(h, _)| h == host) {
             queue.remove(pos);
@@ -100,6 +107,19 @@ impl AccountTlsSessionCache {
             queue.pop_front();
         }
         queue.push_back((host.to_string(), session));
+    }
+
+    pub fn evict(&self, uid: &str, host: &str) {
+        if uid.is_empty() || host.is_empty() {
+            return;
+        }
+        let mut map = self.per_account.lock();
+        if let Some(queue) = map.get_mut(uid) {
+            queue.retain(|(h, _)| h != host);
+            if queue.is_empty() {
+                map.remove(uid);
+            }
+        }
     }
 
     pub fn cached_count_for(&self, uid: &str) -> usize {
@@ -152,23 +172,33 @@ impl Chrome133TlsEngine {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        let bare_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
         let mut cfg = self
             .connector_node_h1
             .configure()
             .map_err(|e| LiveClientError::Transport(format!("node boring configure: {e}")))?;
         cfg.set_verify_hostname(true);
-        if let Some(sess) = self.node_sessions.get(account_uid, host) {
+        if let Some(sess) = self.node_sessions.get(account_uid, bare_host) {
             unsafe {
                 let _ = cfg.set_session(&sess);
             }
         }
-        let tls_stream = timeout(handshake_timeout, tokio_boring::connect(cfg, host, stream))
-            .await
-            .map_err(|_| LiveClientError::Transport("NodeOfficial TLS handshake timeout".into()))?
-            .map_err(|e| LiveClientError::Transport(format!("NodeOfficial TLS handshake: {e}")))?;
+        let tls_stream = match timeout(handshake_timeout, tokio_boring::connect(cfg, bare_host, stream)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                self.node_sessions.evict(account_uid, bare_host);
+                return Err(LiveClientError::Transport(format!("NodeOfficial TLS handshake: {e}")));
+            }
+            Err(_) => {
+                return Err(LiveClientError::Transport("NodeOfficial TLS handshake timeout".into()));
+            }
+        };
         if !account_uid.is_empty() {
             if let Some(sess) = tls_stream.ssl().session() {
-                self.node_sessions.put(account_uid, host, sess.to_owned());
+                self.node_sessions.put(account_uid, bare_host, sess.to_owned());
             }
         }
         Ok(tls_stream)
@@ -187,6 +217,11 @@ impl Chrome133TlsEngine {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        let bare_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let cache_key = format!("{}:{bare_host}", if enable_h2 { "h2" } else { "h1" });
         let connector = if enable_h2 {
             &self.connector_h2
         } else {
@@ -196,21 +231,27 @@ impl Chrome133TlsEngine {
             .configure()
             .map_err(|e| LiveClientError::Transport(format!("boring configure: {e}")))?;
         cfg.set_verify_hostname(true);
-        if let Some(sess) = self.sessions.get(account_uid, host) {
+        if let Some(sess) = self.sessions.get(account_uid, &cache_key) {
             // SAFETY: BoringSSL `SslSession` comes from the same connector context & valid handle.
             unsafe {
                 let _ = cfg.set_session(&sess);
             }
         }
-        let tls_stream = timeout(handshake_timeout, tokio_boring::connect(cfg, host, stream))
-            .await
-            .map_err(|_| LiveClientError::Transport("Chrome133 TLS handshake timeout".into()))?
-            .map_err(|e| LiveClientError::Transport(format!("Chrome133 TLS handshake: {e}")))?;
+        let tls_stream = match timeout(handshake_timeout, tokio_boring::connect(cfg, bare_host, stream)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                self.sessions.evict(account_uid, &cache_key);
+                return Err(LiveClientError::Transport(format!("Chrome133 TLS handshake: {e}")));
+            }
+            Err(_) => {
+                return Err(LiveClientError::Transport("Chrome133 TLS handshake timeout".into()));
+            }
+        };
 
         let negotiated_h2 = tls_stream.ssl().selected_alpn_protocol() == Some(b"h2");
         if !account_uid.is_empty() {
             if let Some(sess) = tls_stream.ssl().session() {
-                self.sessions.put(account_uid, host, sess.to_owned());
+                self.sessions.put(account_uid, &cache_key, sess.to_owned());
             }
         }
         Ok((tls_stream, negotiated_h2))
@@ -222,15 +263,22 @@ fn build_chrome133_connector(offer_h2: bool) -> Result<SslConnector, String> {
         .map_err(|e| format!("boring builder: {e}"))?;
     b.set_verify(SslVerifyMode::PEER);
     let _ = b.set_default_verify_paths();
+    let mut ca_loaded = false;
     for ca_file in [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-bundle.crt",
         "/etc/ssl/ca-bundle.pem",
         "/etc/ssl/cert.pem",
+        "/usr/local/share/certs/ca-root-nss.crt",
     ] {
         if std::path::Path::new(ca_file).exists() && b.set_ca_file(ca_file).is_ok() {
+            ca_loaded = true;
             break;
         }
+    }
+    if !ca_loaded {
+        let _ = b.set_default_verify_paths();
     }
     b.set_min_proto_version(Some(SslVersion::TLS1_2))
         .map_err(|e| format!("min proto: {e}"))?;
@@ -296,15 +344,22 @@ fn build_node_official_connector() -> Result<SslConnector, String> {
         .map_err(|e| format!("node boring builder: {e}"))?;
     b.set_verify(SslVerifyMode::PEER);
     let _ = b.set_default_verify_paths();
+    let mut ca_loaded = false;
     for ca_file in [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-bundle.crt",
         "/etc/ssl/ca-bundle.pem",
         "/etc/ssl/cert.pem",
+        "/usr/local/share/certs/ca-root-nss.crt",
     ] {
         if std::path::Path::new(ca_file).exists() && b.set_ca_file(ca_file).is_ok() {
+            ca_loaded = true;
             break;
         }
+    }
+    if !ca_loaded {
+        let _ = b.set_default_verify_paths();
     }
     b.set_min_proto_version(Some(SslVersion::TLS1_2))
         .map_err(|e| format!("node min proto: {e}"))?;
@@ -336,6 +391,19 @@ fn build_h2_request(
         .path_and_query(target)
         .build()
         .map_err(|e| LiveClientError::Url(format!("h2 uri: {e}")))?;
+    let mut conn_tokens: Vec<String> = Vec::new();
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("connection") {
+            if let Ok(v) = std::str::from_utf8(&h.value) {
+                for tok in v.split(',') {
+                    let t = tok.trim().to_ascii_lowercase();
+                    if !t.is_empty() {
+                        conn_tokens.push(t);
+                    }
+                }
+            }
+        }
+    }
     let mut rb = Request::builder().method(m).uri(uri);
     for h in headers {
         let lower = h.name.to_ascii_lowercase();
@@ -343,8 +411,14 @@ fn build_h2_request(
         if matches!(
             lower.as_str(),
             "host" | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-        ) {
+        ) || conn_tokens.iter().any(|tok| tok == &lower)
+        {
             continue;
+        }
+        if lower == "te" {
+            if !std::str::from_utf8(&h.value).is_ok_and(|v| v.trim().eq_ignore_ascii_case("trailers")) {
+                continue;
+            }
         }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(lower.as_bytes()),
@@ -382,8 +456,9 @@ pub async fn send_h2_json<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let deadline = tokio::time::Instant::now() + req_timeout;
     let req = build_h2_request(method, scheme, authority, target, headers)?;
-    let (mut send_req, conn) = timeout(req_timeout, chrome133_h2_builder().handshake(io))
+    let (mut send_req, conn) = tokio::time::timeout_at(deadline, chrome133_h2_builder().handshake(io))
         .await
         .map_err(|_| LiveClientError::Transport("h2 handshake timeout".into()))?
         .map_err(|e| LiveClientError::Transport(format!("h2 handshake: {e}")))?;
@@ -401,18 +476,21 @@ where
             .send_data(Bytes::from(body), true)
             .map_err(|e| LiveClientError::Transport(format!("h2 send_data: {e}")))?;
     }
-    let resp = timeout(req_timeout, resp_fut)
+    let resp = tokio::time::timeout_at(deadline, resp_fut)
         .await
         .map_err(|_| LiveClientError::Transport("h2 response head timeout".into()))?
         .map_err(|e| LiveClientError::Transport(format!("h2 response head: {e}")))?;
     let status = resp.status().as_u16();
     let mut recv_body = resp.into_body();
     let mut out = Vec::new();
-    while let Some(chunk_res) = timeout(req_timeout, recv_body.data())
+    while let Some(chunk_res) = tokio::time::timeout_at(deadline, recv_body.data())
         .await
         .map_err(|_| LiveClientError::Transport("h2 body timeout".into()))?
     {
         let chunk = chunk_res.map_err(|e| LiveClientError::Transport(format!("h2 body: {e}")))?;
+        if out.len().saturating_add(chunk.len()) > MAX_H2_BODY_BYTES {
+            return Err(LiveClientError::Transport("h2 response body exceeds 16 MiB limit".into()));
+        }
         let _ = recv_body.flow_control().release_capacity(chunk.len());
         out.extend_from_slice(&chunk);
     }
@@ -470,12 +548,16 @@ where
     let mut recv_body = resp.into_body();
 
     if status >= 400 || !is_sse {
+        let deadline = tokio::time::Instant::now() + req_timeout;
         let mut out = Vec::new();
-        while let Some(chunk_res) = timeout(req_timeout, recv_body.data())
+        while let Some(chunk_res) = tokio::time::timeout_at(deadline, recv_body.data())
             .await
             .map_err(|_| LiveClientError::Transport("h2 response body timeout".into()))?
         {
             let chunk = chunk_res.map_err(|e| LiveClientError::Transport(format!("h2 body: {e}")))?;
+            if out.len().saturating_add(chunk.len()) > MAX_H2_BODY_BYTES {
+                return Err(LiveClientError::Transport("h2 response body exceeds 16 MiB limit".into()));
+            }
             let _ = recv_body.flow_control().release_capacity(chunk.len());
             out.extend_from_slice(&chunk);
         }
@@ -484,6 +566,11 @@ where
                 status,
                 body: String::from_utf8_lossy(&out).into_owned(),
             });
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out) {
+            if let Some(err) = crate::live_client::extract_business_error_from_value(&val) {
+                return Err(err);
+            }
         }
         let events = parse_json_fn(&out)?;
         return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
@@ -494,7 +581,7 @@ where
         (
             recv_body,
             SseDecoder::new(),
-            VecDeque::<CanonicalEvent>::new(),
+            VecDeque::<Result<CanonicalEvent, LiveClientError>>::new(),
             false,
             false,
             req_timeout,
@@ -502,8 +589,8 @@ where
         ),
         |(mut body, mut decoder, mut pending, mut finished, mut sent_finish, io_timeout, parse_fn)| async move {
             loop {
-                if let Some(ev) = pending.pop_front() {
-                    return Some((Ok(ev), (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn)));
+                if let Some(item) = pending.pop_front() {
+                    return Some((item, (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn)));
                 }
                 if finished {
                     return None;
@@ -519,9 +606,9 @@ where
                                         finished = true;
                                         if !sent_finish {
                                             sent_finish = true;
-                                            pending.push_back(CanonicalEvent::Finish {
+                                            pending.push_back(Ok(CanonicalEvent::Finish {
                                                 reason: FinishReason::Stop,
-                                            });
+                                            }));
                                         }
                                         break;
                                     }
@@ -529,34 +616,26 @@ where
                                         crate::live_client::extract_sse_business_error(data)
                                     {
                                         finished = true;
-                                        return Some((
-                                            Err(err),
-                                            (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
-                                        ));
+                                        pending.push_back(Err(err));
+                                        break;
                                     }
                                     for ev in parse_fn(data) {
                                         if matches!(ev, CanonicalEvent::Finish { .. }) {
                                             sent_finish = true;
                                         }
-                                        pending.push_back(ev);
+                                        pending.push_back(Ok(ev));
                                     }
                                 }
                             }
                             Err(e) => {
                                 finished = true;
-                                return Some((
-                                    Err(LiveClientError::Transport(format!("h2 sse decode: {e}"))),
-                                    (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
-                                ));
+                                pending.push_back(Err(LiveClientError::Transport(format!("h2 sse decode: {e}"))));
                             }
                         }
                     }
                     Ok(Some(Err(e))) => {
                         finished = true;
-                        return Some((
-                            Err(LiveClientError::Transport(format!("h2 sse recv: {e}"))),
-                            (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
-                        ));
+                        pending.push_back(Err(LiveClientError::Transport(format!("h2 sse recv: {e}"))));
                     }
                     Ok(None) => {
                         finished = true;
@@ -567,37 +646,28 @@ where
                                     if let Some(err) =
                                         crate::live_client::extract_sse_business_error(data)
                                     {
-                                        finished = true;
-                                        return Some((
-                                            Err(err),
-                                            (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
-                                        ));
+                                        pending.push_back(Err(err));
+                                        break;
                                     }
                                     for ev in parse_fn(data) {
                                         if matches!(ev, CanonicalEvent::Finish { .. }) {
                                             sent_finish = true;
                                         }
-                                        pending.push_back(ev);
+                                        pending.push_back(Ok(ev));
                                     }
                                 }
                             }
                         }
-                        if !sent_finish && !pending.is_empty() {
+                        if !sent_finish {
                             sent_finish = true;
-                            pending.push_back(CanonicalEvent::Finish {
+                            pending.push_back(Ok(CanonicalEvent::Finish {
                                 reason: FinishReason::Stop,
-                            });
-                        }
-                        if pending.is_empty() {
-                            return None;
+                            }));
                         }
                     }
                     Err(_) => {
                         finished = true;
-                        return Some((
-                            Err(LiveClientError::Transport("h2 sse idle timeout".into())),
-                            (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn),
-                        ));
+                        pending.push_back(Err(LiveClientError::Transport("h2 sse idle timeout".into())));
                     }
                 }
             }

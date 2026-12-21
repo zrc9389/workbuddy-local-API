@@ -124,12 +124,18 @@ impl EndpointClassifier {
     }
 
     pub fn classify(&self, endpoint: &Url) -> EndpointClass {
-        let host = endpoint.host_str().unwrap_or_default().to_ascii_lowercase();
+        let host = endpoint
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let path = endpoint.path();
         self.rules
             .iter()
             .find(|rule| {
-                endpoint.path().starts_with(&rule.path_prefix)
-                    && rule.host.as_ref().is_none_or(|expected| expected == &host)
+                path.starts_with(&rule.path_prefix)
+                    && rule.host.as_ref().is_none_or(|expected| expected.trim_end_matches('.') == host)
             })
             .map_or(EndpointClass::Other, |rule| rule.class)
     }
@@ -257,7 +263,7 @@ fn validate_method(method: &str) -> Result<(), FingerprintError> {
 fn validate_target(target: &str) -> Result<(), FingerprintError> {
     if !target.starts_with('/')
         || target.starts_with("//")
-        || target.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#')
+        || target.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'#')
     {
         return Err(FingerprintError::InvalidRequestTarget);
     }
@@ -287,6 +293,9 @@ fn is_token_byte(byte: u8) -> bool {
 }
 
 fn parse_content_length(value: &[u8]) -> Result<u64, FingerprintError> {
+    if value.is_empty() || !value.iter().all(|b| b.is_ascii_digit()) {
+        return Err(FingerprintError::ContentLengthMismatch);
+    }
     let text = std::str::from_utf8(value).map_err(|_| FingerprintError::ContentLengthMismatch)?;
     text.parse()
         .map_err(|_| FingerprintError::ContentLengthMismatch)

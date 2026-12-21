@@ -48,7 +48,7 @@
   const icon = (name, size = 15) =>
     `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${PATHS[name] || PATHS.box}"/></svg>`;
   const $ = id => document.getElementById(id);
-  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmt = n => Number(n).toLocaleString('en-US');
   const fmtPts = n => {
     const v = Number(n || 0);
@@ -203,7 +203,7 @@
   const computeHostSig = () => `${state.host.cpu.join(',')}|${state.host.mem.join(',')}|${state.host.up.join(',')}|${state.host.down.join(',')}`;
   const computeExitSig = () => `${state.nodeSub}|${state.hideTimeoutNodes}|${ALL_NODES.map(n => `${n[3]}:${n[0]}:${n[1]}:${n[4]}`).join(',')}|${state.accounts.map(a => `${a.uid}:${a.nodeId}:${a.ping}`).join(',')}`;
   const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${m.id}:${m.request_count}:${m.ttft}:${m.synced}`).join(',')}`;
-  const computeLogSig = () => `${state.logFilter}|${state.logPage}|${LOGS.length}|${LOGS.slice(0, 120).map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
+  const computeLogSig = () => `${state.logFilter}|${state.logPage}|${LOGS.length}|${LOGS.map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
 
   function buildAccountHeatmapHtml(a, withDelay = false) {
     const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
@@ -784,16 +784,16 @@
   /* 将设置项规范化为与后端 update_settings 完全一致的有效值，防止滑块抖动误报未保存 */
   function normalizeSettingsSnapshot(src) {
     const s = src || {};
-    const thr = Math.max(0, Number.isFinite(Number(s.threshold)) ? Number(s.threshold) : 100);
-    const ref = Math.max(1, Math.round(Number.isFinite(Number(s.refreshHours)) ? Number(s.refreshHours) : 12));
+    const thr = Math.min(1e9, Math.max(0, Number.isFinite(Number(s.threshold)) ? Number(s.threshold) : 100));
+    const ref = Math.min(8760, Math.max(1, Math.round(Number.isFinite(Number(s.refreshHours)) ? Number(s.refreshHours) : 12)));
     const rawBody = Number(s.maxBodyMb);
-    const maxBodyMb = (!Number.isFinite(rawBody) || rawBody <= 0 || rawBody >= 128) ? 0 : Math.max(1, Math.round(rawBody));
+    const maxBodyMb = (!Number.isFinite(rawBody) || rawBody <= 0 || rawBody > 1024) ? 0 : Math.max(1, Math.round(rawBody));
     const rawCon = Number(s.maxConcurrent);
-    const maxConcurrent = (!Number.isFinite(rawCon) || rawCon <= 0 || rawCon >= 64) ? 0 : Math.max(1, Math.round(rawCon));
+    const maxConcurrent = (!Number.isFinite(rawCon) || rawCon <= 0 || rawCon > 512) ? 0 : Math.max(1, Math.round(rawCon));
     const rawDisk = Number(s.minDiskFreeGb);
-    const minDiskFreeGb = Number((Math.min(50, Math.max(0.5, Number.isFinite(rawDisk) ? rawDisk : 1))).toFixed(1));
+    const minDiskFreeGb = Number((Math.min(512, Math.max(0.5, Number.isFinite(rawDisk) ? rawDisk : 1))).toFixed(1));
     const rawQ = Number(s.queueTimeoutSec);
-    const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0 || rawQ >= 120) ? 0 : Math.max(5, Math.round(rawQ));
+    const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0 || rawQ > 3600) ? 0 : Math.max(5, Math.round(rawQ));
     const rawSticky = Number(s.stickySessionHours);
     const stickySessionHours = Number.isFinite(rawSticky) ? Math.min(24, Math.max(0, Math.round(rawSticky))) : 12;
     const rawRetry = Number(s.autoFailoverRetries);
@@ -2087,13 +2087,18 @@
 
   function startRoutingEngine() {
     stopRoutingEngine(false);
-    if (state.page !== 'overview' || state.ovTab !== 'core') return;
+    if (rtEngine.reconnectTimer) {
+      clearTimeout(rtEngine.reconnectTimer);
+      rtEngine.reconnectTimer = null;
+    }
+    if (document.hidden || state.page !== 'overview' || state.ovTab !== 'core') return;
     ensureBeamLoop();
     if (window.WB_BRIDGE?.isLive && !rtEngine.es) {
       setRoutingPillState('按需建连', false);
       rtEngine.es = window.WB_BRIDGE.connectRoutingEvents({
         onSnapshot: snap => {
           if (!snap) return;
+          rtEngine.reconnectAttempts = 0;
           setRoutingPillState('实时已连', false);
           state.rtActiveCount = Number(snap.active_streams || 0);
           state.rtQps = Number(snap.qps || 0);
@@ -2116,17 +2121,35 @@
           }
         },
         onRouting: ev => {
+          rtEngine.reconnectAttempts = 0;
           setRoutingPillState('实时已连', false);
           renderRoutingEvent(ev);
         },
         onError: () => {
           setRoutingPillState('重连中', true);
+          if (rtEngine.es && typeof EventSource !== 'undefined' && rtEngine.es.readyState === EventSource.CLOSED) {
+            try { rtEngine.es.close(); } catch {}
+            rtEngine.es = null;
+            if (!document.hidden && state.page === 'overview' && state.ovTab === 'core' && !rtEngine.reconnectTimer) {
+              const step = Math.min(rtEngine.reconnectAttempts || 0, 5);
+              rtEngine.reconnectAttempts = step + 1;
+              const waitMs = Math.min(30000, 1000 * Math.pow(2, step));
+              rtEngine.reconnectTimer = setTimeout(() => {
+                rtEngine.reconnectTimer = null;
+                startRoutingEngine();
+              }, waitMs);
+            }
+          }
         }
       });
     }
   }
 
   function stopRoutingEngine(clear = true) {
+    if (rtEngine.reconnectTimer) {
+      clearTimeout(rtEngine.reconnectTimer);
+      rtEngine.reconnectTimer = null;
+    }
     if (rtEngine.es && clear) {
       try { rtEngine.es.close(); } catch {}
       rtEngine.es = null;
@@ -3265,7 +3288,7 @@
   function renderExit(gridOnly = false, silent = false, slideDir = 0) {
     lastExitSig = computeExitSig();
     const nodes = ALL_NODES.map(([name, basePing, _uri, id, subId, region, protocol], idx) => {
-      const bound = state.accounts.find(a => (a.nodeId && id && a.nodeId === id) || a.node === name);
+      const bound = state.accounts.find(a => (a.nodeId && id) ? a.nodeId === id : (!a.nodeId && a.node === name));
       const st = bound ? 'occupied' : 'free';
       const ping = bound && bound.ping != null ? bound.ping : basePing;
       const sub = subId || '';
@@ -3549,7 +3572,7 @@
     const succRate = set.req > 0 ? (set.ok / safeReq * 100) : 0;
     const is24 = state.usageRange === '24H';
     const tokSeries = Array.isArray(set.token_trend) && set.token_trend.length ? set.token_trend : (set.trend || []);
-    const tLabels = tokSeries.map((_, i) => is24 ? `${String(i).padStart(2, '0')}:00` : (set.labels?.[i] || `T-${tokSeries.length - 1 - i}`));
+    const tLabels = tokSeries.map((_, i) => (Array.isArray(set.hour_labels) && set.hour_labels[i]) ? set.hour_labels[i] : (is24 ? `${String(i).padStart(2, '0')}:00` : (set.labels?.[i] || `T-${tokSeries.length - 1 - i}`)));
     const axisLabels = is24
       ? (Array.isArray(set.labels) && set.labels.length === 6 ? set.labels : ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00'])
       : (Array.isArray(set.labels) && set.labels.length ? set.labels : tLabels);
@@ -4525,6 +4548,7 @@
   function deleteAccountWithParticles(accId) {
     const a = getAcc(accId);
     if (!a) return;
+    const accUid = a.uid;
     const accName = a.name;
     const accentColors = ['#3fb97a', '#d65a62', '#d99b38', '#8b5cf6', '#94a3b8', '#6b9bd2'];
     const accColor = accentColors[a.s] || '#3fb97a';
@@ -4541,20 +4565,22 @@
     }
     const startDelay = needNav ? 320 : 200;
     setTimeout(() => {
-      const card = document.querySelector(`[data-acc-card="${accId}"]`);
+      const liveAcc = state.accounts.find(x => (accUid ? x.uid === accUid : x.i === accId));
+      const effId = liveAcc ? liveAcc.i : accId;
+      const card = document.querySelector(`[data-acc-card="${effId}"]`);
       const commitRemove = () => {
         const host = $('acc-grid-host');
         const siblings = host ? [...host.querySelectorAll('.acc-card')].filter(el => el !== card) : [];
         const firstRects = new Map(siblings.map(el => [el, el.getBoundingClientRect()]));
-        state.accounts = state.accounts.filter(x => x.i !== accId);
-        state.pausedMap.delete(accId);
-        if (accId >= 0 && accId < PACKAGES.length) PACKAGES.splice(accId, 1);
+        state.accounts = state.accounts.filter(x => accUid ? x.uid !== accUid : x.i !== effId);
+        state.pausedMap.delete(effId);
+        if (effId >= 0 && effId < PACKAGES.length) PACKAGES.splice(effId, 1);
         state.accounts.forEach((x, ni) => { x.i = ni; });
         TASKS.forEach(t => {
-          t.done = t.done.filter(id => id !== accId);
-          t.skipped = t.skipped.filter(id => id !== accId);
-          t.failed = t.failed.filter(id => id !== accId);
-          t.waiting = t.waiting.filter(id => id !== accId);
+          t.done = t.done.filter(id => id !== effId);
+          t.skipped = t.skipped.filter(id => id !== effId);
+          t.failed = t.failed.filter(id => id !== effId);
+          t.waiting = t.waiting.filter(id => id !== effId);
           t.total = Math.max(0, state.accounts.length);
           t.processed = Math.min(t.total, t.done.length + t.waiting.length + t.skipped.length);
         });
@@ -4663,7 +4689,7 @@
     }
   }
 
-  function openAccountDrawer(idx) {
+  function openAccountDrawer(idx, replace = false) {
     const a = getAcc(idx);
     if (!a) return;
     const reqTotal = a.ok + a.bad;
@@ -4721,6 +4747,7 @@
       </div>
     `, {
       _accUid: a.uid,
+      replace,
       avatar: icon('people', 16),
       pill: pill(STATES[a.s], 's' + a.s),
       foot: `<div style="display:flex;gap:8px;width:100%;justify-content:space-between;flex-wrap:wrap">
@@ -4855,7 +4882,7 @@
     if (!a) return;
     const candidates = ALL_NODES
       .map(([name, ping, _uri, id, _sub, region, protocol], j) => ({ name, ping, id, region: region || protocol || '', j }))
-      .filter(n => !state.accounts.some(x => x.node === n.name) && n.ping !== null)
+      .filter(n => !state.accounts.some(x => (x.nodeId && n.id) ? x.nodeId === n.id : (!x.nodeId && x.node === n.name)) && n.ping !== null)
       .sort((x, y) => x.ping - y.ping);
     openDrawer(`更换出口 · ${a.name}`, `
       <div class="d-card">
@@ -6126,7 +6153,13 @@
         }
         window.WB_BRIDGE.refreshAccountCredits(acc.uid).then(() => {
           burstSparks(e.clientX, e.clientY);
-          hydrateFromRust().then(() => { if ($('drawer').open) openAccountDrawer(acc.i); });
+          hydrateFromRust().then(() => {
+            const curUid = $('drawer')?.open ? drawerStack[drawerStack.length - 1]?.opts?._accUid : null;
+            if (curUid === acc.uid) {
+              const fresh = state.accounts.find(x => x.uid === acc.uid);
+              if (fresh) openAccountDrawer(fresh.i, true);
+            }
+          });
           sonner(`「${acc.name}」余额已校准完成`);
         }).catch(err => sonner(err.message || '余额拉取失败', 'error'));
       }
@@ -6136,7 +6169,13 @@
         if (!acc || !acc.uid || !window.WB_BRIDGE?.isLive) return;
         window.WB_BRIDGE.forceEnableAccount(acc.uid, enable, acc.revision).then(() => {
           burstSparks(e.clientX, e.clientY);
-          hydrateFromRust().then(() => { if ($('drawer').open) openAccountDrawer(acc.i); });
+          hydrateFromRust().then(() => {
+            const curUid = $('drawer')?.open ? drawerStack[drawerStack.length - 1]?.opts?._accUid : null;
+            if (curUid === acc.uid) {
+              const fresh = state.accounts.find(x => x.uid === acc.uid);
+              if (fresh) openAccountDrawer(fresh.i, true);
+            }
+          });
           sonner(enable ? `已强行启用「${acc.name}」` : `已恢复「${acc.name}」低额保护检查`);
         }).catch(err => sonner(err.message || '操作失败', 'error'));
       }
@@ -6262,7 +6301,11 @@
         if (!entry || !entry[3] || !window.WB_BRIDGE?.isLive) return;
         window.WB_BRIDGE.testNode(entry[3]).then(() => {
           burstSparks(e.clientX, e.clientY);
-          hydrateFromRust().then(() => { if ($('drawer').open) openNodeDrawer(idx); });
+          hydrateFromRust().then(() => {
+            const curTitle = $('drawer')?.open ? (drawerStack[drawerStack.length - 1]?.title || '') : '';
+            const nextIdx = ALL_NODES.findIndex(x => x[3] === entry[3]);
+            if (nextIdx >= 0 && curTitle.includes(entry[0])) openNodeDrawer(nextIdx, true);
+          });
           sonner(`${entry[0]} 测速完成`);
         }).catch(err => sonner(err.message || '节点测速失败', 'error'));
       }
@@ -6442,8 +6485,12 @@
           openAccountAddDrawer(true);
           sonner('已生成 OAuth 授权链接，正在后台自动轮询');
           if (state.oauthSessionId) {
+            let oauthPollInFlight = false;
+            const pollSid = state.oauthSessionId;
             oauthPollTimer = setInterval(() => {
-              window.WB_BRIDGE.pollOAuth(state.oauthSessionId).then(p => {
+              if (oauthPollInFlight || state.oauthSessionId !== pollSid) return;
+              oauthPollInFlight = true;
+              window.WB_BRIDGE.pollOAuth(pollSid).then(p => {
                 if (p && p.done) {
                   stopOAuthPolling();
                   state.oauthStatus = '授权成功';
@@ -6451,7 +6498,13 @@
                   hydrateFromRust();
                   sonner(`OAuth 授权成功：${p.name || p.uid}`);
                 }
-              }).catch(() => {});
+              }).catch(err => {
+                if (err && err.status === 404) {
+                  stopOAuthPolling();
+                  state.oauthStatus = '会话已过期，请重新生成';
+                  sonner('OAuth 会话已过期，请重新生成授权链接', 'error');
+                }
+              }).finally(() => { oauthPollInFlight = false; });
             }, 3000);
           }
         }).catch(err => sonner(err.message || '生成授权链接失败', 'error'));
@@ -6748,6 +6801,21 @@
     });
   }
 
+  let _crc32Table = null;
+  function crc32IeeeBytes(bytes) {
+    if (!_crc32Table) {
+      _crc32Table = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        _crc32Table[i] = c >>> 0;
+      }
+    }
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) crc = _crc32Table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
   async function extractJsonEntriesFromZip(buffer) {
     const bytes = new Uint8Array(buffer);
     const dv = new DataView(buffer);
@@ -6762,10 +6830,10 @@
     const totalEntries = dv.getUint16(eocdPos + 10, true);
     const cdSize = dv.getUint32(eocdPos + 12, true);
     const cdOffset = dv.getUint32(eocdPos + 16, true);
-    if (totalEntries === 0xffff || cdOffset === 0xffffffff) throw new Error('暂不支持 ZIP64 格式');
+    if (totalEntries === 0xffff || cdOffset === 0xffffffff || cdSize === 0xffffffff) throw new Error('暂不支持 ZIP64 格式');
     if (cdOffset + cdSize > bytes.length) throw new Error('ZIP 中央目录边界异常');
 
-    const utf8Dec = new TextDecoder('utf-8');
+    const utf8Strict = new TextDecoder('utf-8', { fatal: true });
     const entries = [];
     let pos = cdOffset;
     const MAX_JSON_FILES = 500;
@@ -6776,6 +6844,7 @@
       }
       const flags = dv.getUint16(pos + 8, true);
       const method = dv.getUint16(pos + 10, true);
+      const expectedCrc = dv.getUint32(pos + 16, true);
       const compSize = dv.getUint32(pos + 20, true);
       const uncompSize = dv.getUint32(pos + 24, true);
       const nameLen = dv.getUint16(pos + 28, true);
@@ -6783,13 +6852,20 @@
       const commentLen = dv.getUint16(pos + 32, true);
       const localOffset = dv.getUint32(pos + 42, true);
       const nameBytes = bytes.subarray(pos + 46, pos + 46 + nameLen);
-      const entryName = utf8Dec.decode(nameBytes);
+      let entryName;
+      try {
+        entryName = utf8Strict.decode(nameBytes);
+      } catch {
+        throw new Error('ZIP 条目文件名不是合法 UTF-8 编码');
+      }
       pos += 46 + nameLen + extraLen + commentLen;
 
       if (!entryName || entryName.endsWith('/') || entryName.startsWith('__MACOSX/') || entryName.includes('/__MACOSX/')) continue;
       if (!/\.json$/i.test(entryName)) continue;
       if (entries.length >= MAX_JSON_FILES) throw new Error(`ZIP 内 JSON 文件数量超过上限（${MAX_JSON_FILES}）`);
       if ((flags & 0x01) !== 0) throw new Error(`ZIP 文件「${entryName}」已加密，暂不支持直接导入`);
+      if ((flags & 0x08) !== 0) throw new Error(`ZIP 条目「${entryName}」使用暂不支持的流式 Data Descriptor 格式`);
+      if (compSize === 0xffffffff || uncompSize === 0xffffffff) throw new Error(`ZIP 条目「${entryName}」为 ZIP64 格式，暂不支持`);
       if (uncompSize > MAX_ENTRY_BYTES) throw new Error(`ZIP 内文件「${entryName}」超过 8MB 上限`);
       if (localOffset + 30 > bytes.length || dv.getUint32(localOffset, true) !== 0x04034b50) {
         throw new Error(`ZIP 条目「${entryName}」本地头损坏`);
@@ -6802,19 +6878,42 @@
       const compBytes = bytes.subarray(dataStart, dataEnd);
       let rawBytes;
       if (method === 0) {
+        if (compSize !== uncompSize) throw new Error(`ZIP 条目「${entryName}」STORE 长度不一致`);
         rawBytes = compBytes;
       } else if (method === 8) {
         if (typeof DecompressionStream !== 'function') {
           throw new Error('当前浏览器不支持 DEFLATE 解压，请升级浏览器或改用无压缩 ZIP / 直接导入 JSON');
         }
         const stream = new Blob([compBytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-        const outBuf = await new Response(stream).arrayBuffer();
-        if (outBuf.byteLength > MAX_ENTRY_BYTES) throw new Error(`解压后文件「${entryName}」超过 8MB 上限`);
-        rawBytes = new Uint8Array(outBuf);
+        const reader = stream.getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_ENTRY_BYTES) {
+            try { await reader.cancel(); } catch {}
+            throw new Error(`解压后文件「${entryName}」超过 8MB 上限`);
+          }
+          chunks.push(value);
+        }
+        rawBytes = new Uint8Array(total);
+        let offset = 0;
+        for (const ch of chunks) { rawBytes.set(ch, offset); offset += ch.byteLength; }
       } else {
         throw new Error(`ZIP 条目「${entryName}」压缩算法不支持（method=${method}）`);
       }
-      entries.push({ name: entryName, text: utf8Dec.decode(rawBytes) });
+      if (crc32IeeeBytes(rawBytes) !== expectedCrc) {
+        throw new Error(`ZIP 条目「${entryName}」CRC-32 校验失败，文件可能已损坏`);
+      }
+      let text;
+      try {
+        text = utf8Strict.decode(rawBytes);
+      } catch {
+        throw new Error(`ZIP 条目「${entryName}」不是合法 UTF-8 JSON 文件`);
+      }
+      entries.push({ name: entryName, text });
     }
     // 确保导出的 *-initial.json 先于 *-current.json 导入，后者自然覆盖前者
     const rank = n => /-initial\.json$/i.test(n) ? 0 : /-current\.json$/i.test(n) ? 2 : 1;
@@ -6825,6 +6924,7 @@
   async function readImportItemsFromFiles(files) {
     const allItems = [];
     const nowSeed = Date.now();
+    const utf8Strict = new TextDecoder('utf-8', { fatal: true });
     let seq = 0;
     for (const file of files) {
       const buf = await file.arrayBuffer();
@@ -6835,11 +6935,15 @@
         const entries = await extractJsonEntriesFromZip(buf);
         if (!entries.length) throw new Error(`压缩包「${file.name}」内未找到 .json 账号文件`);
         for (const ent of entries) {
-          const parsed = JSON.parse(ent.text.replace(/^\uFEFF/, ''));
-          allItems.push(...normalizeImportItemsFromParsed(parsed, `${nowSeed}_${seq++}`));
+          let parsed;
+          try { parsed = JSON.parse(ent.text.replace(/^\uFEFF/, '')); } catch { continue; }
+          const items = normalizeImportItemsFromParsed(parsed, `${nowSeed}_${seq++}`);
+          if (items.length) allItems.push(...items);
         }
       } else {
-        const txt = new TextDecoder('utf-8').decode(new Uint8Array(buf)).replace(/^\uFEFF/, '');
+        let txt;
+        try { txt = utf8Strict.decode(new Uint8Array(buf)).replace(/^\uFEFF/, ''); }
+        catch { throw new Error(`文件「${file.name}」不是合法 UTF-8 编码`); }
         const parsed = JSON.parse(txt);
         allItems.push(...normalizeImportItemsFromParsed(parsed, `${nowSeed}_${seq++}`));
       }
@@ -7010,6 +7114,7 @@
   });
 
   let suppressTaskCardClickUntil = 0;
+  let holdPointerId = null;
   document.addEventListener('pointerdown', e => {
     const hb = e.target.closest('[data-hold-action]');
     if (!hb || hb.classList.contains('done') || hb.classList.contains('is-busy') || hb.disabled) return;
@@ -7025,10 +7130,18 @@
     hb.classList.remove('hold-cancel');
     hb.classList.add('holding');
     holdActiveBtn = hb;
+    holdPointerId = e.pointerId ?? null;
     holdStartedAt = performance.now();
     clearTimeout(holdTimer);
     holdTimer = setTimeout(() => {
+      if (!hb.isConnected || hb.disabled) {
+        holdActiveBtn = null;
+        holdPointerId = null;
+        hb.classList.remove('holding');
+        return;
+      }
       holdActiveBtn = null;
+      holdPointerId = null;
       const act = hb.dataset.holdAction;
       if (act.startsWith('run-task:')) suppressTaskCardClickUntil = performance.now() + 900;
       const busyLabel = act === 'scan-nodes' ? '扫描中…' : (act === 'run-all-tasks' || act.startsWith('run-task:')) ? '执行中…' : act === 'pull-models' ? '同步中…' : '处理中…';
@@ -7116,7 +7229,9 @@
     }, 400);
   });
 
-  const cancelHold = () => {
+  const cancelHold = ev => {
+    if (ev && typeof ev.pointerId === 'number' && holdPointerId !== null && ev.pointerId !== holdPointerId) return;
+    holdPointerId = null;
     clearTimeout(holdTimer);
     if (holdActiveBtn && holdActiveBtn.dataset.holdAction?.startsWith('run-task:')) {
       suppressTaskCardClickUntil = performance.now() + 700;
@@ -7144,12 +7259,26 @@
   };
   document.addEventListener('pointerup', cancelHold);
   document.addEventListener('pointercancel', cancelHold);
+  window.addEventListener('blur', () => cancelHold());
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      cancelHold();
+      stopRoutingEngine(true);
+    } else if (state.page === 'overview' && state.ovTab === 'core') {
+      startRoutingEngine();
+    }
+  });
 
   document.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       if (!document.body.classList.contains('console-locked')) { e.preventDefault(); openCmdk(); }
     } else if (e.key === 'Escape') {
-      document.body.classList.remove('menu-open');
+      if ($('drawer')?.open && !($('cmdk')?.open)) {
+        e.preventDefault();
+        popDrawer();
+      } else {
+        document.body.classList.remove('menu-open');
+      }
     }
   });
   $('cmdk-input').oninput = e => renderCmdList(e.target.value);
@@ -7637,6 +7766,7 @@
           const newClean = rawNum != null ? Number(rawNum) : NaN;
           const pfx = s.startsWith('≈') ? '≈' : '';
           if (Number.isFinite(oldClean) && Number.isFinite(newClean) && Math.abs(newClean - oldClean) > 0 && !reducedMotion()) {
+            if (el._txtRaf) cancelAnimationFrame(el._txtRaf);
             const dec = String(val).includes('.') ? (String(val).split('.')[1]?.length || 0) : 0;
             const t0 = performance.now();
             const dur = 360;
@@ -7645,11 +7775,12 @@
               const e = 1 - Math.pow(1 - p, 3);
               const cur = oldClean + (newClean - oldClean) * e;
               el.textContent = pfx + (dec > 0 ? cur.toFixed(dec) : fmt(Math.round(cur)));
-              if (p < 1) requestAnimationFrame(tick);
-              else el.textContent = s;
+              if (p < 1) el._txtRaf = requestAnimationFrame(tick);
+              else { el._txtRaf = 0; el.textContent = s; }
             };
-            requestAnimationFrame(tick);
+            el._txtRaf = requestAnimationFrame(tick);
           } else {
+            if (el._txtRaf) { cancelAnimationFrame(el._txtRaf); el._txtRaf = 0; }
             el.textContent = s;
           }
           if (!reducedMotion()) {

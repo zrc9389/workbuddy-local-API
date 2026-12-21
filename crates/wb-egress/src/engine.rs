@@ -135,10 +135,15 @@ impl InProcessEgress {
                 let rebound = if Arc::ptr_eq(node, &route.node) {
                     route.clone()
                 } else {
+                    let factory = if node.endpoint == route.node.endpoint {
+                        route.factory.clone()
+                    } else {
+                        self.factory_for(node)?
+                    };
                     Arc::new(BoundOutbound {
                         node_id: route.node_id.clone(),
                         node: node.clone(),
-                        factory: route.factory.clone(),
+                        factory,
                     })
                 };
                 updated_routes.insert(key.clone(), rebound);
@@ -271,18 +276,25 @@ impl crate::EgressDialer for InProcessEgress {
             .cloned()
             .ok_or_else(|| EgressError::RouteRejected(route_key.clone()))?;
         let cancel = Arc::new(CancelState::default());
-        self.0
-            .active
-            .lock()
-            .by_route
-            .entry(route_key.clone())
-            .or_default()
-            .push(Arc::downgrade(&cancel));
-        let dial_future = route.factory.dial(&route.node, &target);
+        {
+            let mut active = self.0.active.lock();
+            active
+                .by_route
+                .retain(|k, list| {
+                    list.retain(|w| w.strong_count() > 0);
+                    !list.is_empty() || k == route_key
+                });
+            active
+                .by_route
+                .entry(route_key.clone())
+                .or_default()
+                .push(Arc::downgrade(&cancel));
+        }
+        let dial_future = timeout(Duration::from_secs(30), route.factory.dial(&route.node, &target));
         tokio::pin!(dial_future);
         let stream = tokio::select! {
             _ = cancel.cancelled() => return Err(EgressError::RouteRejected(route_key.clone())),
-            result = &mut dial_future => result?,
+            result = &mut dial_future => result.map_err(|_| EgressError::Timeout)??,
         };
         if cancel.is_cancelled() {
             return Err(EgressError::RouteRejected(route_key.clone()));
@@ -341,19 +353,33 @@ impl crate::EgressDialer for InProcessEgress {
                 "GET {request_target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(request.as_bytes()).await?;
-            let mut response = vec![0u8; 4096];
-            let read = stream.read(&mut response).await?;
-            if read == 0 {
+            let mut response = Vec::with_capacity(512);
+            let mut chunk = [0u8; 1024];
+            while response.len() < 4096 {
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let take = n.min(4096 - response.len());
+                response.extend_from_slice(&chunk[..take]);
+                if response.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            if response.is_empty() {
                 return Err(EgressError::Protocol(
                     "probe returned an empty response".into(),
                 ));
             }
-            let response = std::str::from_utf8(&response[..read])
-                .map_err(|_| EgressError::Protocol("probe response is not HTTP/UTF-8".into()))?;
-            let status = response
-                .lines()
-                .next()
-                .and_then(|line| line.split_ascii_whitespace().nth(1))
+            let head_end = response
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .or_else(|| response.iter().position(|&b| b == b'\n'))
+                .unwrap_or(response.len());
+            let status_line = String::from_utf8_lossy(&response[..head_end]);
+            let status = status_line
+                .split_ascii_whitespace()
+                .nth(1)
                 .and_then(|code| code.parse::<u16>().ok())
                 .ok_or_else(|| {
                     EgressError::Protocol("probe returned an invalid HTTP status".into())
@@ -425,6 +451,11 @@ impl CancelState {
 
     fn register_waker(&self, waker: &Waker) {
         let mut wakers = self.wakers.lock();
+        if self.is_cancelled() {
+            drop(wakers);
+            waker.wake_by_ref();
+            return;
+        }
         if !wakers.iter().any(|registered| registered.will_wake(waker)) {
             wakers.push(waker.clone());
         }

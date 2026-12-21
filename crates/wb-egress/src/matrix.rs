@@ -92,7 +92,11 @@ impl EgressMatrix {
 }
 
 fn subnet_key(ip: IpAddr) -> String {
-    match ip {
+    let normalized = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    match normalized {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
             format!("{a}.{b}.{c}.0/24")

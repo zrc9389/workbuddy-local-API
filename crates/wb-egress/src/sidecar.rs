@@ -37,9 +37,14 @@ impl RestSidecar {
             || control.query().is_some()
             || control.fragment().is_some()
             || !control.host_str().is_some_and(|host| {
-                host == "localhost"
-                    || host
-                        .parse::<std::net::IpAddr>()
+                let h = host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(host)
+                    .trim_end_matches('.');
+                h.eq_ignore_ascii_case("localhost")
+                    || h.to_ascii_lowercase().ends_with(".localhost")
+                    || h.parse::<std::net::IpAddr>()
                         .is_ok_and(|ip| ip.is_loopback())
             })
             || !control.username().is_empty()
@@ -77,18 +82,27 @@ impl RestSidecar {
                 .control
                 .host_str()
                 .ok_or_else(|| EgressError::InvalidTarget("controller host missing".into()))?;
+            let bare_host = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
             let port = self
                 .control
                 .port_or_known_default()
                 .ok_or_else(|| EgressError::InvalidTarget("controller port missing".into()))?;
-            let mut stream = TcpStream::connect((host, port)).await?;
+            let mut stream = TcpStream::connect((bare_host, port)).await?;
+            let host_hdr = if bare_host.contains(':') {
+                format!("[{bare_host}]:{port}")
+            } else {
+                format!("{bare_host}:{port}")
+            };
             let auth = self
                 .bearer
                 .as_deref()
                 .map(|token| format!("Authorization: Bearer {token}\r\n"))
                 .unwrap_or_default();
             let request = format!(
-                "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(request.as_bytes()).await?;
@@ -124,17 +138,23 @@ impl RestSidecar {
 #[async_trait]
 impl EgressDialer for RestSidecar {
     async fn upsert_nodes(&self, nodes: Vec<NodeSpec>) -> Result<()> {
-        let body = serde_json::to_string(&nodes)
-            .map_err(|error| EgressError::Protocol(error.to_string()))?;
-        self.request("PUT", "/nodes", &body).await?;
-        let proxies = nodes
-            .into_iter()
+        let proxies: Vec<NodeSpec> = nodes
+            .iter()
+            .cloned()
             .map(|mut node| {
                 node.endpoint = self.proxy_endpoint.clone();
                 node
             })
             .collect();
-        self.inner.upsert_nodes(proxies).await
+        self.inner.upsert_nodes(proxies).await?;
+        let body = serde_json::to_string(&nodes)
+            .map_err(|error| EgressError::Protocol(error.to_string()))?;
+        if let Err(err) = self.request("PUT", "/nodes", &body).await {
+            let ids: Vec<NodeId> = nodes.into_iter().map(|n| n.id).collect();
+            let _ = self.inner.remove_nodes(&ids).await;
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn remove_nodes(&self, ids: &[NodeId]) -> Result<()> {

@@ -26,6 +26,7 @@ pub struct MihomoBridgeConfig {
 /// 正在运行的 Mihomo 子进程句柄（Drop 时自动终止并回收，避免孤儿进程）。
 pub struct MihomoBridgeProcess {
     child: Child,
+    config_path: Option<PathBuf>,
     pub binary: PathBuf,
     pub node_proxies: HashMap<String, String>,
 }
@@ -34,6 +35,9 @@ impl MihomoBridgeProcess {
     pub fn shutdown(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(p) = self.config_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -65,14 +69,24 @@ fn alloc_loopback_port() -> Option<u16> {
 }
 
 fn yaml_quote(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn has_unsafe_yaml_ctrl(s: &str) -> bool {
+    s.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+}
+
+fn strip_v6_brackets(s: &str) -> &str {
+    s.strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .filter(|inner| inner.contains(':'))
+        .unwrap_or(s)
 }
 
 /// 将单条多协议节点 URI 转换为 Mihomo YAML proxy 条目。
 pub fn node_uri_to_mihomo_proxy_yaml(proxy_name: &str, raw_uri: &str) -> Option<String> {
     let trimmed = raw_uri.trim();
-    if trimmed.is_empty() || trimmed.ends_with(":0") || trimmed.contains(":0#") {
+    if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -82,14 +96,17 @@ pub fn node_uri_to_mihomo_proxy_yaml(proxy_name: &str, raw_uri: &str) -> Option<
             .decode(body)
             .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(body))
             .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(body))
+            .or_else(|_| general_purpose::URL_SAFE.decode(body))
             .ok()?;
         let v: Value = serde_json::from_slice(&decoded).ok()?;
-        let server = v.get("add").and_then(Value::as_str)?.trim();
-        let port = v
-            .get("port")
-            .and_then(|p| p.as_u64().or_else(|| p.as_str().and_then(|s| s.parse().ok())))?;
+        let server = strip_v6_brackets(v.get("add").and_then(Value::as_str)?.trim());
+        let port = v.get("port").and_then(|p| {
+            p.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .or_else(|| p.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+        })?;
         let uuid = v.get("id").and_then(Value::as_str)?.trim();
-        if server.is_empty() || port == 0 || uuid.is_empty() {
+        if server.is_empty() || port == 0 || uuid.is_empty() || has_unsafe_yaml_ctrl(server) || has_unsafe_yaml_ctrl(uuid) {
             return None;
         }
         let aid = v
@@ -97,8 +114,19 @@ pub fn node_uri_to_mihomo_proxy_yaml(proxy_name: &str, raw_uri: &str) -> Option<
             .and_then(|a| a.as_u64().or_else(|| a.as_str().and_then(|s| s.parse().ok())))
             .unwrap_or(0);
         let net = v.get("net").and_then(Value::as_str).unwrap_or("tcp");
-        let tls = v.get("tls").and_then(Value::as_str).unwrap_or("") == "tls";
-        let sni = v.get("sni").or_else(|| v.get("host")).and_then(Value::as_str).unwrap_or("");
+        let tls = v.get("tls").and_then(Value::as_str).unwrap_or("").eq_ignore_ascii_case("tls");
+        let sni = v
+            .get("sni")
+            .and_then(Value::as_str)
+            .map(|s| strip_v6_brackets(s.trim()))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                v.get("host")
+                    .and_then(Value::as_str)
+                    .map(|s| strip_v6_brackets(s.trim()))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
         let mut out = format!(
             "  - name: {}\n    type: vmess\n    server: {}\n    port: {}\n    uuid: {}\n    alterId: {}\n    cipher: auto\n    tls: {}\n    network: {}\n",
             yaml_quote(proxy_name),
@@ -109,16 +137,43 @@ pub fn node_uri_to_mihomo_proxy_yaml(proxy_name: &str, raw_uri: &str) -> Option<
             tls,
             yaml_quote(net)
         );
-        if !sni.is_empty() {
+        if !sni.is_empty() && !has_unsafe_yaml_ctrl(sni) {
             out.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
         }
         return Some(out);
     }
 
+    fn pct_decode(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let h = |b: u8| match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                };
+                if let (Some(hi), Some(lo)) = (h(bytes[i + 1]), h(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     let u = Url::parse(trimmed).ok()?;
-    let server = u.host_str()?.trim();
-    let port = u.port_or_known_default()?;
-    if server.is_empty() || port == 0 {
+    let server = strip_v6_brackets(u.host_str()?.trim());
+    let port = match u.scheme() {
+        "hysteria2" | "hy2" => u.port().unwrap_or(443),
+        _ => u.port_or_known_default()?,
+    };
+    if server.is_empty() || port == 0 || has_unsafe_yaml_ctrl(server) {
         return None;
     }
     let query: HashMap<String, String> = u
@@ -128,35 +183,39 @@ pub fn node_uri_to_mihomo_proxy_yaml(proxy_name: &str, raw_uri: &str) -> Option<
 
     match u.scheme() {
         "vless" => {
-            let uuid = u.username();
-            if uuid.is_empty() {
+            let uuid = pct_decode(u.username());
+            if uuid.is_empty() || has_unsafe_yaml_ctrl(&uuid) {
                 return None;
             }
-            let sec = query.get("security").map(String::as_str).unwrap_or("");
-            let tls = matches!(sec, "tls" | "reality");
+            let sec = query.get("security").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            let tls = matches!(sec.as_str(), "tls" | "reality");
             let net = query.get("type").map(String::as_str).unwrap_or("tcp");
-            let sni = query.get("sni").map(String::as_str).unwrap_or(server);
+            let sni = query
+                .get("sni")
+                .map(|s| strip_v6_brackets(s.trim()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(server);
             let mut out = format!(
                 "  - name: {}\n    type: vless\n    server: {}\n    port: {}\n    uuid: {}\n    tls: {}\n    network: {}\n    servername: {}\n",
                 yaml_quote(proxy_name),
                 yaml_quote(server),
                 port,
-                yaml_quote(uuid),
+                yaml_quote(&uuid),
                 tls,
                 yaml_quote(net),
                 yaml_quote(sni)
             );
-            if let Some(flow) = query.get("flow").filter(|s| !s.is_empty()) {
+            if let Some(flow) = query.get("flow").filter(|s| !s.is_empty() && !has_unsafe_yaml_ctrl(s)) {
                 out.push_str(&format!("    flow: {}\n", yaml_quote(flow)));
             }
-            if let Some(fp) = query.get("fp").filter(|s| !s.is_empty()) {
+            if let Some(fp) = query.get("fp").filter(|s| !s.is_empty() && !has_unsafe_yaml_ctrl(s)) {
                 out.push_str(&format!("    client-fingerprint: {}\n", yaml_quote(fp)));
             }
             if sec == "reality" {
-                if let Some(pbk) = query.get("pbk").filter(|s| !s.is_empty()) {
+                if let Some(pbk) = query.get("pbk").filter(|s| !s.is_empty() && !has_unsafe_yaml_ctrl(s)) {
                     out.push_str("    reality-opts:\n");
                     out.push_str(&format!("      public-key: {}\n", yaml_quote(pbk)));
-                    if let Some(sid) = query.get("sid").filter(|s| !s.is_empty()) {
+                    if let Some(sid) = query.get("sid").filter(|s| !s.is_empty() && !has_unsafe_yaml_ctrl(s)) {
                         out.push_str(&format!("      short-id: {}\n", yaml_quote(sid)));
                     }
                 }
@@ -164,32 +223,42 @@ pub fn node_uri_to_mihomo_proxy_yaml(proxy_name: &str, raw_uri: &str) -> Option<
             Some(out)
         }
         "trojan" => {
-            let pass = u.username();
-            if pass.is_empty() {
+            let pass = pct_decode(u.username());
+            if pass.is_empty() || has_unsafe_yaml_ctrl(&pass) {
                 return None;
             }
-            let sni = query.get("sni").map(String::as_str).unwrap_or(server);
+            let sni = query
+                .get("sni")
+                .map(|s| strip_v6_brackets(s.trim()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(server);
             Some(format!(
                 "  - name: {}\n    type: trojan\n    server: {}\n    port: {}\n    password: {}\n    sni: {}\n",
                 yaml_quote(proxy_name),
                 yaml_quote(server),
                 port,
-                yaml_quote(pass),
+                yaml_quote(&pass),
                 yaml_quote(sni)
             ))
         }
         "ss" => {
             let (cipher, pass) = if let Some(pw) = u.password() {
-                (u.username().to_string(), pw.to_string())
+                (pct_decode(u.username()), pct_decode(pw))
             } else {
+                let raw_dec = pct_decode(u.username());
                 let raw_user = general_purpose::URL_SAFE_NO_PAD
-                    .decode(u.username())
-                    .or_else(|_| general_purpose::STANDARD.decode(u.username()))
+                    .decode(raw_dec.trim())
+                    .or_else(|_| general_purpose::STANDARD.decode(raw_dec.trim()))
+                    .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(raw_dec.trim()))
+                    .or_else(|_| general_purpose::URL_SAFE.decode(raw_dec.trim()))
                     .ok()?;
                 let s = String::from_utf8(raw_user).ok()?;
                 let (c, p) = s.split_once(':')?;
                 (c.to_string(), p.to_string())
             };
+            if has_unsafe_yaml_ctrl(&cipher) || has_unsafe_yaml_ctrl(&pass) {
+                return None;
+            }
             Some(format!(
                 "  - name: {}\n    type: ss\n    server: {}\n    port: {}\n    cipher: {}\n    password: {}\n",
                 yaml_quote(proxy_name),
@@ -200,17 +269,25 @@ pub fn node_uri_to_mihomo_proxy_yaml(proxy_name: &str, raw_uri: &str) -> Option<
             ))
         }
         "hysteria2" | "hy2" => {
-            let pass = u.username();
-            if pass.is_empty() {
+            let pass = if let Some(pw) = u.password() {
+                format!("{}:{}", pct_decode(u.username()), pct_decode(pw))
+            } else {
+                pct_decode(u.username())
+            };
+            if pass.is_empty() || has_unsafe_yaml_ctrl(&pass) {
                 return None;
             }
-            let sni = query.get("sni").map(String::as_str).unwrap_or(server);
+            let sni = query
+                .get("sni")
+                .map(|s| strip_v6_brackets(s.trim()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(server);
             Some(format!(
                 "  - name: {}\n    type: hysteria2\n    server: {}\n    port: {}\n    password: {}\n    sni: {}\n",
                 yaml_quote(proxy_name),
                 yaml_quote(server),
                 port,
-                yaml_quote(pass),
+                yaml_quote(&pass),
                 yaml_quote(sni)
             ))
         }
@@ -228,6 +305,9 @@ pub fn build_mihomo_bridge_config(nodes: &[(String, String)]) -> Option<MihomoBr
     for (idx, (node_id, uri)) in nodes.iter().enumerate() {
         if node_proxies.len() >= 64 {
             break;
+        }
+        if node_proxies.contains_key(node_id) {
+            continue;
         }
         let pname = format!("wb_node_{idx}");
         let Some(entry) = node_uri_to_mihomo_proxy_yaml(&pname, uri) else {
@@ -263,10 +343,31 @@ pub fn spawn_mihomo_bridge(
     let cfg = build_mihomo_bridge_config(nodes)?;
     let work_dir = data_dir.join("mihomo");
     let _ = std::fs::create_dir_all(&work_dir);
-    let cfg_path = work_dir.join("runtime.yaml");
-    std::fs::write(&cfg_path, &cfg.yaml).ok()?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let cfg_path = work_dir.join(format!("runtime-{}-{nanos}.yaml", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&cfg_path)?;
+        f.write_all(cfg.yaml.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&cfg_path);
+        return None;
+    }
 
-    let child = Command::new(&bin)
+    let mut child = match Command::new(&bin)
         .arg("-d")
         .arg(&work_dir)
         .arg("-f")
@@ -275,10 +376,21 @@ pub fn spawn_mihomo_bridge(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = std::fs::remove_file(&cfg_path);
+            return None;
+        }
+    };
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = std::fs::remove_file(&cfg_path);
+        return None;
+    }
 
     Some(MihomoBridgeProcess {
         child,
+        config_path: Some(cfg_path),
         binary: bin,
         node_proxies: cfg.node_proxies,
     })

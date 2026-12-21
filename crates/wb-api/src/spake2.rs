@@ -234,7 +234,7 @@ pub fn random_nonzero_scalar() -> Scalar {
 }
 
 fn append_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
-    let len = data.len() as u16;
+    let len = u16::try_from(data.len()).expect("spake2 transcript field exceeds u16::MAX");
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(data);
 }
@@ -371,6 +371,7 @@ struct PendingPairSession {
     expected_client_confirm: [u8; 32],
     channel_binding: [u8; 32],
     device_name: String,
+    created_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
 }
 
@@ -454,6 +455,12 @@ impl PairingManager {
         inner.window.clone()
     }
 
+    pub fn close_window(&self) {
+        let mut inner = self.inner.lock();
+        inner.window = None;
+        inner.pending.clear();
+    }
+
     pub fn start(
         &self,
         client_ip: &str,
@@ -524,6 +531,10 @@ impl PairingManager {
         rand::rng().fill_bytes(&mut sid_bytes);
         let session_id = format!("ps_{}", URL_SAFE_NO_PAD.encode(sid_bytes));
 
+        // 同一 (client_ip, pairing_id) 重试时替换旧会话，避免堆积及 finish 命中过期会话
+        inner
+            .pending
+            .retain(|_, s| !(s.client_ip == client_ip && s.pairing_id == pairing_id));
         inner.pending.insert(
             session_id.clone(),
             PendingPairSession {
@@ -537,6 +548,7 @@ impl PairingManager {
                     .chars()
                     .take(64)
                     .collect(),
+                created_at: now,
                 expires_at: win.expires_at,
             },
         );
@@ -576,7 +588,8 @@ impl PairingManager {
             inner
                 .pending
                 .iter()
-                .find(|(_, s)| s.pairing_id == pid && s.client_ip == client_ip)
+                .filter(|(_, s)| s.pairing_id == pid && s.client_ip == client_ip)
+                .max_by_key(|(_, s)| s.created_at)
                 .map(|(k, _)| k.clone())
         } else {
             return Err((400, "missing pairing_id or session_id".into()));

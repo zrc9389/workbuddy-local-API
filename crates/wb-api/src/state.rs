@@ -361,7 +361,7 @@ pub fn compute_travel_second_at(base_at: DateTime<Utc>, now: DateTime<Utc>) -> D
     let cst_day = cst_date(now);
     let day_start_utc = (cst_day.and_hms_opt(0, 0, 0).unwrap() - chrono::Duration::hours(8)).and_utc();
     let rec_start = day_start_utc + chrono::Duration::hours(14);
-    let rec_cap = day_start_utc + chrono::Duration::minutes(23 * 60 + 15);
+    let rec_cap = day_start_utc + chrono::Duration::minutes(23 * 60 + 15) - chrono::Duration::seconds(1);
     let mut rng = rand::rng();
     let jitter_sec: i64 = rng.random_range((15 * 60)..=(150 * 60));
     let mut at = base_at + chrono::Duration::hours(4) + chrono::Duration::seconds(jitter_sec);
@@ -460,7 +460,7 @@ pub fn task_window_state(key: &str, now: DateTime<Utc>) -> (bool, bool) {
         "checkin" | "activity" => (mins >= 5 * 60 && mins <= 22 * 60 + 30, false),
         "travel" => {
             let sys = mins >= 5 * 60 && mins <= 12 * 60 + 30;
-            let rec = mins >= 14 * 60 && mins <= 23 * 60 + 15;
+            let rec = mins >= 14 * 60 && mins < 23 * 60 + 15;
             (sys, rec)
         }
         "growth" => (mins >= 90 && mins <= 23 * 60 + 59, false),
@@ -2412,6 +2412,9 @@ impl ControlRuntime {
                     {
                         let mut c = old.clone();
                         c.carried_over = true;
+                        if c.state == "running" {
+                            c.state = "planned".into();
+                        }
                         carried_by_uid.insert(c.uid.clone(), c);
                     }
                 }
@@ -2715,11 +2718,12 @@ impl ControlRuntime {
     /// 当 CST 23:00 开启新的夜猫子场次时，仅重置 `night` 任务槽位而不影响白天任务。
     pub fn rollover_night_session_if_needed(&mut self, now: DateTime<Utc>) -> bool {
         let cst_hour = cst_now_dt(now).hour();
-        if cst_hour < 23 {
-            return false;
-        }
         let night_key = wb_domain::cst_night_session_key(now);
         if self.data.last_night_session == Some(night_key) {
+            return false;
+        }
+        let stale_session = self.data.last_night_session.is_some_and(|prev| prev < night_key);
+        if cst_hour < 23 && !stale_session {
             return false;
         }
         self.data.last_night_session = Some(night_key);
@@ -2730,6 +2734,18 @@ impl ControlRuntime {
             .map(|a| (a.uid.clone(), a.name.clone(), a.disabled, a.status == "banned", a.status == "locked"))
             .collect();
         let (win_start, win_end, _) = task_slot_window_bounds("night", now);
+        let mut occupied_by_uid: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
+        for other in &self.data.tasks {
+            if other.key == "night" {
+                continue;
+            }
+            for s in &other.schedule_slots {
+                occupied_by_uid
+                    .entry(s.uid.clone())
+                    .or_default()
+                    .push(s.scheduled_at);
+            }
+        }
         let mut rng = rand::rng();
         let mut shuffled = uids;
         shuffled.shuffle(&mut rng);
@@ -2745,7 +2761,9 @@ impl ControlRuntime {
                 } else {
                     ("planned", "")
                 };
-                let planned_at = pick_scattered_slot_time(win_start, win_end, &[]);
+                let occ = occupied_by_uid.entry(uid.clone()).or_default();
+                let planned_at = pick_scattered_slot_time(win_start, win_end, occ);
+                occ.push(planned_at);
                 slots.push(ManagedTaskSlot {
                     uid,
                     name,
@@ -2944,6 +2962,10 @@ pub struct AppState {
     pub harness_steps: Arc<HarnessStepTracker>,
     /// 运行期 11150 / 11133 思考参数拒收自愈降级缓存（key = "{realm}:{model_lc}"，TTL 6h）。
     pub thinking_strip_cache: RwLock<HashMap<String, DateTime<Utc>>>,
+    /// 按账号 UID 串行化 401 token 刷新，避免并发请求同时触发 refresh_token 竞争。
+    pub refresh_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 防止手动/自动任务重入同一 `(task_key, uid)` 槽位。
+    pub running_task_slots: parking_lot::Mutex<HashSet<(String, String)>>,
     pub persist_lock: parking_lot::Mutex<()>,
 }
 
@@ -3040,8 +3062,20 @@ impl AppState {
                 .max()
         });
         let init_last_cst_day = inferred_day.unwrap_or_else(|| cst_date(now));
+        if persisted.last_cst_day.is_none() {
+            persisted.last_cst_day = Some(init_last_cst_day);
+        }
         if persisted.last_night_session.is_none() {
-            persisted.last_night_session = Some(wb_domain::cst_night_session_key(now));
+            persisted.last_night_session = persisted
+                .tasks
+                .iter()
+                .filter(|t| t.key == "night")
+                .flat_map(|t| {
+                    t.schedule_slots
+                        .iter()
+                        .map(|s| wb_domain::cst_night_session_key(s.scheduled_at))
+                })
+                .max();
         }
         let mut runtime = ControlRuntime {
             data: persisted,
@@ -3203,6 +3237,8 @@ impl AppState {
             conversations,
             harness_steps: Arc::new(HarnessStepTracker::new()),
             thinking_strip_cache: RwLock::new(HashMap::new()),
+            refresh_locks: parking_lot::Mutex::new(HashMap::new()),
+            running_task_slots: parking_lot::Mutex::new(HashSet::new()),
             persist_lock: parking_lot::Mutex::new(()),
         });
         // 1. 崩溃恢复：继续清理任何因意外中断遗留在 deletion_journal 的待删账号，防止防复活墓碑失效
@@ -4355,5 +4391,54 @@ mod state_tests {
         let slot = nt.schedule_slots.iter().find(|s| s.uid == "u_ok").unwrap();
         assert_eq!(slot.state, "done", "same night session must preserve done slots across midnight");
         assert!(slot.carried_over);
+    }
+
+    #[test]
+    fn r25_travel_window_no_2315_overlap_and_open_infers_night_session() {
+        use chrono::TimeZone;
+        let t_2315 = Utc.with_ymd_and_hms(2026, 12, 21, 15, 15, 0).unwrap(); // 23:15 CST
+        let (_, travel_rec) = task_window_state("travel", t_2315);
+        let (night_sys, _) = task_window_state("night", t_2315);
+        assert!(!travel_rec, "travel recovery must end before 23:15 CST");
+        assert!(night_sys, "night window starts at 23:15 CST");
+
+        let dir = std::env::temp_dir().join(format!("wb-open-r25-{}", uuid::Uuid::new_v4().simple()));
+        let old_night = Utc.with_ymd_and_hms(2026, 12, 18, 16, 10, 0).unwrap(); // D-3 night
+        {
+            let st = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+            {
+                let mut rt = st.runtime.write();
+                let acc = ManagedAccount::new("u_n".into(), "n".into(), AccountRealm::CnPersonal, "healthy");
+                rt.data.accounts.push(acc);
+                rt.data.last_night_session = None;
+                rt.data.last_cst_day = None;
+                if let Some(nt) = rt.data.tasks.iter_mut().find(|t| t.key == "night") {
+                    nt.schedule_slots = vec![ManagedTaskSlot {
+                        uid: "u_n".into(),
+                        name: "n".into(),
+                        task: "night".into(),
+                        time: "00:10".into(),
+                        state: "done".into(),
+                        scheduled_at: old_night,
+                        second_at: None,
+                        retry_at: None,
+                        retry_done: false,
+                        carried_over: false,
+                        downtime_missed: false,
+                        reason: String::new(),
+                        credits_delta: Some(10),
+                    }];
+                }
+            }
+            st.persist_runtime().unwrap();
+        }
+        let reopened = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+        let rt = reopened.runtime.read();
+        assert!(rt.data.last_cst_day.is_some());
+        let nt = rt.data.tasks.iter().find(|t| t.key == "night").unwrap();
+        let slot = nt.schedule_slots.iter().find(|s| s.uid == "u_n").unwrap();
+        assert_ne!(slot.state, "done", "stale night slot from days ago must NOT be revived on open");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -386,51 +386,88 @@ impl LiveUpstreamClient {
         &self,
         url: &Url,
     ) -> Result<BoxedIo, LiveClientError> {
-        // 校验 DNS 解析到的目标 IP 均为公网 IP，防止 DNS Rebinding 绕过 SSRF 校验
-        if let Some(host) = url.host_str() {
-            if host.parse::<std::net::IpAddr>().is_err() {
-                let port = url.port_or_known_default().unwrap_or(443);
-                let addrs = tokio::net::lookup_host((host, port))
-                    .await
-                    .map_err(|e| LiveClientError::Transport(format!("subscription DNS: {e}")))?;
-                let mut found = false;
-                for sa in addrs {
-                    found = true;
-                    let ip = sa.ip();
-                    let private = match ip {
-                        std::net::IpAddr::V4(v4) => {
-                            v4.is_loopback()
-                                || v4.is_private()
-                                || v4.is_link_local()
-                                || v4.is_unspecified()
-                                || v4.is_broadcast()
-                                || v4.is_multicast()
-                        }
-                        std::net::IpAddr::V6(v6) => {
-                            v6.is_loopback()
-                                || v6.is_unspecified()
-                                || v6.is_multicast()
-                                || v6.is_unique_local()
-                                || v6.is_unicast_link_local()
-                        }
-                    };
-                    if private {
-                        return Err(LiveClientError::Url(
-                            "subscription domain resolved to non-public IP".into(),
-                        ));
-                    }
+        let host = url
+            .host_str()
+            .ok_or_else(|| LiveClientError::Url("missing subscription host".into()))?;
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| LiveClientError::Url("missing subscription port".into()))?;
+        let validated_addrs: Vec<std::net::SocketAddr> =
+            if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+                if !is_public_ip(ip) {
+                    return Err(LiveClientError::Url(
+                        "subscription IP is non-public".into(),
+                    ));
                 }
-                if !found {
+                vec![std::net::SocketAddr::new(ip, port)]
+            } else {
+                let addrs = timeout(
+                    self.connect_timeout,
+                    tokio::net::lookup_host((bare, port)),
+                )
+                .await
+                .map_err(|_| LiveClientError::Transport("subscription DNS timeout".into()))?
+                .map_err(|e| LiveClientError::Transport(format!("subscription DNS: {e}")))?
+                .collect::<Vec<_>>();
+                if addrs.is_empty() {
                     return Err(LiveClientError::Transport(
                         "subscription DNS returned no addresses".into(),
                     ));
                 }
+                if addrs.iter().any(|sa| !is_public_ip(sa.ip())) {
+                    return Err(LiveClientError::Url(
+                        "subscription domain resolved to non-public IP".into(),
+                    ));
+                }
+                addrs
+            };
+        // 直接连接已校验过的 SocketAddr，彻底消除 DNS Rebinding TOCTOU 窗口
+        let mut last_err = None;
+        let mut tcp_opt = None;
+        for sa in validated_addrs {
+            match timeout(self.connect_timeout, TcpStream::connect(sa)).await {
+                Ok(Ok(s)) => {
+                    tcp_opt = Some(s);
+                    break;
+                }
+                Ok(Err(e)) => last_err = Some(e.to_string()),
+                Err(_) => last_err = Some("TCP connect timeout".into()),
             }
         }
-        let (io, _) = self
-            .connect_inner(url, None, "", false, true, false)
-            .await?;
-        Ok(io)
+        let tcp = tcp_opt.ok_or_else(|| {
+            LiveClientError::Transport(
+                last_err.unwrap_or_else(|| "subscription TCP connect failed".into()),
+            )
+        })?;
+        let _ = tcp.set_nodelay(true);
+        let transport: BoxedIo = Box::pin(CountingIo { inner: tcp });
+        if url.scheme() == "https" {
+            if let Some(ref c133) = self.chrome133 {
+                let tls = c133
+                    .connect_node_official_over_stream(
+                        transport,
+                        bare,
+                        "",
+                        self.connect_timeout,
+                    )
+                    .await?;
+                return Ok(Box::pin(tls));
+            }
+            let server_name = ServerName::try_from(bare.to_string())
+                .map_err(|_| LiveClientError::Url(format!("invalid TLS SNI host: {bare}")))?;
+            let connector = TlsConnector::from(self.tls_config.clone());
+            let tls = timeout(self.connect_timeout, connector.connect(server_name, transport))
+                .await
+                .map_err(|_| LiveClientError::Transport("TLS handshake timeout".into()))?
+                .map_err(|e| LiveClientError::Transport(format!("TLS handshake: {e}")))?;
+            Ok(Box::pin(tls))
+        } else {
+            Ok(transport)
+        }
     }
 
     async fn connect_for_account(
@@ -455,6 +492,11 @@ impl LiveUpstreamClient {
     ) -> Result<(BoxedIo, bool), LiveClientError> {
         let host = url
             .host_str()
+            .map(|h| {
+                h.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(h)
+            })
             .ok_or_else(|| LiveClientError::Url(url.to_string()))?;
         let port = url
             .port_or_known_default()
@@ -1649,7 +1691,17 @@ impl LiveUpstreamClient {
 
         let mut total_credit = 0i64;
         for code in to_claim {
-            let enc_code = url::form_urlencoded::byte_serialize(code.as_bytes()).collect::<String>();
+            let enc_code = {
+                let mut out = String::with_capacity(code.len());
+                for b in code.bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        out.push(b as char);
+                    } else {
+                        out.push_str(&format!("%{b:02X}"));
+                    }
+                }
+                out
+            };
             let path = format!("/activity/growth/tasks/{enc_code}/claim");
             match self
                 .send_billing_json(
@@ -1851,6 +1903,7 @@ impl LiveUpstreamClient {
             RawHeader::new("Host", host_hdr),
             RawHeader::new("Content-Type", "application/json"),
             RawHeader::new("Accept", "application/json, text/plain, */*"),
+            RawHeader::new("Accept-Encoding", "identity"),
             RawHeader::new("X-Requested-With", "XMLHttpRequest"),
             RawHeader::new("Origin", origin.to_string()),
             RawHeader::new("Referer", format!("{origin}/")),
@@ -2089,6 +2142,7 @@ fn oauth_endpoints(realm: &str) -> (&'static str, &'static str) {
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
@@ -2096,20 +2150,54 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_documentation()
                 || v4.is_unspecified()
                 || v4.is_multicast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-                || (v4.octets()[0] == 198 && matches!(v4.octets()[1], 18 | 19)))
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 0 && c == 2)
+                || (a == 192 && b == 88 && c == 99)
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+                || a >= 224)
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_public_ip(std::net::IpAddr::V4(mapped));
             }
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80)
+            let seg = v6.segments();
+            let global_unicast = seg[0] & 0xe000 == 0x2000;
+            let docs = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            let special_2001 = seg[0] == 0x2001 && (seg[1] & 0xfe00) == 0;
+            let is_6to4 = seg[0] == 0x2002;
+            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b;
+            global_unicast && !docs && !special_2001 && !is_6to4 && !is_nat64 && !v6.is_multicast()
         }
     }
+}
+
+fn is_obfuscated_ipv4(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.is_empty() || h.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    let all_num = parts.iter().all(|p| {
+        if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+        }
+    });
+    if !all_num {
+        return false;
+    }
+    parts.len() < 4
+        || parts.iter().any(|p| {
+            p.starts_with("0x") || p.starts_with("0X") || (p.len() > 1 && p.starts_with('0'))
+        })
 }
 
 fn validate_public_subscription_url(raw: &str) -> Result<Url, LiveClientError> {
@@ -2118,11 +2206,18 @@ fn validate_public_subscription_url(raw: &str) -> Result<Url, LiveClientError> {
         return Err(LiveClientError::Url("subscription requires public HTTP/HTTPS URL".into()));
     }
     let host = u.host_str().ok_or_else(|| LiveClientError::Url("missing host".into()))?;
-    let hl = host.to_ascii_lowercase();
-    if hl == "localhost" || hl.ends_with(".localhost") || hl.contains('\\') {
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    let hl = bare.trim_end_matches('.').to_ascii_lowercase();
+    if hl.is_empty()
+        || hl == "localhost"
+        || hl.ends_with(".localhost")
+        || hl.ends_with(".local")
+        || hl.contains('\\')
+        || is_obfuscated_ipv4(bare)
+    {
         return Err(LiveClientError::Url("private subscription host rejected".into()));
     }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         if !is_public_ip(ip) {
             return Err(LiveClientError::Url("private subscription IP rejected".into()));
         }
@@ -2135,7 +2230,10 @@ fn load_system_roots() -> RootCertStore {
     for path in [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
         "/etc/ssl/cert.pem",
+        "/usr/local/share/certs/ca-root-nss.crt",
     ] {
         if let Ok(file) = File::open(path) {
             let mut reader = BufReader::new(file);
@@ -2150,49 +2248,92 @@ fn load_system_roots() -> RootCertStore {
     roots
 }
 
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    dur: Duration,
+    max_len: usize,
+) -> Result<String, LiveClientError> {
+    let mut out = Vec::with_capacity(128);
+    loop {
+        let avail = timeout(dur, reader.fill_buf())
+            .await
+            .map_err(|_| LiveClientError::Transport("response line timeout".into()))?
+            .map_err(|e| LiveClientError::Transport(format!("read line: {e}")))?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_len {
+                return Err(LiveClientError::Transport("HTTP header line exceeds limit".into()));
+            }
+            out.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = avail.len();
+        if out.len().saturating_add(take) > max_len {
+            return Err(LiveClientError::Transport("HTTP header line exceeds limit".into()));
+        }
+        out.extend_from_slice(avail);
+        reader.consume(take);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 async fn read_http_head<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     dur: Duration,
 ) -> Result<(u16, bool, Option<usize>, bool), LiveClientError> {
-    let mut status_line = String::new();
-    let n = timeout(dur, reader.read_line(&mut status_line))
-        .await
-        .map_err(|_| LiveClientError::Transport("response head timeout".into()))?
-        .map_err(|e| LiveClientError::Transport(format!("read status: {e}")))?;
-    if n == 0 {
-        return Err(LiveClientError::Transport("empty response from upstream".into()));
-    }
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| LiveClientError::Transport(format!("bad HTTP status: {status_line}")))?;
+    const MAX_LINE_BYTES: usize = 8 * 1024;
+    const MAX_HEAD_BYTES: usize = 64 * 1024;
+    const MAX_HEADERS: usize = 128;
 
-    let mut chunked = false;
-    let mut content_len = None;
-    let mut is_sse = false;
-    loop {
-        let mut line = String::new();
-        let read = timeout(dur, reader.read_line(&mut line))
-            .await
-            .map_err(|_| LiveClientError::Transport("header timeout".into()))?
-            .map_err(|e| LiveClientError::Transport(format!("read header: {e}")))?;
-        if read == 0 || line == "\r\n" || line == "\n" {
-            break;
+    for _ in 0..4 {
+        let status_line = read_bounded_line(reader, dur, MAX_LINE_BYTES).await?;
+        if status_line.is_empty() {
+            return Err(LiveClientError::Transport("empty response from upstream".into()));
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let vl = v.trim();
-            if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            } else if kl == "content-length" {
-                content_len = vl.parse::<usize>().ok();
-            } else if kl == "content-type" && vl.to_ascii_lowercase().contains("text/event-stream") {
-                is_sse = true;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&c| (100..=599).contains(&c))
+            .ok_or_else(|| LiveClientError::Transport(format!("bad HTTP status: {status_line}")))?;
+
+        let mut chunked = false;
+        let mut content_len = None;
+        let mut is_sse = false;
+        let mut total_bytes = status_line.len();
+        let mut count = 0usize;
+        loop {
+            let line = read_bounded_line(reader, dur, MAX_LINE_BYTES).await?;
+            if line.is_empty() || line == "\r\n" || line == "\n" {
+                break;
+            }
+            count += 1;
+            total_bytes = total_bytes.saturating_add(line.len());
+            if count > MAX_HEADERS || total_bytes > MAX_HEAD_BYTES {
+                return Err(LiveClientError::Transport("HTTP response headers exceed limit".into()));
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vl = v.trim();
+                if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+                    chunked = true;
+                } else if kl == "content-length" {
+                    content_len = vl.parse::<usize>().ok();
+                } else if kl == "content-type" && vl.to_ascii_lowercase().contains("text/event-stream") {
+                    is_sse = true;
+                }
             }
         }
+        if (100..200).contains(&status) && status != 101 {
+            continue;
+        }
+        return Ok((status, chunked, content_len, is_sse));
     }
-    Ok((status, chunked, content_len, is_sse))
+    Err(LiveClientError::Transport("too many 1xx interim responses".into()))
 }
 
 /// 逐块增量读取 HTTP/1.1 响应流并实时解码 SSE 事件（绝不等待整段响应读完再推送）。
@@ -2210,10 +2351,21 @@ async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
         events: Vec<crate::sse::SseEvent>,
         sent_finish: &mut bool,
         tx: &tokio::sync::mpsc::Sender<Result<CanonicalEvent, LiveClientError>>,
-    ) -> bool {
+    ) -> (bool, bool) {
         for ev in events {
             let data = ev.data.trim();
-            if data.is_empty() || data == "[DONE]" {
+            if data == "[DONE]" {
+                if !*sent_finish {
+                    *sent_finish = true;
+                    let _ = tx
+                        .send(Ok(CanonicalEvent::Finish {
+                            reason: FinishReason::Stop,
+                        }))
+                        .await;
+                }
+                return (false, true);
+            }
+            if data.is_empty() {
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else {
@@ -2221,35 +2373,30 @@ async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
             };
             if let Some(err) = extract_business_error_from_value(&v) {
                 let _ = tx.send(Err(err)).await;
-                return false;
+                return (false, false);
             }
             for ce in decode_sse_json_value(&v) {
                 if matches!(ce, CanonicalEvent::Finish { .. }) {
                     *sent_finish = true;
                 }
                 if tx.send(Ok(ce)).await.is_err() {
-                    return false;
+                    return (false, false);
                 }
             }
         }
-        true
+        (true, false)
     }
 
     if chunked {
         loop {
-            let mut size_line = String::new();
-            let n = match timeout(dur, reader.read_line(&mut size_line)).await {
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
-                    let _ = tx.send(Err(LiveClientError::Transport(format!("chunk size: {e}")))).await;
-                    return;
-                }
-                Err(_) => {
-                    let _ = tx.send(Err(LiveClientError::Transport("chunk size timeout".into()))).await;
+            let size_line = match read_bounded_line(&mut reader, dur, 128).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
                     return;
                 }
             };
-            if n == 0 {
+            if size_line.is_empty() {
                 break;
             }
             let hex = size_line.split(';').next().unwrap_or("").trim();
@@ -2280,20 +2427,18 @@ async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
                     }
                 };
                 if r == 0 {
-                    if remaining > 0 {
-                        let _ = tx
-                            .send(Err(LiveClientError::Transport(
-                                "unexpected EOF in chunked SSE stream".into(),
-                            )))
-                            .await;
-                        return;
-                    }
-                    break;
+                    let _ = tx
+                        .send(Err(LiveClientError::Transport(
+                            "unexpected EOF in chunked SSE stream".into(),
+                        )))
+                        .await;
+                    return;
                 }
                 remaining -= r;
                 match decoder.feed(&buf[..r]) {
                     Ok(evs) => {
-                        if !emit_decoded(evs, &mut sent_finish, &tx).await {
+                        let (keep_going, _saw_done) = emit_decoded(evs, &mut sent_finish, &tx).await;
+                        if !keep_going {
                             return;
                         }
                     }
@@ -2304,11 +2449,20 @@ async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
                 }
             }
             let mut crlf = [0u8; 2];
-            if timeout(dur, reader.read_exact(&mut crlf)).await.is_err() {
-                let _ = tx
-                    .send(Err(LiveClientError::Transport("chunk CRLF timeout".into())))
-                    .await;
-                return;
+            match timeout(dur, reader.read_exact(&mut crlf)).await {
+                Ok(Ok(_)) if &crlf == b"\r\n" => {}
+                Ok(Ok(_)) => {
+                    let _ = tx
+                        .send(Err(LiveClientError::Transport("invalid chunk CRLF terminator".into())))
+                        .await;
+                    return;
+                }
+                _ => {
+                    let _ = tx
+                        .send(Err(LiveClientError::Transport("chunk CRLF timeout".into())))
+                        .await;
+                    return;
+                }
             }
         }
     } else {
@@ -2338,7 +2492,8 @@ async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
             }
             match decoder.feed(&buf[..r]) {
                 Ok(evs) => {
-                    if !emit_decoded(evs, &mut sent_finish, &tx).await {
+                    let (keep_going, _saw_done) = emit_decoded(evs, &mut sent_finish, &tx).await;
+                    if !keep_going {
                         return;
                     }
                 }
@@ -2501,7 +2656,10 @@ pub(crate) fn semantic_status_for_business_code(code: Option<i64>, msg: &str) ->
 }
 
 pub(crate) fn extract_business_error_from_value(v: &Value) -> Option<LiveClientError> {
-    if v.get("choices").is_some() {
+    if v.get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
         return None;
     }
     if let Some(err_val) = v.get("error") {
@@ -2556,12 +2714,8 @@ async fn read_http_body_bounded<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     if chunked {
         let mut out = Vec::new();
         loop {
-            let mut size_line = String::new();
-            let n = timeout(dur, reader.read_line(&mut size_line))
-                .await
-                .map_err(|_| LiveClientError::Transport("chunk size timeout".into()))?
-                .map_err(|e| LiveClientError::Transport(format!("chunk size: {e}")))?;
-            if n == 0 {
+            let size_line = read_bounded_line(reader, dur, 128).await?;
+            if size_line.is_empty() {
                 break;
             }
             let hex = size_line.split(';').next().unwrap_or("").trim();
@@ -2592,6 +2746,9 @@ async fn read_http_body_bounded<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
                 .await
                 .map_err(|_| LiveClientError::Transport("chunk CRLF timeout".into()))?
                 .map_err(|e| LiveClientError::Transport(format!("chunk CRLF: {e}")))?;
+            if &crlf != b"\r\n" {
+                return Err(LiveClientError::Transport("invalid chunk CRLF terminator".into()));
+            }
         }
         Ok(out)
     } else if let Some(len) = content_len {
@@ -2626,6 +2783,9 @@ pub fn parse_sse_or_json_events(bytes: &[u8]) -> Result<Vec<CanonicalEvent>, Liv
     let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &bytes[i..]).unwrap_or(&[]);
     if trimmed.starts_with(b"{") {
         let v: Value = serde_json::from_slice(trimmed)?;
+        if let Some(err) = extract_business_error_from_value(&v) {
+            return Err(err);
+        }
         let mut out = Vec::new();
         let id = v.get("id").and_then(Value::as_str).unwrap_or("wb_chat").to_string();
         let model = v.get("model").and_then(Value::as_str).unwrap_or("workbuddy").to_string();
@@ -2745,12 +2905,25 @@ pub fn parse_sse_or_json_events(bytes: &[u8]) -> Result<Vec<CanonicalEvent>, Liv
 
 fn is_already_done_marker(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    let has_safe_already = lower.contains("already")
+        && ![
+            "expired",
+            "banned",
+            "deleted",
+            "locked",
+            "disabled",
+            "revoked",
+            "failed",
+            "invalid",
+        ]
+        .iter()
+        .any(|bad| lower.contains(bad));
     text.contains("已签到")
         || text.contains("已完成")
         || text.contains("重复签到")
         || text.contains("已领取")
         || text.contains("今日已")
-        || lower.contains("already")
+        || has_safe_already
 }
 
 fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveClientError> {
@@ -3200,6 +3373,9 @@ fn build_upstream_headers_for(
         } else {
             headers.push(RawHeader::new(key, (*v).to_string()));
         }
+    }
+    if !headers.iter().any(|h| h.name.eq_ignore_ascii_case("accept-encoding")) {
+        headers.push(RawHeader::new("Accept-Encoding", "identity"));
     }
     if body_len > 0 {
         if !has_content_type {

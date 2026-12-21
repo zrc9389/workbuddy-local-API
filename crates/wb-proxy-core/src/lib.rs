@@ -33,10 +33,20 @@ pub trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + ?Sized> ProxyStream for T {}
 pub type BoxedProxyStream = Pin<Box<dyn ProxyStream>>;
 
+pub fn strip_ipv6_brackets(host: &str) -> &str {
+    let h = host.trim();
+    if let Some(inner) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.contains(':') {
+            return inner;
+        }
+    }
+    h
+}
+
 /// 判断给定代理节点 URI 是否为本内置内核支持的未脱敏有效节点。
 pub fn is_supported_proxy_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
-    if trimmed.is_empty() || trimmed.ends_with(":0") || trimmed.contains(":0#") {
+    if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -50,9 +60,13 @@ pub fn is_supported_proxy_uri(uri: &str) -> bool {
         u.scheme(),
         "http" | "https" | "socks5" | "socks5h" | "vless" | "trojan" | "ss" | "hysteria2" | "hy2"
     );
+    let port_ok = match u.scheme() {
+        "hysteria2" | "hy2" => u.port().map_or(true, |p| p > 0),
+        _ => u.port_or_known_default().is_some_and(|p| p > 0),
+    };
     valid_scheme
-        && u.host_str().is_some_and(|h| !h.is_empty())
-        && u.port_or_known_default().is_some_and(|p| p > 0)
+        && u.host_str().is_some_and(|h| !strip_ipv6_brackets(h).is_empty())
+        && port_ok
 }
 
 /// 通过指定代理节点 URI 建立到达 `(target_host, target_port)` 的加密出站流。
@@ -80,14 +94,20 @@ pub async fn dial_proxy(
             "redacted :0 proxy node cannot be dialed",
         ));
     }
-    if target_host.trim().is_empty() || target_port == 0 {
+    let target_host = target_host.trim();
+    if target_host.is_empty()
+        || target_port == 0
+        || target_host
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid target host or port",
         ));
     }
 
-    let fut = dial_proxy_inner(trimmed, target_host.trim(), target_port);
+    let fut = dial_proxy_inner(trimmed, target_host, target_port);
     let stream = timeout(connect_timeout, fut)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy dial & handshake timeout"))??;
@@ -116,6 +136,8 @@ async fn dial_proxy_inner(
 
     let host = url
         .host_str()
+        .map(strip_ipv6_brackets)
+        .filter(|h| !h.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proxy missing host"))?;
     let port = url
         .port_or_known_default()

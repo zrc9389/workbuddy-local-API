@@ -22,6 +22,8 @@ const BURST_WINDOW_SECONDS: i64 = 10;
 const BURST_MAX_REQUESTS: u32 = 12;
 const MAX_TRACKED_IPS: usize = 10_000;
 const STALE_IP_PRUNE_SECONDS: i64 = 3600;
+const MAX_SESSIONS: usize = 128;
+const MAX_CONCURRENT_PBKDF2: usize = 4;
 pub const SESSION_COOKIE_NAME: &str = "wb_session";
 
 #[derive(Debug, Clone)]
@@ -86,6 +88,17 @@ struct LockoutState {
     burst_count: u32,
 }
 
+struct PbKdf2Permit<'a> {
+    active: &'a Mutex<usize>,
+}
+
+impl Drop for PbKdf2Permit<'_> {
+    fn drop(&mut self) {
+        let mut g = self.active.lock();
+        *g = g.saturating_sub(1);
+    }
+}
+
 pub struct AdminAuth {
     password_path: PathBuf,
     init_lock: Mutex<()>,
@@ -93,6 +106,7 @@ pub struct AdminAuth {
     sessions: Mutex<HashMap<String, SessionInfo>>,
     lockouts: Mutex<HashMap<String, LockoutState>>,
     in_flight_ips: Mutex<HashSet<String>>,
+    pbkdf2_active: Mutex<usize>,
     /// Fast iteration override for unit tests only; production always uses 600,000.
     iterations: u32,
 }
@@ -109,7 +123,22 @@ impl AdminAuth {
         let path = password_path.as_ref().to_path_buf();
         let record = if path.exists() {
             let raw = fs::read(&path)?;
-            serde_json::from_slice::<PasswordRecord>(&raw).ok()
+            let parsed: PasswordRecord = serde_json::from_slice(&raw).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("corrupt password.json (refusing fail-open reset): {e}"),
+                )
+            })?;
+            if parsed.iterations == 0
+                || URL_SAFE_NO_PAD.decode(&parsed.salt_b64).is_err()
+                || URL_SAFE_NO_PAD.decode(&parsed.hash_b64).is_err()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid password.json fields (refusing fail-open reset)",
+                ));
+            }
+            Some(parsed)
         } else {
             None
         };
@@ -120,6 +149,7 @@ impl AdminAuth {
             sessions: Mutex::new(HashMap::new()),
             lockouts: Mutex::new(HashMap::new()),
             in_flight_ips: Mutex::new(HashSet::new()),
+            pbkdf2_active: Mutex::new(0),
             iterations: iterations.max(1),
         })
     }
@@ -193,11 +223,13 @@ impl AdminAuth {
             st.locked_until.is_some_and(|u| u > now) || st.last_seen > cutoff
         });
         while lockouts.len() >= MAX_TRACKED_IPS {
-            let oldest_key = lockouts
+            // 优先淘汰未锁定且最早访问的 IP，绝不淘汰仍在锁定期内的活跃封禁记录
+            let oldest_unlocked = lockouts
                 .iter()
+                .filter(|(_, st)| st.locked_until.is_none_or(|u| u <= now))
                 .min_by_key(|(_, st)| st.last_seen)
                 .map(|(k, _)| k.clone());
-            if let Some(k) = oldest_key {
+            if let Some(k) = oldest_unlocked {
                 lockouts.remove(&k);
             } else {
                 break;
@@ -279,6 +311,23 @@ impl AdminAuth {
             }
         }
 
+        let _pbkdf2_guard = {
+            let mut active = self.pbkdf2_active.lock();
+            if *active >= MAX_CONCURRENT_PBKDF2 {
+                return Err(AuthError::new(
+                    429,
+                    "认证并发繁忙，请稍后再试",
+                    Some(2),
+                    0,
+                    0,
+                ));
+            }
+            *active += 1;
+            PbKdf2Permit {
+                active: &self.pbkdf2_active,
+            }
+        };
+
         // First-run password initialization if password.json doesn't exist yet (serialized with double-check).
         let initialized = {
             let _init = self.init_lock.lock();
@@ -343,6 +392,17 @@ impl AdminAuth {
         };
         let mut sessions = self.sessions.lock();
         sessions.retain(|_, s| s.expires_at > now);
+        while sessions.len() >= MAX_SESSIONS {
+            let oldest = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                sessions.remove(&k);
+            } else {
+                break;
+            }
+        }
         sessions.insert(session.token.clone(), session.clone());
         session
     }
@@ -380,16 +440,29 @@ impl AdminAuth {
         ));
         let bytes = serde_json::to_vec_pretty(rec)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        fs::rename(&tmp, &self.password_path)?;
+        let mut file = opts.open(&tmp)?;
+        if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(file);
+        if let Err(e) = fs::rename(&tmp, &self.password_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        #[cfg(unix)]
+        if let Some(parent) = self.password_path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 }

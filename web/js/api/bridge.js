@@ -121,12 +121,12 @@
           api('/panel/api/version'),
           api('/panel/api/routing/recent'),
           api('/panel/api/credits/history?range=7D'),
-          api('/panel/api/preferences').catch(() => ({ revision: 1, preferences: {} })),
+          api('/panel/api/preferences').catch(() => null),
         ]);
       if (settings && settings.revision != null) settingsRevision = settings.revision;
       if (pairing && pairing.revision != null) pairingRevision = pairing.revision;
       if (preferences && preferences.revision != null) preferencesRevision = preferences.revision;
-      return { overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7, preferences };
+      return { overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7, preferences: preferences || { revision: preferencesRevision, preferences: {} } };
     },
     async refreshSnapshot() {
       return api('/panel/api/refresh', { method: 'POST', body: {}, timeoutMs: 45000 });
@@ -202,13 +202,30 @@
       return api(`/panel/api/egress/subscriptions/${encodeURIComponent(id)}/refresh`, { method: 'POST', body: {}, timeoutMs: 45000 });
     },
     async savePreferences(prefs) {
-      const res = await api('/panel/api/preferences', {
-        method: 'POST',
-        body: { ...(prefs || {}) },
-        expectedRevision: preferencesRevision,
-      });
-      if (res && res.revision != null) preferencesRevision = res.revision;
-      return res;
+      try {
+        const res = await api('/panel/api/preferences', {
+          method: 'POST',
+          body: { ...(prefs || {}) },
+          expectedRevision: preferencesRevision,
+        });
+        if (res && res.revision != null) preferencesRevision = res.revision;
+        return res;
+      } catch (err) {
+        if (err && err.status === 409) {
+          const latest = await api('/panel/api/preferences').catch(() => null);
+          if (latest && latest.revision != null) {
+            preferencesRevision = latest.revision;
+            const retry = await api('/panel/api/preferences', {
+              method: 'POST',
+              body: { ...(prefs || {}) },
+              expectedRevision: preferencesRevision,
+            });
+            if (retry && retry.revision != null) preferencesRevision = retry.revision;
+            return retry;
+          }
+        }
+        throw err;
+      }
     },
     async getCreditHistory(range = '7D') {
       return api(`/panel/api/credits/history?range=${encodeURIComponent(range)}`);
@@ -256,26 +273,49 @@
     async exportAccountsZip(uids) {
       const headers = { 'Content-Type': 'application/json', Accept: 'application/zip' };
       if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
-      const resp = await fetch('/panel/api/accounts/export-zip', {
-        method: 'POST',
-        credentials: 'include',
-        cache: 'no-store',
-        headers,
-        body: JSON.stringify({ uids }),
-      });
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 60000) : null;
+      let resp;
+      try {
+        resp = await fetch('/panel/api/accounts/export-zip', {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          headers,
+          signal: ctrl ? ctrl.signal : undefined,
+          body: JSON.stringify({ uids }),
+        });
+      } catch (fetchErr) {
+        if (timer) clearTimeout(timer);
+        if (fetchErr && fetchErr.name === 'AbortError') {
+          throw new Error('导出 ZIP 超时，请减少单次选择数量后重试');
+        }
+        throw fetchErr;
+      }
+      if (timer) clearTimeout(timer);
+      const hdrCsrf = resp.headers.get('X-CSRF-Token');
+      if (hdrCsrf) csrfToken = hdrCsrf;
       if (!resp.ok) {
         let msg = `导出 ZIP 失败 (${resp.status})`;
         const ct = resp.headers.get('content-type') || '';
         if (ct.includes('json')) {
           const d = await resp.json().catch(() => null);
+          if (d && d.csrf_token) csrfToken = d.csrf_token;
           if (d && (d.message || d.error)) msg = d.message || (typeof d.error === 'string' ? d.error : d.error.message);
         }
         throw new Error(msg);
       }
       const disp = resp.headers.get('content-disposition') || '';
-      const m = disp.match(/filename="?([^";]+)"?/i);
+      const mStar = disp.match(/filename\*\s*=\s*UTF-8''([^;\s]+)/i);
+      const mPlain = disp.match(/filename="?([^";]+)"?/i);
+      let filename = 'isolated-accounts.zip';
+      if (mStar && mStar[1]) {
+        try { filename = decodeURIComponent(mStar[1]); } catch { filename = mStar[1]; }
+      } else if (mPlain && mPlain[1]) {
+        filename = mPlain[1];
+      }
       const blob = await resp.blob();
-      return { blob, filename: m ? m[1] : 'isolated-accounts.zip' };
+      return { blob, filename };
     },
     async deleteAccount(uid) {
       return api(`/panel/api/accounts/${encodeURIComponent(uid)}`, {

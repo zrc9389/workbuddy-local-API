@@ -31,16 +31,38 @@ pub async fn dial_vless(
         .query_pairs()
         .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
         .collect();
-    let server = url.host_str().unwrap_or("");
-    let sec = query.get("security").map(String::as_str).unwrap_or("none");
-    let net = query.get("type").map(String::as_str).unwrap_or("tcp");
-    let flow = query.get("flow").map(String::as_str).unwrap_or("");
+    let server = crate::strip_ipv6_brackets(url.host_str().unwrap_or(""));
+    let sec = query.get("security").map(|s| s.trim()).unwrap_or("none");
+    let net = query.get("type").map(|s| s.trim()).unwrap_or("tcp");
+    let flow = query.get("flow").map(|s| s.trim()).unwrap_or("");
+    if !matches!(sec.to_ascii_lowercase().as_str(), "" | "none" | "tls" | "reality") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported vless security: {sec}"),
+        ));
+    }
+    if !matches!(net.to_ascii_lowercase().as_str(), "" | "tcp" | "ws") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported vless transport type: {net}"),
+        ));
+    }
     let sni = query
         .get("sni")
         .or_else(|| query.get("servername"))
+        .map(|s| crate::strip_ipv6_brackets(s))
         .filter(|s| !s.is_empty())
-        .map(String::as_str)
         .unwrap_or(server);
+
+    if flow.eq_ignore_ascii_case("xtls-rprx-vision")
+        && sec.eq_ignore_ascii_case("tls")
+        && !net.eq_ignore_ascii_case("ws")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "vless xtls-rprx-vision over plain tls is unsupported (requires reality framing)",
+        ));
+    }
 
     let use_vision = flow.eq_ignore_ascii_case("xtls-rprx-vision")
         && sec.eq_ignore_ascii_case("reality")
@@ -130,14 +152,13 @@ pub async fn dial_vless(
         let tls = CryptoTlsStream::handshake(tcp, conn, TlsReadMode::Stream, &[]).await?;
         Box::new(tls)
     } else if sec.eq_ignore_ascii_case("tls") {
-        let insecure = matches!(
-            query
-                .get("allowinsecure")
-                .or_else(|| query.get("insecure"))
-                .or_else(|| query.get("skip-cert-verify"))
-                .map(String::as_str),
-            Some("1" | "true" | "TRUE")
-        );
+        let insecure = query
+            .get("allowinsecure")
+            .or_else(|| query.get("insecure"))
+            .or_else(|| query.get("skip-cert-verify"))
+            .is_some_and(|v| {
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+            });
         let alpn: &[&[u8]] = if net.eq_ignore_ascii_case("ws") {
             &[b"http/1.1"]
         } else {

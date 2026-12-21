@@ -29,7 +29,30 @@ pub fn classify_error(
 ) -> ErrKind {
     let c = code.unwrap_or("").to_ascii_lowercase();
     let m = message.unwrap_or("").to_ascii_lowercase();
-    let contains = |n: &str| c.contains(n) || m.contains(n);
+    let has_token = |hay: &str, needle: &str| {
+        if needle.bytes().all(|b| b.is_ascii_digit()) {
+            let nb = needle.as_bytes();
+            let hb = hay.as_bytes();
+            if hb.len() < nb.len() {
+                return false;
+            }
+            let mut i = 0;
+            while i + nb.len() <= hb.len() {
+                if &hb[i..i + nb.len()] == nb {
+                    let prev_ok = i == 0 || !hb[i - 1].is_ascii_digit();
+                    let next_ok = i + nb.len() == hb.len() || !hb[i + nb.len()].is_ascii_digit();
+                    if prev_ok && next_ok {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+            false
+        } else {
+            hay.contains(needle)
+        }
+    };
+    let contains = |n: &str| has_token(&c, n) || has_token(&m, n);
     if (matches!(status, 400 | 404) && contains("11102"))
         || (status != 429 && contains("11158"))
         || contains("service info not found")
@@ -61,7 +84,8 @@ pub fn classify_error(
     if contains("12153") || contains("offline user session not found") {
         return ErrKind::SessionDead;
     }
-    if contains("banned") || contains("account banned") {
+    let is_negated_ban = contains("unbanned") || contains("not banned") || contains("no longer banned");
+    if !is_negated_ban && (contains("banned") || contains("account banned")) {
         return ErrKind::Banned;
     }
     if contains("11140") || contains("unusual activity") || contains("14017") {

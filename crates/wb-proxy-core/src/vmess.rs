@@ -53,16 +53,21 @@ pub fn parse_vmess_uri(raw_uri: &str) -> io::Result<VmessNodeConfig> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid vmess base64"))?;
     let v: Value = serde_json::from_slice(&decoded)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid vmess json"))?;
-    let server = v
-        .get("add")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let server = crate::strip_ipv6_brackets(
+        v.get("add")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim(),
+    )
+    .to_string();
     let port = v
         .get("port")
-        .and_then(|p| p.as_u64().or_else(|| p.as_str().and_then(|s| s.parse().ok())))
-        .unwrap_or(0) as u16;
+        .and_then(|p| {
+            p.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .or_else(|| p.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+        })
+        .unwrap_or(0);
     let id_str = v.get("id").and_then(Value::as_str).unwrap_or("");
     let uuid_vec = parse_uuid(id_str)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid vmess uuid: {e}")))?;
@@ -73,12 +78,24 @@ pub fn parse_vmess_uri(raw_uri: &str) -> io::Result<VmessNodeConfig> {
     let tls = v.get("tls").and_then(Value::as_str).unwrap_or("").eq_ignore_ascii_case("tls");
     let sni = v
         .get("sni")
-        .or_else(|| v.get("host"))
         .and_then(Value::as_str)
+        .map(crate::strip_ipv6_brackets)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("host")
+                .and_then(Value::as_str)
+                .map(crate::strip_ipv6_brackets)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or(&server)
         .to_string();
-    let net = v.get("net").and_then(Value::as_str).unwrap_or("tcp").to_string();
+    let net = v.get("net").and_then(Value::as_str).unwrap_or("tcp").trim().to_string();
+    if !net.is_empty() && !net.eq_ignore_ascii_case("tcp") && !net.eq_ignore_ascii_case("ws") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported vmess transport type: {net}"),
+        ));
+    }
     let ws_host = v
         .get("host")
         .and_then(Value::as_str)

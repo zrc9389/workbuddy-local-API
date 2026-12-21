@@ -16,19 +16,32 @@ pub enum ExplicitRealm {
     Global,
 }
 
-/// 解析模型名中的 `cn:` / `global:` / `intl:` 显式前缀（大小写无关），返回 `(Option<ExplicitRealm>, bare_model)`。
+/// 解析模型名中的 `cn:` / `global:` / `intl:` 显式前缀（大小写无关），
+/// 剥离重复前缀（如 `cn:global:model`），保留最外层域并返回 `(Option<ExplicitRealm>, bare_model)`。
 pub fn split_realm_prefix(model: &str) -> (Option<ExplicitRealm>, &str) {
-    let trimmed = model.trim();
-    if let Some((prefix, rest)) = trimmed.split_once(':') {
+    let mut cur = model.trim();
+    let mut first_realm = None;
+    for _ in 0..4 {
+        let Some((prefix, rest)) = cur.split_once(':') else {
+            break;
+        };
         let pl = prefix.trim().to_ascii_lowercase();
-        if pl == "cn" {
-            return (Some(ExplicitRealm::Cn), rest.trim());
+        let next_realm = if pl == "cn" {
+            Some(ExplicitRealm::Cn)
+        } else if pl == "global" || pl == "intl" {
+            Some(ExplicitRealm::Global)
+        } else {
+            None
+        };
+        let Some(r) = next_realm else {
+            break;
+        };
+        if first_realm.is_none() {
+            first_realm = Some(r);
         }
-        if pl == "global" || pl == "intl" {
-            return (Some(ExplicitRealm::Global), rest.trim());
-        }
+        cur = rest.trim();
     }
-    (None, trimmed)
+    (first_realm, cur)
 }
 
 const UPSTREAM_REASONING_PREFIXES: &[&str] = &[
@@ -256,7 +269,28 @@ pub fn repair_tool_pairing(payload: &mut Value) {
     }
     let merged = merge_adjacent_tool_calls(std::mem::take(msgs));
     let repacked = repack_tool_result_blocks(merged);
-    *msgs = cleanup_orphan_tool_calls(repacked);
+    let cleaned = cleanup_orphan_tool_calls(repacked);
+    *msgs = cleaned;
+}
+
+fn is_truncated_tool_call(tc: &Value) -> bool {
+    let id = tc.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if id.is_empty() {
+        return true;
+    }
+    let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) else {
+        return false;
+    };
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_err()
+    {
+        return true;
+    }
+    false
 }
 
 fn merge_adjacent_tool_calls(messages: Vec<Value>) -> Vec<Value> {
@@ -388,6 +422,9 @@ fn cleanup_orphan_tool_calls(messages: Vec<Value>) -> Vec<Value> {
             Some("assistant") => {
                 if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
                     for tc in tcs {
+                        if is_truncated_tool_call(tc) {
+                            continue;
+                        }
                         if let Some(id) = tc
                             .get("id")
                             .and_then(Value::as_str)
@@ -407,6 +444,7 @@ fn cleanup_orphan_tool_calls(messages: Vec<Value>) -> Vec<Value> {
     }
     let keep_ids: HashSet<String> = call_ids.intersection(&result_ids).cloned().collect();
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut seen_tool_results: HashSet<String> = HashSet::new();
     for mut msg in messages {
         let role = msg
             .get("role")
@@ -418,7 +456,7 @@ fn cleanup_orphan_tool_calls(messages: Vec<Value>) -> Vec<Value> {
                 .get("tool_call_id")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !keep_ids.contains(id) {
+            if !keep_ids.contains(id) || !seen_tool_results.insert(id.to_string()) {
                 continue;
             }
         } else if role == "assistant" {
@@ -812,11 +850,46 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
 
     if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
         let mut out: Vec<Value> = Vec::with_capacity(msgs.len() + 1);
-        for item in std::mem::take(msgs) {
+        let mut early_outputs: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::new();
+        let mut seen_output_ids: HashSet<String> = HashSet::new();
+        let mut call_ids_seen: HashSet<String> = HashSet::new();
+        let items = std::mem::take(msgs);
+        // 预扫描所有 function_call id，便于识别乱序排在前面的 function_call_output
+        let all_call_ids: HashSet<String> = items
+            .iter()
+            .filter_map(|it| {
+                let o = it.as_object()?;
+                if o.get("type").and_then(Value::as_str) == Some("function_call") {
+                    o.get("call_id")
+                        .or_else(|| o.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut pending_reasoning: Vec<String> = Vec::new();
+        for item in items {
             let Some(iobj) = item.as_object() else {
                 out.push(item);
                 continue;
             };
+            if iobj.get("role").and_then(Value::as_str) == Some("function") {
+                let tid = iobj
+                    .get("tool_call_id")
+                    .or_else(|| iobj.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let content = match iobj.get("content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) => v.to_string(),
+                    None => String::new(),
+                };
+                out.push(json!({"role": "tool", "tool_call_id": tid, "content": content}));
+                continue;
+            }
             match iobj.get("type").and_then(Value::as_str) {
                 Some("function_call") => {
                     let call_id = iobj
@@ -830,7 +903,7 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
                         Some(v) => v.to_string(),
                         None => "{}".into(),
                     };
-                    out.push(json!({
+                    let mut assistant_msg = json!({
                         "role": "assistant",
                         "content": null,
                         "tool_calls": [{
@@ -838,35 +911,114 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
                             "type": "function",
                             "function": {"name": name, "arguments": args}
                         }]
-                    }));
+                    });
+                    if !pending_reasoning.is_empty() {
+                        assistant_msg["reasoning_content"] =
+                            Value::String(pending_reasoning.join("\n"));
+                        pending_reasoning.clear();
+                    }
+                    call_ids_seen.insert(call_id.to_string());
+                    out.push(assistant_msg);
+                    if let Some(early) = early_outputs.remove(call_id) {
+                        out.push(early);
+                    }
                 }
                 Some("function_call_output") => {
                     let call_id = iobj
                         .get("call_id")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    if !call_id.is_empty() && !seen_output_ids.insert(call_id.to_string()) {
+                        continue;
+                    }
                     let content = match iobj.get("output") {
                         Some(Value::String(s)) => s.clone(),
                         Some(v) => v.to_string(),
                         None => String::new(),
                     };
-                    out.push(json!({
+                    let msg = json!({
                         "role": "tool",
                         "tool_call_id": call_id,
                         "content": content
-                    }));
+                    });
+                    if !call_id.is_empty()
+                        && all_call_ids.contains(call_id)
+                        && !call_ids_seen.contains(call_id)
+                    {
+                        early_outputs.insert(call_id.to_string(), msg);
+                    } else {
+                        out.push(msg);
+                    }
                 }
                 Some("reasoning") if !iobj.contains_key("role") => {
-                    // Responses API 独立 reasoning 回显项不含 role，不可直接透传为 Chat message
+                    // Responses API 独立 reasoning 项：保留非空 summary/content 文本并挂到后续 assistant 消息
+                    if let Some(sum_arr) = iobj.get("summary").and_then(Value::as_array) {
+                        for s in sum_arr {
+                            if let Some(t) = s.get("text").and_then(Value::as_str) {
+                                if !t.trim().is_empty() {
+                                    pending_reasoning.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(c_arr) = iobj.get("content").and_then(Value::as_array) {
+                        for c in c_arr {
+                            let ctype = c.get("type").and_then(Value::as_str).unwrap_or("");
+                            if matches!(ctype, "reasoning_text" | "text" | "output_text") {
+                                if let Some(t) = c.get("text").and_then(Value::as_str) {
+                                    if !t.trim().is_empty() {
+                                        pending_reasoning.push(t.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 _ => {
                     let mut cloned = iobj.clone();
+                    if cloned
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| r.eq_ignore_ascii_case("assistant"))
+                        && !pending_reasoning.is_empty()
+                    {
+                        let joined = pending_reasoning.join("\n");
+                        pending_reasoning.clear();
+                        if !cloned
+                            .get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            cloned.insert("reasoning_content".into(), Value::String(joined));
+                        }
+                    }
                     if let Some(Value::Array(parts)) = cloned.get_mut("content") {
                         for p in parts.iter_mut() {
                             if let Some(pobj) = p.as_object_mut() {
                                 match pobj.get("type").and_then(Value::as_str) {
-                                    Some("input_text") | Some("output_text") => {
+                                    Some("input_text") | Some("output_text") | Some("reasoning_text") => {
                                         pobj.insert("type".into(), Value::String("text".into()));
+                                        if pobj
+                                            .get("text")
+                                            .and_then(Value::as_str)
+                                            .is_none_or(str::is_empty)
+                                        {
+                                            pobj.insert("text".into(), Value::String(" ".into()));
+                                        }
+                                    }
+                                    Some("refusal") => {
+                                        let rtxt = pobj
+                                            .get("refusal")
+                                            .or_else(|| pobj.get("text"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or(" ")
+                                            .to_string();
+                                        pobj.clear();
+                                        pobj.insert("type".into(), Value::String("text".into()));
+                                        pobj.insert(
+                                            "text".into(),
+                                            Value::String(if rtxt.is_empty() { " ".into() } else { rtxt }),
+                                        );
                                     }
                                     Some("input_image") => {
                                         if let Some(url) = pobj
@@ -888,6 +1040,9 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
                 }
             }
         }
+        for (_, leftover) in early_outputs {
+            out.push(leftover);
+        }
         if let Some(instr) = instructions {
             let has_sys = out.first().and_then(|m| m.get("role")).and_then(Value::as_str)
                 .is_some_and(|r| r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer"));
@@ -901,6 +1056,147 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
             "messages".into(),
             json!([{"role": "system", "content": instr}]),
         );
+    }
+}
+
+/// 净化工具 JSON Schema：移除 RE2 不支持的 `pattern`（如 lookahead/backref，防 400/11133/400001），
+/// 并对 Kimi 等模型有界展开本地 `#/$defs/*` 与 `#/definitions/*` 引用。
+pub fn sanitize_tool_schemas(payload: &mut Value) {
+    let Some(tools) = payload.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for tool in tools.iter_mut() {
+        let params = tool
+            .as_object_mut()
+            .and_then(|t| t.get_mut("function"))
+            .and_then(Value::as_object_mut)
+            .and_then(|f| f.get_mut("parameters"));
+        if let Some(schema) = params {
+            let defs = extract_schema_defs(schema);
+            let mut expansions = 0usize;
+            let mut visiting = HashSet::new();
+            let mut had_unresolved_ref = false;
+            sanitize_schema_node(
+                schema,
+                &defs,
+                0,
+                &mut expansions,
+                &mut visiting,
+                &mut had_unresolved_ref,
+            );
+            if !had_unresolved_ref {
+                if let Some(obj) = schema.as_object_mut() {
+                    obj.remove("$defs");
+                    obj.remove("definitions");
+                }
+            }
+        }
+    }
+}
+
+fn extract_schema_defs(schema: &Value) -> std::collections::HashMap<String, Value> {
+    let mut defs = std::collections::HashMap::new();
+    let Some(obj) = schema.as_object() else {
+        return defs;
+    };
+    for container in ["$defs", "definitions"] {
+        if let Some(map) = obj.get(container).and_then(Value::as_object) {
+            for (k, v) in map {
+                defs.insert(format!("#/{container}/{k}"), v.clone());
+            }
+        }
+    }
+    defs
+}
+
+fn is_re2_unsafe_pattern(pat: &str) -> bool {
+    if pat.contains("(?=")
+        || pat.contains("(?!")
+        || pat.contains("(?<=")
+        || pat.contains("(?<!")
+        || pat.contains("(?R")
+        || pat.contains("(?P<")
+    {
+        return true;
+    }
+    let b = pat.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' {
+            if matches!(b[i + 1], b'1'..=b'9') {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn sanitize_schema_node(
+    node: &mut Value,
+    defs: &std::collections::HashMap<String, Value>,
+    depth: usize,
+    expansions: &mut usize,
+    visiting: &mut HashSet<String>,
+    had_unresolved_ref: &mut bool,
+) {
+    if depth > 32 {
+        return;
+    }
+    match node {
+        Value::Object(map) => {
+            if let Some(ref_str) = map.get("$ref").and_then(Value::as_str).map(str::to_owned) {
+                if let Some(target) = defs.get(&ref_str) {
+                    if depth < 8 && *expansions < 64 && visiting.insert(ref_str.clone()) {
+                        *expansions += 1;
+                        let mut inlined = target.clone();
+                        sanitize_schema_node(
+                            &mut inlined,
+                            defs,
+                            depth + 1,
+                            expansions,
+                            visiting,
+                            had_unresolved_ref,
+                        );
+                        visiting.remove(&ref_str);
+                        if let Value::Object(inlined_map) = inlined {
+                            map.remove("$ref");
+                            for (k, v) in inlined_map {
+                                map.entry(k).or_insert(v);
+                            }
+                        } else {
+                            *node = inlined;
+                            return;
+                        }
+                    } else {
+                        *had_unresolved_ref = true;
+                    }
+                } else {
+                    *had_unresolved_ref = true;
+                }
+            }
+            let drop_pat = map
+                .get("pattern")
+                .and_then(Value::as_str)
+                .is_some_and(is_re2_unsafe_pattern);
+            if drop_pat {
+                map.remove("pattern");
+            }
+            for (k, v) in map.iter_mut() {
+                if k == "$defs" || k == "definitions" {
+                    continue;
+                }
+                sanitize_schema_node(v, defs, depth + 1, expansions, visiting, had_unresolved_ref);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                sanitize_schema_node(item, defs, depth + 1, expansions, visiting, had_unresolved_ref);
+            }
+        }
+        _ => {}
     }
 }
 

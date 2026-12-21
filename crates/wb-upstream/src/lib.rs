@@ -21,7 +21,7 @@ pub use compat::{
     convert_responses_request_to_chat, ensure_leading_system_message, ensure_min_output_budget,
     force_disable_thinking_for_starved_rescue, guard_empty_text_parts, mirror_upstream_reasoning,
     normalize_tool_choice, parse_catalog_token_limit, reads_upstream_reasoning,
-    repair_tool_pairing, split_realm_prefix, validate_strict_history,
+    repair_tool_pairing, sanitize_tool_schemas, split_realm_prefix, validate_strict_history,
 };
 pub use thinking::{
     ModelThinkingCaps, canonical_effort_value, choose_reasoning_effort, effort_listing,

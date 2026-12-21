@@ -601,7 +601,12 @@ pub fn normalize_thinking_with_caps(
     let thinking_bool_off = obj.get("thinking").and_then(Value::as_bool) == Some(false);
     let thinking_bool_on = obj.get("thinking").and_then(Value::as_bool) == Some(true);
     let mut thinking_budget_intent = ThinkingIntent::Unset;
-    if let Some(th) = obj.get("thinking").and_then(Value::as_object) {
+    if let Some(th) = obj.get_mut("thinking").and_then(Value::as_object_mut) {
+        if th.remove("clear_thinking") == Some(Value::Bool(true))
+            && matches!(intent, ThinkingIntent::Unset)
+        {
+            intent = ThinkingIntent::Auto;
+        }
         if let Some(t) = th.get("type").and_then(Value::as_str) {
             thinking_type_str = t.trim().to_ascii_lowercase();
         }
@@ -943,6 +948,15 @@ pub fn normalize_thinking_with_caps(
         }
     }
 
+    // 对于 glm-5.1 等显式声明单档且未传 reasoning_effort 的模型，若 thinking 未显式禁用则保持稳定默认
+    if bare_owned.eq_ignore_ascii_case("glm-5.1")
+        && !is_off_intent
+        && !obj.contains_key("reasoning_effort")
+        && !supported_refs.is_empty()
+    {
+        let eff = choose_reasoning_effort("medium", &supported_refs);
+        obj.insert("reasoning_effort".into(), Value::String(eff));
+    }
     let is_ds_r1 = bare_owned.to_ascii_lowercase().starts_with("deepseek-r1");
     if is_deepseek || is_ds_r1 {
         backfill_deepseek_reasoning_content(obj, is_ds_r1);
@@ -950,13 +964,21 @@ pub fn normalize_thinking_with_caps(
 }
 
 fn backfill_deepseek_reasoning_content(obj: &mut Map<String, Value>, always_reasoning: bool) {
+    let has_tools = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
     let thinking_enabled = always_reasoning
+        || has_tools
         || obj
             .get("thinking")
             .and_then(Value::as_object)
             .and_then(|t| t.get("type"))
             .and_then(Value::as_str)
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("enabled"));
+            .is_some_and(|s| {
+                let l = s.trim().to_ascii_lowercase();
+                l == "enabled" || l == "adaptive"
+            });
     let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };

@@ -62,6 +62,7 @@ impl SqliteWalStore {
                 r.get::<_, i64>(0)
             })? as u64;
         let (tx, rx) = mpsc::channel::<WriteJob>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
         let thread_path = path.clone();
         let write_lock = Arc::new(Mutex::new(()));
         let rev_atomic = Arc::new(AtomicU64::new(rev));
@@ -70,8 +71,19 @@ impl SqliteWalStore {
         std::thread::Builder::new()
             .name("wb-sqlite-writer".into())
             .spawn(move || {
-                let conn = Connection::open(thread_path).expect("writer sqlite open");
-                configure(&conn).expect("writer sqlite configure");
+                let conn = match Connection::open(thread_path).and_then(|c| {
+                    configure(&c)?;
+                    Ok(c)
+                }) {
+                    Ok(c) => {
+                        let _ = init_tx.send(Ok(()));
+                        c
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(StorageError::Sqlite(e)));
+                        return;
+                    }
+                };
                 for job in rx {
                     let result = (|| {
                         let _wguard = thread_write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -111,6 +123,7 @@ impl SqliteWalStore {
                 }
             })
             .map_err(|_| StorageError::WriterStopped)?;
+        init_rx.recv().map_err(|_| StorageError::WriterStopped)??;
         Ok(Self {
             path,
             reader: Mutex::new(conn),
@@ -122,13 +135,16 @@ impl SqliteWalStore {
     /// 按 key 前缀列出 `kv` 表中的匹配记录（复用只读连接，用于定期清理过期 `conv/*` 等）。
     pub fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let upper = prefix_upper_bound(prefix);
-        let c = self.reader.lock().unwrap();
+        let c = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         if let Some(hi) = upper {
             let mut stmt = c.prepare("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2")?;
             let rows = stmt.query_map(params![prefix, hi], |r| Ok((r.get(0)?, r.get(1)?)))?;
             for row in rows {
-                out.push(row?);
+                let item: (String, Vec<u8>) = row?;
+                if item.0.starts_with(prefix) {
+                    out.push(item);
+                }
             }
         } else {
             let mut stmt = c.prepare("SELECT key, value FROM kv WHERE key >= ?1")?;
@@ -144,7 +160,7 @@ impl SqliteWalStore {
     }
     /// 非阻塞温和 WAL 检查点（不阻塞并发读写）。
     pub fn checkpoint_passive(&self) -> Result<()> {
-        let c = self.reader.lock().unwrap();
+        let c = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
         Ok(())
     }
@@ -161,15 +177,23 @@ impl SqliteWalStore {
         let _wguard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = Connection::open(&self.path)?;
         configure(&conn)?;
-        conn.execute(
-            &format!("INSERT INTO {table}({column},bytes) VALUES(?1,?2)"),
-            params![created_at, bytes],
-        )?;
-        if matches!(table, "ops_logs" | "req_error_logs") {
-            let mut report = RetentionReport::default();
-            trim_logs(&conn, &mut report)?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let step = (|| -> Result<()> {
+            conn.execute(
+                &format!("INSERT INTO {table}({column},bytes) VALUES(?1,?2)"),
+                params![created_at, bytes],
+            )?;
+            if matches!(table, "ops_logs" | "req_error_logs") {
+                let mut report = RetentionReport::default();
+                trim_logs(&conn, &mut report)?;
+            }
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        })();
+        if step.is_err() {
+            let _ = conn.execute_batch("ROLLBACK;");
         }
-        Ok(())
+        step
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -213,48 +237,68 @@ impl SqliteWalStore {
         let cut3 = (now - Duration::days(3)).timestamp();
         let cut14 = (now - Duration::days(14)).timestamp();
         let mut r = RetentionReport::default();
-        r.usage_deleted = conn.execute(
-            "DELETE FROM usage_buckets WHERE last_seen < ?1",
-            params![cut24],
-        )?;
-        r.ops_deleted =
-            conn.execute("DELETE FROM ops_logs WHERE created_at < ?1", params![cut_logs])?;
-        r.req_deleted = conn.execute(
-            "DELETE FROM req_error_logs WHERE created_at < ?1",
-            params![cut_logs],
-        )?;
-        r.maintenance_deleted = conn.execute(
-            "DELETE FROM maintenance_status WHERE created_at < ?1",
-            params![cut48],
-        )?;
-        r.daily_history_deleted = conn.execute(
-            "DELETE FROM daily_history WHERE created_at < ?1",
-            params![cut3],
-        )?;
-        r.cooldown_deleted = conn.execute(
-            "DELETE FROM maintenance_cooldown WHERE created_at < ?1",
-            params![cut14],
-        )?;
-        trim_logs(&conn, &mut r)?;
-        // 仅保留最新 1 行 revision，防止 revisions 表无限增长且保证 MAX(revision) 单调递增
-        let _ = conn.execute(
-            "DELETE FROM revisions WHERE revision < COALESCE((SELECT MAX(revision) FROM revisions), 0)",
-            [],
-        );
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let step = (|| -> Result<()> {
+            r.usage_deleted = conn.execute(
+                "DELETE FROM usage_buckets WHERE last_seen < ?1",
+                params![cut24],
+            )?;
+            r.ops_deleted =
+                conn.execute("DELETE FROM ops_logs WHERE created_at < ?1", params![cut_logs])?;
+            r.req_deleted = conn.execute(
+                "DELETE FROM req_error_logs WHERE created_at < ?1",
+                params![cut_logs],
+            )?;
+            r.maintenance_deleted = conn.execute(
+                "DELETE FROM maintenance_status WHERE created_at < ?1",
+                params![cut48],
+            )?;
+            r.daily_history_deleted = conn.execute(
+                "DELETE FROM daily_history WHERE created_at < ?1",
+                params![cut3],
+            )?;
+            r.cooldown_deleted = conn.execute(
+                "DELETE FROM maintenance_cooldown WHERE created_at < ?1",
+                params![cut14],
+            )?;
+            trim_logs(&conn, &mut r)?;
+            // 仅保留最新 1 行 revision，防止 revisions 表无限增长且保证 MAX(revision) 单调递增
+            let _ = conn.execute(
+                "DELETE FROM revisions WHERE revision < COALESCE((SELECT MAX(revision) FROM revisions), 0)",
+                [],
+            );
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        })();
+        if step.is_err() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        step?;
         Ok(r)
     }
     /// 磁盘低余量触发日志裁剪后，执行 WAL 检查点与 VACUUM 以实际回收磁盘空间。
     pub fn compact(&self) -> Result<()> {
         let _wguard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _rguard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         let conn = Connection::open(&self.path)?;
         configure(&conn)?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        let (busy, _log, _checkpointed): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        if busy != 0 {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "sqlite wal_checkpoint(TRUNCATE) busy",
+            )));
+        }
+        conn.execute_batch("VACUUM;")?;
         Ok(())
     }
 }
 fn configure(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(
-        "PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=4194304;",
+        "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=4194304;",
     )
 }
 fn prefix_upper_bound(prefix: &str) -> Option<String> {
@@ -307,7 +351,7 @@ fn trim_logs(c: &Connection, r: &mut RetentionReport) -> rusqlite::Result<()> {
 }
 impl Repository for SqliteWalStore {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let c = self.reader.lock().unwrap();
+        let c = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         Ok(
             c.query_row("SELECT value FROM kv WHERE key=?1", params![key], |r| {
                 r.get(0)
@@ -372,50 +416,88 @@ impl Credential {
 }
 pub struct CredentialFileStore {
     root: PathBuf,
+    io_lock: Mutex<()>,
 }
 impl CredentialFileStore {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("auths"))?;
         fs::create_dir_all(root.join("deleted-accounts"))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            io_lock: Mutex::new(()),
+        })
     }
-    fn path(&self, uid: &str) -> PathBuf {
-        self.root
+    fn checked_path(&self, uid: &str) -> Result<PathBuf> {
+        wb_domain::account::validate_uid(uid).map_err(|_| StorageError::InvalidCredential)?;
+        Ok(self
+            .root
             .join("auths")
-            .join(format!("workbuddy-{uid}.json"))
+            .join(format!("workbuddy-{uid}.json")))
+    }
+    fn create_secret_file(path: &Path) -> io::Result<fs::File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path)
     }
     pub fn save(&self, c: &Credential) -> Result<()> {
         if !c.validate() {
             return Err(StorageError::InvalidCredential);
         }
-        let p = self.path(&c.uid);
-        let tmp = p.with_extension("json.tmp");
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let p = self.checked_path(&c.uid)?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let tmp = p.with_extension(format!("json.{nonce}.tmp"));
         let bak = p.with_extension("json.bak");
+        let bak_tmp = p.with_extension(format!("json.{nonce}.bak.tmp"));
         let bytes = serde_json::to_vec_pretty(c)?;
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
         let parsed: Credential =
             serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidCredential)?;
         if !parsed.validate() {
             return Err(StorageError::InvalidCredential);
         }
+        let write_tmp = (|| -> Result<()> {
+            let mut f = Self::create_secret_file(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_tmp {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         if p.exists() {
-            let old = fs::read(&p)?;
-            if let Ok(old_credential) = serde_json::from_slice::<Credential>(&old) {
-                if old_credential.validate() {
-                    let mut b = fs::File::create(&bak)?;
-                    b.write_all(&old)?;
-                    b.sync_all()?;
+            if let Ok(old) = fs::read(&p) {
+                if let Ok(old_credential) = serde_json::from_slice::<Credential>(&old) {
+                    if old_credential.validate() {
+                        let bak_res = (|| -> Result<()> {
+                            let mut b = Self::create_secret_file(&bak_tmp)?;
+                            b.write_all(&old)?;
+                            b.sync_all()?;
+                            fs::rename(&bak_tmp, &bak)?;
+                            Ok(())
+                        })();
+                        if bak_res.is_err() {
+                            let _ = fs::remove_file(&bak_tmp);
+                        }
+                    }
                 }
             }
         }
-        fs::rename(tmp, p)?;
+        if let Err(e) = fs::rename(&tmp, &p) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
     pub fn load(&self, uid: &str) -> Result<Option<Credential>> {
-        let p = self.path(uid);
+        let p = self.checked_path(uid)?;
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !p.exists() {
             return Ok(None);
         };
@@ -426,13 +508,32 @@ impl CredentialFileStore {
         Ok(Some(c))
     }
     pub fn quarantine(&self, uid: &str, deleted_at: DateTime<Utc>) -> Result<()> {
-        let p = self.path(uid);
+        let p = self.checked_path(uid)?;
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if p.exists() {
-            let dest = self
+            let ts = deleted_at.timestamp();
+            let mut dest = self
                 .root
                 .join("deleted-accounts")
-                .join(format!("workbuddy-{uid}-{}.json", deleted_at.timestamp()));
-            fs::rename(p, dest)?;
+                .join(format!("workbuddy-{uid}-{ts}.json"));
+            if dest.exists() {
+                dest = self.root.join("deleted-accounts").join(format!(
+                    "workbuddy-{uid}-{ts}-{}.json",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                ));
+            }
+            fs::rename(&p, dest)?;
+        }
+        let bak = p.with_extension("json.bak");
+        let _ = fs::remove_file(bak);
+        let prefix = format!("workbuddy-{uid}.json.");
+        if let Ok(entries) = fs::read_dir(self.root.join("auths")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&prefix) && name.ends_with(".tmp") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
         Ok(())
     }
@@ -441,12 +542,24 @@ impl CredentialFileStore {
         for e in fs::read_dir(self.root.join("deleted-accounts"))? {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
-            let Some(stamp) = name
+            let Some(stem) = name
                 .strip_prefix("workbuddy-")
-                .and_then(|s| s.rsplit_once('-'))
-                .and_then(|(_, s)| s.strip_suffix(".json"))
-                .and_then(|s| s.parse::<i64>().ok())
+                .and_then(|s| s.strip_suffix(".json"))
             else {
+                continue;
+            };
+            let stamp = stem
+                .rsplit_once('-')
+                .and_then(|(left, last)| {
+                    last.parse::<i64>().ok().or_else(|| {
+                        if last.len() == 8 && last.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            left.rsplit_once('-').and_then(|(_, ts)| ts.parse::<i64>().ok())
+                        } else {
+                            None
+                        }
+                    })
+                });
+            let Some(stamp) = stamp else {
                 continue;
             };
             if now.timestamp() >= stamp.saturating_add(7 * 24 * 3600) {

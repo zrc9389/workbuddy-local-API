@@ -53,12 +53,21 @@ pub struct TargetAddr {
 
 impl TargetAddr {
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self> {
-        let host = host.into().trim().trim_end_matches('.').to_owned();
+        let raw = host.into();
+        let trimmed = raw.trim();
+        let unbracketed = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .filter(|inner| inner.contains(':'))
+            .unwrap_or(trimmed);
+        let host = unbracketed.trim_end_matches('.').to_owned();
         if host.is_empty()
             || host.len() > 253
-            || host
-                .bytes()
-                .any(|b| b.is_ascii_control() || b == b'/' || b == b'\\')
+            || host.bytes().any(|b| {
+                b.is_ascii_control()
+                    || b.is_ascii_whitespace()
+                    || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
+            })
             || port == 0
         {
             return Err(EgressError::InvalidTarget(format!("{host}:{port}")));
@@ -72,15 +81,25 @@ impl TargetAddr {
             let (host, rest) = rest
                 .split_once(']')
                 .ok_or_else(|| EgressError::InvalidTarget(value.to_owned()))?;
+            if !host.contains(':') {
+                return Err(EgressError::InvalidTarget(value.to_owned()));
+            }
             let port = rest
                 .strip_prefix(':')
                 .ok_or_else(|| EgressError::InvalidTarget(value.to_owned()))?;
             (host, port)
         } else {
-            value
+            let (host, port) = value
                 .rsplit_once(':')
-                .ok_or_else(|| EgressError::InvalidTarget(value.to_owned()))?
+                .ok_or_else(|| EgressError::InvalidTarget(value.to_owned()))?;
+            if host.contains(':') {
+                return Err(EgressError::InvalidTarget(value.to_owned()));
+            }
+            (host, port)
         };
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(EgressError::InvalidTarget(value.to_owned()));
+        }
         let port = port
             .parse::<u16>()
             .map_err(|_| EgressError::InvalidTarget(value.to_owned()))?;

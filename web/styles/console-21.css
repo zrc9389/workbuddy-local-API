@@ -1317,7 +1317,7 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
   position: relative; display: grid; grid-template-columns: 15px 1fr; align-items: center; gap: 7px;
   height: 34px; width: 144px; min-width: 144px; max-width: 144px; padding: 0 12px; border-radius: var(--r-md);
   font-size: 12.5px; font-weight: 500; color: var(--ink); background: var(--surface);
-  border: 1px solid var(--border-strong); cursor: pointer; user-select: none; overflow: hidden;
+  border: 1px solid var(--border-strong); cursor: pointer; user-select: none; -webkit-user-select: none; touch-action: none; overflow: hidden;
   white-space: nowrap; flex: none; font-variant-numeric: tabular-nums;
   transition: border-color 0.16s, background 0.16s, color 0.16s, transform 0.18s var(--spring);
 }

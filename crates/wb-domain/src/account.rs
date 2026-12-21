@@ -69,8 +69,8 @@ pub fn validate_uid(uid: &str) -> Result<(), AccountError> {
 pub fn validate_proxy_url(value: &str) -> Result<Url, AccountError> {
     let url = Url::parse(value).map_err(|_| AccountError::InvalidProxyUrl)?;
     if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
-        || url.host_str().is_none()
-        || url.host_str() == Some("")
+        || url.host_str().is_none_or(|h| h.is_empty())
+        || url.port_or_known_default().is_none_or(|p| p == 0)
     {
         return Err(AccountError::InvalidProxyUrl);
     }

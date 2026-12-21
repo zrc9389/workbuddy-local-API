@@ -90,6 +90,19 @@ impl EgressGuard {
             egress_key
         };
         let mut map = self.0.by_key.lock();
+        if map.len() > 256 {
+            map.retain(|k, v| {
+                if k == key {
+                    return true;
+                }
+                let st = v.state.lock();
+                !(st.owner.is_none()
+                    && st.waiters.is_empty()
+                    && st
+                        .last_release
+                        .is_some_and(|t| t.elapsed() > Duration::from_secs(300)))
+            });
+        }
         map.entry(key.to_string())
             .or_insert_with(|| {
                 Arc::new(GuardInner {
@@ -204,10 +217,10 @@ impl EgressGuard {
         if state.owner.is_some() || !is_front {
             return false;
         }
-        let ready_at = state
+        if state
             .last_release
-            .map(|released| released + inner.config.min_switch_gap);
-        if ready_at.is_some_and(|ready_at| Instant::now() < ready_at) {
+            .is_some_and(|released| released.elapsed() < inner.config.min_switch_gap)
+        {
             return false;
         }
         let Some(waiter) = state.waiters.pop_front() else {
@@ -228,8 +241,7 @@ impl EgressGuard {
             return None;
         }
         state.last_release.map(|released| {
-            let deadline = released + inner.config.min_switch_gap;
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = inner.config.min_switch_gap.saturating_sub(released.elapsed());
             tokio::time::Instant::now() + remaining
         })
     }
@@ -320,8 +332,9 @@ impl AsyncRead for GuardedStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
+        let can_eof = buf.remaining() > 0;
         match self.inner.as_mut().poll_read(cx, buf) {
-            Poll::Ready(Ok(())) if buf.filled().len() == before => {
+            Poll::Ready(Ok(())) if can_eof && buf.filled().len() == before => {
                 self.release_on_eof();
                 Poll::Ready(Ok(()))
             }
@@ -344,11 +357,7 @@ impl AsyncWrite for GuardedStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let result = self.inner.as_mut().poll_shutdown(cx);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            self.release_on_eof();
-        }
-        result
+        self.inner.as_mut().poll_shutdown(cx)
     }
 
     fn is_write_vectored(&self) -> bool {

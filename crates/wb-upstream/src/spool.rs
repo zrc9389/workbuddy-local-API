@@ -86,18 +86,34 @@ impl DispatchSpool {
         manifests.sort();
         let mut referenced = BTreeMap::new();
         for manifest in manifests {
+            if !is_regular_file(&manifest) {
+                continue;
+            }
+            let Ok(mut file) = File::open(&manifest) else {
+                continue;
+            };
             let mut bytes = Vec::new();
-            File::open(&manifest)?.read_to_end(&mut bytes)?;
-            let mut meta: DispatchMeta = serde_json::from_slice(&bytes)?;
-            let id_from_path = parse_dispatch_id(&manifest)?;
-            if id_from_path != meta.id {
-                return Err(SpoolError::CorruptRecord);
+            if file.read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let Ok(mut meta) = serde_json::from_slice::<DispatchMeta>(&bytes) else {
+                continue;
+            };
+            let Ok(id_from_path) = parse_dispatch_id(&manifest) else {
+                continue;
+            };
+            if id_from_path != meta.id || meta.payload_len > quota.max_item_bytes {
+                continue;
             }
             let payload_path = dispatch_payload_path(&root, meta.id);
-            let payload_meta =
-                fs::metadata(&payload_path).map_err(|_| SpoolError::CorruptRecord)?;
+            if !is_regular_file(&payload_path) {
+                continue;
+            }
+            let Ok(payload_meta) = fs::symlink_metadata(&payload_path) else {
+                continue;
+            };
             if payload_meta.len() != meta.payload_len {
-                return Err(SpoolError::CorruptRecord);
+                continue;
             }
             if meta.state == DispatchState::DispatchIntent {
                 meta.state = DispatchState::Unknown;
@@ -227,8 +243,13 @@ impl DispatchSpool {
             .cloned()
             .ok_or(SpoolError::NotFound)?;
         let path = dispatch_payload_path(&self.root, id);
+        if !is_regular_file(&path) || meta.payload_len > self.quota.max_item_bytes {
+            return Err(SpoolError::CorruptRecord);
+        }
         let mut payload = Vec::with_capacity(meta.payload_len as usize);
-        File::open(path)?.read_to_end(&mut payload)?;
+        File::open(path)?
+            .take(meta.payload_len.saturating_add(1))
+            .read_to_end(&mut payload)?;
         if payload.len() as u64 != meta.payload_len || sha256_hex(&payload) != meta.sha256 {
             return Err(SpoolError::CorruptRecord);
         }
@@ -244,13 +265,13 @@ impl DispatchSpool {
             .ok_or(SpoolError::NotFound)?;
         fs::remove_file(dispatch_manifest_path(&self.root, id))?;
         sync_dir(&self.root)?;
+        inner.records.remove(&id);
+        inner.payload_bytes = inner.payload_bytes.saturating_sub(meta.payload_len);
         match fs::remove_file(dispatch_payload_path(&self.root, id)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        inner.records.remove(&id);
-        inner.payload_bytes = inner.payload_bytes.saturating_sub(meta.payload_len);
         Ok(())
     }
 
@@ -313,15 +334,30 @@ impl ResponseSpool {
             {
                 continue;
             }
-            let meta: ResponseMeta = serde_json::from_slice(&fs::read(&path)?)?;
-            let id = parse_response_id(&path)?;
-            if meta.reference.id != id {
-                return Err(SpoolError::CorruptRecord);
+            if !is_regular_file(&path) {
+                continue;
+            }
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_slice::<ResponseMeta>(&raw) else {
+                continue;
+            };
+            let Ok(id) = parse_response_id(&path) else {
+                continue;
+            };
+            if meta.reference.id != id || meta.reference.len > max_bytes {
+                continue;
             }
             let body = response_body_path(&root, id);
-            let file_meta = fs::metadata(&body).map_err(|_| SpoolError::CorruptRecord)?;
+            if !is_regular_file(&body) {
+                continue;
+            }
+            let Ok(file_meta) = fs::symlink_metadata(&body) else {
+                continue;
+            };
             if file_meta.len() != meta.reference.len {
-                return Err(SpoolError::CorruptRecord);
+                continue;
             }
             inner.bytes = inner.bytes.saturating_add(meta.reference.len);
             inner.records.insert(id, meta.reference.clone());
@@ -389,8 +425,14 @@ impl ResponseSpool {
         if !known {
             return Err(SpoolError::NotFound);
         }
+        let body_path = response_body_path(&self.root, reference.id);
+        if !is_regular_file(&body_path) || reference.len > self.max_bytes {
+            return Err(SpoolError::CorruptRecord);
+        }
         let mut bytes = Vec::with_capacity(reference.len as usize);
-        File::open(response_body_path(&self.root, reference.id))?.read_to_end(&mut bytes)?;
+        File::open(body_path)?
+            .take(reference.len.saturating_add(1))
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 != reference.len || sha256_hex(&bytes) != reference.sha256 {
             return Err(SpoolError::CorruptRecord);
         }
@@ -406,13 +448,13 @@ impl ResponseSpool {
             .ok_or(SpoolError::NotFound)?;
         fs::remove_file(response_manifest_path(&self.root, id))?;
         sync_dir(&self.root)?;
+        inner.records.remove(&id);
+        inner.bytes = inner.bytes.saturating_sub(reference.len);
         match fs::remove_file(response_body_path(&self.root, id)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        inner.records.remove(&id);
-        inner.bytes = inner.bytes.saturating_sub(reference.len);
         Ok(())
     }
 
@@ -421,12 +463,25 @@ impl ResponseSpool {
     }
 }
 
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
 fn create_private_dir(root: &Path) -> Result<(), SpoolError> {
-    fs::create_dir_all(root)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !root.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root)?;
+        }
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(root)?;
     }
     Ok(())
 }
@@ -521,11 +576,16 @@ fn parse_response_id(path: &Path) -> Result<Uuid, SpoolError> {
 }
 
 fn parse_id(path: &Path, prefix: &str) -> Result<Uuid, SpoolError> {
-    path.file_stem()
+    let raw = path
+        .file_stem()
         .and_then(|stem| stem.to_str())
         .and_then(|stem| stem.strip_prefix(prefix))
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or(SpoolError::CorruptRecord)
+        .ok_or(SpoolError::CorruptRecord)?;
+    let parsed = Uuid::parse_str(raw).map_err(|_| SpoolError::CorruptRecord)?;
+    if parsed.hyphenated().to_string() != raw {
+        return Err(SpoolError::CorruptRecord);
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Error)]
