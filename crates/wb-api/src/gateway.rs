@@ -347,8 +347,9 @@ pub async fn handle_list_models(State(state): State<Arc<AppState>>) -> Response 
         .iter()
         .filter(|m| !m.disabled)
         .map(|m| {
+            let api_id = crate::state::canonical_api_model_id(&m.realm, &m.id);
             let mut item = json!({
-                "id": m.id,
+                "id": api_id,
                 "object": "model",
                 "created": created,
                 "owned_by": if m.realm.eq_ignore_ascii_case("Global") {

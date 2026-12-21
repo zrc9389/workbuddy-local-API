@@ -202,7 +202,14 @@
   }).join('|');
   const computeHostSig = () => `${state.host.cpu.join(',')}|${state.host.mem.join(',')}|${state.host.up.join(',')}|${state.host.down.join(',')}`;
   const computeExitSig = () => `${state.nodeSub}|${state.hideTimeoutNodes}|${ALL_NODES.map(n => `${n[3]}:${n[0]}:${n[1]}:${n[4]}`).join(',')}|${state.accounts.map(a => `${a.uid}:${a.nodeId}:${a.ping}`).join(',')}`;
-  const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${m.id}:${m.request_count}:${m.ttft}:${m.synced}`).join(',')}`;
+  const modelKey = m => `${String(m?.realm || 'CN').toUpperCase()}:${m?.id || ''}`;
+  const modelApiId = m => {
+    const raw = String(m?.id || '').trim();
+    const base = raw.replace(/^(cn|global|intl):/i, '');
+    const prefix = String(m?.realm || 'CN').toUpperCase() === 'GLOBAL' ? 'global' : 'cn';
+    return `${prefix}:${base}`;
+  };
+  const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${modelKey(m)}:${m.name}:${m.request_count}:${m.ttft}:${m.synced}:${m.missing_since || ''}`).join(',')}`;
   const computeLogSig = () => `${state.logFilter}|${state.logPage}|${LOGS.length}|${LOGS.map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
 
   function buildAccountHeatmapHtml(a, withDelay = false) {
@@ -471,7 +478,9 @@
             trend: Array.isArray(m.trend) && m.trend.length ? m.trend : [m.ttft || 0],
             hourly_ttft_24h: Array.isArray(m.hourly_ttft_24h) ? m.hourly_ttft_24h : [],
             synced: m.synced || '',
-            request_count: Number(m.request_count || 0)
+            request_count: Number(m.request_count || 0),
+            missing_since: m.missing_since || null,
+            last_seen_at: m.last_seen_at || null
           });
         });
         MODELS.sort((a, b) => (b.request_count - a.request_count) || ((b.ttft > 0) - (a.ttft > 0)));
@@ -3508,7 +3517,7 @@
       .sort((a, b) => (b.request_count - a.request_count) || ((b.ttft > 0) - (a.ttft > 0)));
     const animCls = silent ? '' : (gridOnly ? 'morph-item' : 'stagger');
     const cardsHtml = filtered.map((m, i) => `
-      <article class="panel spotlight model-card ${animCls}" style="--i:${Math.min(i, 20)}" data-model="${m.id}" tabindex="0">
+      <article class="panel spotlight model-card ${animCls}" style="--i:${Math.min(i, 20)}" data-model-key="${esc(modelKey(m))}" data-model="${esc(m.id)}" data-model-realm-item="${esc(m.realm || 'CN')}" tabindex="0">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
           <div style="display:flex;align-items:center;gap:10px;min-width:0">
             <div class="model-mark" style="color:${m.color}">${esc((m.name || m.id || 'M')[0])}</div>
@@ -3516,8 +3525,8 @@
           </div>
         </div>
         <div class="model-specs">
-          <div class="spec-box"><span>上下文</span><b>${esc(m.ctx)}</b></div>
-          <div class="spec-box"><span>最大输出</span><b>${esc(m.out)}</b></div>
+          <div class="spec-box"><span>上下文</span><b>${esc(m.ctx && m.ctx !== '0' ? m.ctx : '—')}</b></div>
+          <div class="spec-box"><span>最大输出</span><b>${esc(m.out && m.out !== '0' ? m.out : '—')}</b></div>
           <div class="spec-box"><span>调用次数</span><b class="mono">${fmt(m.request_count)} 次</b></div>
         </div>
         <div style="display:flex;align-items:flex-end;justify-content:space-between;margin-top:auto">
@@ -3527,7 +3536,7 @@
       </article>
     `).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:42px;text-align:center;color:var(--muted)">暂无模型目录</div>';
     if (gridOnly && $('model-grid-host')) {
-      flipReorderGrid($('model-grid-host'), '.model-card[data-model]', 'data-model', cardsHtml, silent, slideDir);
+      flipReorderGrid($('model-grid-host'), '.model-card[data-model-key]', 'data-model-key', cardsHtml, silent, slideDir);
       if ($('model-count-chip')) $('model-count-chip').textContent = filtered.length;
       $('view-box').querySelectorAll('[data-model-realm]').forEach(b => b.classList.toggle('on', b.dataset.modelRealm === state.modelRealm));
       positionSegments($('view-box'));
@@ -5194,8 +5203,9 @@
     openTaskDrawer(taskIdx, focusAccIdx, null, replace);
   }
 
-  function openModelDrawer(id) {
-    const m = MODELS.find(x => x.id === id);
+  function openModelDrawer(id, realm = null) {
+    const m = MODELS.find(x => x.id === id && (!realm || String(x.realm || 'CN').toUpperCase() === String(realm).toUpperCase()))
+      || MODELS.find(x => x.id === id);
     if (!m) return;
     const hourly = Array.isArray(m.hourly_ttft_24h) ? m.hourly_ttft_24h : [];
     const activeHours = hourly.filter(h => h && h.count > 0);
@@ -5208,8 +5218,8 @@
       : vals.map((_, k) => k === vals.length - 1 ? '最新' : `T-${vals.length - 1 - k}`);
     openDrawer(m.name, `
       <div class="drawer-stats">
-        <div class="d-stat"><span>上下文</span><b>${esc(m.ctx)}</b></div>
-        <div class="d-stat"><span>最大输出</span><b>${esc(m.out)}</b></div>
+        <div class="d-stat"><span>上下文</span><b>${esc(m.ctx && m.ctx !== '0' ? m.ctx : '—')}</b></div>
+        <div class="d-stat"><span>最大输出</span><b>${esc(m.out && m.out !== '0' ? m.out : '—')}</b></div>
         <div class="d-stat"><span>调用次数</span><b>${fmt(m.request_count)} 次</b></div>
         <div class="d-stat"><span>TTFT</span><b class="green">${m.ttft ? m.ttft + 'ms' : '—'}</b></div>
       </div>
@@ -5221,9 +5231,10 @@
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>模型元数据</span></div>
-        <div class="kv-row"><span>模型标识</span><b class="mono">${esc(m.id)}</b></div>
+        <div class="kv-row"><span>模型标识</span><b class="mono">${esc(modelApiId(m))}</b></div>
         <div class="kv-row"><span>所属域</span><b>${esc(m.realm)}</b></div>
         <div class="kv-row"><span>持久化延迟</span><b class="mono green">${m.ttft ? m.ttft + ' ms' : '—'}</b></div>
+        ${m.missing_since ? `<div class="kv-row"><span>同步状态</span><b class="amber">缺失宽限中（24h 后自动清理）</b></div>` : ''}
       </div>
     `, {
       avatar: esc((m.name || 'M')[0]),
@@ -5682,7 +5693,7 @@
     const items = [
       ...NAV_GROUPS.flatMap(([g, arr]) => arr.map(([k, n]) => ({ label: n, sub: g, act: () => navTo(k) }))),
       ...state.accounts.map(a => ({ label: `${a.name} (${a.node})`, sub: STATES[a.s], act: () => { navTo('people'); openAccountDrawer(a.i); } })),
-      ...MODELS.map(m => ({ label: m.name, sub: m.realm, act: () => { navTo('box'); openModelDrawer(m.id); } }))
+      ...MODELS.map(m => ({ label: m.name, sub: m.realm, act: () => { navTo('box'); openModelDrawer(m.id, m.realm); } }))
     ].filter(x => !term || (x.label + ' ' + x.sub).toLowerCase().includes(term)).slice(0, 12);
     $('cmdk-list').innerHTML = items.map((x, i) => `<button type="button" class="cmd-item ${i === 0 ? 'active' : ''}" data-cmd-idx="${i}"><span>${esc(x.label)}</span><small>${esc(x.sub)}</small></button>`).join('');
     $('cmdk-list')._items = items;
@@ -5858,7 +5869,7 @@
       return;
     }
     const md = e.target.closest('[data-model]');
-    if (md && !e.target.closest('[data-action]')) { openModelDrawer(md.dataset.model); return; }
+    if (md && !e.target.closest('[data-action]')) { openModelDrawer(md.dataset.model, md.dataset.modelRealmItem || null); return; }
 
     const pf = e.target.closest('[data-pts-filter]');
     if (pf) {
@@ -7335,7 +7346,9 @@
             if (state.page === 'box' && computeModelSig() !== lastModelSig) renderModels(true, true);
             markHoldDone(act, 'view-box', seq);
           });
-          sonner(`模型目录已同步 · ${MODELS.length} 个模型${res.fetched_live ? ` (拉取 ${res.fetched_live})` : ''}`);
+          const extraGrace = res.missing_grace ? ` · 宽限保留 ${res.missing_grace}` : '';
+          const extraPruned = res.pruned_expired ? ` · 满24h清理 ${res.pruned_expired}` : '';
+          sonner(`模型目录已同步 · ${MODELS.length} 个模型${res.fetched_live ? ` (拉取 ${res.fetched_live})` : ''}${extraGrace}${extraPruned}`);
         }).catch(err => failHold(err.message || '模型目录刷新受限'));
       } else if (act === 'reset-basic') {
         const defaults = {
@@ -7825,7 +7838,9 @@
             ctx: m.ctx || '—', out: m.out || '—', ttft: m.ttft || 0, color: m.color || '#6b9bd2',
             trend: Array.isArray(m.trend) && m.trend.length ? m.trend : [m.ttft || 0],
             synced: m.synced || '', request_count: Number(m.request_count || 0),
-            hourly_ttft_24h: Array.isArray(m.hourly_ttft_24h) ? m.hourly_ttft_24h : []
+            hourly_ttft_24h: Array.isArray(m.hourly_ttft_24h) ? m.hourly_ttft_24h : [],
+            missing_since: m.missing_since || null,
+            last_seen_at: m.last_seen_at || null
           });
         });
         MODELS.sort((a, b) => (b.request_count - a.request_count) || ((b.ttft > 0) - (a.ttft > 0)));

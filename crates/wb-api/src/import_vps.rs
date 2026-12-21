@@ -345,6 +345,7 @@ pub fn import_vps_snapshot(
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let realm = crate::state::reconcile_account_realm(realm, domain.as_deref());
             let proxy_url = doc["proxy"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -579,6 +580,8 @@ pub fn import_vps_snapshot(
                                 only_reasoning: false,
                                 can_disable_thinking: None,
                                 single_effort: String::new(),
+                                last_seen_at: None,
+                                missing_since: None,
                             });
                         }
                     }

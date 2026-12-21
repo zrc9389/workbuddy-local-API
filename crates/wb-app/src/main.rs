@@ -361,12 +361,17 @@ async fn async_main() -> ExitCode {
             }
             tick_count = tick_count.wrapping_add(1);
             let disk_free = bg_state.sysmon.sample(now.timestamp()).disk_free_bytes;
-            let pruned_for_disk = {
+            let (pruned_for_disk, pruned_models) = {
                 let mut rt = bg_state.runtime.write();
                 rt.prune_ephemeral_memory(now);
+                let pm = rt.prune_expired_missing_models(now);
                 rt.sort_logs(now);
-                rt.enforce_log_disk_guard(disk_free, now)
+                (rt.enforce_log_disk_guard(disk_free, now), pm)
             };
+            if pruned_models > 0 && pruned_for_disk == 0 {
+                let bg_m = bg_state.clone();
+                let _ = tokio::task::spawn_blocking(move || bg_m.persist_runtime()).await;
+            }
             if pruned_for_disk > 0 {
                 let bg_c = bg_state.clone();
                 let compact_res = tokio::task::spawn_blocking(move || {

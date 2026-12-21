@@ -3846,6 +3846,20 @@ mod tests {
         assert!(extract_sse_business_error(r#"{"code":0,"choices":[{"delta":{"content":"ok"}}]}"#).is_none());
         assert!(extract_sse_business_error(r#"{"choices":[{"index":0,"delta":{"content":"hi"}}]}"#).is_none());
     }
+
+    #[test]
+    fn r27_enterprise_missing_cli_agent_returns_empty_and_dedups_case_insensitively() {
+        let no_cli = br#"{"code":0,"data":{"models":[{"id":"non-cli-a","maxInputTokens":128000,"maxOutputTokens":8000}],"agents":[{"name":"ide","models":["non-cli-a"]}]}}"#;
+        assert!(parse_v3_or_enterprise_models(no_cli, true).is_empty());
+
+        let with_dup = br#"{"code":0,"data":{"models":[
+            {"id":"DeepSeek-V4.1-Flash","maxInputTokens":1000000,"maxOutputTokens":393216},
+            {"id":"deepseek-v4.1-flash","maxInputTokens":128000,"maxOutputTokens":8000}
+        ],"agents":[{"name":"cli","models":["deepseek-v4.1-flash"]}]}}"#;
+        let parsed = parse_v3_or_enterprise_models(with_dup, true);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "DeepSeek-V4.1-Flash");
+    }
 }
 
 fn is_non_chat_model(id: &str, max_output_tokens: u64, tags: &[String]) -> bool {
@@ -3934,7 +3948,8 @@ fn parse_v3_or_enterprise_models(raw: &[u8], filter_cli_agent: bool) -> Vec<Upst
         .unwrap_or_default();
 
     let cli_allow: Option<std::collections::HashSet<String>> = if filter_cli_agent {
-        v.pointer("/data/agents")
+        let Some(ids) = v
+            .pointer("/data/agents")
             .and_then(Value::as_array)
             .and_then(|agents| {
                 agents.iter().find_map(|ag| {
@@ -3945,7 +3960,7 @@ fn parse_v3_or_enterprise_models(raw: &[u8], filter_cli_agent: bool) -> Vec<Upst
                             .map(|xs| {
                                 xs.iter()
                                     .filter_map(Value::as_str)
-                                    .map(|s| s.trim().to_string())
+                                    .map(|s| s.trim().to_ascii_lowercase())
                                     .filter(|s| !s.is_empty())
                                     .collect()
                             })
@@ -3956,6 +3971,11 @@ fn parse_v3_or_enterprise_models(raw: &[u8], filter_cli_agent: bool) -> Vec<Upst
                     }
                 })
             })
+        else {
+            // 对齐 Go client.go:1861：企业端点缺少 agents[cli] 白名单时严禁静默放行全量模型
+            return Vec::new();
+        };
+        Some(ids)
     } else {
         None
     };
@@ -3977,8 +3997,9 @@ fn parse_v3_or_enterprise_models(raw: &[u8], filter_cli_agent: bool) -> Vec<Upst
         if id.is_empty() {
             continue;
         }
+        let id_lc = id.to_ascii_lowercase();
         if let Some(ref allow) = cli_allow {
-            if !allow.contains(&id) {
+            if !allow.contains(&id_lc) {
                 continue;
             }
         }
@@ -4068,7 +4089,7 @@ fn parse_v3_or_enterprise_models(raw: &[u8], filter_cli_agent: bool) -> Vec<Upst
         if top_only_reasoning {
             m.only_reasoning = true;
         }
-        if let std::collections::hash_map::Entry::Vacant(e) = by_id.entry(id) {
+        if let std::collections::hash_map::Entry::Vacant(e) = by_id.entry(id_lc) {
             e.insert(out.len());
             out.push(m);
         }
@@ -4083,7 +4104,8 @@ fn parse_v3_or_enterprise_models(raw: &[u8], filter_cli_agent: bool) -> Vec<Upst
             let Some(bid) = b.get("modelId").and_then(Value::as_str).map(str::trim) else {
                 continue;
             };
-            if bid.is_empty() || by_id.contains_key(bid) {
+            let bid_lc = bid.to_ascii_lowercase();
+            if bid.is_empty() || by_id.contains_key(&bid_lc) {
                 continue;
             }
             let target_id = b
@@ -4091,14 +4113,14 @@ fn parse_v3_or_enterprise_models(raw: &[u8], filter_cli_agent: bool) -> Vec<Upst
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let mut m = if let Some(&idx) = by_id.get(target_id) {
+            let mut m = if let Some(&idx) = by_id.get(&target_id.to_ascii_lowercase()) {
                 out[idx].clone()
             } else {
                 UpstreamModel::default()
             };
             m.id = bid.to_string();
             m.credits.clear();
-            by_id.insert(bid.to_string(), out.len());
+            by_id.insert(bid_lc, out.len());
             out.push(m);
         }
     }

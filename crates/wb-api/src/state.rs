@@ -207,8 +207,30 @@ pub fn format_model_display_name(id: &str, raw_name: &str) -> String {
                 "sonnet" => "Sonnet".to_string(),
                 "opus" => "Opus".to_string(),
                 "haiku" => "Haiku".to_string(),
+                "quick" => "Quick".to_string(),
+                "answer" => "Answer".to_string(),
+                "hy4" => "Hy4".to_string(),
+                "preview" => "Preview".to_string(),
+                "free" => "Free".to_string(),
+                "ctrl" => "Ctrl".to_string(),
+                "exp" => "Exp".to_string(),
+                "std" => "Std".to_string(),
+                "instruct" => "Instruct".to_string(),
+                "volc" => "Volc".to_string(),
+                "taiji" => "Taiji".to_string(),
+                "turbos" => "Turbos".to_string(),
+                "highspeed" => "Highspeed".to_string(),
+                "default" => "Default".to_string(),
+                "fast" => "Fast".to_string(),
+                "balanced" => "Balanced".to_string(),
+                "deep" => "Deep".to_string(),
+                "xiaomi" => "Xiaomi".to_string(),
+                "mimo" => "MiMo".to_string(),
                 _ => {
                     let bytes = low.as_bytes();
+                    if bytes.len() == 1 && bytes[0].is_ascii_alphabetic() {
+                        return low.to_ascii_uppercase();
+                    }
                     if bytes.len() >= 2
                         && matches!(bytes[0], b'v' | b'r' | b'k' | b'm')
                         && bytes[1].is_ascii_digit()
@@ -1061,6 +1083,10 @@ pub struct ManagedModel {
     pub can_disable_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub single_effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_since: Option<DateTime<Utc>>,
 }
 
 impl ManagedModel {
@@ -2046,6 +2072,140 @@ impl ControlRuntime {
         });
     }
 
+    /// 清理在上游成功拉取后连续缺失超过 24 小时的模型条目（避免瞬间误删，也不永久残留）。
+    pub fn prune_expired_missing_models(&mut self, now: DateTime<Utc>) -> usize {
+        let before = self.data.models.len();
+        let ttl = chrono::Duration::hours(MISSING_MODEL_TTL_HOURS);
+        self.data
+            .models
+            .retain(|m| m.missing_since.is_none_or(|t| now - t < ttl));
+        before.saturating_sub(self.data.models.len())
+    }
+
+    /// 将单个成功域拉取到的模型列表合并进运行态目录：
+    /// - 命中的条目更新权威字段与 `synced`/`last_seen_at` 并清除 `missing_since`；
+    /// - 同域本次未返回的历史条目不立即删除，仅首次标记 `missing_since = now`，满 24h 自动淘汰；
+    /// - 非本域或空结果调用不得修改 `missing_since` 或 `synced`。
+    pub fn apply_realm_model_sync(
+        &mut self,
+        realm_lbl: &str,
+        up_models: Vec<wb_upstream::live_client::UpstreamModel>,
+        now: DateTime<Utc>,
+    ) -> (usize, usize) {
+        if up_models.is_empty() {
+            return (0, 0);
+        }
+        let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
+        let cst_hhmm = cst_now_dt(now).format("%H:%M").to_string();
+        let mut returned_lc: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(up_models.len());
+        let mut fetched = 0usize;
+        for (i, um) in up_models.into_iter().enumerate() {
+            let base_id = normalize_model_id(&um.id).trim().to_string();
+            if base_id.is_empty() {
+                continue;
+            }
+            let base_lc = base_id.to_ascii_lowercase();
+            if !returned_lc.insert(base_lc.clone()) {
+                continue;
+            }
+            fetched += 1;
+            let norm_name = format_model_display_name(&base_id, &um.name);
+            let ctx_str = format_token_limit(um.context_window);
+            let out_str = format_token_limit(um.max_tokens);
+            if let Some(existing) = self
+                .data
+                .models
+                .iter_mut()
+                .find(|m| {
+                    normalize_model_id(&m.id).eq_ignore_ascii_case(&base_lc)
+                        && m.realm.eq_ignore_ascii_case(realm_lbl)
+                })
+            {
+                existing.id = base_id;
+                existing.realm = realm_lbl.into();
+                if !norm_name.is_empty() {
+                    existing.name = norm_name;
+                }
+                if !ctx_str.is_empty() {
+                    existing.ctx = ctx_str;
+                } else if existing.ctx.trim() == "0" {
+                    existing.ctx.clear();
+                }
+                if !out_str.is_empty() {
+                    existing.out = out_str;
+                } else if existing.out.trim() == "0" {
+                    existing.out.clear();
+                }
+                if !um.supported_efforts.is_empty() {
+                    existing.supported_efforts = um.supported_efforts;
+                    existing.single_effort.clear();
+                } else if !um.single_effort.is_empty() {
+                    existing.supported_efforts.clear();
+                    existing.single_effort = um.single_effort;
+                }
+                if !um.default_effort.is_empty() {
+                    existing.default_effort = um.default_effort.clone();
+                    existing.tier = um.default_effort;
+                }
+                if um.supports_reasoning.is_some() {
+                    existing.supports_reasoning = um.supports_reasoning;
+                }
+                existing.only_reasoning = um.only_reasoning;
+                if um.can_disable_thinking.is_some() {
+                    existing.can_disable_thinking = um.can_disable_thinking;
+                }
+                existing.synced = cst_hhmm.clone();
+                existing.last_seen_at = Some(now);
+                existing.missing_since = None;
+            } else {
+                let tier = if um.default_effort.is_empty() {
+                    "Auto".into()
+                } else {
+                    um.default_effort.clone()
+                };
+                self.data.models.push(ManagedModel {
+                    id: base_id.clone(),
+                    name: if norm_name.is_empty() { base_id } else { norm_name },
+                    realm: realm_lbl.into(),
+                    tier,
+                    ctx: ctx_str,
+                    out: out_str,
+                    ttft: 0,
+                    color: palette[i % palette.len()].into(),
+                    trend: Vec::new(),
+                    synced: cst_hhmm.clone(),
+                    request_count: 0,
+                    hourly_ttft_24h: Vec::new(),
+                    disabled: false,
+                    context_length_override: None,
+                    supported_efforts: um.supported_efforts,
+                    default_effort: um.default_effort,
+                    supports_reasoning: um.supports_reasoning,
+                    only_reasoning: um.only_reasoning,
+                    can_disable_thinking: um.can_disable_thinking,
+                    single_effort: um.single_effort,
+                    last_seen_at: Some(now),
+                    missing_since: None,
+                });
+            }
+        }
+        if fetched > 0 {
+            for m in &mut self.data.models {
+                if !m.realm.eq_ignore_ascii_case(realm_lbl) {
+                    continue;
+                }
+                let m_lc = normalize_model_id(&m.id).to_ascii_lowercase();
+                if !returned_lc.contains(&m_lc) && m.missing_since.is_none() {
+                    m.missing_since = Some(now);
+                }
+            }
+        }
+        let pruned = self.prune_expired_missing_models(now);
+        self.sort_models_by_usage();
+        (fetched, pruned)
+    }
+
     pub fn peek_qps(&self, now: DateTime<Utc>) -> f64 {
         let cutoff = now - chrono::Duration::seconds(60);
         let cnt = self
@@ -2819,6 +2979,52 @@ impl ControlRuntime {
     }
 }
 
+pub const MISSING_MODEL_TTL_HOURS: i64 = 24;
+
+pub fn format_token_limit(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{}M", tokens / 1_000_000)
+    } else if tokens > 0 {
+        format!("{}K", (tokens / 1_000).max(1))
+    } else {
+        String::new()
+    }
+}
+
+/// 根据显式上游域名校准账号所属域，避免出现 `realm=global` 却指向 `www.workbuddy.cn` 的错配。
+pub fn reconcile_account_realm(realm: AccountRealm, domain: Option<&str>) -> AccountRealm {
+    let Some(dom) = domain.map(|s| s.trim().to_ascii_lowercase()) else {
+        return realm;
+    };
+    if dom.is_empty() {
+        return realm;
+    }
+    if dom.contains("workbuddy.ai") {
+        AccountRealm::Global
+    } else if dom.contains("workbuddy.cn") {
+        if realm == AccountRealm::Enterprise {
+            AccountRealm::Enterprise
+        } else {
+            AccountRealm::CnPersonal
+        }
+    } else {
+        realm
+    }
+}
+
+/// 统一生成对外暴露的 `/v1/models` 路由 ID（对齐 Go v3.2.2：`cn:<id>` / `global:<id>`，绝不重复加前缀）。
+pub fn canonical_api_model_id(realm: &str, id: &str) -> String {
+    let base = normalize_model_id(id);
+    let prefix = if realm.trim().eq_ignore_ascii_case("global")
+        || realm.trim().eq_ignore_ascii_case("intl")
+    {
+        "global"
+    } else {
+        "cn"
+    };
+    format!("{prefix}:{base}")
+}
+
 pub fn normalize_model_id(raw: &str) -> &str {
     let trimmed = raw.trim();
     for prefix in ["cn:", "global:", "intl:"] {
@@ -3125,10 +3331,17 @@ impl AppState {
             runtime.data.last_night_session = Some(wb_domain::cst_night_session_key(now));
         }
         runtime.evaluate_task_windows(now);
+        runtime.prune_expired_missing_models(now);
         for m in &mut runtime.data.models {
             let norm = format_model_display_name(&m.id, &m.name);
             if !norm.is_empty() {
                 m.name = norm;
+            }
+            if m.ctx.trim() == "0" {
+                m.ctx.clear();
+            }
+            if m.out.trim() == "0" {
+                m.out.clear();
             }
         }
         runtime.sort_models_by_usage();

@@ -751,6 +751,8 @@ mod integration_tests {
                     only_reasoning: false,
                     can_disable_thinking: None,
                     single_effort: String::new(),
+                    last_seen_at: None,
+                    missing_since: None,
                 },
                 state::ManagedModel {
                     id: "m-high".into(),
@@ -773,6 +775,8 @@ mod integration_tests {
                     only_reasoning: false,
                     can_disable_thinking: None,
                     single_effort: String::new(),
+                    last_seen_at: None,
+                    missing_since: None,
                 },
             ];
             rt.data.usage_buckets = vec![
@@ -935,6 +939,8 @@ mod integration_tests {
                 only_reasoning: false,
                 can_disable_thinking: None,
                 single_effort: String::new(),
+                last_seen_at: None,
+                missing_since: None,
             });
         }
 
@@ -1454,11 +1460,13 @@ mod integration_tests {
                 only_reasoning: false,
                 can_disable_thinking: None,
                 single_effort: String::new(),
+                last_seen_at: None,
+                missing_since: None,
             });
         }
         let app = build_main_router(state.clone());
 
-        // 0. GET /v1/models returns local catalog (0 upstream calls, includes enabled glm-5.2)
+        // 0. GET /v1/models returns local catalog with realm prefix (0 upstream calls, includes cn:glm-5.2)
         let models_before = app
             .clone()
             .oneshot(
@@ -1478,8 +1486,8 @@ mod integration_tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|m| m["id"] == "glm-5.2"),
-            "enabled model glm-5.2 must appear in /v1/models"
+                .any(|m| m["id"] == "cn:glm-5.2" && m["name"] == "GLM 5.2"),
+            "enabled model cn:glm-5.2 must appear in /v1/models with clean display name"
         );
 
         // 1. Orphan tool history is auto-repaired by default (matching Go StrictContext=false)
@@ -1613,8 +1621,8 @@ mod integration_tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|m| m["id"] == "glm-5.2"),
-            "disabled model glm-5.2 must be excluded from /v1/models"
+                .any(|m| m["id"] == "cn:glm-5.2"),
+            "disabled model cn:glm-5.2 must be excluded from /v1/models"
         );
 
         // 4. Crash-safe deletion journal recovery cleans up pending account on reopen
@@ -1709,6 +1717,116 @@ mod integration_tests {
         .expect("stale PATCH /panel/api/pairing deadlocked!")
         .unwrap();
         assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r27_models_prefix_reconcile_and_24h_missing_ttl() {
+        use wb_domain::account::AccountRealm;
+        use wb_upstream::live_client::UpstreamModel;
+
+        // 1. Domain <-> realm reconciliation
+        assert_eq!(
+            state::reconcile_account_realm(AccountRealm::Global, Some("www.workbuddy.cn")),
+            AccountRealm::CnPersonal
+        );
+        assert_eq!(
+            state::reconcile_account_realm(AccountRealm::Enterprise, Some("https://www.workbuddy.cn")),
+            AccountRealm::Enterprise
+        );
+        assert_eq!(
+            state::reconcile_account_realm(AccountRealm::CnPersonal, Some("www.workbuddy.ai")),
+            AccountRealm::Global
+        );
+        assert_eq!(
+            state::reconcile_account_realm(AccountRealm::Global, Some("http://127.0.0.1:9999")),
+            AccountRealm::Global
+        );
+
+        // 2. Canonical /v1/models ID (no double prefix) & display formatting
+        assert_eq!(state::canonical_api_model_id("CN", "deepseek-v4.1-flash"), "cn:deepseek-v4.1-flash");
+        assert_eq!(state::canonical_api_model_id("CN", "cn:deepseek-v4.1-flash"), "cn:deepseek-v4.1-flash");
+        assert_eq!(state::canonical_api_model_id("GLOBAL", "gpt-5.4"), "global:gpt-5.4");
+        assert_eq!(state::canonical_api_model_id("GLOBAL", "global:gpt-5.4"), "global:gpt-5.4");
+        assert_eq!(state::format_token_limit(0), "");
+        assert_eq!(state::format_token_limit(1_048_576), "1M");
+        assert_eq!(state::format_token_limit(393_216), "393K");
+        assert_eq!(state::format_model_display_name("quick-answer", "quick-answer"), "Quick-Answer");
+        assert_eq!(state::format_model_display_name("hy4-preview-f", "hy4-preview-f"), "Hy4-Preview-F");
+
+        // 3. 24h missing-model grace window & non-destructive upsert
+        let dir = std::env::temp_dir().join(format!("wb-r27-models-{}", uuid::Uuid::new_v4()));
+        let mut cfg = AppConfig::default();
+        cfg.update.github_owner.clear();
+        cfg.update.github_repo.clear();
+        let app_st = AppState::open(dir.clone(), None, cfg, 27864).unwrap();
+        let mut rt = app_st.runtime.write();
+        rt.data.models.clear();
+        let t0 = chrono::Utc::now();
+        let (fetched, pruned) = rt.apply_realm_model_sync(
+            "CN",
+            vec![
+                UpstreamModel {
+                    id: "m-keep".into(),
+                    name: "m-keep".into(),
+                    context_window: 1_000_000,
+                    max_tokens: 1_048_576,
+                    only_reasoning: true,
+                    supported_efforts: vec!["low".into(), "high".into()],
+                    default_effort: "high".into(),
+                    ..UpstreamModel::default()
+                },
+                UpstreamModel {
+                    id: "m-drop".into(),
+                    name: "m-drop".into(),
+                    context_window: 0,
+                    max_tokens: 0,
+                    ..UpstreamModel::default()
+                },
+            ],
+            t0,
+        );
+        assert_eq!((fetched, pruned), (2, 0));
+        rt.data.models.iter_mut().find(|m| m.id == "m-drop").unwrap().ttft = 777;
+        rt.data.models.iter_mut().find(|m| m.id == "m-drop").unwrap().ctx = "0".into();
+
+        // Empty sync must NOT mark missing or overwrite timestamps
+        let (f_empty, p_empty) = rt.apply_realm_model_sync("CN", vec![], t0 + chrono::Duration::minutes(10));
+        assert_eq!((f_empty, p_empty), (0, 0));
+        assert!(rt.data.models.iter().find(|m| m.id == "m-drop").unwrap().missing_since.is_none());
+
+        // Next successful sync omits m-drop -> marked missing_since (NOT deleted!), m-keep resets only_reasoning=false
+        let t1 = t0 + chrono::Duration::hours(1);
+        let (f1, p1) = rt.apply_realm_model_sync(
+            "CN",
+            vec![UpstreamModel {
+                id: "m-keep".into(),
+                name: "m-keep".into(),
+                context_window: 1_000_000,
+                max_tokens: 32_000,
+                only_reasoning: false,
+                single_effort: "medium".into(),
+                ..UpstreamModel::default()
+            }],
+            t1,
+        );
+        assert_eq!((f1, p1), (1, 0));
+        let keep = rt.data.models.iter().find(|m| m.id == "m-keep").unwrap();
+        assert!(!keep.only_reasoning);
+        assert!(keep.supported_efforts.is_empty());
+        assert_eq!(keep.single_effort, "medium");
+        assert_eq!(keep.out, "32K");
+        let drop_m = rt.data.models.iter().find(|m| m.id == "m-drop").unwrap();
+        assert_eq!(drop_m.missing_since, Some(t1));
+        assert_eq!(drop_m.ttft, 777);
+
+        // At 23h59m still preserved; at 24h pruned cleanly
+        assert_eq!(rt.prune_expired_missing_models(t1 + chrono::Duration::minutes(24 * 60 - 1)), 0);
+        assert!(rt.data.models.iter().any(|m| m.id == "m-drop"));
+        assert_eq!(rt.prune_expired_missing_models(t1 + chrono::Duration::hours(24)), 1);
+        assert!(!rt.data.models.iter().any(|m| m.id == "m-drop"));
+        assert!(rt.data.models.iter().any(|m| m.id == "m-keep"));
+        drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

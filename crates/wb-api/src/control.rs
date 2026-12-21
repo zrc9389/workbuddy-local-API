@@ -1462,6 +1462,7 @@ async fn import_accounts(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let realm = crate::state::reconcile_account_realm(realm, item_domain.as_deref());
         let item_ent = item
             .enterprise_id
             .as_deref()
@@ -1580,10 +1581,10 @@ async fn import_accounts(
                 let old_node_id = acc.node_id.clone();
                 acc.uid = eff_uid.clone();
                 acc.name = clean_name.clone();
-                acc.realm = realm;
                 if let Some(d) = item_domain {
                     acc.domain = Some(d);
                 }
+                acc.realm = crate::state::reconcile_account_realm(realm, acc.domain.as_deref());
                 if let Some(eid) = item_ent {
                     acc.enterprise_id = Some(eid);
                 }
@@ -1952,6 +1953,7 @@ async fn oauth_poll(
             } else {
                 Some(tok.domain.clone())
             };
+            existing.realm = crate::state::reconcile_account_realm(existing.realm, existing.domain.as_deref());
             existing.proxy_url = Some(proxy.clone());
             // Never overwrite an existing unmasked name with a masked string containing '*'.
             let keep_existing_unmasked = !existing.name.is_empty()
@@ -1962,17 +1964,15 @@ async fn oauth_poll(
             }
             existing.revision += 1;
         } else {
+            let eff_dom = (!tok.domain.is_empty()).then(|| tok.domain.clone());
+            let eff_realm = crate::state::reconcile_account_realm(sess.realm, eff_dom.as_deref());
             let mut acc = ManagedAccount::new(
                 acct.uid.clone(),
                 display_name.clone(),
-                sess.realm,
+                eff_realm,
                 "healthy",
             );
-            acc.domain = if tok.domain.is_empty() {
-                None
-            } else {
-                Some(tok.domain.clone())
-            };
+            acc.domain = eff_dom;
             acc.enterprise_id = if acct.enterprise_id.is_empty() {
                 None
             } else {
@@ -3330,16 +3330,27 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     }
 
     let mut fetched_live = 0usize;
+    let mut pruned_expired = 0usize;
     let mut attempted_live = false;
     let mut any_fetch_ok = false;
     if !state
         .no_auto_upstream
         .load(std::sync::atomic::Ordering::Relaxed)
     {
-        // CN / Global 双域各收集健康候选账号并并发拉取 /v3/config + 企业端点并集
+        // CN / Global 双域按实际生效上游域名分桶（避免 realm 标错导致拿国际头打国内接口）
         let (cn_cands, global_cands, override_ep) = {
             let rt = state.runtime.read();
             let ep = rt.data.settings.app.upstream_endpoint.clone();
+            let is_global_acc = |a: &ManagedAccount| {
+                let base = a.upstream_base(ep.as_deref()).to_ascii_lowercase();
+                if base.contains("workbuddy.ai") {
+                    true
+                } else if base.contains("workbuddy.cn") {
+                    false
+                } else {
+                    a.realm == AccountRealm::Global
+                }
+            };
             let cn: Vec<_> = rt
                 .data
                 .accounts
@@ -3348,7 +3359,7 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     !a.disabled
                         && a.status != "locked"
                         && a.status != "banned"
-                        && a.realm != AccountRealm::Global
+                        && !is_global_acc(a)
                 })
                 .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
                 .collect();
@@ -3360,7 +3371,7 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     !a.disabled
                         && a.status != "locked"
                         && a.status != "banned"
-                        && a.realm == AccountRealm::Global
+                        && is_global_acc(a)
                 })
                 .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
                 .collect();
@@ -3407,8 +3418,6 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             fetch_realm(false, cn_cands),
             fetch_realm(true, global_cands)
         );
-        let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
-        let cst_hhmm = crate::state::cst_now_dt(now).format("%H:%M").to_string();
         for (is_global_realm, tried, ok, up_models) in [cn_res, gl_res] {
             if tried {
                 attempted_live = true;
@@ -3421,86 +3430,9 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             }
             let realm_lbl = if is_global_realm { "GLOBAL" } else { "CN" };
             let mut rt = state.runtime.write();
-            for (i, um) in up_models.into_iter().enumerate() {
-                fetched_live += 1;
-                let norm_name = crate::state::format_model_display_name(&um.id, &um.name);
-                let ctx_str = if um.context_window >= 1_000_000 {
-                    format!("{}M", um.context_window / 1_000_000)
-                } else if um.context_window > 0 {
-                    format!("{}K", (um.context_window / 1_000).max(1))
-                } else {
-                    String::new()
-                };
-                let out_str = if um.max_tokens > 0 {
-                    format!("{}K", (um.max_tokens / 1_000).max(1))
-                } else {
-                    String::new()
-                };
-                if let Some(existing) = rt
-                    .data
-                    .models
-                    .iter_mut()
-                    .find(|m| m.id == um.id && m.realm.eq_ignore_ascii_case(realm_lbl))
-                {
-                    existing.realm = realm_lbl.into();
-                    if !norm_name.is_empty() {
-                        existing.name = norm_name;
-                    }
-                    if !ctx_str.is_empty() {
-                        existing.ctx = ctx_str;
-                    }
-                    if !out_str.is_empty() {
-                        existing.out = out_str;
-                    }
-                    if !um.supported_efforts.is_empty() {
-                        existing.supported_efforts = um.supported_efforts.clone();
-                    }
-                    if !um.default_effort.is_empty() {
-                        existing.default_effort = um.default_effort.clone();
-                    }
-                    if um.supports_reasoning.is_some() {
-                        existing.supports_reasoning = um.supports_reasoning;
-                    }
-                    if um.only_reasoning {
-                        existing.only_reasoning = true;
-                    }
-                    if um.can_disable_thinking.is_some() {
-                        existing.can_disable_thinking = um.can_disable_thinking;
-                    }
-                    if !um.single_effort.is_empty() {
-                        existing.single_effort = um.single_effort.clone();
-                    }
-                    existing.synced = cst_hhmm.clone();
-                } else {
-                    rt.data.models.push(crate::state::ManagedModel {
-                        id: um.id.clone(),
-                        name: if norm_name.is_empty() { um.id } else { norm_name },
-                        realm: realm_lbl.into(),
-                        tier: if um.default_effort.is_empty() {
-                            "Auto".into()
-                        } else {
-                            um.default_effort.clone()
-                        },
-                        ctx: if ctx_str.is_empty() { "128K".into() } else { ctx_str },
-                        out: if out_str.is_empty() { "16K".into() } else { out_str },
-                        ttft: 0,
-                        color: palette[i % palette.len()].into(),
-                        trend: Vec::new(),
-                        synced: cst_hhmm.clone(),
-                        request_count: 0,
-                        hourly_ttft_24h: Vec::new(),
-                        disabled: false,
-                        context_length_override: None,
-                        supported_efforts: um.supported_efforts,
-                        default_effort: um.default_effort,
-                        supports_reasoning: um.supports_reasoning,
-                        only_reasoning: um.only_reasoning,
-                        can_disable_thinking: um.can_disable_thinking,
-                        single_effort: um.single_effort,
-                    });
-                }
-            }
-            rt.sort_models_by_usage();
+            let (n, p) = rt.apply_realm_model_sync(realm_lbl, up_models, now);
+            fetched_live += n;
+            pruned_expired += p;
         }
         if fetched_live > 0 {
             // 新拉取到权威 /v3/config 能力表后清空运行期 11150 降级缓存
@@ -3508,9 +3440,9 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         }
     }
 
-    let cst_hhmm = crate::state::cst_now_dt(now).format("%H:%M").to_string();
-    let avail = {
+    let (avail, missing_grace) = {
         let mut rt = state.runtime.write();
+        pruned_expired += rt.prune_expired_missing_models(now);
         let next = if !attempted_live || any_fetch_ok || fetched_live > 0 {
             if attempted_live {
                 now + chrono::Duration::seconds(MODEL_REFRESH_COOLDOWN_SECS)
@@ -3523,20 +3455,23 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         if any_fetch_ok || fetched_live > 0 {
             rt.data.models_refreshed_at = Some(now);
             rt.data.models_refresh_available_at = Some(next);
-            for m in &mut rt.data.models {
-                m.synced = cst_hhmm.clone();
-            }
-        } else if !attempted_live {
-            rt.data.models_refresh_available_at = Some(now);
         } else {
             rt.data.models_refresh_available_at = Some(now);
         }
-        next
+        let grace = rt
+            .data
+            .models
+            .iter()
+            .filter(|m| m.missing_since.is_some())
+            .count();
+        (next, grace)
     };
     let rev = state.persist_runtime().unwrap_or(1);
     Json(json!({
         "revision": rev,
         "fetched_live": fetched_live,
+        "pruned_expired": pruned_expired,
+        "missing_grace": missing_grace,
         "refreshed_at": now,
         "refresh_available_at": avail
     }))
