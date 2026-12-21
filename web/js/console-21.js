@@ -1878,14 +1878,17 @@
     if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
     if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
 
+    const isDispatch = ev.phase === 'dispatch' || Number(ev.status || 0) === 0;
     const wasIdle = !hasLiveRouting() || !!$('rt-stage')?.classList.contains('is-idle');
     const row = formatRoutingRow(ev);
     state.rtFeed.unshift(row);
     if (state.rtFeed.length > MAX_RT_COL_ITEMS) state.rtFeed.length = MAX_RT_COL_ITEMS;
-    state.rtCache.unshift(row);
-    if (state.rtCache.length > MAX_RT_CACHE_ROWS) state.rtCache.length = MAX_RT_CACHE_ROWS;
-    state.rtCacheSig = state.rtCache.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
-    if ($('rt-cache-count')) $('rt-cache-count').textContent = `${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}`;
+    if (!isDispatch) {
+      state.rtCache.unshift(row);
+      if (state.rtCache.length > MAX_RT_CACHE_ROWS) state.rtCache.length = MAX_RT_CACHE_ROWS;
+      state.rtCacheSig = state.rtCache.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
+      if ($('rt-cache-count')) $('rt-cache-count').textContent = `${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}`;
+    }
     clearTimeout(rtIdleTimer);
     rtIdleTimer = setTimeout(() => {
       if (state.rtActiveCount === 0) clearRoutingStageIfIdle();
@@ -1893,7 +1896,7 @@
 
     if (state.page !== 'overview' || state.ovTab !== 'core') return;
     syncRoutingIdleState();
-    pushRoutingFeedRowAnimated(row);
+    if (!isDispatch) pushRoutingFeedRowAnimated(row);
 
     const targetAcc = resolveRoutingAccount(ev);
     const targetModel = resolveRoutingModel(ev.model, ev);
@@ -1903,8 +1906,9 @@
     state.rtAccMeta.set(accKey, targetAcc);
     const ak = rtKeySafe(accKey);
 
-    const isFail = Number(ev.status || 200) >= 400;
-    const accColor = isFail ? '#d65a62' : ev.failover_from ? '#e09145' : '#3fb97a';
+    const isFail = !isDispatch && Number(ev.status || 200) >= 400;
+    const isFailover = !!ev.failover_from;
+    const accColor = isDispatch ? (isFailover ? '#e09145' : '#6b9bd2') : (isFail ? '#d65a62' : isFailover ? '#e09145' : '#3fb97a');
     if (!state.rtModelIds.includes(targetModel.id)) {
       state.rtModelIds.unshift(targetModel.id);
       if (state.rtModelIds.length > MAX_RT_COL_ITEMS) state.rtModelIds.length = MAX_RT_COL_ITEMS;
@@ -1918,26 +1922,32 @@
 
     const launchBeams = () => {
       if (state.page !== 'overview' || state.ovTab !== 'core') return;
-      flashNode('rt-gw', 'st-call', 720);
-      fireBeam('port-gw-out', `port-m-in-${mk}`, '#6b9bd2', 420, false);
-
-      setTimeout(() => {
-        if (state.page !== 'overview' || state.ovTab !== 'core') return;
-        flashNode(`rt-m-${mk}`, ev.failover_from ? 'st-warn' : 'st-call', 720);
-        fireBeam(`port-m-out-${mk}`, `port-a-in-${ak}`, ev.failover_from ? '#e09145' : '#6b9bd2', 420, !!ev.failover_from);
-
+      if (isDispatch) {
+        // 请求发出瞬间：立即触发 网关 → 模型 → 账号 正向光束，不等响应结束
+        const fwdColor = isFailover ? '#e09145' : '#6b9bd2';
+        flashNode('rt-gw', 'st-call', 760);
+        fireBeam('port-gw-out', `port-m-in-${mk}`, '#6b9bd2', 360, false);
         setTimeout(() => {
           if (state.page !== 'overview' || state.ovTab !== 'core') return;
-          const retColor = isFail ? '#d65a62' : '#3fb97a';
-          flashNode(`rt-a-${ak}`, isFail ? 'st-fail' : 'st-ok', 720);
-          fireBeam(`port-a-in-${ak}`, `port-m-out-${mk}`, retColor, 420, false);
+          flashNode(`rt-m-${mk}`, isFailover ? 'st-warn' : 'st-call', 760);
+          fireBeam(`port-m-out-${mk}`, `port-a-in-${ak}`, fwdColor, 360, isFailover);
           setTimeout(() => {
             if (state.page !== 'overview' || state.ovTab !== 'core') return;
-            fireBeam(`port-m-in-${mk}`, 'port-gw-out', retColor, 420, false);
-            flashNode('rt-gw', isFail ? 'st-fail' : 'st-ok', 660);
-          }, 320);
-        }, 340);
-      }, 320);
+            flashNode(`rt-a-${ak}`, isFailover ? 'st-warn' : 'st-call', 1200);
+          }, 260);
+        }, 220);
+        return;
+      }
+      // 响应/失败返回瞬间：直接触发 账号 → 模型 → 网关 回程光束（成功绿 / 失败红）
+      const retColor = isFail ? '#d65a62' : '#3fb97a';
+      flashNode(`rt-a-${ak}`, isFail ? 'st-fail' : 'st-ok', 760);
+      fireBeam(`port-a-in-${ak}`, `port-m-out-${mk}`, retColor, 360, false);
+      setTimeout(() => {
+        if (state.page !== 'overview' || state.ovTab !== 'core') return;
+        flashNode(`rt-m-${mk}`, isFail ? 'st-fail' : 'st-ok', 700);
+        fireBeam(`port-m-in-${mk}`, 'port-gw-out', retColor, 360, false);
+        flashNode('rt-gw', isFail ? 'st-fail' : 'st-ok', 700);
+      }, 220);
     };
     if (wasIdle) requestAnimationFrame(() => requestAnimationFrame(launchBeams));
     else launchBeams();

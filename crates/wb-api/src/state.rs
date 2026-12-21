@@ -1194,6 +1194,8 @@ pub struct RoutingEvent {
     pub failover_from: Option<String>,
     #[serde(default)]
     pub live: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

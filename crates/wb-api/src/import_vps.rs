@@ -623,6 +623,7 @@ pub fn import_vps_snapshot(
                                     qps: 0.0,
                                     failover_from: None,
                                     live: false,
+                                    phase: String::new(),
                                 },
                             ));
                         }

@@ -944,16 +944,14 @@ svg.fx-svg-redraw {
 .tq-live-dot { width: 5.5px; height: 5.5px; border-radius: 1px; background: var(--dim); animation: none; }
 .task-queue-win.is-active .tq-live-dot { background: var(--task-run); animation: beaconPulse 2.2s ease-in-out infinite; }
 .task-queue-win.is-rec-active .tq-live-dot { background: var(--sky); animation: beaconPulse 2.2s ease-in-out infinite; }
-.tq-list { display: flex; flex-direction: column; gap: 4px; flex: 1; overflow: hidden; position: relative; padding: 2px; }
-.tq-row { position: relative; height: 34px; display: grid; grid-template-columns: 56px 1fr; align-items: center; gap: 10px; padding: 0 22px 0 10px; border-radius: var(--r-sm); font-size: 12px; background: transparent; border: 1px solid transparent; cursor: pointer; text-align: left; flex: none; overflow: hidden; transform-origin: center; transition: background 0.28s var(--spring), border-color 0.28s var(--spring), opacity 0.28s ease, transform 0.22s var(--spring); }
+.tq-list { display: flex; flex-direction: column; gap: 4px; flex: 1; overflow: hidden; position: relative; }
+.tq-row { position: relative; height: 34px; width: 100%; display: grid; grid-template-columns: 56px 1fr; align-items: center; gap: 10px; padding: 0 22px 0 10px; border-radius: var(--r-sm); font-size: 12px; background: transparent; border: 1px solid transparent; cursor: pointer; text-align: left; flex: none; overflow: hidden; transform-origin: left center; transition: background 0.24s var(--spring), border-color 0.24s var(--spring), opacity 0.28s ease, transform 0.22s var(--spring), width 0.22s var(--spring); }
 .tq-row::after { content: '›'; position: absolute; right: 8px; top: 50%; transform: translate(-4px, -50%); font: 500 13px var(--mono); color: var(--muted); opacity: 0; transition: opacity 0.18s ease, transform 0.22s var(--spring); }
-.tq-row:hover { background: var(--surface-2); transform: scale(0.978); }
-.tq-row:not(.is-cur-waiting):not(.is-cur-running):hover { border-color: var(--border-strong); }
+.tq-row:hover { background: var(--surface-2); transform: translateX(3px); width: calc(100% - 3px); }
 .tq-row:hover::after { opacity: 1; transform: translate(0, -50%); }
-.tq-row:hover time { color: var(--ink-2); transform: translateX(2px); }
-.tq-row:hover span { transform: translateX(2px); }
-.tq-row time { font: 500 11px var(--mono); color: var(--dim); transition: color 0.25s ease, transform 0.22s var(--spring); }
-.tq-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-weight: 500; transition: color 0.25s ease, transform 0.22s var(--spring); }
+.tq-row:hover time { color: var(--ink-2); }
+.tq-row time { font: 500 11px var(--mono); color: var(--dim); transition: color 0.25s ease; }
+.tq-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-weight: 500; transition: color 0.25s ease; }
 .tq-row.is-last-done { background: transparent; border-color: transparent; }
 .tq-row.is-last-fail { background: transparent; border-color: transparent; }
 .tq-row.is-last-fail time, .tq-row.is-last-fail span { color: var(--err); }

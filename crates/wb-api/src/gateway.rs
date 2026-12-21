@@ -540,6 +540,14 @@ async fn handle_inference(
             }
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
+            emit_routing_dispatch(
+                &state,
+                protocol,
+                &canon_model_key,
+                &active_acc,
+                active_count,
+                failover_from.clone(),
+            );
             // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
             ingested.spool_guard.begin_dispatch();
             match state
@@ -574,6 +582,16 @@ async fn handle_inference(
                                     &canon_model_key,
                                     now,
                                 ) {
+                                    emit_routing_attempt_fail(
+                                        &state,
+                                        protocol,
+                                        &canon_model_key,
+                                        &active_acc,
+                                        502,
+                                        started.elapsed().as_millis().max(1) as u64,
+                                        active_count,
+                                        failover_from.clone(),
+                                    );
                                     failover_from = Some(active_acc.name.clone());
                                     active_acc = next_acc;
                                     failover_count += 1;
@@ -670,6 +688,16 @@ async fn handle_inference(
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
                         {
+                            emit_routing_attempt_fail(
+                                &state,
+                                protocol,
+                                &canon_model_key,
+                                &active_acc,
+                                status_opt.unwrap_or(502),
+                                started.elapsed().as_millis().max(1) as u64,
+                                active_count,
+                                failover_from.clone(),
+                            );
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -700,6 +728,7 @@ async fn handle_inference(
                 qps: 0.0,
                 failover_from,
                 live: true,
+                phase: "result".into(),
             };
             {
                 let mut rt = state.runtime.write();
@@ -994,6 +1023,14 @@ async fn handle_inference(
             }
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = state.runtime.read().resolve_account_proxy(&active_acc);
+            emit_routing_dispatch(
+                &state,
+                protocol,
+                &canon_model_key,
+                &active_acc,
+                active_count,
+                failover_from.clone(),
+            );
             // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
             ingested.spool_guard.begin_dispatch();
             match state
@@ -1029,6 +1066,16 @@ async fn handle_inference(
                             if let Some(next_acc) =
                                 pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
                             {
+                                emit_routing_attempt_fail(
+                                    &state,
+                                    protocol,
+                                    &canon_model_key,
+                                    &active_acc,
+                                    502,
+                                    started.elapsed().as_millis().max(1) as u64,
+                                    active_count,
+                                    failover_from.clone(),
+                                );
                                 failover_from = Some(active_acc.name.clone());
                                 active_acc = next_acc;
                                 failover_count += 1;
@@ -1141,6 +1188,16 @@ async fn handle_inference(
                         if let Some(next_acc) =
                             pick_failover_account(&state, &active_acc.uid, is_global_model, &canon_model_key, now)
                         {
+                            emit_routing_attempt_fail(
+                                &state,
+                                protocol,
+                                &canon_model_key,
+                                &active_acc,
+                                status_opt.unwrap_or(502),
+                                started.elapsed().as_millis().max(1) as u64,
+                                active_count,
+                                failover_from.clone(),
+                            );
                             failover_from = Some(active_acc.name.clone());
                             active_acc = next_acc;
                             failover_count += 1;
@@ -1179,6 +1236,7 @@ async fn handle_inference(
                     qps: 0.0,
                     failover_from,
                     live: true,
+                    phase: "result".into(),
                 };
                 {
                     let mut rt = state.runtime.write();
@@ -1606,9 +1664,74 @@ fn record_gateway_success(
         qps,
         failover_from,
         live: true,
+        phase: "result".into(),
     };
     rt.record_routing_event(ev.clone(), true);
     ev
+}
+
+fn emit_routing_dispatch(
+    state: &Arc<AppState>,
+    protocol: GatewayProtocol,
+    canon_model: &str,
+    acc: &crate::state::ManagedAccount,
+    active_count: usize,
+    failover_from: Option<String>,
+) {
+    if state.routing_tx.receiver_count() == 0 {
+        return;
+    }
+    let now = Utc::now();
+    let qps = state.runtime.write().current_qps(now);
+    let _ = state.routing_tx.send(RoutingEvent {
+        time: now,
+        protocol: protocol.display_name().into(),
+        model: canon_model.to_string(),
+        uid: acc.uid.clone(),
+        account: acc.name.clone(),
+        node_id: acc.node_id.clone(),
+        node: acc.node_name.clone(),
+        ttft_ms: 0,
+        status: 0,
+        active: active_count,
+        qps,
+        failover_from,
+        live: true,
+        phase: "dispatch".into(),
+    });
+}
+
+fn emit_routing_attempt_fail(
+    state: &Arc<AppState>,
+    protocol: GatewayProtocol,
+    canon_model: &str,
+    acc: &crate::state::ManagedAccount,
+    status: u16,
+    ttft_ms: u64,
+    active_count: usize,
+    failover_from: Option<String>,
+) {
+    if state.routing_tx.receiver_count() == 0 {
+        return;
+    }
+    let now = Utc::now();
+    let qps = state.runtime.write().current_qps(now);
+    let _ = state.routing_tx.send(RoutingEvent {
+        time: now,
+        protocol: protocol.display_name().into(),
+        model: canon_model.to_string(),
+        uid: acc.uid.clone(),
+        account: acc.name.clone(),
+        node_id: acc.node_id.clone(),
+        node: acc.node_name.clone(),
+        ttft_ms,
+        status,
+        active: active_count,
+        qps,
+        failover_from,
+        live: true,
+        phase: "result".into(),
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
