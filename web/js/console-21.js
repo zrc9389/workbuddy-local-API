@@ -5215,8 +5215,8 @@
           </div>
           <div class="lp-task-list">${tasksHtml}</div>
         </div>
-        <details class="d-card d-json-fold">
-          <summary class="d-card-head" style="margin-bottom:0;cursor:pointer"><span>原始脱敏 JSON</span><span class="mono muted">点击展开</span></summary>
+        <details class="d-card d-json-fold" open>
+          <summary class="d-card-head" style="margin-bottom:0;cursor:pointer"><span>原始脱敏 JSON</span><span class="mono muted">只读</span></summary>
           <pre class="d-json" style="margin-top:10px">${esc(payload)}</pre>
         </details>
       `, {
@@ -5243,8 +5243,8 @@
         ${showDetail ? `<div class="d-notice" style="margin:0 0 ${extraRows ? '10px' : '0'}"><pre class="log-detail-pre">${esc(rawDetail)}</pre></div>` : ''}
         ${extraRows ? `<div class="log-kv-list">${extraRows}</div>` : ''}
       </div>
-      <details class="d-card d-json-fold">
-        <summary class="d-card-head" style="margin-bottom:0;cursor:pointer"><span>原始脱敏 JSON</span><span class="mono muted">点击展开</span></summary>
+      <details class="d-card d-json-fold" open>
+        <summary class="d-card-head" style="margin-bottom:0;cursor:pointer"><span>原始脱敏 JSON</span><span class="mono muted">只读</span></summary>
         <pre class="d-json" style="margin-top:10px">${esc(payload)}</pre>
       </details>
     `, {
