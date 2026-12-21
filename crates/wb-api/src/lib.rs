@@ -802,6 +802,9 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        let rt_json = json_body(resp).await;
+        assert!(rt_json["recent"].is_array());
+        assert!(rt_json["cached_recent"].is_array());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

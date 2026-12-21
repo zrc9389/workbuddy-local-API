@@ -501,7 +501,7 @@ svg.fx-svg-redraw {
 
 .route-hero {
   margin-bottom: 16px;
-  min-height: 589px;
+  min-height: 731px;
   background: var(--surface);
 }
 .route-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 55px; padding: 14px 18px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
@@ -515,27 +515,27 @@ svg.fx-svg-redraw {
 
 .route-stage-wrap {
   position: relative; overflow: hidden;
-  height: 380px; min-height: 380px; flex-shrink: 0;
+  height: 440px; min-height: 440px; max-height: 440px; flex-shrink: 0;
   background-color: #0b0b0c;
   background-image: radial-gradient(circle, rgba(255, 255, 255, 0.048) 1px, transparent 1px);
   background-size: 24px 24px;
 }
 .route-stage {
   position: relative; min-width: 0; width: 100%; padding: 24px 28px;
-  display: grid; grid-template-columns: minmax(220px, 260px) minmax(28px, 1fr) minmax(240px, 340px) minmax(28px, 1fr) minmax(200px, 260px);
+  display: grid; grid-template-columns: minmax(210px, 240px) minmax(32px, 1fr) minmax(240px, 320px) minmax(32px, 1fr) minmax(210px, 250px);
   grid-template-rows: 100%;
-  align-items: center; height: 380px; min-height: 380px; overflow: hidden;
+  align-items: center; height: 440px; min-height: 440px; max-height: 440px; overflow: hidden;
 }
 .route-stage.is-idle {
   min-width: 0;
-  height: 380px;
-  min-height: 380px;
+  height: 440px;
+  min-height: 440px;
+  max-height: 440px;
   padding: 24px 28px;
-  grid-template-columns: minmax(220px, 260px) minmax(28px, 1fr) minmax(240px, 340px) minmax(28px, 1fr) minmax(200px, 260px);
+  grid-template-columns: minmax(210px, 240px) minmax(32px, 1fr) minmax(240px, 320px) minmax(32px, 1fr) minmax(210px, 250px);
   grid-template-rows: 100%;
 }
-.route-stage.is-idle .rt-col-models,
-.route-stage.is-idle .rt-col-accounts,
+.route-stage.is-idle .rt-col,
 .route-stage.is-idle .route-svg-layer,
 .route-stage.is-idle #port-gw-out {
   opacity: 0;
@@ -544,13 +544,12 @@ svg.fx-svg-redraw {
 }
 .route-svg-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; z-index: 1; }
 
-.rt-col { position: relative; z-index: 2; display: flex; flex-direction: column; gap: 10px; min-width: 0; max-height: 100%; }
+.rt-col { position: relative; z-index: 2; display: flex; flex-direction: column; justify-content: center; min-width: 0; max-height: 100%; }
 .rt-col-gateway { grid-column: 1; }
-.rt-col-models { grid-column: 3; gap: 10px; }
-.rt-col-accounts { grid-column: 5; gap: 10px; }
-.rt-col-list { display: flex; flex-direction: column; justify-content: center; gap: 12px; position: relative; min-width: 0; min-height: 228px; height: 228px; overflow: visible; }
-.rt-col-models .rt-node { padding: 9px 14px; min-height: 48px; height: 48px; display: flex; flex-direction: column; justify-content: center; min-width: 0; }
-.rt-col-label { font: 500 10px var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); display: flex; justify-content: space-between; padding: 0 2px; }
+.rt-col-models { grid-column: 3; }
+.rt-col-accounts { grid-column: 5; }
+.rt-col-list { display: flex; flex-direction: column; justify-content: center; gap: 8px; position: relative; min-width: 0; min-height: 392px; height: 392px; overflow: visible; }
+.rt-col-models .rt-node { padding: 7px 12px; min-height: 42px; height: 42px; display: flex; flex-direction: column; justify-content: center; min-width: 0; }
 
 .rt-node {
   position: relative;
@@ -582,7 +581,7 @@ svg.fx-svg-redraw {
 .rt-model-name b { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -webkit-mask-image: none; mask-image: none; }
 .tier-tag { flex: none; white-space: nowrap; font: 500 10px var(--mono); padding: 1px 5px; border-radius: var(--r-sm); background: rgba(255, 255, 255, 0.04); color: var(--ink-2); border: 1px solid var(--border); }
 
-.rt-acc { padding: 9px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-radius: var(--r-md); min-height: 48px; height: 48px; min-width: 0; }
+.rt-acc { padding: 7px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-radius: var(--r-md); min-height: 42px; height: 42px; min-width: 0; }
 .rt-acc-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; overflow: hidden; }
 .rt-acc-dot { width: 6px; height: 6px; border-radius: 1px; flex: none; background: var(--accent); }
 .rt-acc-dot.s0 { background: var(--accent); }
@@ -596,12 +595,14 @@ svg.fx-svg-redraw {
 .rt-acc-right { text-align: right; flex: none; min-width: 58px; }
 .rt-acc-ping { display: block; font: 500 11px var(--mono); color: var(--ink-2); }
 
-.route-dock { border-top: 1px solid var(--border); background: #0c0c0d; padding: 8px 18px; min-height: 152px; height: 152px; flex-shrink: 0; overflow: hidden; }
-.route-dock.is-idle { border-top-color: var(--border); min-height: 152px; height: 152px; }
-.stream-feed { display: grid; gap: 4px; position: relative; overflow: hidden; }
+.route-dock { border-top: 1px solid var(--border); background: #0c0c0d; padding: 10px 18px; min-height: 236px; height: 236px; flex-shrink: 0; overflow: hidden; display: flex; flex-direction: column; gap: 6px; }
+.route-dock-head { display: flex; align-items: center; justify-content: space-between; font: 500 11px var(--mono); color: var(--muted); padding: 0 4px; height: 20px; flex-shrink: 0; }
+.route-dock-head span:last-child { color: var(--dim); }
+.stream-feed { display: grid; gap: 4px; position: relative; overflow: hidden; flex: 1; align-content: start; }
+.stream-empty { height: 184px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--dim); }
 .stream-row {
   display: grid; grid-template-columns: 68px 66px 148px 1fr 72px 72px;
-  align-items: center; gap: 10px; padding: 4px 10px; min-height: 30px; border-radius: 8px;
+  align-items: center; gap: 10px; padding: 3px 10px; min-height: 28px; height: 28px; border-radius: 8px;
   background: rgba(255, 255, 255, 0.018); border: 1px solid transparent; font-size: 12px;
   transition: background 0.18s, border-color 0.18s;
   will-change: transform, opacity;
@@ -645,7 +646,6 @@ svg.fx-svg-redraw {
 /* Clean Architectural Account Pool — uniform hairline frame, ticked gauge & wave heatmap */
 #view-people { overflow-x: clip; }
 .acc-grid { position: relative; overflow-x: clip; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-.grid-exit-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 2; }
 .acc-card {
   padding: 16px 18px 14px; display: flex; flex-direction: column; gap: 12px;
   transition: border-color 0.2s ease, background 0.2s ease, opacity 0.2s;

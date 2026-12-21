@@ -288,9 +288,6 @@ pub fn build_mobile_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/events", get(mobile_events))
         .route("/api/v2/stream", get(mobile_events))
         .with_state(state)
-        .layer(axum::middleware::from_fn(
-            crate::control::meter_http_bytes_middleware,
-        ))
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {

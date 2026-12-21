@@ -1017,6 +1017,7 @@ pub fn import_vps_snapshot(
                                     carried_over: false,
                                     downtime_missed: false,
                                     reason,
+                                    credits_delta: None,
                                 });
                                 report.schedule_slots_imported += 1;
                             }

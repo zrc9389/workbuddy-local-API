@@ -817,13 +817,16 @@ async fn async_main() -> ExitCode {
                                     if let Some(slot) = task.schedule_slots.iter_mut().find(|s| s.uid == uid) {
                                         slot.state = if auto_isolate {
                                             slot.retry_at = None;
+                                            slot.credits_delta = None;
                                             slot.reason = err_reason.clone().unwrap_or_else(|| "鉴权失效 (401)，已自动隔离".into());
                                             "isolated".into()
                                         } else if auto_skipped {
                                             slot.retry_at = None;
+                                            slot.credits_delta = None;
                                             slot.reason = err_reason.clone().unwrap_or_else(|| "暂无可执行项，已跳过".into());
                                             "skipped".into()
                                         } else if !outcome.succeeded {
+                                            slot.credits_delta = None;
                                             if !slot.retry_done {
                                                 slot.retry_at = Some(now + chrono::Duration::minutes(15));
                                                 slot.reason = format!("{}，15 分钟后重试", err_reason.as_deref().unwrap_or("执行失败"));
@@ -832,6 +835,7 @@ async fn async_main() -> ExitCode {
                                             }
                                             "failed".into()
                                         } else if kind == wb_domain::task::TaskKind::Travel && !outcome.verified {
+                                            slot.credits_delta = None;
                                             if slot.second_at.is_none() {
                                                 // 社区实测单趟时长约 1–4h，默认按 4h 预估到站回收（非固定“第二趟”公式）
                                                 slot.second_at = Some(now + chrono::Duration::hours(4));
@@ -839,6 +843,7 @@ async fn async_main() -> ExitCode {
                                             "waiting_claim".into()
                                         } else {
                                             slot.retry_at = None;
+                                            slot.credits_delta = Some(slot.credits_delta.unwrap_or(0).max(outcome.credits_delta.max(0)));
                                             "done".into()
                                         };
                                     }

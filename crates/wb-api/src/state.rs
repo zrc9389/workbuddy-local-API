@@ -793,6 +793,8 @@ pub struct ManagedTaskSlot {
     pub downtime_missed: bool,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_delta: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2210,6 +2212,7 @@ impl ControlRuntime {
                     carried_over: false,
                     downtime_missed: false,
                     reason: slot_reason.into(),
+                    credits_delta: None,
                 });
             }
             t.total = uids.len();

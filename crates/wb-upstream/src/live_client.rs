@@ -2387,7 +2387,9 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
     }
     let credits_delta = v
         .pointer("/data/credits_delta")
+        .or_else(|| v.pointer("/data/reward_credit"))
         .or_else(|| v.pointer("/data/reward"))
+        .or_else(|| v.pointer("/data/credit"))
         .or_else(|| v.get("credits_delta"))
         .and_then(Value::as_i64)
         .unwrap_or(0);

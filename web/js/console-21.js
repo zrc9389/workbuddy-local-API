@@ -128,6 +128,7 @@
     logPage: 1,
     logMeta: { retentionDays: 1, minDiskFreeGb: 1, diskFreeBytes: 0, diskGuardOk: true },
     rtFeedSig: '',
+    rtCacheSig: '',
     travelWinMode: 'auto',
     settingsTab: 'basic',
     settingsDirty: false,
@@ -152,6 +153,7 @@
     rtActiveCount: 0,
     rtQps: 0,
     rtFeed: [],
+    rtCache: [],
     rtModelIds: [],
     rtAccUids: [],
     rtModelMeta: new Map(),
@@ -558,8 +560,12 @@
         state.rtQps = Number(routingSrc.qps || 0);
         if (Array.isArray(routingSrc.recent)) {
           const freshEvs = filterFreshLiveRoutingEvents(routingSrc.recent, state.rtActiveCount);
-          state.rtFeed = freshEvs.slice(0, 4).map(formatRoutingRow);
+          state.rtFeed = freshEvs.slice(0, MAX_RT_COL_ITEMS).map(formatRoutingRow);
           syncRoutingEntitiesFromEvents(freshEvs, false);
+        }
+        if (Array.isArray(routingSrc.cached_recent)) {
+          state.rtCache = routingSrc.cached_recent.slice(0, MAX_RT_CACHE_ROWS).map(formatRoutingRow);
+          state.rtCacheSig = state.rtCache.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
         }
       }
 
@@ -1345,10 +1351,11 @@
   /* ========================================================================
      4. REAL-TIME SSE ROUTING TOPOLOGY (IDLE GATEWAY ONLY / LIVE EXPAND)
      ======================================================================== */
-  const MAX_RT_COL_ITEMS = 4;
+  const MAX_RT_COL_ITEMS = 8;
+  const MAX_RT_CACHE_ROWS = 6;
   const LIVE_ROUTE_TTL_MS = 20 * 1000;
   let rtIdleTimer = null;
-  // 严格实时显示：仅保留并发中或近 20 秒内真实调用（最多 4 条），空闲后触发粒子消散
+  // 严格实时显示：上方拓扑仅保留并发中或近 20 秒内真实调用（每列最多 8 项），空闲后整框内容（含网关方块）粒子消散；下方缓存区保留最近 6 条记录
   const filterFreshLiveRoutingEvents = (events, activeStreams = 0) => {
     if (!Array.isArray(events)) return [];
     const nowMs = Date.now();
@@ -1359,12 +1366,23 @@
       return Number.isFinite(ts) && (nowMs - ts) <= LIVE_ROUTE_TTL_MS;
     }).slice(0, MAX_RT_COL_ITEMS);
   };
+  const syncRoutingCache = (events) => {
+    if (!Array.isArray(events)) return;
+    const rows = events.slice(0, MAX_RT_CACHE_ROWS).map(formatRoutingRow);
+    const sig = rows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
+    if (sig === state.rtCacheSig) return;
+    state.rtCacheSig = sig;
+    state.rtCache = rows;
+    if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
+    if ($('rt-cache-count')) $('rt-cache-count').textContent = `${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}`;
+  };
   const clearRoutingStageIfIdle = () => {
     const stage = $('rt-stage');
+    const gwEl = $('rt-gw');
     const mEls = [...document.querySelectorAll('#rt-models-list .rt-node:not([data-eroding="1"])')];
     const aEls = [...document.querySelectorAll('#rt-accounts-list .rt-node:not([data-eroding="1"])')];
-    const fEls = [...document.querySelectorAll('#rt-feed .stream-row:not([data-eroding="1"])')];
-    const hasVisibleDom = !!(stage && !stage.classList.contains('is-idle') && (mEls.length || aEls.length || fEls.length));
+    const hasGw = !!(gwEl && gwEl.dataset.eroding !== '1');
+    const hasVisibleDom = !!(stage && !stage.classList.contains('is-idle') && (hasGw || mEls.length || aEls.length));
 
     state.rtFeed = [];
     state.rtFeedSig = '';
@@ -1376,21 +1394,19 @@
     rtEngine.beams = [];
 
     if (!hasVisibleDom || reducedMotion() || typeof disintegrateElement !== 'function') {
-      if ($('rt-feed')) $('rt-feed').innerHTML = '';
       if ($('rt-models-list')) $('rt-models-list').innerHTML = '';
       if ($('rt-accounts-list')) $('rt-accounts-list').innerHTML = '';
       if (stage) stage.classList.add('is-idle');
-      if (document.querySelector('#view-overview .route-dock')) document.querySelector('#view-overview .route-dock').classList.add('is-idle');
       state.rtDissolving = false;
       return;
     }
     if (state.rtDissolving) return;
     state.rtDissolving = true;
     const targets = [];
-    // 空闲时仅将 02、03 与下方记录粒子消散移除，保留精简后的 01 WorkBuddy 网关方块且外框高度固定不压缩
+    // 空闲时将网关方块、模型列与账号列全部粒子消散隐藏，外框保持每列 8 项固定高度不压缩；下方缓存框保留
+    if (hasGw) targets.push({ el: gwEl, mode: 'row', accent: '#6b9bd2', remove: false });
     mEls.forEach(el => targets.push({ el, mode: 'row', accent: '#6b9bd2', remove: true }));
     aEls.forEach(el => targets.push({ el, mode: 'row', accent: '#3fb97a', remove: true }));
-    fEls.forEach(el => targets.push({ el, mode: 'row', accent: '#6b9bd2', remove: true }));
 
     let pending = targets.length;
     const finishOne = (el, shouldRemove) => {
@@ -1401,12 +1417,9 @@
       if (pending <= 0) {
         if (!hasLiveRouting()) {
           state.rtDissolving = false;
-          if ($('rt-feed')) $('rt-feed').innerHTML = '';
           if ($('rt-models-list')) $('rt-models-list').innerHTML = '';
           if ($('rt-accounts-list')) $('rt-accounts-list').innerHTML = '';
           if ($('rt-stage')) $('rt-stage').classList.add('is-idle');
-          const dock = document.querySelector('#view-overview .route-dock');
-          if (dock) dock.classList.add('is-idle');
         }
       }
     };
@@ -1620,14 +1633,13 @@
       gwEl.style.webkitMaskImage = '';
     }
     if (stage) stage.classList.remove('is-idle');
-    if (dock) dock.classList.remove('is-idle');
     requestAnimationFrame(syncSvgViewBox);
   }
 
   function renderRoutingTopology() {
     const stage = $('rt-stage');
     if (!stage) return;
-    // 仅展示实际执行过的模型与账号（最多 4 项，固定空间防晃动，溢出或空闲时粒子消散）
+    // 仅展示实际执行过的模型与账号（每列最多 8 项，固定空间防晃动，空闲时整框内容实时消散）
     const rModels = state.rtModelIds
       .map(id => MODELS.find(x => x.id === id) || state.rtModelMeta.get(id))
       .filter(Boolean)
@@ -1646,7 +1658,6 @@
     stage.innerHTML = `
       <svg class="route-svg-layer" id="rt-svg"></svg>
       <div class="rt-col rt-col-gateway">
-        <div class="rt-col-label"><span>01 接入层</span></div>
         <div class="rt-col-list rt-gw-slot">
           <div class="rt-node" id="rt-gw">
             <div class="rt-gw-head">
@@ -1658,12 +1669,10 @@
       </div>
 
       <div class="rt-col rt-col-models">
-        <div class="rt-col-label"><span>02 模型分发</span></div>
         <div class="rt-col-list" id="rt-models-list">${rModels.map(makeRtModelNodeHtml).join('')}</div>
       </div>
 
       <div class="rt-col rt-col-accounts">
-        <div class="rt-col-label"><span>03 账号池</span></div>
         <div class="rt-col-list" id="rt-accounts-list">${rAccs.map(makeRtAccNodeHtml).join('')}</div>
       </div>
     `;
@@ -1804,11 +1813,14 @@
     `;
   }
 
-  const renderStreamRows = () => state.rtFeed.slice(0, 4).map(makeStreamRowHtml).join('');
+  const renderStreamRows = () => state.rtCache.length
+    ? state.rtCache.slice(0, MAX_RT_CACHE_ROWS).map(makeStreamRowHtml).join('')
+    : '<div class="stream-empty">暂无最近调用缓存</div>';
 
   function pushRoutingFeedRowAnimated(row) {
     const feed = $('rt-feed');
     if (!feed) return;
+    feed.querySelector('.stream-empty')?.remove();
     const prevRows = [...feed.querySelectorAll('.stream-row:not([data-eroding="1"])')];
     const firstTops = new Map(prevRows.map(el => [el, el.getBoundingClientRect().top]));
 
@@ -1844,9 +1856,9 @@
     }
 
     const activeRows = [...feed.querySelectorAll('.stream-row:not([data-eroding="1"])')];
-    if (activeRows.length > 4) {
+    if (activeRows.length > MAX_RT_CACHE_ROWS) {
       const accentMap = { s0: '#3fb97a', s1: '#d65a62', s2: '#e09145', s3: '#f0efe9', s5: '#6b9bd2' };
-      activeRows.slice(4).forEach(oldEl => {
+      activeRows.slice(MAX_RT_CACHE_ROWS).forEach(oldEl => {
         oldEl.dataset.eroding = '1';
         const color = accentMap[oldEl.dataset.tone] || '#6b9bd2';
         if (reducedMotion() || typeof disintegrateElement !== 'function') {
@@ -1875,7 +1887,11 @@
     const wasIdle = !hasLiveRouting() || !!$('rt-stage')?.classList.contains('is-idle');
     const row = formatRoutingRow(ev);
     state.rtFeed.unshift(row);
-    if (state.rtFeed.length > 4) state.rtFeed.length = 4;
+    if (state.rtFeed.length > MAX_RT_COL_ITEMS) state.rtFeed.length = MAX_RT_COL_ITEMS;
+    state.rtCache.unshift(row);
+    if (state.rtCache.length > MAX_RT_CACHE_ROWS) state.rtCache.length = MAX_RT_CACHE_ROWS;
+    state.rtCacheSig = state.rtCache.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
+    if ($('rt-cache-count')) $('rt-cache-count').textContent = `${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}`;
     clearTimeout(rtIdleTimer);
     rtIdleTimer = setTimeout(() => {
       if (state.rtActiveCount === 0) clearRoutingStageIfIdle();
@@ -1955,18 +1971,15 @@
           state.rtQps = Number(snap.qps || 0);
           if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
           if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
+          if (Array.isArray(snap.cached_recent)) {
+            syncRoutingCache(snap.cached_recent);
+          }
           if (Array.isArray(snap.recent)) {
             const liveEvs = filterFreshLiveRoutingEvents(snap.recent, state.rtActiveCount);
             if (!liveEvs.length && state.rtActiveCount === 0) {
               clearRoutingStageIfIdle();
             } else {
-              const liveRows = liveEvs.slice(0, 4).map(formatRoutingRow);
-              const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
-              if (nextFeedSig !== state.rtFeedSig) {
-                state.rtFeedSig = nextFeedSig;
-                state.rtFeed = liveRows;
-                if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
-              }
+              state.rtFeed = liveEvs.slice(0, MAX_RT_COL_ITEMS).map(formatRoutingRow);
               syncRoutingEntitiesFromEvents(liveEvs, true);
               syncRoutingIdleState();
             }
@@ -2081,7 +2094,10 @@
           </div>
         </div>
         <div class="route-stage-wrap"><div class="route-stage${hasLiveRouting() ? '' : ' is-idle'}" id="rt-stage"></div></div>
-        <div class="route-dock${hasLiveRouting() ? '' : ' is-idle'}"><div class="stream-feed" id="rt-feed">${renderStreamRows()}</div></div>
+        <div class="route-dock">
+          <div class="route-dock-head"><span>最近调用缓存</span><span class="mono" id="rt-cache-count">${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}</span></div>
+          <div class="stream-feed" id="rt-feed">${renderStreamRows()}</div>
+        </div>
       </section>
 
       <div class="ov-row-2">
@@ -2272,46 +2288,24 @@
     return { values, labels, axisLabels, hasHist, color };
   }
 
-  /* 统一双相方块切换引擎：
-     - 有重叠卡片（如「全部 → 需关注」「升序 ↔ 降序」「全部订阅 → 单机场」）：保留卡片 FLIP 实距滑行，新增卡片按同轴大位移滑入。
-     - 零重叠卡片（如「需关注 ↔ 正常」「赔钱机场 ↔ 一元机场」）：保留视口内旧卡片退出层，与新卡片同步跨容器宽双向滑行（无渐隐、无上跳、rAF 同步首帧防 92 节点掉帧）。 */
+  /* 统一单卡片方块滑移引擎：
+     - 无论是「全部 → 需关注」「升序 ↔ 降序」还是零重叠切换（「需关注 ↔ 正常」「赔钱机场 ↔ 一元机场」），
+       统一采用逐卡片独立 FLIP / 短距横向滑入（translate3d + 微错峰，绝无整页轮播与透明度闪烁）。 */
   function flipReorderGrid(hostEl, itemSelector, keyAttr, nextHtml, silent = false, slideDir = 0) {
     if (!hostEl) return;
-    const prevExit = hostEl.querySelector(':scope > .grid-exit-layer');
-    const clearExitArtifacts = () => {
-      hostEl.querySelectorAll(':scope > .grid-exit-layer').forEach(g => g.remove());
-      hostEl.style.minHeight = '';
-    };
-    if (!silent && hostEl._slideAnim) { try { hostEl._slideAnim.cancel(); } catch {} hostEl._slideAnim = null; }
     const token = (hostEl._flipToken = (hostEl._flipToken || 0) + 1);
     const dir = slideDir < 0 ? -1 : 1;
     const vpTop = -140;
     const vpBot = (window.innerHeight || 900) + 140;
-    const hostRect = hostEl.getBoundingClientRect();
-    const prevH = hostEl.offsetHeight;
     const oldEls = [...hostEl.querySelectorAll(`:scope > ${itemSelector}`)];
     const firstRects = new Map();
-    const oldVisible = [];
     oldEls.forEach(el => {
       const k = el.getAttribute(keyAttr);
-      const r = el.getBoundingClientRect();
-      if (k != null) firstRects.set(k, r);
-      if (r.width > 0 && r.height > 0 && r.bottom >= vpTop && r.top <= vpBot && oldVisible.length < 24) {
-        oldVisible.push({
-          k,
-          left: r.left - hostRect.left,
-          top: r.top - hostRect.top,
-          width: r.width,
-          height: r.height,
-          html: el.outerHTML
-        });
-      }
+      if (k != null) firstRects.set(k, el.getBoundingClientRect());
       if (el._flipAnim) { try { el._flipAnim.cancel(); } catch {} el._flipAnim = null; }
       el.style.transition = '';
       el.style.transform = '';
     });
-    if (prevExit) prevExit.remove();
-    hostEl.style.minHeight = '';
 
     const tpl = document.createElement('div');
     tpl.innerHTML = nextHtml;
@@ -2327,7 +2321,6 @@
     const oldMap = new Map(oldEls.map(el => [el.getAttribute(keyAttr), el]));
     const nextSet = new Set();
     const enteringSet = new Set();
-    let overlapCount = 0;
     nextNodes.forEach(nEl => {
       nEl.classList.remove('stagger', 'morph-item');
       const k = nEl.getAttribute(keyAttr);
@@ -2335,7 +2328,6 @@
       nextSet.add(k);
       const prev = oldMap.get(k);
       if (prev) {
-        overlapCount += 1;
         prev.classList.remove('stagger', 'morph-item');
         if (prev.className !== nEl.className) prev.className = nEl.className;
         if (prev.innerHTML !== nEl.innerHTML) prev.innerHTML = nEl.innerHTML;
@@ -2354,102 +2346,32 @@
     });
 
     const liveEls = [...hostEl.querySelectorAll(`:scope > ${itemSelector}`)];
-    const DUR = 360;
+    const DUR = 320;
     const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
-
-    // Disjoint switch (e.g. 需关注 ↔ 正常, 赔钱机场 ↔ 一元机场): synchronized full-width block slide
-    if (overlapCount === 0 && oldVisible.length > 0 && typeof hostEl.animate === 'function') {
-      const travel = Math.max(280, Math.round(hostRect.width + 24));
-      const nextH = hostEl.offsetHeight;
-      hostEl.style.minHeight = `${Math.max(prevH, nextH)}px`;
-
-      const exitLayer = document.createElement('div');
-      exitLayer.className = 'grid-exit-layer';
-      exitLayer.setAttribute('aria-hidden', 'true');
-      const exitClones = [];
-      oldVisible.forEach(m => {
-        const w = document.createElement('div');
-        w.innerHTML = m.html.trim();
-        const gEl = w.firstElementChild;
-        if (!gEl) return;
-        gEl.classList.remove('stagger', 'morph-item', 'is-hidden-node');
-        gEl.removeAttribute('id');
-        gEl.style.position = 'absolute';
-        gEl.style.left = `${m.left}px`;
-        gEl.style.top = `${m.top}px`;
-        gEl.style.width = `${m.width}px`;
-        gEl.style.height = `${m.height}px`;
-        gEl.style.margin = '0';
-        gEl.style.transform = 'translate3d(0, 0, 0)';
-        exitLayer.appendChild(gEl);
-        exitClones.push(gEl);
-      });
-      hostEl.appendChild(exitLayer);
-
-      // Single read pass for visible incoming cards (cap 24 so 92-node airports stay locked at 60fps)
-      const incoming = [];
-      for (let i = 0; i < liveEls.length && incoming.length < 24; i++) {
-        const el = liveEls[i];
-        const r = el.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && r.bottom >= vpTop && r.top <= vpBot) {
-          el.style.transform = `translate3d(${dir * travel}px, 0, 0)`;
-          incoming.push(el);
-        }
-      }
-      void hostEl.offsetHeight;
-
-      requestAnimationFrame(() => {
-        if (hostEl._flipToken !== token) return;
-        exitClones.forEach(gEl => {
-          gEl.animate(
-            [
-              { transform: 'translate3d(0, 0, 0)' },
-              { transform: `translate3d(${-dir * travel}px, 0, 0)` }
-            ],
-            { duration: DUR, easing: EASE, fill: 'forwards' }
-          );
-        });
-        incoming.forEach(el => {
-          const anim = el.animate(
-            [
-              { transform: `translate3d(${dir * travel}px, 0, 0)` },
-              { transform: 'translate3d(0, 0, 0)' }
-            ],
-            { duration: DUR, easing: EASE }
-          );
-          el._flipAnim = anim;
-          el.style.transform = '';
-          anim.onfinish = () => { if (el._flipAnim === anim) el._flipAnim = null; };
-          anim.oncancel = () => { if (el._flipAnim === anim) el._flipAnim = null; };
-        });
-        setTimeout(() => {
-          if (hostEl._flipToken === token && hostEl.isConnected) clearExitArtifacts();
-        }, DUR + 40);
-      });
-      return;
-    }
-
-    // Shared-element FLIP glide (single read pass, then animate all on rAF so opening frames never drop)
     const moves = [];
-    liveEls.forEach(el => {
-      if (typeof el.animate !== 'function') return;
+    let enterRank = 0;
+    for (let i = 0; i < liveEls.length && moves.length < 24; i++) {
+      const el = liveEls[i];
+      if (typeof el.animate !== 'function') continue;
       const k = el.getAttribute(keyAttr);
       const l = el.getBoundingClientRect();
-      if (l.width === 0 || l.height === 0) return;
-      if (l.bottom < vpTop || l.top > vpBot) return;
+      if (l.width === 0 || l.height === 0) continue;
+      if (l.bottom < vpTop || l.top > vpBot) continue;
       if (enteringSet.has(k)) {
-        const enterX = dir * Math.min(260, Math.max(150, Math.round(l.width * 0.68)));
-        moves.push({ el, dx: enterX, dy: 0 });
-        return;
+        const enterX = dir * Math.min(240, Math.max(120, Math.round(l.width * 0.68)));
+        const delay = Math.min(enterRank, 11) * 18;
+        enterRank += 1;
+        moves.push({ el, dx: enterX, dy: 0, delay });
+        continue;
       }
       const f = firstRects.get(k);
-      if (!f) return;
+      if (!f) continue;
       const dx = f.left - l.left;
       const dy = f.top - l.top;
       if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-        moves.push({ el, dx, dy });
+        moves.push({ el, dx, dy, delay: 0 });
       }
-    });
+    }
     if (!moves.length) return;
     moves.forEach(m => {
       m.el.style.transform = `translate3d(${m.dx.toFixed(1)}px, ${m.dy.toFixed(1)}px, 0)`;
@@ -2457,13 +2379,13 @@
     void hostEl.offsetHeight;
     requestAnimationFrame(() => {
       if (hostEl._flipToken !== token) return;
-      moves.forEach(({ el, dx, dy }) => {
+      moves.forEach(({ el, dx, dy, delay }) => {
         const anim = el.animate(
           [
             { transform: `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)` },
             { transform: 'translate3d(0, 0, 0)' }
           ],
-          { duration: DUR, easing: EASE }
+          { duration: DUR, delay, easing: EASE, fill: delay > 0 ? 'backwards' : 'none' }
         );
         el._flipAnim = anim;
         el.style.transform = '';
@@ -2629,7 +2551,7 @@
             recTime = new Date(dt.getTime() + 8 * 3600000).toISOString().slice(11, 16);
           }
         }
-        return { acc, time: s.time || '--:--', recTime, rawState: s.state, reason: s.reason || '', st: meta.label, tone: meta.tone, cat: meta.cat, cls: meta.cls, rank: meta.rank };
+        return { acc, time: s.time || '--:--', recTime, rawState: s.state, reason: s.reason || '', credits_delta: (s.credits_delta != null ? Number(s.credits_delta) : null), st: meta.label, tone: meta.tone, cat: meta.cat, cls: meta.cls, rank: meta.rank };
       });
     }
     return state.accounts.map(a => {
@@ -2642,7 +2564,7 @@
       else if (t.key === 'travel' && (t.waiting || []).includes(a.i)) rawState = 'waiting_claim';
       else if ((t.done || []).includes(a.i)) rawState = 'done';
       const meta = slotStatusMeta(rawState, t.key);
-      return { acc: a, time: '--:--', recTime: '', rawState, reason: '', st: meta.label, tone: meta.tone, cat: meta.cat, cls: meta.cls, rank: meta.rank };
+      return { acc: a, time: '--:--', recTime: '', rawState, reason: '', credits_delta: null, st: meta.label, tone: meta.tone, cat: meta.cat, cls: meta.cls, rank: meta.rank };
     });
   }
 
@@ -3895,7 +3817,7 @@
               <div class="set-card-head"><div><h3>配额保护与订阅</h3></div></div>
               <div class="form-grid">
                 <label class="field"><div class="field-label"><span class="tip-label" data-tip="当账号已知余额低于该阈值时自动标记为低额保护，优先暂停普通推理消耗。">低额退池阈值</span></div><div class="input-wrap"><input id="s-threshold" data-set-input="1" type="number" min="0" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.threshold}"></div></label>
-                <label class="field"><div class="field-label"><span class="tip-label" data-tip="后台自动拉取并同步所有已配置代理订阅节点列表的间隔小时数。">订阅刷新周期（小时）</span><small class="muted">自动同步</small></div><div class="input-wrap"><input id="s-refresh" data-set-input="1" type="number" min="1" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.refreshHours}"></div></label>
+                <label class="field"><div class="field-label"><span class="tip-label" data-tip="后台自动拉取并同步所有已配置代理订阅节点列表的间隔小时数。">订阅刷新周期（小时）</span></div><div class="input-wrap"><input id="s-refresh" data-set-input="1" type="number" min="1" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.refreshHours}"></div></label>
               </div>
             </section>
             <section class="panel set-card stagger" style="--i:1">
@@ -4825,10 +4747,11 @@
     return {
       count: allRows.length,
       html: allRows.map((r, k) => {
-        const bVal = Math.round(Number(r.acc?.today_bonus ?? r.acc?.bonus ?? 0));
         const isDone = r.cat === 'done';
-        const bonusText = isDone ? (bVal > 0 ? `+${fmt(bVal)}` : '0') : '—';
-        const bonusCls = !isDone ? ' is-dash' : (bVal > 0 ? ' is-pos' : '');
+        const hasTaskDelta = isDone && r.credits_delta !== null && r.credits_delta !== undefined && Number.isFinite(Number(r.credits_delta));
+        const bVal = hasTaskDelta ? Math.round(Number(r.credits_delta)) : 0;
+        const bonusText = hasTaskDelta ? (bVal > 0 ? `+${fmt(bVal)}` : '0') : '—';
+        const bonusCls = !hasTaskDelta ? ' is-dash' : (bVal > 0 ? ' is-pos' : '');
         const tipAttr = r.reason ? ` title="${esc(r.reason)}"` : '';
         const showTime = (isTravel && effMode === 'rec') ? (r.recTime || '—') : r.time;
         return `
@@ -5065,6 +4988,20 @@
       if (isNaN(dt.getTime())) return '—';
       return new Date(dt.getTime() + 8 * 3600000).toISOString().slice(5, 16).replace('T', ' ');
     };
+    const fmtSubRemaining = s => {
+      if (!s.url) return '本地';
+      const baseMs = s.next_refresh_at
+        ? Date.parse(s.next_refresh_at)
+        : (s.updated_at ? Date.parse(s.updated_at) + (s.refresh_hours || state.settings.refreshHours || 12) * 3600000 : NaN);
+      if (!Number.isFinite(baseMs)) return '—';
+      const diffSec = Math.floor((baseMs - Date.now()) / 1000);
+      if (diffSec <= 0) return '待刷新';
+      const h = Math.floor(diffSec / 3600);
+      const m = Math.floor((diffSec % 3600) / 60);
+      if (h > 0) return `${h}h ${m}m`;
+      if (m > 0) return `${m}m`;
+      return '<1m';
+    };
     const maskSubUrl = raw => {
       if (!raw) return '本地内容导入';
       try {
@@ -5103,7 +5040,7 @@
         <div class="sub-card-meta">
           <span>上次刷新<b class="mono">${fmtSubTime(s.updated_at)}</b></span>
           <span>下次刷新<b class="mono">${fmtSubTime(s.next_refresh_at)}</b></span>
-          <span>刷新周期<b class="mono">${s.refresh_hours || state.settings.refreshHours || 12} 小时</b></span>
+          <span>剩余时间<b class="mono" data-sub-remain="${esc(s.id)}">${fmtSubRemaining(s)}</b></span>
         </div>
         ${isEditing ? '' : `
           <div class="sub-card-actions">
@@ -7138,11 +7075,13 @@
     let settled = false;
     let authOk = false;
     let authErr = null;
+    let hydrateReq = null;
 
+    // 点击提交后立即发起后端密码校验（不等槽位翻转完毕）
     const loginReq = (async () => {
       if (window.WB_BRIDGE) {
         await window.WB_BRIDGE.login(val);
-        await hydrateFromRust();
+        hydrateReq = hydrateFromRust();
       }
     })().then(() => {
       settled = true;
@@ -7153,12 +7092,16 @@
       authErr = err;
     });
 
-    // Always flip slots 0 -> 4 sequentially while awaiting server verification (Rev-21 3D flip)
+    // 0 -> 4 依次翻转；倒数第三个（lastIdx - 2）翻转后延迟 0.25s 再翻倒数第二个（lastIdx - 1）
     for (let k = 0; k < lastIdx; k++) {
       if (token !== loginAnimToken) return;
       slots[k].classList.add('flipping', 'lit');
       setTimeout(() => slots[k]?.classList.remove('flipping'), 320);
-      await sleep(55);
+      if (k < lastIdx - 1) {
+        await sleep(k === lastIdx - 2 ? 250 : 55);
+      } else {
+        await sleep(55);
+      }
     }
     if (token !== loginAnimToken) return;
 
@@ -7174,7 +7117,10 @@
       loginInitialized = true;
       clearLoginLockTimer();
       $('login-pwd').value = '';
-      await sleep(180);
+      if (hydrateReq) {
+        try { await hydrateReq; } catch {}
+      }
+      await sleep(160);
       if (token !== loginAnimToken) return;
       if (state.page !== 'overview') navTo('overview');
       closeLogin(true);
@@ -7298,18 +7244,15 @@
         state.rtQps = Number(ov.routing.qps || 0);
         if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
         if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
+        if (Array.isArray(ov.routing.cached_recent)) {
+          syncRoutingCache(ov.routing.cached_recent);
+        }
         if (Array.isArray(ov.routing.recent)) {
           const liveEvs = filterFreshLiveRoutingEvents(ov.routing.recent, state.rtActiveCount);
           if (!liveEvs.length && state.rtActiveCount === 0) {
             clearRoutingStageIfIdle();
           } else {
-            const liveRows = liveEvs.slice(0, 4).map(formatRoutingRow);
-            const nextFeedSig = liveRows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
-            if (nextFeedSig !== state.rtFeedSig) {
-              state.rtFeedSig = nextFeedSig;
-              state.rtFeed = liveRows;
-              if ($('rt-feed')) $('rt-feed').innerHTML = renderStreamRows();
-            }
+            state.rtFeed = liveEvs.slice(0, MAX_RT_COL_ITEMS).map(formatRoutingRow);
             syncRoutingEntitiesFromEvents(liveEvs, state.page === 'overview' && state.ovTab === 'core');
             syncRoutingIdleState();
           }

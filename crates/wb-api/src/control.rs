@@ -38,8 +38,9 @@ use crate::{
     },
 };
 
-/// 实时路由活跃事件保留窗口（秒）：无活跃流且超过该时间未调用时视为空闲，绝不挂满历史账号。
-const MAX_CACHED_LIVE_ROUTES: usize = 4;
+/// 实时路由活跃事件保留窗口（秒）：无活跃流且超过该时间未调用时视为空闲，拓扑区实时清空；缓存区保留最近记录。
+const MAX_CACHED_LIVE_ROUTES: usize = 8;
+const MAX_ROUTING_CACHE_ROWS: usize = 6;
 const LIVE_ROUTE_TTL_SECS: i64 = 20;
 
 const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
@@ -125,12 +126,42 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn(meter_http_bytes_middleware))
 }
 
-/// 进程级 HTTP 字节计量中间件：按流式块精确累加本进程入站（RX）与出站（TX）字节，不缓冲 SSE/流式正文。
+/// 仅对真实推理网关入口计入进程网络速率，排除控制台轮询/SSE心跳/静态资源。
+fn should_meter_gateway_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/responses" | "/v1/responses" | "/v1/chat/completions" | "/v1/messages"
+    )
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::should_meter_gateway_path;
+
+    #[test]
+    fn meters_only_inference_gateway_paths() {
+        assert!(should_meter_gateway_path("/v1/chat/completions"));
+        assert!(should_meter_gateway_path("/v1/responses"));
+        assert!(should_meter_gateway_path("/responses"));
+        assert!(should_meter_gateway_path("/v1/messages"));
+        assert!(!should_meter_gateway_path("/panel/api/overview"));
+        assert!(!should_meter_gateway_path("/panel/api/telemetry"));
+        assert!(!should_meter_gateway_path("/panel/api/events/routing"));
+        assert!(!should_meter_gateway_path("/api/v2/overview"));
+        assert!(!should_meter_gateway_path("/healthz"));
+        assert!(!should_meter_gateway_path("/js/console-21.js"));
+    }
+}
+
+/// 进程级 HTTP 字节计量中间件：按流式块精确累加本进程推理网关入站（RX）与出站（TX）字节，不缓冲 SSE/流式正文。
 pub(crate) async fn meter_http_bytes_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     use futures::StreamExt as _;
+    if !should_meter_gateway_path(req.uri().path()) {
+        return next.run(req).await;
+    }
     let req_hdr_bytes: u64 = (req.method().as_str().len() + req.uri().to_string().len() + 12) as u64
         + req
             .headers()
@@ -484,6 +515,13 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .take(MAX_CACHED_LIVE_ROUTES)
         .cloned()
         .collect();
+    let cached_routes: Vec<_> = rt
+        .data
+        .recent_routing_events
+        .iter()
+        .take(MAX_ROUTING_CACHE_ROWS)
+        .cloned()
+        .collect();
     let accounts = rt.data.accounts.clone();
     let total_accounts = accounts.len();
     let accounts_json: Vec<Value> = accounts
@@ -606,6 +644,7 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
             "active_streams": rt.active_streams,
             "qps": qps,
             "recent": recent_routes,
+            "cached_recent": cached_routes,
         },
         "usage": {
             "24H": usage_24h,
@@ -2716,6 +2755,7 @@ async fn run_maintenance(
         }
         for key in &target_keys {
             let mut outcome_map: HashMap<String, &'static str> = HashMap::new();
+            let mut delta_map: HashMap<String, i64> = HashMap::new();
             let mut executed_ok = 0usize;
             let mut failed_cnt = 0usize;
             let mut skipped_cnt = 0usize;
@@ -2760,6 +2800,7 @@ async fn run_maintenance(
                         "waiting_claim"
                     } else {
                         executed_ok += 1;
+                        delta_map.insert(acc.uid.clone(), outcome.credits_delta.max(0));
                         "done"
                     };
                     outcome_map.insert(acc.uid.clone(), next_slot_state);
@@ -2784,6 +2825,13 @@ async fn run_maintenance(
                     }
                     if let Some(&st) = outcome_map.get(&slot.uid) {
                         slot.state = st.into();
+                        if st == "done" {
+                            if let Some(&d) = delta_map.get(&slot.uid) {
+                                slot.credits_delta = Some(slot.credits_delta.unwrap_or(0).max(d));
+                            }
+                        } else {
+                            slot.credits_delta = None;
+                        }
                         if st == "waiting_claim" && task.key == "travel" && slot.second_at.is_none() {
                             slot.second_at = Some(now + chrono::Duration::hours(8));
                         }
@@ -4198,10 +4246,18 @@ async fn get_routing_recent(State(state): State<Arc<AppState>>, headers: HeaderM
         .take(MAX_CACHED_LIVE_ROUTES)
         .cloned()
         .collect();
+    let cached_recent: Vec<_> = rt
+        .data
+        .recent_routing_events
+        .iter()
+        .take(MAX_ROUTING_CACHE_ROWS)
+        .cloned()
+        .collect();
     Json(json!({
         "active_streams": active_streams,
         "qps": qps,
         "recent": recent,
+        "cached_recent": cached_recent,
     }))
     .into_response()
 }
@@ -4468,10 +4524,18 @@ async fn routing_events_sse(
             .take(MAX_CACHED_LIVE_ROUTES)
             .cloned()
             .collect();
+        let cached_recent: Vec<_> = rt
+            .data
+            .recent_routing_events
+            .iter()
+            .take(MAX_ROUTING_CACHE_ROWS)
+            .cloned()
+            .collect();
         json!({
             "active_streams": active_streams,
             "qps": qps,
             "recent": recent,
+            "cached_recent": cached_recent,
         })
         .to_string()
     };
