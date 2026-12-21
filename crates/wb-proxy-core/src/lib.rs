@@ -156,11 +156,20 @@ pub(crate) async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> io::Res
         return Ok(tcp);
     }
 
+    struct AbortHandles(Vec<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortHandles {
+        fn drop(&mut self) {
+            for h in self.0.drain(..) {
+                h.abort();
+            }
+        }
+    }
+
     let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<TcpStream>>(addrs.len());
-    let mut handles = Vec::with_capacity(addrs.len());
+    let mut handles = AbortHandles(Vec::with_capacity(addrs.len()));
     for (idx, addr) in addrs.into_iter().enumerate() {
         let tx = tx.clone();
-        handles.push(tokio::spawn(async move {
+        handles.0.push(tokio::spawn(async move {
             if idx > 0 {
                 tokio::time::sleep(Duration::from_millis((idx as u64) * 200)).await;
             }
@@ -173,9 +182,7 @@ pub(crate) async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> io::Res
     while let Some(res) = rx.recv().await {
         match res {
             Ok(tcp) => {
-                for h in handles {
-                    h.abort();
-                }
+                drop(handles);
                 let _ = tcp.set_nodelay(true);
                 return Ok(tcp);
             }

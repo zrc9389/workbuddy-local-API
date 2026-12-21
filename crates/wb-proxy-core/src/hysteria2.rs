@@ -185,13 +185,13 @@ pub async fn dial_hysteria2(
     let sni_owned = sni.to_string();
     let obfs_is_salamander = obfs_name.is_some_and(|o| o.eq_ignore_ascii_case("salamander"));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<(quinn::Endpoint, quinn::Connection)>>(pairs.len().max(1));
-    let mut handles = Vec::with_capacity(pairs.len());
+    let mut handles: Vec<AbortOnDropHandle<()>> = Vec::with_capacity(pairs.len());
     for (idx, remote_addr) in pairs.into_iter().enumerate() {
         let tx = tx.clone();
         let client_cfg = client_cfg.clone();
         let sni_owned = sni_owned.clone();
         let obfs_pass = obfs_pass.clone();
-        handles.push(tokio::spawn(async move {
+        handles.push(AbortOnDropHandle::new(tokio::spawn(async move {
             if idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 220)).await;
             }
@@ -236,7 +236,7 @@ pub async fn dial_hysteria2(
             }
             .await;
             let _ = tx.send(res).await;
-        }));
+        })));
     }
     drop(tx);
     let mut last_err: Option<io::Error> = None;
@@ -244,9 +244,7 @@ pub async fn dial_hysteria2(
     while let Some(res) = rx.recv().await {
         match res {
             Ok(pair) => {
-                for h in handles {
-                    h.abort();
-                }
+                drop(handles);
                 connected = Some(pair);
                 break;
             }

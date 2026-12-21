@@ -1131,8 +1131,8 @@ async fn handle_inference(
             drop(guard);
             let http_code = match status_opt {
                 Some(400) => StatusCode::BAD_REQUEST,
-                Some(401) => StatusCode::UNAUTHORIZED,
-                Some(403) => StatusCode::FORBIDDEN,
+                // 上游池内单账号 401/403 绝不透传为网关鉴权失败，防止外层 CPA 误熔断整个渠道（auth_unavailable）
+                Some(401) | Some(403) => StatusCode::BAD_GATEWAY,
                 Some(404) => StatusCode::NOT_FOUND,
                 Some(429) => StatusCode::TOO_MANY_REQUESTS,
                 _ => StatusCode::BAD_GATEWAY,
@@ -1898,8 +1898,8 @@ async fn handle_inference(
                 drop(guard);
                 let http_code = match status_opt {
                     Some(400) => StatusCode::BAD_REQUEST,
-                    Some(401) => StatusCode::UNAUTHORIZED,
-                    Some(403) => StatusCode::FORBIDDEN,
+                    // 上游池内单账号 401/403 绝不透传为网关鉴权失败，防止外层 CPA 误熔断整个渠道（auth_unavailable）
+                    Some(401) | Some(403) => StatusCode::BAD_GATEWAY,
                     Some(404) => StatusCode::NOT_FOUND,
                     Some(429) => StatusCode::TOO_MANY_REQUESTS,
                     _ => StatusCode::BAD_GATEWAY,
