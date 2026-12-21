@@ -5099,11 +5099,29 @@
     });
   }
 
+  function buildLogPayload(e) {
+    return JSON.stringify({
+      log_id: e.id,
+      time: e.time,
+      category: e.type,
+      status: e.status,
+      level: e.level || (e.tone === 's1' ? 'ERROR' : e.tone === 's2' ? 'WARN' : 'INFO'),
+      message: e.msg || '',
+      detail: e.detail || '',
+      meta: Object.fromEntries(e.extra || []),
+      auth_header: '***MASKED***'
+    }, null, 2);
+  }
+
   function openLogDrawer(idx) {
     const e = LOGS[idx];
     if (!e) return;
     const isDailyPinned = !!(e.pinned || String(e.id || '').startsWith('auto-daily-'));
-    const payload = JSON.stringify({ log_id: e.id, time: e.time, category: e.type, status: e.status, detail: e.detail, meta: Object.fromEntries(e.extra || []), auth_header: '***MASKED***' }, null, 2);
+    const payload = buildLogPayload(e);
+    const copyFoot = `
+      <button class="btn btn-sm" data-action="copy-str" data-str="${esc(e.id)}">复制日志 ID</button>
+      <button class="btn-primary btn-sm" data-action="copy-json" data-log-id-copy="${esc(e.id)}" data-log-idx-copy="${idx}">复制 JSON</button>
+    `;
 
     if (isDailyPinned) {
       const meta = parseDailyExtraMap(e);
@@ -5184,10 +5202,10 @@
 
       openDrawer(`每日任务汇总 · ${dayStr || '置顶'}`, `
         <div class="drawer-stats">
-          <div class="d-stat"><span>更新于</span><b>${esc(String(e.time || '—').slice(6))}</b></div>
+          <div class="d-stat is-time"><span>更新于</span><b>${esc(String(e.time || '—').slice(6))}</b></div>
           <div class="d-stat"><span>累计完成</span><b class="green">${okN}</b></div>
           <div class="d-stat"><span>跳过 / 报错</span><b><em class="amber" style="font-style:normal">${skipN}</em> <em style="font-style:normal;color:var(--ink)">/</em> <em class="${failN > 0 ? 'red' : 'muted'}" style="font-style:normal">${failN}</em></b></div>
-          <div class="d-stat"><span>今日收益</span><b class="${bonusPos ? 'green' : 'muted'}">${esc(bonusStr)}</b></div>
+          <div class="d-stat"><span>${isToday ? '今日收益' : '当日收益'}</span><b class="${bonusPos ? 'green' : 'muted'}">${esc(bonusStr)}</b></div>
         </div>
         ${noticeParts.length ? `<div class="lp-note-bar">${noticeParts.join('<span class="dim">·</span>')}</div>` : ''}
         <div class="d-card">
@@ -5198,19 +5216,19 @@
           <div class="lp-task-list">${tasksHtml}</div>
         </div>
         <details class="d-card d-json-fold">
-          <summary class="d-card-head" style="margin-bottom:0;cursor:pointer"><span>原始 JSON 数据</span><span class="mono muted">点击展开</span></summary>
+          <summary class="d-card-head" style="margin-bottom:0;cursor:pointer"><span>原始脱敏 JSON</span><span class="mono muted">点击展开</span></summary>
           <pre class="d-json" style="margin-top:10px">${esc(payload)}</pre>
         </details>
       `, {
-        avatar: '汇',
         pill: pill(e.status, e.tone),
-        foot: `
-          <button class="btn btn-sm" data-action="copy-str" data-str="${esc(e.id)}">复制 ID</button>
-          <button class="btn-primary btn-sm" data-action="copy-json" data-log-idx-copy="${idx}">复制 JSON</button>
-        `
+        foot: copyFoot
       });
       return;
     }
+
+    const rawDetail = String(e.detail || '').trim();
+    const showDetail = rawDetail && rawDetail !== e.msg && rawDetail !== '仅记录实际发生变更的配置项。';
+    const extraRows = (e.extra || []).map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('');
 
     openDrawer(`日志 · ${e.id}`, `
       <div class="drawer-stats is-log-meta">
@@ -5220,21 +5238,18 @@
         <div class="d-stat"><span>级别</span><b>${esc(e.level || (e.tone === 's1' ? 'ERROR' : e.tone === 's2' ? 'WARN' : 'INFO'))}</b></div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>事件摘要与属性</span></div>
-        <div class="d-notice" style="margin:0 0 12px"><pre class="log-detail-pre">${esc(e.detail)}</pre></div>
-        ${(e.extra || []).map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}
+        <div class="d-card-head"><span>事件内容</span></div>
+        <div class="log-msg-hero ${esc(e.tone || 's0')}">${esc(e.msg || '—')}</div>
+        ${showDetail ? `<div class="d-notice" style="margin:0 0 ${extraRows ? '10px' : '0'}"><pre class="log-detail-pre">${esc(rawDetail)}</pre></div>` : ''}
+        ${extraRows ? `<div class="log-kv-list">${extraRows}</div>` : ''}
       </div>
-      <div class="d-card">
-        <div class="d-card-head"><span>脱敏 JSON Payload</span><span class="mono muted">只读</span></div>
-        <pre class="d-json">${esc(payload)}</pre>
-      </div>
+      <details class="d-card d-json-fold">
+        <summary class="d-card-head" style="margin-bottom:0;cursor:pointer"><span>原始脱敏 JSON</span><span class="mono muted">点击展开</span></summary>
+        <pre class="d-json" style="margin-top:10px">${esc(payload)}</pre>
+      </details>
     `, {
-      avatar: esc(e.type.slice(0, 1)),
       pill: pill(e.status, e.tone),
-      foot: `
-        <button class="btn btn-sm" data-action="copy-str" data-str="${esc(e.id)}">复制日志 ID</button>
-        <button class="btn-primary btn-sm" data-action="copy-json" data-log-idx-copy="${idx}">复制 JSON</button>
-      `
+      foot: copyFoot
     });
   }
 
@@ -6528,8 +6543,9 @@
       else if (act === 'copy-sha') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(actEl.dataset.sha || '').then(() => sonner('已复制 SHA-256 校验值')).catch(() => sonner('已复制校验值')); }
       else if (act === 'copy-str') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(actEl.dataset.str || '').then(() => sonner('已复制到剪贴板')).catch(() => sonner('已复制')); }
       else if (act === 'copy-json') {
-        const lg = LOGS[+actEl.dataset.logIdxCopy];
-        const payload = lg ? JSON.stringify({ log_id: lg.id, time: lg.time, category: lg.type, status: lg.status, detail: lg.detail, meta: Object.fromEntries(lg.extra), auth_header: '***MASKED***' }, null, 2) : '';
+        const lid = actEl.dataset.logIdCopy;
+        const lg = (lid ? LOGS.find(x => x.id === lid) : null) || LOGS[+actEl.dataset.logIdxCopy];
+        const payload = lg ? buildLogPayload(lg) : '';
         burstSparks(e.clientX, e.clientY);
         navigator.clipboard?.writeText(payload).then(() => sonner('已复制脱敏 JSON')).catch(() => sonner('已复制 JSON'));
       }
