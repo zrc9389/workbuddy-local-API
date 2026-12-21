@@ -317,6 +317,8 @@ struct IngestedRequest {
     has_tools: bool,
     inline_body: Option<Vec<u8>>,
     parsed_json: Option<Value>,
+    derived_session: Option<String>,
+    previous_response_id: Option<String>,
     spool_guard: SpoolFileGuard,
 }
 
@@ -460,10 +462,15 @@ async fn handle_inference(
     let mut responses_prev_session: Option<String> = None;
     if protocol == GatewayProtocol::Responses {
         if let Some(pid) = ingested
-            .parsed_json
-            .as_ref()
-            .and_then(|v| v.get("previous_response_id"))
-            .and_then(Value::as_str)
+            .previous_response_id
+            .as_deref()
+            .or_else(|| {
+                ingested
+                    .parsed_json
+                    .as_ref()
+                    .and_then(|v| v.get("previous_response_id"))
+                    .and_then(Value::as_str)
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -481,18 +488,21 @@ async fn handle_inference(
         }
     }
     let derived_session = if explicit_session_hint.is_none() {
-        responses_prev_session.clone().or_else(|| {
-            ingested
-                .parsed_json
-                .as_ref()
-                .and_then(extract_body_session_key)
-                .or_else(|| {
-                    ingested
-                        .inline_body
-                        .as_deref()
-                        .and_then(extract_body_session_key_bytes)
-                })
-        })
+        responses_prev_session
+            .clone()
+            .or_else(|| ingested.derived_session.clone())
+            .or_else(|| {
+                ingested
+                    .parsed_json
+                    .as_ref()
+                    .and_then(extract_body_session_key)
+                    .or_else(|| {
+                        ingested
+                            .inline_body
+                            .as_deref()
+                            .and_then(extract_body_session_key_bytes)
+                    })
+            })
     } else {
         None
     };
@@ -716,7 +726,7 @@ async fn handle_inference(
         };
         let auto_repair_ctx = true;
         let mut first_parsed = ingested.parsed_json.take();
-        let responses_base_msgs = if protocol == GatewayProtocol::Responses {
+        let mut responses_base_msgs = if protocol == GatewayProtocol::Responses {
             first_parsed
                 .as_ref()
                 .map(|v| build_responses_messages(&state, v, now))
@@ -785,6 +795,39 @@ async fn handle_inference(
                 attempt_caps.force_strip_thinking = true;
             }
             let (upstream_body, shape_summary) = if let Some(mut v) = first_parsed.take() {
+                if protocol == GatewayProtocol::Responses && responses_base_msgs.is_none() {
+                    responses_base_msgs = Some(build_responses_messages(&state, &v, now));
+                }
+                let res = prepare_upstream_body_from_value(
+                    &state,
+                    protocol,
+                    &mut v,
+                    sanitize_fp,
+                    fallback_11128_used,
+                    &active_acc.uid,
+                    conv_seed,
+                    step_index,
+                    prev_msg_id.as_deref(),
+                    catalog_max_out,
+                    realm_key,
+                    &attempt_caps,
+                    false,
+                    auto_repair_ctx,
+                    now,
+                );
+                drop(v);
+                res
+            } else if ingested.spilled_to_disk {
+                let mut v = match load_ingested_json(&ingested).await {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        drop(guard);
+                        return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
+                    }
+                };
+                if protocol == GatewayProtocol::Responses && responses_base_msgs.is_none() {
+                    responses_base_msgs = Some(build_responses_messages(&state, &v, now));
+                }
                 let res = prepare_upstream_body_from_value(
                     &state,
                     protocol,
@@ -939,6 +982,7 @@ async fn handle_inference(
                             "upstream 11128/channel block triggered system-to-user fallback retry"
                         );
                         fallback_11128_used = true;
+                        emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                         continue;
                     }
                     // 11150 / 11133 思考档位参数拒收：同号剥离思考字段静默重试一次并写入 6h 降级缓存
@@ -956,6 +1000,7 @@ async fn handle_inference(
                         );
                         thinking_strip_retry_used = true;
                         cache_thinking_strip(&state, &canon_model_key, now);
+                        emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                         continue;
                     }
                     // 401 按需续期重放：per-UID singleflight 防并发刷新冲突；临时网络失败不计入 session_dead_streak
@@ -978,6 +1023,7 @@ async fn handle_inference(
                             {
                                 Ok(Some(_)) => {
                                     tracing::info!(uid = %active_acc.uid, "refreshed token on 401 (singleflight) and replaying streaming request");
+                                    emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                                     continue;
                                 }
                                 Err((is_transient, _)) => transient_refresh_err = is_transient,
@@ -1047,27 +1093,30 @@ async fn handle_inference(
                 last_err.unwrap_or((Some(502), "上游推理请求失败".into()));
             let ttft_ms = started.elapsed().as_millis().max(1) as u64;
             let fail_now = Utc::now();
-            let qps_now = state.runtime.write().current_qps(fail_now);
-            let ev = RoutingEvent {
-                time: fail_now,
-                protocol: protocol.display_name().into(),
-                model: canon_model_key.clone(),
-                uid: active_acc.uid,
-                account: active_acc.name,
-                node_id: active_acc.node_id,
-                node: active_acc.node_name,
-                ttft_ms,
-                status: status_opt.unwrap_or(502),
-                active: active_count.saturating_sub(1),
-                qps: qps_now,
-                failover_from,
-                live: true,
-                phase: "result".into(),
-            };
-            {
+            let (ev, qps_now) = {
                 let mut rt = state.runtime.write();
+                let qps_now = rt.current_qps(fail_now);
+                let live_active = rt.active_streams.saturating_sub(1);
+                let ev = RoutingEvent {
+                    time: fail_now,
+                    protocol: protocol.display_name().into(),
+                    model: canon_model_key.clone(),
+                    uid: active_acc.uid,
+                    account: active_acc.name,
+                    node_id: active_acc.node_id,
+                    node: active_acc.node_name,
+                    ttft_ms,
+                    status: status_opt.unwrap_or(502),
+                    active: live_active,
+                    qps: qps_now,
+                    failover_from,
+                    live: true,
+                    phase: "result".into(),
+                };
                 rt.record_routing_event(ev.clone(), true);
-            }
+                (ev, qps_now)
+            };
+            let _ = qps_now;
             if state.routing_tx.receiver_count() > 0 {
                 let _ = state.routing_tx.send(ev);
             }
@@ -1256,24 +1305,29 @@ async fn handle_inference(
             let done_now = Utc::now();
             if let Some((st_opt, err_msg)) = mid_stream_err {
                 record_gateway_failure(&state_bg, &acc.uid, &canon_bg, done_now, st_opt, &err_msg);
-                let qps_now = state_bg.runtime.write().current_qps(done_now);
-                let ev = RoutingEvent {
-                    time: done_now,
-                    protocol: protocol.display_name().into(),
-                    model: canon_bg,
-                    uid: acc.uid,
-                    account: acc.name,
-                    node_id: acc.node_id,
-                    node: acc.node_name,
-                    ttft_ms,
-                    status: st_opt.unwrap_or(502),
-                    active: active_count.saturating_sub(1),
-                    qps: qps_now,
-                    failover_from,
-                    live: true,
-                    phase: "result".into(),
+                let ev = {
+                    let mut rt = state_bg.runtime.write();
+                    let qps_now = rt.current_qps(done_now);
+                    let live_active = rt.active_streams.saturating_sub(1);
+                    let ev = RoutingEvent {
+                        time: done_now,
+                        protocol: protocol.display_name().into(),
+                        model: canon_bg,
+                        uid: acc.uid,
+                        account: acc.name,
+                        node_id: acc.node_id,
+                        node: acc.node_name,
+                        ttft_ms,
+                        status: st_opt.unwrap_or(502),
+                        active: live_active,
+                        qps: qps_now,
+                        failover_from,
+                        live: true,
+                        phase: "result".into(),
+                    };
+                    rt.record_routing_event(ev.clone(), true);
+                    ev
                 };
-                state_bg.runtime.write().record_routing_event(ev.clone(), true);
                 if state_bg.routing_tx.receiver_count() > 0 {
                     let _ = state_bg.routing_tx.send(ev);
                 }
@@ -1284,7 +1338,8 @@ async fn handle_inference(
             }
 
             if !client_alive {
-                // 客户端已断开：不记 200 OK 计费，不保存残缺的 /v1/responses 对话快照
+                // 客户端已断开：不记 200 OK 计费、不保存残缺快照，但通知实时路由释放该账号在途状态
+                emit_routing_release(&state_bg, protocol, &canon_bg, &acc, true);
                 drop(guard);
                 drop(ingested);
                 return;
@@ -1470,6 +1525,39 @@ async fn handle_inference(
                 attempt_caps.force_strip_thinking = true;
             }
             let (upstream_body, shape_summary) = if let Some(mut v) = first_parsed.take() {
+                if protocol == GatewayProtocol::Responses && responses_base_msgs_nonstream_holder.is_none() {
+                    responses_base_msgs_nonstream_holder = Some(build_responses_messages(&state, &v, now));
+                }
+                let res = prepare_upstream_body_from_value(
+                    &state,
+                    protocol,
+                    &mut v,
+                    sanitize_fp,
+                    fallback_11128_used,
+                    &active_acc.uid,
+                    conv_seed,
+                    step_index,
+                    prev_msg_id.as_deref(),
+                    catalog_max_out,
+                    realm_key,
+                    &attempt_caps,
+                    starved_rescue_used,
+                    auto_repair_ctx,
+                    now,
+                );
+                drop(v);
+                res
+            } else if ingested.spilled_to_disk {
+                let mut v = match load_ingested_json(&ingested).await {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        drop(guard);
+                        return error_resp(StatusCode::INTERNAL_SERVER_ERROR, "spool_read_failed", &msg);
+                    }
+                };
+                if protocol == GatewayProtocol::Responses && responses_base_msgs_nonstream_holder.is_none() {
+                    responses_base_msgs_nonstream_holder = Some(build_responses_messages(&state, &v, now));
+                }
                 let res = prepare_upstream_body_from_value(
                     &state,
                     protocol,
@@ -1616,6 +1704,7 @@ async fn handle_inference(
                                 "non-stream thinking starved (empty content); retrying with thinking disabled"
                             );
                             starved_rescue_used = true;
+                            emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                             continue;
                         }
                     }
@@ -1640,6 +1729,7 @@ async fn handle_inference(
                             "upstream 11128/channel block triggered system-to-user fallback retry"
                         );
                         fallback_11128_used = true;
+                        emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                         continue;
                     }
                     if is_thinking_param_rejected_400(status_opt, &err_str)
@@ -1656,6 +1746,7 @@ async fn handle_inference(
                         );
                         thinking_strip_retry_used = true;
                         cache_thinking_strip(&state, &canon_model_key, now);
+                        emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                         continue;
                     }
                     let mut transient_refresh_err = false;
@@ -1677,6 +1768,7 @@ async fn handle_inference(
                             {
                                 Ok(Some(_)) => {
                                     tracing::info!(uid = %active_acc.uid, "refreshed token on 401 (singleflight) and replaying non-stream request");
+                                    emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                                     continue;
                                 }
                                 Err((is_transient, _)) => transient_refresh_err = is_transient,
@@ -1762,27 +1854,29 @@ async fn handle_inference(
                     .unwrap_or((Some(502), "上游推理请求失败".into()));
                 let ttft_ms = started.elapsed().as_millis().max(1) as u64;
                 let fail_now = Utc::now();
-                let qps_now = state.runtime.write().current_qps(fail_now);
-                let ev = RoutingEvent {
-                    time: fail_now,
-                    protocol: protocol.display_name().into(),
-                    model: canon_model_key.clone(),
-                    uid: active_acc.uid,
-                    account: active_acc.name,
-                    node_id: active_acc.node_id,
-                    node: active_acc.node_name,
-                    ttft_ms,
-                    status: status_opt.unwrap_or(502),
-                    active: active_count.saturating_sub(1),
-                    qps: qps_now,
-                    failover_from,
-                    live: true,
-                    phase: "result".into(),
-                };
-                {
+                let ev = {
                     let mut rt = state.runtime.write();
+                    let qps_now = rt.current_qps(fail_now);
+                    let live_active = rt.active_streams.saturating_sub(1);
+                    let ev = RoutingEvent {
+                        time: fail_now,
+                        protocol: protocol.display_name().into(),
+                        model: canon_model_key.clone(),
+                        uid: active_acc.uid,
+                        account: active_acc.name,
+                        node_id: active_acc.node_id,
+                        node: active_acc.node_name,
+                        ttft_ms,
+                        status: status_opt.unwrap_or(502),
+                        active: live_active,
+                        qps: qps_now,
+                        failover_from,
+                        live: true,
+                        phase: "result".into(),
+                    };
                     rt.record_routing_event(ev.clone(), true);
-                }
+                    ev
+                };
                 if state.routing_tx.receiver_count() > 0 {
                     let _ = state.routing_tx.send(ev);
                 }
@@ -2058,6 +2152,8 @@ async fn ingest_streaming_body(
     let _ = spill_guard.0.take();
     let mut temp_final_guard = TempFileGuard(final_temp_path.clone());
     let mut parsed_json: Option<Value> = None;
+    let mut derived_session_meta: Option<String> = None;
+    let mut previous_response_id_meta: Option<String> = None;
     let (model, stream_flag, tools_flag) = if final_temp_path.is_none() {
         if inline_buf.is_empty() {
             return Err((
@@ -2081,6 +2177,13 @@ async fn ingest_streaming_body(
             )
         })?;
         let meta = extract_meta_from_value(&v, has_tools);
+        previous_response_id_meta = v
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        derived_session_meta = extract_body_session_key(&v);
         if !state.local_gateway_echo {
             parsed_json = Some(v);
         }
@@ -2088,38 +2191,55 @@ async fn ingest_streaming_body(
     } else {
         let mut parsed_meta = None;
         if let Some(ref p) = final_temp_path {
-            let bytes = tokio::fs::read(p).await.map_err(|e| {
+            // 流式反序列化（不额外分配整份 raw Vec<u8>），提取元数据后立即释放 DOM 并零拷贝 move 入 spool
+            let p_read = p.clone();
+            let v = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, &'static str, String)> {
+                let file = std::fs::File::open(&p_read).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "spool_read_failed",
+                        format!("打开落盘请求体失败: {e}"),
+                    )
+                })?;
+                let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+                serde_json::from_reader::<_, Value>(reader).map_err(|e| {
+                    let msg = e.to_string();
+                    let is_utf8 = msg.contains("UTF-8") || msg.contains("utf-8");
+                    (
+                        StatusCode::BAD_REQUEST,
+                        if is_utf8 { "invalid_utf8" } else { "invalid_json" },
+                        if is_utf8 {
+                            "请求体包含非法 UTF-8 字节序列".into()
+                        } else {
+                            format!("请求体 JSON 格式错误: {e}")
+                        },
+                    )
+                })
+            })
+            .await
+            .map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "spool_read_failed",
-                    format!("读取落盘请求体失败: {e}"),
+                    format!("解析落盘请求体任务异常: {e}"),
                 )
-            })?;
-            if std::str::from_utf8(&bytes).is_err() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid_utf8",
-                    "请求体包含非法 UTF-8 字节序列".into(),
-                ));
-            }
-            // 大请求（> 256KB）只做一次完整 JSON 解析，并在入队完成后立即释放 bytes 缓冲
-            let v = serde_json::from_slice::<Value>(&bytes).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "invalid_json",
-                    format!("请求体 JSON 格式错误: {e}"),
-                )
-            })?;
+            })??;
             parsed_meta = Some(extract_meta_from_value(&v, has_tools));
-            if !state.local_gateway_echo {
-                parsed_json = Some(v);
+            previous_response_id_meta = v
+                .get("previous_response_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            derived_session_meta = extract_body_session_key(&v);
+            drop(v);
+            if total_bytes >= 256 * 1024 {
+                crate::state::trigger_heap_trim();
             }
-            if let Ok(id) = state.spool.enqueue(&bytes) {
+            if let Ok(id) = state.spool.enqueue_file(p) {
                 durable_spool_id = Some(id);
-                let _ = std::fs::remove_file(p);
                 final_temp_path = None;
             }
-            drop(bytes);
         }
         parsed_meta.unwrap_or_else(|| extract_preview_fields(&preview_buf, has_tools))
     };
@@ -2137,6 +2257,8 @@ async fn ingest_streaming_body(
             None
         },
         parsed_json,
+        derived_session: derived_session_meta,
+        previous_response_id: previous_response_id_meta,
         spool_guard: SpoolFileGuard {
             spool_id: durable_spool_id,
             spool: durable_spool_id.map(|_| state.spool.clone()),
@@ -2144,6 +2266,29 @@ async fn ingest_streaming_body(
             path: temp_final_guard.0.take(),
         },
     })
+}
+
+async fn load_ingested_json(ingested: &IngestedRequest) -> Result<Value, String> {
+    let path = if let (Some(id), Some(sp)) = (ingested.spool_guard.spool_id, ingested.spool_guard.spool.as_ref()) {
+        sp.payload_path(id)
+            .map_err(|e| format!("定位持久化落盘文件失败: {e}"))?
+    } else if let Some(ref p) = ingested.spool_guard.path {
+        p.clone()
+    } else if let Some(ref buf) = ingested.inline_body {
+        return serde_json::from_slice::<Value>(buf)
+            .map_err(|e| format!("解析内存请求体 JSON 失败: {e}"));
+    } else {
+        return Err("未找到请求体内容".into());
+    };
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path)
+            .map_err(|e| format!("打开大请求落盘文件失败: {e}"))?;
+        let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        serde_json::from_reader::<_, Value>(reader)
+            .map_err(|e| format!("解析大请求落盘 JSON 失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("读取大请求落盘任务异常: {e}"))?
 }
 
 async fn load_ingested_payload(ingested: &IngestedRequest) -> Result<Vec<u8>, String> {
@@ -2176,7 +2321,7 @@ fn record_gateway_success(
     node_id: Option<String>,
     node_name: String,
     ttft_ms: u64,
-    active_count: usize,
+    _active_count: usize,
     failover_from: Option<String>,
     prompt_tok: u64,
     completion_tok: u64,
@@ -2309,6 +2454,7 @@ fn record_gateway_success(
     }
     rt.sort_models_by_usage();
     let qps = rt.current_qps(now);
+    let live_active = rt.active_streams.saturating_sub(1);
     let ev = RoutingEvent {
         time: Utc::now(),
         protocol: protocol.display_name().into(),
@@ -2319,7 +2465,7 @@ fn record_gateway_success(
         node: node_name,
         ttft_ms,
         status: 200,
-        active: active_count,
+        active: live_active,
         qps,
         failover_from,
         live: true,
@@ -2334,14 +2480,17 @@ fn emit_routing_dispatch(
     protocol: GatewayProtocol,
     canon_model: &str,
     acc: &crate::state::ManagedAccount,
-    active_count: usize,
+    _active_count: usize,
     failover_from: Option<String>,
 ) {
     if state.routing_tx.receiver_count() == 0 {
         return;
     }
     let now = Utc::now();
-    let qps = state.runtime.write().current_qps(now);
+    let (qps, live_active) = {
+        let mut rt = state.runtime.write();
+        (rt.current_qps(now), rt.active_streams)
+    };
     let _ = state.routing_tx.send(RoutingEvent {
         time: now,
         protocol: protocol.display_name().into(),
@@ -2352,7 +2501,7 @@ fn emit_routing_dispatch(
         node: acc.node_name.clone(),
         ttft_ms: 0,
         status: 0,
-        active: active_count,
+        active: live_active,
         qps,
         failover_from,
         live: true,
@@ -2367,14 +2516,17 @@ fn emit_routing_attempt_fail(
     acc: &crate::state::ManagedAccount,
     status: u16,
     ttft_ms: u64,
-    active_count: usize,
+    _active_count: usize,
     failover_from: Option<String>,
 ) {
     if state.routing_tx.receiver_count() == 0 {
         return;
     }
     let now = Utc::now();
-    let qps = state.runtime.write().current_qps(now);
+    let (qps, live_active) = {
+        let mut rt = state.runtime.write();
+        (rt.current_qps(now), rt.active_streams)
+    };
     let _ = state.routing_tx.send(RoutingEvent {
         time: now,
         protocol: protocol.display_name().into(),
@@ -2385,11 +2537,49 @@ fn emit_routing_attempt_fail(
         node: acc.node_name.clone(),
         ttft_ms,
         status,
-        active: active_count,
+        active: live_active,
         qps,
         failover_from,
         live: true,
         phase: "attempt_fail".into(),
+    });
+}
+
+fn emit_routing_release(
+    state: &Arc<AppState>,
+    protocol: GatewayProtocol,
+    canon_model: &str,
+    acc: &crate::state::ManagedAccount,
+    ending: bool,
+) {
+    if state.routing_tx.receiver_count() == 0 {
+        return;
+    }
+    let now = Utc::now();
+    let (qps, live_active) = {
+        let mut rt = state.runtime.write();
+        let active = if ending {
+            rt.active_streams.saturating_sub(1)
+        } else {
+            rt.active_streams
+        };
+        (rt.current_qps(now), active)
+    };
+    let _ = state.routing_tx.send(RoutingEvent {
+        time: now,
+        protocol: protocol.display_name().into(),
+        model: canon_model.to_string(),
+        uid: acc.uid.clone(),
+        account: acc.name.clone(),
+        node_id: acc.node_id.clone(),
+        node: acc.node_name.clone(),
+        ttft_ms: 0,
+        status: 0,
+        active: live_active,
+        qps,
+        failover_from: None,
+        live: true,
+        phase: "release".into(),
     });
 }
 
@@ -4982,6 +5172,52 @@ mod tests {
         let err2 = ingest_streaming_body(&state, bad_json, 0).await.unwrap_err();
         assert_eq!(err2.0, StatusCode::BAD_REQUEST);
         assert_eq!(err2.1, "invalid_json");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r26_live_active_count_and_spilled_drops_dom() {
+        let tmp = std::env::temp_dir().join(format!("wb_r26_{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::open(tmp.clone(), None, wb_domain::config::AppConfig::default(), 0).unwrap();
+        let now = Utc::now();
+        {
+            let mut rt = state.runtime.write();
+            rt.active_streams = 1;
+        }
+        // Even if caller passes stale active_count=3, record_gateway_success emits live rt.active_streams - 1 == 0
+        let ev = record_gateway_success(
+            &state,
+            now,
+            GatewayProtocol::Chat,
+            "cn:deepseek-v4.1-flash",
+            "u1",
+            "acc1".into(),
+            None,
+            "n1".into(),
+            100,
+            3,
+            None,
+            10,
+            5,
+            0,
+            Some(0.01),
+        );
+        assert_eq!(ev.active, 0, "success event must reflect live remaining active streams");
+
+        // Spilled >256KB request drops DOM before queue waits and keeps derived_session + stream metadata
+        let big = "a".repeat(300 * 1024);
+        let payload = format!(
+            r#"{{"model":"cn:deepseek-v4.1-flash","stream":true,"messages":[{{"role":"system","content":"s"}},{{"role":"user","content":"{big}"}}]}}"#
+        );
+        let ingested = ingest_streaming_body(&state, Body::from(payload), 0).await.unwrap();
+        assert!(ingested.spilled_to_disk);
+        assert!(ingested.parsed_json.is_none(), "spilled request must not keep Value DOM across queue waits");
+        assert!(ingested.derived_session.is_some());
+        assert!(ingested.stream);
+        let v = load_ingested_json(&ingested).await.unwrap();
+        assert_eq!(v["model"], "cn:deepseek-v4.1-flash");
+        drop(ingested);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

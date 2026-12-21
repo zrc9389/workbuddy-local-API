@@ -1365,7 +1365,21 @@
   const MAX_RT_COL_ITEMS = 8;
   const MAX_RT_CACHE_ROWS = 4;
   const LIVE_ROUTE_TTL_MS = 20 * 1000;
+  const RT_ENTITY_IDLE_MS = 2400;
+  const RT_ENTITY_STALE_SAFETY_MS = 120 * 1000;
   let rtIdleTimer = null;
+  const clearRtEntityTimers = () => {
+    if (rtEngine.accIdleTimers) {
+      rtEngine.accIdleTimers.forEach(t => clearTimeout(t));
+      rtEngine.accIdleTimers.clear();
+    }
+    if (rtEngine.modelIdleTimers) {
+      rtEngine.modelIdleTimers.forEach(t => clearTimeout(t));
+      rtEngine.modelIdleTimers.clear();
+    }
+    if (rtEngine.accInFlight) rtEngine.accInFlight.clear();
+    if (rtEngine.modelInFlight) rtEngine.modelInFlight.clear();
+  };
   // 严格实时显示：上方拓扑仅保留近 20 秒内真实调用（不再因 activeStreams > 0 拉出几小时前的历史账号）
   const filterFreshLiveRoutingEvents = (events) => {
     if (!Array.isArray(events)) return [];
@@ -1394,6 +1408,8 @@
     const hasGw = !!(gwEl && gwEl.dataset.eroding !== '1');
     const hasVisibleDom = !!(stage && !stage.classList.contains('is-idle') && (hasGw || mEls.length || aEls.length));
 
+    clearTimeout(rtIdleTimer);
+    clearRtEntityTimers();
     state.rtFeed = [];
     state.rtFeedSig = '';
     state.rtModelIds = [];
@@ -1455,9 +1471,77 @@
       });
     });
   };
-  const rtEngine = { rafId: null, es: null, beams: [], resizeObs: null, flashTimers: new Map() };
+  const rtEngine = {
+    rafId: null,
+    es: null,
+    beams: [],
+    resizeObs: null,
+    flashTimers: new Map(),
+    accInFlight: new Map(),
+    modelInFlight: new Map(),
+    accIdleTimers: new Map(),
+    modelIdleTimers: new Map()
+  };
   const routingAccounts = () => state.accounts.filter(a => a.s !== 4);
   const hasLiveRouting = () => state.rtActiveCount > 0 || state.rtFeed.length > 0 || state.rtAccUids.length > 0 || state.rtModelIds.length > 0;
+
+  function dissolveRoutingEntity(kind, key, accentColor) {
+    const inFlightMap = kind === 'acc' ? rtEngine.accInFlight : rtEngine.modelInFlight;
+    const timerMap = kind === 'acc' ? rtEngine.accIdleTimers : rtEngine.modelIdleTimers;
+    timerMap.delete(key);
+    if ((inFlightMap.get(key) || 0) > 0) return;
+
+    const listEl = $(kind === 'acc' ? 'rt-accounts-list' : 'rt-models-list');
+    const keyAttr = kind === 'acc' ? 'data-rt-acc-key' : 'data-rt-model-key';
+    if (kind === 'acc') {
+      state.rtAccUids = state.rtAccUids.filter(k => k !== key);
+      state.rtAccMeta.delete(key);
+    } else {
+      state.rtModelIds = state.rtModelIds.filter(k => k !== key);
+      state.rtModelMeta.delete(key);
+    }
+
+    const maybeFinishStage = () => {
+      syncSvgViewBox();
+      const remAcc = document.querySelectorAll('#rt-accounts-list .rt-node:not([data-eroding="1"])').length;
+      const remMod = document.querySelectorAll('#rt-models-list .rt-node:not([data-eroding="1"])').length;
+      if (remAcc === 0 && remMod === 0 && state.rtActiveCount === 0) {
+        clearRoutingStageIfIdle();
+      }
+    };
+
+    const el = listEl?.querySelector(`[${keyAttr}="${CSS.escape(String(key))}"]:not([data-eroding="1"])`);
+    if (!el) {
+      maybeFinishStage();
+      return;
+    }
+    el.dataset.eroding = '1';
+    if (el.id) el.removeAttribute('id');
+    el.querySelectorAll?.('[id]').forEach(node => node.removeAttribute('id'));
+    if (reducedMotion() || typeof disintegrateElement !== 'function') {
+      el.remove();
+      maybeFinishStage();
+      return;
+    }
+    disintegrateElement(el, {
+      mode: 'row',
+      direction: 'down-right',
+      accent: accentColor || (kind === 'acc' ? '#3fb97a' : '#6b9bd2'),
+      erodeDur: 320,
+      particleLife: 460,
+      onEroded: () => {
+        el.remove();
+        maybeFinishStage();
+      }
+    });
+  }
+
+  function scheduleRoutingEntityDissolve(kind, key, accentColor, delayMs = RT_ENTITY_IDLE_MS) {
+    const timerMap = kind === 'acc' ? rtEngine.accIdleTimers : rtEngine.modelIdleTimers;
+    const prev = timerMap.get(key);
+    if (prev) clearTimeout(prev);
+    timerMap.set(key, setTimeout(() => dissolveRoutingEntity(kind, key, accentColor), delayMs));
+  }
 
   function resolveRoutingModel(rawModel, ev = null) {
     const raw = String(rawModel || ev?.model || 'unknown').trim();
@@ -1996,13 +2080,70 @@
 
   function renderRoutingEvent(ev) {
     if (!ev) return;
-    state.rtActiveCount = Number(ev.active || 0);
+    state.rtActiveCount = Math.max(0, Number(ev.active || 0));
     state.rtQps = Number(ev.qps || 0);
     if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
     if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
 
-    const isDispatch = ev.phase === 'dispatch' || Number(ev.status || 0) === 0;
+    const isRelease = ev.phase === 'release';
+    const isDispatch = !isRelease && (ev.phase === 'dispatch' || Number(ev.status || 0) === 0);
     const isAttemptFail = ev.phase === 'attempt_fail';
+    const targetAcc = resolveRoutingAccount(ev);
+    const targetModel = resolveRoutingModel(ev.model, ev);
+    const accKey = targetAcc.uid || targetAcc.name;
+    const mk = rtKeySafe(targetModel.id);
+    const ak = rtKeySafe(accKey);
+    const isFail = !isDispatch && !isRelease && Number(ev.status || 200) >= 400;
+    const isFailover = !!ev.failover_from;
+    const accColor = isDispatch ? (isFailover ? '#e09145' : '#6b9bd2') : (isFail ? '#d65a62' : isFailover ? '#e09145' : '#3fb97a');
+
+    if (isDispatch) {
+      const prevAccT = rtEngine.accIdleTimers.get(accKey);
+      if (prevAccT) { clearTimeout(prevAccT); rtEngine.accIdleTimers.delete(accKey); }
+      const prevModT = rtEngine.modelIdleTimers.get(targetModel.id);
+      if (prevModT) { clearTimeout(prevModT); rtEngine.modelIdleTimers.delete(targetModel.id); }
+      rtEngine.accInFlight.set(accKey, (rtEngine.accInFlight.get(accKey) || 0) + 1);
+      rtEngine.modelInFlight.set(targetModel.id, (rtEngine.modelInFlight.get(targetModel.id) || 0) + 1);
+      // 异常断线兜底：避免极端丢帧时单卡永驻
+      rtEngine.accIdleTimers.set(accKey, setTimeout(() => {
+        rtEngine.accInFlight.delete(accKey);
+        dissolveRoutingEntity('acc', accKey, accColor);
+      }, RT_ENTITY_STALE_SAFETY_MS));
+      rtEngine.modelIdleTimers.set(targetModel.id, setTimeout(() => {
+        rtEngine.modelInFlight.delete(targetModel.id);
+        dissolveRoutingEntity('model', targetModel.id, targetModel.color || '#6b9bd2');
+      }, RT_ENTITY_STALE_SAFETY_MS));
+    } else {
+      const nextAccCnt = state.rtActiveCount === 0 ? 0 : Math.max(0, (rtEngine.accInFlight.get(accKey) || 1) - 1);
+      const nextModCnt = state.rtActiveCount === 0 ? 0 : Math.max(0, (rtEngine.modelInFlight.get(targetModel.id) || 1) - 1);
+      if (nextAccCnt === 0) {
+        rtEngine.accInFlight.delete(accKey);
+        scheduleRoutingEntityDissolve('acc', accKey, accColor, isRelease ? 400 : RT_ENTITY_IDLE_MS);
+      } else {
+        rtEngine.accInFlight.set(accKey, nextAccCnt);
+      }
+      if (nextModCnt === 0) {
+        rtEngine.modelInFlight.delete(targetModel.id);
+        scheduleRoutingEntityDissolve('model', targetModel.id, targetModel.color || '#6b9bd2', isRelease ? 400 : RT_ENTITY_IDLE_MS);
+      } else {
+        rtEngine.modelInFlight.set(targetModel.id, nextModCnt);
+      }
+      if (state.rtActiveCount === 0) {
+        rtEngine.accInFlight.forEach((_cnt, k) => {
+          rtEngine.accInFlight.delete(k);
+          scheduleRoutingEntityDissolve('acc', k, '#3fb97a', RT_ENTITY_IDLE_MS);
+        });
+        rtEngine.modelInFlight.forEach((_cnt, k) => {
+          rtEngine.modelInFlight.delete(k);
+          scheduleRoutingEntityDissolve('model', k, '#6b9bd2', RT_ENTITY_IDLE_MS);
+        });
+      }
+    }
+
+    if (isRelease) {
+      return;
+    }
+
     const wasIdle = !hasLiveRouting() || !!$('rt-stage')?.classList.contains('is-idle');
     const row = formatRoutingRow(ev);
     state.rtFeed.unshift(row);
@@ -2022,17 +2163,8 @@
     syncRoutingIdleState();
     if (!isDispatch) pushRoutingFeedRowAnimated(row);
 
-    const targetAcc = resolveRoutingAccount(ev);
-    const targetModel = resolveRoutingModel(ev.model, ev);
     state.rtModelMeta.set(targetModel.id, targetModel);
-    const mk = rtKeySafe(targetModel.id);
-    const accKey = targetAcc.uid || targetAcc.name;
     state.rtAccMeta.set(accKey, targetAcc);
-    const ak = rtKeySafe(accKey);
-
-    const isFail = !isDispatch && Number(ev.status || 200) >= 400;
-    const isFailover = !!ev.failover_from;
-    const accColor = isDispatch ? (isFailover ? '#e09145' : '#6b9bd2') : (isFail ? '#d65a62' : isFailover ? '#e09145' : '#3fb97a');
     if (!state.rtModelIds.includes(targetModel.id)) {
       state.rtModelIds.unshift(targetModel.id);
       if (state.rtModelIds.length > MAX_RT_COL_ITEMS) state.rtModelIds.length = MAX_RT_COL_ITEMS;
@@ -2099,6 +2231,7 @@
         onSnapshot: snap => {
           if (!snap) return;
           rtEngine.reconnectAttempts = 0;
+          clearRtEntityTimers();
           setRoutingPillState('实时已连', false);
           state.rtActiveCount = Number(snap.active_streams || 0);
           state.rtQps = Number(snap.qps || 0);
@@ -2155,6 +2288,8 @@
       rtEngine.es = null;
     }
     if (clear) {
+      clearTimeout(rtIdleTimer);
+      clearRtEntityTimers();
       if (rtEngine.rafId) {
         cancelAnimationFrame(rtEngine.rafId);
         rtEngine.rafId = null;

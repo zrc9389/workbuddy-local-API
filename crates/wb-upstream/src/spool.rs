@@ -181,6 +181,107 @@ impl DispatchSpool {
         Ok(id)
     }
 
+    /// Zero-copy enqueue from an existing regular temp file (same filesystem rename + streaming SHA-256).
+    pub fn enqueue_file(&self, src_path: &Path) -> Result<Uuid, SpoolError> {
+        if !is_regular_file(src_path) {
+            return Err(SpoolError::CorruptRecord);
+        }
+        let payload_len = fs::symlink_metadata(src_path)?.len();
+        if payload_len > self.quota.max_item_bytes {
+            return Err(SpoolError::ItemTooLarge {
+                size: payload_len,
+                limit: self.quota.max_item_bytes,
+            });
+        }
+        let mut inner = self.inner.lock();
+        if inner.records.len() >= self.quota.max_entries
+            || inner.payload_bytes.saturating_add(payload_len) > self.quota.max_bytes
+        {
+            return Err(SpoolError::QuotaExceeded);
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut file = File::open(src_path)?;
+        let mut counted = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            counted = counted.saturating_add(n as u64);
+            if counted > self.quota.max_item_bytes {
+                return Err(SpoolError::ItemTooLarge {
+                    size: counted,
+                    limit: self.quota.max_item_bytes,
+                });
+            }
+            hasher.update(&buf[..n]);
+        }
+        drop(file);
+        if counted != payload_len {
+            return Err(SpoolError::CorruptRecord);
+        }
+        let sha256 = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+
+        let id = Uuid::new_v4();
+        let body_path = dispatch_payload_path(&self.root, id);
+        let manifest_path = dispatch_manifest_path(&self.root, id);
+        if let Err(err) = fs::rename(src_path, &body_path) {
+            // Fallback for cross-device move without buffering the whole payload in RAM.
+            let mut src = File::open(src_path)?;
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&body_path)?;
+            if let Err(copy_err) = io::copy(&mut src, &mut dst) {
+                drop(dst);
+                let _ = fs::remove_file(&body_path);
+                return Err(copy_err.into());
+            }
+            if let Err(sync_err) = dst.sync_all() {
+                drop(dst);
+                let _ = fs::remove_file(&body_path);
+                return Err(sync_err.into());
+            }
+            let _ = err;
+            let _ = fs::remove_file(src_path);
+        }
+        sync_dir(&self.root)?;
+        let meta = DispatchMeta {
+            id,
+            state: DispatchState::Ready,
+            payload_len: counted,
+            sha256,
+            created_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        };
+        if let Err(error) = write_json_atomic(&self.root, &manifest_path, &meta) {
+            let _ = fs::remove_file(&body_path);
+            return Err(error);
+        }
+        inner.payload_bytes = inner.payload_bytes.saturating_add(counted);
+        inner.records.insert(id, meta);
+        Ok(id)
+    }
+
+    pub fn payload_path(&self, id: Uuid) -> Result<PathBuf, SpoolError> {
+        let inner = self.inner.lock();
+        if !inner.records.contains_key(&id) {
+            return Err(SpoolError::NotFound);
+        }
+        let path = dispatch_payload_path(&self.root, id);
+        if !is_regular_file(&path) {
+            return Err(SpoolError::CorruptRecord);
+        }
+        Ok(path)
+    }
+
     /// Persist intent before any external side effect. Calling this twice is rejected.
     pub fn begin_dispatch(&self, id: Uuid) -> Result<(), SpoolError> {
         self.transition(id, DispatchState::Ready, DispatchState::DispatchIntent)
@@ -708,6 +809,23 @@ mod tests {
         fs::write(root.join("wbtmp-leftover.tmp"), b"private").unwrap();
         DispatchSpool::open(&root, SpoolQuota::default()).unwrap();
         assert!(!root.join("wbtmp-leftover.tmp").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enqueue_file_moves_payload_and_verifies_hash() {
+        let root = temp_dir("enqueue-file");
+        let spool = DispatchSpool::open(&root, SpoolQuota::default()).unwrap();
+        let src = root.join("req-src.spool");
+        let content = vec![b'a'; 128 * 1024];
+        fs::write(&src, &content).unwrap();
+        let id = spool.enqueue_file(&src).unwrap();
+        assert!(!src.exists(), "source temp file should be moved into spool");
+        let path = spool.payload_path(id).unwrap();
+        assert!(path.exists());
+        assert_eq!(spool.read_payload(id).unwrap().as_ref(), content.as_slice());
+        spool.remove(id).unwrap();
+        assert_eq!(spool.payload_bytes(), 0);
         let _ = fs::remove_dir_all(root);
     }
 }
