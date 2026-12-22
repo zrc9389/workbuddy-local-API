@@ -108,7 +108,7 @@
       });
     },
     async syncAll() {
-      const [overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7, preferences] =
+      const [overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7, preferences, plugins] =
         await Promise.all([
           api('/panel/api/overview'),
           api('/panel/api/egress'),
@@ -122,11 +122,12 @@
           api('/panel/api/routing/recent'),
           api('/panel/api/credits/history?range=7D'),
           api('/panel/api/preferences').catch(() => null),
+          api('/panel/api/plugins').catch(() => null),
         ]);
       if (settings && settings.revision != null) settingsRevision = settings.revision;
       if (pairing && pairing.revision != null) pairingRevision = pairing.revision;
       if (preferences && preferences.revision != null) preferencesRevision = preferences.revision;
-      return { overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7, preferences: preferences || { revision: preferencesRevision, preferences: {} } };
+      return { overview, egress, maintenance, models, logs, settings, pairing, telemetry, version, routing, creditHistory7, preferences: preferences || { revision: preferencesRevision, preferences: {} }, plugins };
     },
     async refreshSnapshot() {
       return api('/panel/api/refresh', { method: 'POST', body: {}, timeoutMs: 45000 });
@@ -381,6 +382,38 @@
       });
       if (res && res.revision != null) pairingRevision = res.revision;
       return res;
+    },
+    async getPlugins() {
+      return api('/panel/api/plugins');
+    },
+    async rescanPlugins() {
+      return api('/panel/api/plugins/rescan', { method: 'POST', body: {} });
+    },
+    async trustPlugin(id, { enable = true, grantedCapabilities, expectedRevision } = {}) {
+      const body = { enable };
+      if (Array.isArray(grantedCapabilities)) body.granted_capabilities = grantedCapabilities;
+      return api(`/panel/api/plugins/${encodeURIComponent(id)}/trust`, {
+        method: 'POST',
+        body,
+        expectedRevision,
+      });
+    },
+    async updatePlugin(id, patch, expectedRevision) {
+      return api(`/panel/api/plugins/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: patch,
+        expectedRevision,
+      });
+    },
+    async getPluginUi(id) {
+      return api(`/panel/api/plugins/${encodeURIComponent(id)}/ui`, { timeoutMs: 12000 });
+    },
+    async invokePluginAction(id, payload) {
+      return api(`/panel/api/plugins/${encodeURIComponent(id)}/action`, {
+        method: 'POST',
+        body: payload || {},
+        timeoutMs: 45000,
+      });
     },
   };
 

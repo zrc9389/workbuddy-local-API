@@ -1350,6 +1350,10 @@ pub struct PersistedRuntime {
     pub last_cst_day: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_night_session: Option<NaiveDate>,
+    #[serde(default = "crate::plugins::default_plugins_revision")]
+    pub plugins_revision: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_records: BTreeMap<String, crate::plugins::PluginTrustRecord>,
 }
 
 impl PersistedRuntime {
@@ -1416,6 +1420,8 @@ impl PersistedRuntime {
             model_costs: HashMap::new(),
             last_cst_day: Some(cst_date(now)),
             last_night_session: Some(wb_domain::cst_night_session_key(now)),
+            plugins_revision: crate::plugins::default_plugins_revision(),
+            plugin_records: BTreeMap::new(),
         }
     }
 }
@@ -3230,6 +3236,8 @@ pub struct AppState {
     /// 防止手动/自动任务重入同一 `(task_key, uid)` 槽位。
     pub running_task_slots: parking_lot::Mutex<HashSet<(String, String)>>,
     pub persist_lock: parking_lot::Mutex<()>,
+    pub plugins: Arc<crate::plugins::PluginSupervisor>,
+    pub temp_proxies: Arc<crate::temp_proxy::TempProxyManager>,
 }
 
 impl AppState {
@@ -3510,6 +3518,8 @@ impl AppState {
             refresh_locks: parking_lot::Mutex::new(HashMap::new()),
             running_task_slots: parking_lot::Mutex::new(HashSet::new()),
             persist_lock: parking_lot::Mutex::new(()),
+            plugins: Arc::new(crate::plugins::PluginSupervisor::new()),
+            temp_proxies: Arc::new(crate::temp_proxy::TempProxyManager::new()),
         });
         // 1. 崩溃恢复：继续清理任何因意外中断遗留在 deletion_journal 的待删账号，防止防复活墓碑失效
         state.recover_pending_deletions();

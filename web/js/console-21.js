@@ -123,6 +123,8 @@
     pluginQuery: '',
     activePluginId: '',
     plugins: [],
+    pluginsRevision: 1,
+    pluginUiCache: {},
     pluginProtocol: { version: 'v1', transport: 'UDS JSON-RPC', dir: 'data/plugins/' },
     pluginUploadFile: null,
     pluginUploadMeta: null,
@@ -673,6 +675,10 @@
         if (!s) return 'V4.0.0-beta.3';
         return /^[vV]/.test(s) ? s : `V${s}`;
       };
+      if (snap.plugins && Array.isArray(snap.plugins.plugins)) {
+        state.plugins = snap.plugins.plugins;
+        if (snap.plugins.revision != null) state.pluginsRevision = snap.plugins.revision;
+      }
       if ($('side-ver-label')) $('side-ver-label').textContent = fmtVerLabel(state.versionInfo?.version);
       drawMenu(false);
       if (rerender) navTo(state.page);
@@ -4676,12 +4682,26 @@
     return { label: '已停用', tone: 's4' };
   }
 
+  function applyPluginsSnapshot(res) {
+    if (!res || !Array.isArray(res.plugins)) return;
+    state.plugins = res.plugins;
+    if (res.revision != null) state.pluginsRevision = res.revision;
+    drawMenu(false);
+    if (state.page === 'plugin') renderPlugin();
+  }
+
   function buildPluginRowsHtml(items) {
     if (!items.length) {
       return `<section class="panel plugin-ctrl-empty"><p>没有匹配的插件。</p></section>`;
     }
     return items.map(p => {
       const meta = pluginStatusMeta(p);
+      const trustBtn = (!p.trusted || p.fingerprint_changed) && !p.error
+        ? `<button type="button" class="btn-primary btn-sm" data-plugin-trust="${esc(p.id)}">信任并启用</button>`
+        : '';
+      const toggleSw = p.trusted && !p.fingerprint_changed && !p.error
+        ? `<button type="button" role="switch" aria-checked="${p.enabled ? 'true' : 'false'}" class="switch-ui" data-plugin-toggle="${esc(p.id)}" title="${p.enabled ? '停用插件' : '启用插件'}"><i></i></button>`
+        : '';
       return `
         <article class="plugin-row" data-plugin-row="${esc(p.id)}">
           <div class="plugin-row-main">
@@ -4690,11 +4710,13 @@
               <span class="plugin-row-ver">${esc(p.version || '—')}</span>
               ${pill(meta.label, meta.tone)}
             </div>
-            <p class="plugin-row-desc">${esc(p.description || '暂无说明')}</p>
+            <p class="plugin-row-desc">${esc(p.error || p.description || '暂无说明')}</p>
           </div>
           <div class="plugin-row-ops">
-            ${p.enabled && p.has_control_page ? `<button type="button" class="btn" data-plugin-open="${esc(p.id)}">控制页</button>` : ''}
-            <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">详情</button>
+            ${trustBtn}
+            ${p.enabled && p.has_control_page ? `<button type="button" class="btn btn-sm" data-plugin-open="${esc(p.id)}">控制页</button>` : ''}
+            <button type="button" class="btn btn-sm" data-plugin-detail="${esc(p.id)}">详情</button>
+            ${toggleSw}
           </div>
         </article>`;
     }).join('');
@@ -4708,6 +4730,7 @@
         <div class="page-head" style="margin-bottom:10px">
           <div><h1>插件</h1></div>
           <div class="head-actions">
+            <button type="button" class="btn" data-action="rescan-plugins">${icon('reset', 13)}扫描</button>
             <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 13)}导入插件</button>
           </div>
         </div>
@@ -4801,7 +4824,58 @@
     refreshOverflowFades(root);
   }
 
-  function renderPluginControlPage(pluginId) {
+  function renderPluginSchemaSections(pluginId, sections) {
+    if (!Array.isArray(sections) || !sections.length) {
+      return `<section class="panel plugin-ctrl-empty"><h3>控制页已就绪</h3><p>当前插件尚未下发界面配置。</p></section>`;
+    }
+    return sections.map((sec, si) => {
+      const kind = sec.kind || 'notice';
+      const title = sec.title ? `<h3 style="font-size:15px;font-weight:600;margin-bottom:12px">${esc(sec.title)}</h3>` : '';
+      if (kind === 'metrics' && Array.isArray(sec.items)) {
+        return `<section class="kpi-grid">${sec.items.map(it => `<div class="kpi-card"><div class="kpi-top"><span class="kpi-label">${esc(it.label || '')}</span></div><div class="kpi-val ${it.tone === 's1' ? 'red' : it.tone === 's0' ? 'green' : ''}">${esc(it.value ?? '—')}</div></div>`).join('')}</section>`;
+      }
+      if (kind === 'kv' && Array.isArray(sec.items)) {
+        return `<section class="panel" style="padding:20px 24px">${title}${sec.items.map(it => `<div class="kv-row"><span>${esc(it.label || '')}</span><b class="mono">${esc(it.value ?? '—')}</b></div>`).join('')}</section>`;
+      }
+      if (kind === 'tickets' && Array.isArray(sec.items)) {
+        const rows = sec.items.length ? sec.items.map(t => {
+          const stPill = t.need_fix ? pill('待补登', 's1') : pill('正常', 's0');
+          const verPill = t.verified ? pill('已验', 's0') : '';
+          const step1 = [
+            t.in_vault ? `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="download_original" data-uid="${esc(t.uid)}">1.下载原件</button>` : '',
+            `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_uid" data-uid="${esc(t.uid)}">复制UID</button>`,
+            t.has_sms ? `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_sms_url" data-uid="${esc(t.uid)}">接码链接</button>` : '',
+            t.in_vault ? `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="toggle_verified" data-uid="${esc(t.uid)}">${t.verified ? '取消已验' : '标已验'}</button>` : ''
+          ].filter(Boolean).join('');
+          const step2 = t.http_url
+            ? `<button type="button" class="btn-primary btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_http_proxy" data-uid="${esc(t.uid)}">2.复制HTTP代理</button><button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_socks5_proxy" data-uid="${esc(t.uid)}">SOCKS5</button><button type="button" class="btn btn-sm btn-danger" data-plugin-act="${esc(pluginId)}" data-act="revoke_temp_proxy" data-proxy-id="${esc(t.proxy_id || '')}">关闭</button>`
+            : (t.has_node ? `<button type="button" class="btn-primary btn-sm" data-plugin-act="${esc(pluginId)}" data-act="create_temp_proxy" data-uid="${esc(t.uid)}">2.临时代理</button>` : `<span class="muted" style="font-size:12px">未绑节点</span>`);
+          return `<div class="plugin-ticket${t.need_fix ? ' is-need' : ''}">
+            <div class="plugin-ticket-main">
+              <div class="plugin-ticket-head"><b>${esc(t.name || t.uid)}</b>${stPill}${verPill}<span class="muted" style="font-size:12px">${esc(t.node_name || '未绑节点')}</span></div>
+              <div class="plugin-ticket-sub">${t.in_vault ? `原件在库 · 补登 ${Number(t.relogin_count || 0)} 次` : '未入保险库'}${t.proxy_expires ? ` · 代理有效至 ${esc(String(t.proxy_expires).slice(11, 16))}` : ''}</div>
+            </div>
+            <div class="plugin-ticket-ops">${step1}${step2}</div>
+          </div>`;
+        }).join('') : '<div class="d-notice" style="margin:0">暂无账号</div>';
+        return `<section class="panel" style="padding:20px 24px">${title}<div class="plugin-tickets">${rows}</div></section>`;
+      }
+      if (kind === 'actions' && Array.isArray(sec.items)) {
+        return `<section class="panel" style="padding:20px 24px">${title}<div class="plugin-actions-row">${sec.items.map(it => `<button type="button" class="btn" data-plugin-act="${esc(pluginId)}" data-act="${esc(it.action || it.id || '')}" data-count="${esc(it.count ?? '')}">${esc(it.label || '')}</button>`).join('')}</div></section>`;
+      }
+      if (kind === 'form' && Array.isArray(sec.fields)) {
+        const fid = `plugin-form-${pluginId}-${si}`;
+        const fieldsHtml = sec.fields.map(fl => {
+          const typ = fl.type === 'password' ? 'password' : 'text';
+          return `<label class="field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><div class="input-wrap"><input name="${esc(fl.name || '')}" type="${typ}" autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div></label>`;
+        }).join('');
+        return `<section class="panel" style="padding:20px 24px">${title}<form id="${esc(fid)}" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.action || 'save_config')}"><div class="plugin-form-grid">${fieldsHtml}</div><div style="display:flex;justify-content:flex-end;margin-top:14px"><button type="submit" class="btn-primary btn-sm">${esc(sec.submit_label || '保存')}</button></div></form></section>`;
+      }
+      return `<section class="panel" style="padding:20px 24px">${title}<p style="font-size:13px;color:var(--muted);line-height:1.65">${esc(sec.text || '')}</p></section>`;
+    }).join('');
+  }
+
+  function renderPluginControlPage(pluginId, opts = {}) {
     const root = $('view-plugin-item');
     if (!root) return;
     const p = findPluginById(pluginId);
@@ -4818,36 +4892,34 @@
       return;
     }
     const meta = pluginStatusMeta(p);
-    const schema = p.ui_schema && typeof p.ui_schema === 'object' ? p.ui_schema : null;
-    const sections = Array.isArray(schema?.sections) ? schema.sections : [];
-    const renderSections = sections.length
-      ? sections.map(sec => {
-          const kind = sec.kind || 'notice';
-          const title = sec.title ? `<h3 style="font-size:16px;font-weight:600;margin-bottom:10px">${esc(sec.title)}</h3>` : '';
-          if (kind === 'metrics' && Array.isArray(sec.items)) {
-            return `<section class="kpi-grid">${sec.items.map(it => `<div class="kpi-card"><div class="kpi-top"><span class="kpi-label">${esc(it.label || '')}</span></div><div class="kpi-val">${esc(it.value ?? '—')}</div></div>`).join('')}</section>`;
-          }
-          if (kind === 'kv' && Array.isArray(sec.items)) {
-            return `<section class="panel" style="padding:20px 24px">${title}${sec.items.map(it => `<div class="kv-row"><span>${esc(it.label || '')}</span><b class="mono">${esc(it.value ?? '—')}</b></div>`).join('')}</section>`;
-          }
-          return `<section class="panel" style="padding:20px 24px">${title}<p style="font-size:13px;color:var(--muted);line-height:1.65">${esc(sec.text || '')}</p></section>`;
-        }).join('')
-      : `<section class="panel plugin-ctrl-empty"><h3>控制页已就绪</h3><p>当前插件尚未下发界面配置。</p></section>`;
+    const cached = state.pluginUiCache[pluginId] || null;
+    const sections = Array.isArray(cached?.sections) ? cached.sections : [];
     root.innerHTML = `
       <div class="plugin-ctrl-shell">
-        <div class="page-head">
+        <div class="page-head" style="margin-bottom:10px">
           <div class="plugin-ctrl-head-meta">
             <h1>${esc(p.name || p.id)}</h1>
             <span class="plugin-row-ver">${esc(p.version || '—')}</span>
             ${pill(meta.label, meta.tone)}
           </div>
           <div class="head-actions">
+            <button type="button" class="btn" data-plugin-refresh-ui="${esc(p.id)}">${icon('reset', 13)}刷新</button>
             <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">${icon('shield', 13)}详情</button>
             <button type="button" class="btn" data-nav="plugin">${icon('back', 13)}插件列表</button>
           </div>
         </div>
-        ${renderSections}
+        <div id="plugin-ui-host" style="display:grid;gap:16px">${renderPluginSchemaSections(pluginId, sections)}</div>
       </div>`;
+    if (!opts.skipFetch && window.WB_BRIDGE?.isLive) {
+      window.WB_BRIDGE.getPluginUi(pluginId).then(res => {
+        if (res && res.ui_schema) {
+          state.pluginUiCache[pluginId] = res.ui_schema;
+          if (state.page === 'plugin:' + pluginId && $('plugin-ui-host')) {
+            $('plugin-ui-host').innerHTML = renderPluginSchemaSections(pluginId, res.ui_schema.sections || []);
+          }
+        }
+      }).catch(() => {});
+    }
   }
 
   function openPluginDrawer(pluginId) {
@@ -6828,6 +6900,48 @@
     if (pOpen) { navTo('plugin:' + pOpen.dataset.pluginOpen); return; }
     const pDet = e.target.closest('[data-plugin-detail]');
     if (pDet) { openPluginDrawer(pDet.dataset.pluginDetail); return; }
+    const pTrust = e.target.closest('[data-plugin-trust]');
+    if (pTrust && window.WB_BRIDGE?.isLive) {
+      const pid = pTrust.dataset.pluginTrust;
+      window.WB_BRIDGE.trustPlugin(pid, { enable: true, expectedRevision: state.pluginsRevision })
+        .then(res => { applyPluginsSnapshot(res); sonner('已信任并启用插件'); })
+        .catch(err => sonner(err.message || '启用失败', 'error'));
+      return;
+    }
+    const pTog = e.target.closest('[data-plugin-toggle]');
+    if (pTog && window.WB_BRIDGE?.isLive) {
+      const pid = pTog.dataset.pluginToggle;
+      const cur = findPluginById(pid);
+      window.WB_BRIDGE.updatePlugin(pid, { enabled: !cur?.enabled }, state.pluginsRevision)
+        .then(res => { applyPluginsSnapshot(res); sonner(cur?.enabled ? '已停用插件' : '已启用插件'); })
+        .catch(err => sonner(err.message || '切换失败', 'error'));
+      return;
+    }
+    const pRefUi = e.target.closest('[data-plugin-refresh-ui]');
+    if (pRefUi) { renderPluginControlPage(pRefUi.dataset.pluginRefreshUi); return; }
+    const pAct = e.target.closest('[data-plugin-act]');
+    if (pAct && window.WB_BRIDGE?.isLive) {
+      const pid = pAct.dataset.pluginAct;
+      const payload = { action: pAct.dataset.act };
+      if (pAct.dataset.uid) payload.uid = pAct.dataset.uid;
+      if (pAct.dataset.proxyId) payload.proxy_id = pAct.dataset.proxyId;
+      if (pAct.dataset.count) payload.count = Number(pAct.dataset.count) || 1;
+      pAct.disabled = true;
+      window.WB_BRIDGE.invokePluginAction(pid, payload).then(res => {
+        if (res?.copy_text) navigator.clipboard?.writeText(res.copy_text).catch(() => {});
+        if (res?.download_file?.content != null) {
+          const blob = new Blob([res.download_file.content], { type: res.download_file.mime || 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url; a.download = res.download_file.filename || 'plugin-export.json';
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+        sonner(res?.message || '操作已完成', 'ok');
+        if (res?.refresh) renderPluginControlPage(pid);
+      }).catch(err => sonner(err.message || '插件操作失败', 'error')).finally(() => { if (pAct.isConnected) pAct.disabled = false; });
+      return;
+    }
     const swToggle = e.target.closest('[data-toggle-setting]');
     if (swToggle) {
       const k = swToggle.dataset.toggleSetting;
@@ -7565,6 +7679,9 @@
           sonner('TLS 1.3 证书已热轮换，新 SPKI 指纹已生效');
         }).catch(err => sonner(err.message, 'error'));
       }
+      else if (act === 'rescan-plugins' && window.WB_BRIDGE?.isLive) {
+        window.WB_BRIDGE.rescanPlugins().then(res => { applyPluginsSnapshot(res); sonner(`已扫描：${(res?.plugins || []).length} 个插件`); }).catch(err => sonner(err.message || '扫描失败', 'error'));
+      }
       else if (act === 'copy-sha') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(actEl.dataset.sha || '').then(() => sonner('已复制 SHA-256 校验值')).catch(() => sonner('已复制校验值')); }
       else if (act === 'copy-plugin-manifest') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(PLUGIN_MANIFEST_TEMPLATE).then(() => sonner('已复制 plugin.json v1 模板')).catch(() => sonner('已复制模板')); }
       else if (act === 'open-plugin-import') { state.pluginUploadFile = null; state.pluginUploadMeta = null; state.pluginUploadBusy = false; openPluginImportDrawer(false); }
@@ -7768,6 +7885,23 @@
       handlePickedPluginFile(e.target.files[0]);
       e.target.value = '';
     }
+  });
+  document.addEventListener('submit', e => {
+    const pf = e.target.closest('form[data-plugin-form]');
+    if (!pf || !window.WB_BRIDGE?.isLive) return;
+    e.preventDefault();
+    const pid = pf.dataset.pluginForm;
+    const payload = { action: pf.dataset.formAction || 'save_config' };
+    new FormData(pf).forEach((v, k) => { payload[k] = String(v ?? ''); });
+    const btn = pf.querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
+    window.WB_BRIDGE.invokePluginAction(pid, payload)
+      .then(res => {
+        sonner(res?.message || '已保存', 'ok');
+        if (res?.refresh) renderPluginControlPage(pid);
+      })
+      .catch(err => sonner(err.message || '保存失败', 'error'))
+      .finally(() => { if (btn && btn.isConnected) btn.disabled = false; });
   });
   document.addEventListener('dragover', e => {
     const dz = e.target.closest('#acc-dropzone, #plugin-dropzone');

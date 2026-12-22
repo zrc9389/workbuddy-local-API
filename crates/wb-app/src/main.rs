@@ -1173,6 +1173,8 @@ async fn async_main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let local_http_port = listener.local_addr().map(|a| a.port()).unwrap_or(7862);
+    state.plugins.set_host_port(local_http_port);
     let local_http = listener
         .local_addr()
         .map(|a| a.to_string())
@@ -1183,6 +1185,13 @@ async fn async_main() -> ExitCode {
         web_dir = ?cli.web_dir,
         "WorkBuddy V4.0.0-beta.3 HTTP control & inference server started"
     );
+    {
+        let st_plug = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            wb_api::plugins::start_enabled_plugins(&st_plug).await;
+        });
+    }
     trim_heap_memory();
 
     let mobile_handle = if let Some(ref mobile_addr) = cfg.mobile_listen {
@@ -1245,6 +1254,8 @@ async fn async_main() -> ExitCode {
     if let Some(h) = mobile_handle {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
     }
+    state.plugins.stop_all();
+    state.temp_proxies.revoke_all();
     let _ = state.persist_runtime();
     info!("WorkBuddy V4.0.0-beta.3 graceful shutdown complete");
 

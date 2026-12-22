@@ -7,9 +7,11 @@ pub mod egress_probe;
 pub mod gateway;
 pub mod import_vps;
 pub mod mobile;
+pub mod plugins;
 pub mod spake2;
 pub mod state;
 pub mod sysmon;
+pub mod temp_proxy;
 pub mod updater;
 
 pub use auth::AdminAuth;
@@ -83,6 +85,8 @@ mod integration_tests {
             refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
             persist_lock: parking_lot::Mutex::new(()),
+            plugins: std::sync::Arc::new(plugins::PluginSupervisor::new()),
+            temp_proxies: std::sync::Arc::new(temp_proxy::TempProxyManager::new()),
         });
         let app = build_main_router(state.clone());
 
@@ -610,6 +614,8 @@ mod integration_tests {
             refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
             persist_lock: parking_lot::Mutex::new(()),
+            plugins: std::sync::Arc::new(plugins::PluginSupervisor::new()),
+            temp_proxies: std::sync::Arc::new(temp_proxy::TempProxyManager::new()),
         });
         let app = build_main_router(state);
 
@@ -1436,6 +1442,8 @@ mod integration_tests {
             refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
             persist_lock: parking_lot::Mutex::new(()),
+            plugins: std::sync::Arc::new(plugins::PluginSupervisor::new()),
+            temp_proxies: std::sync::Arc::new(temp_proxy::TempProxyManager::new()),
         });
         {
             let mut rt = state.runtime.write();

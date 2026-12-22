@@ -108,6 +108,30 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/pairing/code", post(create_pairing_code))
         .route("/panel/api/pairing/tls/rotate", post(rotate_spki))
         .route("/panel/api/pairing/devices/{id}", delete(revoke_device))
+        // Plugins host, scoped internal callbacks & public plugin webhook bridge
+        .route("/panel/api/plugins", get(crate::plugins::get_plugins))
+        .route("/panel/api/plugins/rescan", post(crate::plugins::rescan_plugins))
+        .route(
+            "/panel/api/plugins/{id}",
+            axum::routing::patch(crate::plugins::update_plugin)
+                .delete(crate::plugins::delete_plugin_record),
+        )
+        .route("/panel/api/plugins/{id}/trust", post(crate::plugins::trust_plugin))
+        .route("/panel/api/plugins/{id}/ui", get(crate::plugins::get_plugin_ui))
+        .route("/panel/api/plugins/{id}/action", post(crate::plugins::invoke_plugin_action))
+        .route("/plugins/{*path}", axum::routing::any(crate::plugins::proxy_public_plugin_route))
+        .route("/internal/plugin-host/v1/accounts", get(crate::plugins::host_list_accounts))
+        .route("/internal/plugin-host/v1/accounts/import", post(crate::plugins::host_import_accounts))
+        .route(
+            "/internal/plugin-host/v1/egress/temp-proxy",
+            get(crate::plugins::host_list_temp_proxies)
+                .post(crate::plugins::host_create_temp_proxy),
+        )
+        .route(
+            "/internal/plugin-host/v1/egress/temp-proxy/{id}",
+            axum::routing::delete(crate::plugins::host_revoke_temp_proxy),
+        )
+        .route("/internal/plugin-host/v1/logs", post(crate::plugins::host_push_log))
         // Version & Routing SSE & Health
         .route("/panel/api/version", get(get_version))
         .route("/panel/api/version/check", get(check_version).post(check_version))
@@ -244,7 +268,7 @@ fn capabilities_json() -> Value {
     })
 }
 
-fn require_session(state: &AppState, headers: &HeaderMap) -> Result<SessionInfo, Response> {
+pub(crate) fn require_session(state: &AppState, headers: &HeaderMap) -> Result<SessionInfo, Response> {
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let Some(token) = extract_session_cookie(cookie) else {
         return Err(json_err(StatusCode::UNAUTHORIZED, "未登录或会话已过期"));
@@ -255,7 +279,7 @@ fn require_session(state: &AppState, headers: &HeaderMap) -> Result<SessionInfo,
         .ok_or_else(|| json_err(StatusCode::UNAUTHORIZED, "未登录或会话已过期"))
 }
 
-fn require_csrf(state: &AppState, headers: &HeaderMap) -> Result<SessionInfo, Response> {
+pub(crate) fn require_csrf(state: &AppState, headers: &HeaderMap) -> Result<SessionInfo, Response> {
     let sess = require_session(state, headers)?;
     let given = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
     if !state.auth.validate_csrf(&sess, given) {
@@ -264,7 +288,7 @@ fn require_csrf(state: &AppState, headers: &HeaderMap) -> Result<SessionInfo, Re
     Ok(sess)
 }
 
-fn check_revision(expected: Option<u64>, current: u64, latest: Value) -> Result<(), Response> {
+pub(crate) fn check_revision(expected: Option<u64>, current: u64, latest: Value) -> Result<(), Response> {
     if let Some(exp) = expected {
         if exp != current {
             return Err((
@@ -282,7 +306,7 @@ fn check_revision(expected: Option<u64>, current: u64, latest: Value) -> Result<
     Ok(())
 }
 
-fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     let msg = msg.into();
     (status, Json(json!({ "error": msg, "message": msg }))).into_response()
 }
@@ -1386,23 +1410,34 @@ async fn delete_account(
 }
 
 #[derive(Deserialize)]
-struct ImportAccountItem {
-    uid: String,
-    name: Option<String>,
-    nickname: Option<String>,
-    username: Option<String>,
-    phone: Option<String>,
-    mobile: Option<String>,
-    email: Option<String>,
-    realm: Option<String>,
-    access_token: Option<String>,
-    refresh_token: Option<String>,
-    credits: Option<f64>,
+pub(crate) struct ImportAccountItem {
+    pub(crate) uid: String,
     #[serde(default)]
-    domain: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    enterprise_id: Option<String>,
-    restore_deleted: Option<bool>,
+    pub(crate) nickname: Option<String>,
+    #[serde(default)]
+    pub(crate) username: Option<String>,
+    #[serde(default)]
+    pub(crate) phone: Option<String>,
+    #[serde(default)]
+    pub(crate) mobile: Option<String>,
+    #[serde(default)]
+    pub(crate) email: Option<String>,
+    #[serde(default)]
+    pub(crate) realm: Option<String>,
+    #[serde(default)]
+    pub(crate) access_token: Option<String>,
+    #[serde(default)]
+    pub(crate) refresh_token: Option<String>,
+    #[serde(default)]
+    pub(crate) credits: Option<f64>,
+    #[serde(default)]
+    pub(crate) domain: Option<String>,
+    #[serde(default)]
+    pub(crate) enterprise_id: Option<String>,
+    #[serde(default)]
+    pub(crate) restore_deleted: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1418,13 +1453,20 @@ async fn import_accounts(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
+    Json(import_accounts_core(&state, body.accounts).await).into_response()
+}
+
+pub(crate) async fn import_accounts_core(
+    state: &AppState,
+    accounts: Vec<ImportAccountItem>,
+) -> Value {
     let mut imported = Vec::new();
     let mut overwritten = Vec::new();
     let mut rebinds: Vec<(String, String)> = Vec::new();
     let mut unbinds: Vec<String> = Vec::new();
     let mut quarantine_uids: Vec<String> = Vec::new();
     let mut skipped = Vec::new();
-    for item in body.accounts {
+    for item in accounts {
         if validate_uid(&item.uid).is_err() {
             skipped.push(json!({"uid": item.uid, "reason": "invalid_uid"}));
             continue;
@@ -1683,13 +1725,12 @@ async fn import_accounts(
     }
     let _ = state.persist_sticky();
     let rev = state.persist_runtime().unwrap_or(1);
-    Json(json!({
+    json!({
         "revision": rev,
         "imported": imported_ids,
         "overwritten": overwritten_ids,
         "skipped": skipped
-    }))
-    .into_response()
+    })
 }
 
 #[derive(Deserialize)]
