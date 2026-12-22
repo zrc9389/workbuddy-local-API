@@ -118,6 +118,12 @@
     verLatestTag: '',
     verUpdatePct: 0,
     verUpdateMsg: '',
+    pluginTab: 'all',
+    pluginFilter: 'all',
+    pluginQuery: '',
+    activePluginId: '',
+    plugins: [],
+    pluginProtocol: { version: 'v1', transport: 'UDS JSON-RPC', dir: 'data/plugins/' },
     cache: { input_tokens: 0, cached_tokens: 0, points: 0, points_estimated: false },
     creditsEstimated: false,
     taskFilter: 'all',
@@ -195,6 +201,7 @@
   let lastLogSig = '';
   let lastNavPage = '';
   let lastNavCount = -1;
+  let lastPluginsSig = '';
   const computeAccSig = () => state.accounts.map(a => {
     const hSig = Array.isArray(a.hourly_24h) ? a.hourly_24h.map(b => `${b?.ok || 0}/${b?.failed || 0}`).join(',') : '';
     const cdCnt = (a.cooldownRemainingSec > 0 ? 1 : 0) + ':' + (Array.isArray(a.modelCooldowns) ? a.modelCooldowns.length : 0);
@@ -4403,8 +4410,331 @@
     requestAnimationFrame(() => positionSubnav(root));
   }
 
-  function renderPlugin() {
-    $('view-plugin').innerHTML = `<div class="page-head"><h1>插件</h1></div><section class="panel plugin-empty" aria-label="插件内容区留空"></section>`;
+  const PLUGIN_CAP_CATALOG = [
+    { id: 'accounts:import', label: '账号导入与替换', risk: '高权限', tone: 's1', desc: '经宿主校验接口新增或同名覆盖账号，不直接写入 auths/ 目录。' },
+    { id: 'accounts:export_single', label: '单账号凭证导出', risk: '高权限', tone: 's1', desc: '仅按指定 UID 导出单一账号快照，禁止遍历全量账号池。' },
+    { id: 'egress:temp_proxy', label: '临时单节点代理', risk: '敏感', tone: 's2', desc: '基于账号绑定节点创建一次性随机账密与短时 TTL 转发端口。' },
+    { id: 'diagnostics:read', label: '诊断指标订阅', risk: '只读', tone: 's0', desc: '按需采样脱敏后的内存、耗时、队列水位与节点延迟，关闭零开销。' },
+    { id: 'public_route', label: '受限外部回调', risk: '敏感', tone: 's2', desc: '在 /plugins/<id>/* 挂载限体、限速、带独立令牌的接收端点。' },
+    { id: 'logs:write', label: '插件日志写入', risk: '低风险', tone: 's4', desc: '向控制台日志写入经宿主脱敏的运行事件与错误摘要。' }
+  ];
+  const PLUGIN_MANIFEST_TEMPLATE = JSON.stringify({
+    manifest_version: 1,
+    id: 'example-plugin',
+    name: '示例插件控制台',
+    version: '0.1.0',
+    description: '独立仓库开发的按需扩展插件',
+    entry: './main.py',
+    mode: 'on_demand',
+    order: 10,
+    has_control_page: true,
+    capabilities: ['diagnostics:read', 'logs:write'],
+    ui_schema: {
+      title: '示例插件控制台',
+      sections: [
+        { kind: 'notice', title: '运行状态', tone: 's5', text: '仅展示声明式 UI Schema，禁止注入脚本。' }
+      ]
+    }
+  }, null, 2);
+
+  function getControlPlugins() {
+    const list = Array.isArray(state.plugins) ? state.plugins : [];
+    return list
+      .filter(p => p && p.enabled && p.has_control_page && p.id)
+      .slice()
+      .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0) || String(a.name || a.id).localeCompare(String(b.name || b.id)));
+  }
+
+  function findPluginById(id) {
+    return (Array.isArray(state.plugins) ? state.plugins : []).find(p => p && p.id === id) || null;
+  }
+
+  function pluginStatusMeta(p) {
+    const st = String(p?.state || (p?.enabled ? 'standby' : 'disabled'));
+    if (st === 'running' || st === 'ok') return { label: '运行中', tone: 's0' };
+    if (st === 'standby') return { label: '已启用', tone: 's5' };
+    if (st === 'untrusted') return { label: '待信任', tone: 's2' };
+    if (st === 'tampered') return { label: '指纹变更', tone: 's1' };
+    if (st === 'error') return { label: '校验异常', tone: 's1' };
+    return { label: '已停用', tone: 's4' };
+  }
+
+  function buildPluginRowsHtml(items) {
+    if (!items.length) {
+      return `<section class="panel plugin-ctrl-empty"><p>当前筛选条件下没有匹配的插件。</p></section>`;
+    }
+    return items.map(p => {
+      const meta = pluginStatusMeta(p);
+      const caps = Array.isArray(p.declared_capabilities) ? p.declared_capabilities : [];
+      const orderNum = Number(p.order) || 0;
+      return `
+        <article class="plugin-row" data-plugin-row="${esc(p.id)}">
+          <div class="plugin-row-main">
+            <div class="plugin-row-title">
+              <b>${esc(p.name || p.id)}</b>
+              <span class="count-chip">${esc(p.version || '—')}</span>
+              ${pill(meta.label, meta.tone)}
+              ${p.has_control_page ? `<span class="count-chip">侧边栏 #${esc(orderNum)}</span>` : ''}
+            </div>
+            <p class="plugin-row-desc">${esc(p.description || '暂无说明')}</p>
+            <div class="plugin-meta-line">
+              ${p.sha256_short ? `<span class="plugin-cap-chip">sha256:${esc(p.sha256_short)}</span>` : ''}
+              ${caps.map(c => `<span class="plugin-cap-chip">${esc(c)}</span>`).join('')}
+            </div>
+          </div>
+          <div class="plugin-row-ops">
+            ${p.enabled && p.has_control_page ? `<button type="button" class="btn btn-sm" data-plugin-open="${esc(p.id)}">控制页</button>` : ''}
+            <button type="button" class="btn btn-sm" data-plugin-detail="${esc(p.id)}">详情</button>
+          </div>
+        </article>`;
+    }).join('');
+  }
+
+  function renderPlugin(dir = '') {
+    const root = $('view-plugin');
+    if (!root) return;
+    if (!root.querySelector('.settings-subnav')) {
+      root.innerHTML = `
+        <div class="page-head" style="margin-bottom:10px">
+          <div><h1>插件</h1></div>
+          <div class="head-actions">
+            <button type="button" class="btn" data-action="copy-plugin-manifest">${icon('copy', 13)}复制清单模板</button>
+            <button type="button" class="btn" data-plugin-tab-jump="spec">${icon('shield', 13)}能力规范</button>
+          </div>
+        </div>
+        <div class="kpi-grid plugin-kpi-grid" id="plugin-kpi-host"></div>
+        <div class="settings-subnav" role="tablist" aria-label="插件视图切换">
+          <button type="button" class="subnav-btn" data-plugin-tab="all">插件列表</button>
+          <button type="button" class="subnav-btn" data-plugin-tab="spec">能力与清单</button>
+          <button type="button" class="subnav-btn" data-plugin-tab="boundary">挂载与隔离</button>
+          <span class="subnav-bar"></span>
+        </div>
+        <div id="plugin-panel-host"></div>
+      `;
+    }
+    if (!['all', 'spec', 'boundary'].includes(state.pluginTab)) state.pluginTab = 'all';
+    const list = Array.isArray(state.plugins) ? state.plugins : [];
+    const ctrlList = getControlPlugins();
+    const enabledCount = list.filter(p => p && p.enabled).length;
+    const proto = state.pluginProtocol || { version: 'v1', transport: 'UDS JSON-RPC', dir: 'data/plugins/' };
+    const kpiHost = $('plugin-kpi-host');
+    if (kpiHost) {
+      kpiHost.innerHTML = `
+        <div class="kpi-card"><div class="kpi-top"><span class="kpi-label">已挂载</span><span class="count-chip">目录</span></div><div class="kpi-val">${list.length}<small>${esc(proto.dir)}</small></div></div>
+        <div class="kpi-card"><div class="kpi-top"><span class="kpi-label">已启用</span><span class="count-chip">默认禁用</span></div><div class="kpi-val ${enabledCount ? 'green' : ''}">${enabledCount}<small>核准后启用</small></div></div>
+        <div class="kpi-card"><div class="kpi-top"><span class="kpi-label">侧边栏控制页</span><span class="count-chip">动态菜单</span></div><div class="kpi-val ${ctrlList.length ? 'sky' : ''}">${ctrlList.length}<small>版本管理下方</small></div></div>
+        <div class="kpi-card"><div class="kpi-top"><span class="kpi-label">扩展协议</span><span class="count-chip">外置进程</span></div><div class="kpi-val" style="font-size:22px">UDS ${esc(proto.version)}<small>声明式 UI</small></div></div>
+      `;
+    }
+    root.querySelectorAll('[data-plugin-tab]').forEach(b => b.classList.toggle('on', b.dataset.pluginTab === state.pluginTab));
+
+    let content = '';
+    if (state.pluginTab === 'all') {
+      const q = String(state.pluginQuery || '').trim().toLowerCase();
+      const flt = state.pluginFilter || 'all';
+      const filtered = list.filter(p => {
+        if (flt === 'enabled' && !p.enabled) return false;
+        if (flt === 'disabled' && p.enabled) return false;
+        if (flt === 'attention' && !['untrusted', 'tampered', 'error'].includes(p.state)) return false;
+        if (q && !`${p.id} ${p.name || ''} ${p.description || ''}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const counts = {
+        all: list.length,
+        enabled: enabledCount,
+        disabled: Math.max(0, list.length - enabledCount),
+        attention: list.filter(p => ['untrusted', 'tampered', 'error'].includes(p.state)).length
+      };
+      const chips = [
+        ['all', '全部'],
+        ['enabled', '已启用'],
+        ['disabled', '已停用'],
+        ['attention', '需关注']
+      ].map(([k, lb]) => `<button type="button" class="s-chip ${flt === k ? 'on' : ''}" data-plugin-filter="${k}">${lb}<b>${counts[k]}</b></button>`).join('');
+      const emptyBlock = `
+        <section class="panel plugin-empty" aria-label="插件列表空态">
+          <div class="plugin-empty-head">
+            <h2>当前未挂载任何插件</h2>
+            <p>控制台已预留插件管理页与侧边栏动态挂载位置；后续建立独立插件仓库并接入后端模块后，将插件包放入 <code class="mono">data/plugins/&lt;id&gt;/</code> 即可在此识别、授权并管理。</p>
+          </div>
+          <div class="plugin-steps">
+            <div class="plugin-step">
+              <span class="plugin-step-num">01</span>
+              <strong>放入插件清单</strong>
+              <span>在 data/plugins/&lt;id&gt;/ 放置 plugin.json 与入口文件，目录名与清单 id 保持一致。</span>
+            </div>
+            <div class="plugin-step">
+              <span class="plugin-step-num">02</span>
+              <strong>核对指纹与能力</strong>
+              <span>默认保持禁用状态；人工确认 SHA-256 指纹及所需最小能力子集后才允许启用。</span>
+            </div>
+            <div class="plugin-step">
+              <span class="plugin-step-num">03</span>
+              <strong>挂载侧边栏控制页</strong>
+              <span>启用且声明控制页的插件会按 order 升序自动出现在「版本管理」下方的新菜单中。</span>
+            </div>
+          </div>
+          <div class="plugin-empty-actions">
+            <button type="button" class="btn-primary" data-plugin-tab-jump="spec">查看能力与清单模板</button>
+            <button type="button" class="btn" data-plugin-tab-jump="boundary">了解侧边栏与隔离规则</button>
+          </div>
+        </section>`;
+      content = `
+        <div class="plugin-stack">
+          <div class="plugin-toolbar">
+            <div class="plugin-filters">${chips}</div>
+            <div class="search-box">${icon('find', 14)}<input id="plugin-search-input" type="search" value="${esc(state.pluginQuery || '')}" placeholder="筛选插件名称或 ID" autocomplete="off" data-lpignore="true"></div>
+          </div>
+          <div id="plugin-list-host" class="plugin-list">${list.length ? buildPluginRowsHtml(filtered) : emptyBlock}</div>
+        </div>`;
+    } else if (state.pluginTab === 'spec') {
+      content = `
+        <div class="plugin-spec-grid">
+          <section class="panel plugin-spec-card">
+            <div class="set-card-head">
+              <div><h3>宿主白名单能力</h3><p>插件只能申请以下声明能力，严禁直接读写 SQLite 与凭据目录</p></div>
+              <span class="count-chip">${PLUGIN_CAP_CATALOG.length} 项</span>
+            </div>
+            <div class="plugin-cap-list">
+              ${PLUGIN_CAP_CATALOG.map(c => `
+                <div class="plugin-cap-item">
+                  <div>
+                    <code>${esc(c.id)}</code>
+                    <p>${esc(c.label)}：${esc(c.desc)}</p>
+                  </div>
+                  ${pill(c.risk, c.tone)}
+                </div>`).join('')}
+            </div>
+          </section>
+          <section class="panel plugin-spec-card">
+            <div class="set-card-head">
+              <div><h3>清单模板 plugin.json</h3><p>v1 最小结构，供后续独立插件仓库直接复用</p></div>
+              <button type="button" class="btn btn-sm" data-action="copy-plugin-manifest">${icon('copy', 13)}复制模板</button>
+            </div>
+            <pre class="plugin-code">${esc(PLUGIN_MANIFEST_TEMPLATE)}</pre>
+          </section>
+        </div>`;
+    } else {
+      content = `
+        <div class="plugin-stack">
+          <div class="plugin-boundary-grid">
+            <section class="panel plugin-rule">
+              <h3>侧边栏动态挂载</h3>
+              <p>插件管理入口保留在「控制 → 插件」；单个插件的控制页面按 order 升序自动放在「版本管理」下方的新增「插件」菜单中。没有已启用控制页时自动隐藏，不占侧栏空间。</p>
+            </section>
+            <section class="panel plugin-rule">
+              <h3>凭据与代理隔离</h3>
+              <p>账号直传或补登代理类插件不直接访问 auths/ 或原始订阅链接，一律通过宿主白名单能力（如单号导出、一次性 TTL 临时代理端口）受控交互，守住单出口隔离底线。</p>
+            </section>
+            <section class="panel plugin-rule">
+              <h3>声明式界面防注入</h3>
+              <p>单个插件控制页仅支持 JSON UI Schema（提示、指标、键值、表单），禁止注入第三方可执行脚本，防止劫持管理会话与 CSRF 令牌。</p>
+            </section>
+            <section class="panel plugin-rule">
+              <h3>外置进程边界说明</h3>
+              <p>采用外置子进程（UDS JSON-RPC）隔离故障、内存与依赖，未安装时主进程零开销；但外置进程不是操作系统级沙箱，仅应挂载可信插件包。</p>
+            </section>
+          </div>
+          <section class="panel plugin-nav-preview" aria-label="侧边栏挂载结构示意">
+            <div class="plugin-nav-mock">
+              <div class="plugin-nav-mock-grp">
+                <h4>控制</h4>
+                <div class="plugin-nav-mock-item">${icon('settings', 14)}<span>系统设置</span></div>
+                <div class="plugin-nav-mock-item is-on">${icon('plugin', 14)}<span>插件</span></div>
+                <div class="plugin-nav-mock-item">${icon('version', 14)}<span>版本管理</span></div>
+              </div>
+              <div class="plugin-nav-mock-grp" style="border-top:1px solid var(--border);padding-top:8px">
+                <h4>插件</h4>
+                <div class="plugin-nav-mock-item is-slot">${icon('plugin', 14)}<span>控制页 #1（按 order）</span></div>
+                <div class="plugin-nav-mock-item is-slot">${icon('plugin', 14)}<span>控制页 #2（依次排列）</span></div>
+              </div>
+            </div>
+            <div style="display:grid;gap:8px;min-width:0">
+              <div style="display:flex;align-items:center;gap:8px"><h3 style="font-size:16px;font-weight:600">侧边栏结构示意</h3><span class="count-chip">自动生成</span></div>
+              <p style="font-size:13px;color:var(--muted);line-height:1.65;max-width:560px">上方左侧展示未来接入插件后的真实菜单层级：主管理页面固定在「控制」内，所有已启用且声明 <code class="mono">has_control_page: true</code> 的插件控制页会在「版本管理」下方按顺序展开，并同步进入 Cmd+K 快速跳转。</p>
+            </div>
+          </section>
+        </div>`;
+    }
+
+    const host = $('plugin-panel-host');
+    if (host) {
+      host.innerHTML = content;
+      host.classList.remove('slide-from-left', 'slide-from-right');
+      if (dir && !reducedMotion()) {
+        void host.offsetWidth;
+        host.classList.add(dir === 'right' ? 'slide-from-right' : 'slide-from-left');
+      }
+    }
+    requestAnimationFrame(() => positionSubnav(root));
+    refreshOverflowFades(root);
+  }
+
+  function renderPluginControlPage(pluginId) {
+    const root = $('view-plugin-item');
+    if (!root) return;
+    const p = findPluginById(pluginId);
+    if (!p) {
+      root.innerHTML = `
+        <div class="page-head">
+          <div><h1>插件控制页</h1></div>
+          <div class="head-actions"><button type="button" class="btn" data-nav="plugin">${icon('back', 13)}返回插件管理</button></div>
+        </div>
+        <section class="panel plugin-ctrl-empty">
+          <h3>未找到对应的插件</h3>
+          <p>该插件可能已被停用或移除，请返回插件管理页确认当前挂载状态。</p>
+        </section>`;
+      return;
+    }
+    const meta = pluginStatusMeta(p);
+    const schema = p.ui_schema && typeof p.ui_schema === 'object' ? p.ui_schema : null;
+    const sections = Array.isArray(schema?.sections) ? schema.sections : [];
+    const renderSections = sections.length
+      ? sections.map(sec => {
+          const kind = sec.kind || 'notice';
+          const title = sec.title ? `<h3 style="font-size:15px;font-weight:600;margin-bottom:8px">${esc(sec.title)}</h3>` : '';
+          if (kind === 'metrics' && Array.isArray(sec.items)) {
+            return `<section class="kpi-grid">${sec.items.map(it => `<div class="kpi-card"><div class="kpi-top"><span class="kpi-label">${esc(it.label || '')}</span></div><div class="kpi-val">${esc(it.value ?? '—')}${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</div></div>`).join('')}</section>`;
+          }
+          if (kind === 'kv' && Array.isArray(sec.items)) {
+            return `<section class="panel" style="padding:20px 24px">${title}${sec.items.map(it => `<div class="kv-row"><span>${esc(it.label || '')}</span><b class="mono">${esc(it.value ?? '—')}</b></div>`).join('')}</section>`;
+          }
+          return `<section class="panel" style="padding:20px 24px"><div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px">${title}${pill(sec.tone === 's1' ? '异常' : sec.tone === 's2' ? '注意' : '信息', sec.tone || 's4')}</div><p style="font-size:13px;color:var(--muted);line-height:1.65">${esc(sec.text || '')}</p></section>`;
+        }).join('')
+      : `<section class="panel plugin-ctrl-empty"><h3>声明式控制页已就绪</h3><p>当前插件尚未下发 UI Schema 区块；后续接入插件运行时后会在此按安全结构渲染表单、状态卡片与操作按钮。</p></section>`;
+    root.innerHTML = `
+      <div class="plugin-ctrl-shell">
+        <div class="page-head">
+          <div class="plugin-ctrl-head-meta">
+            <h1>${esc(p.name || p.id)}</h1>
+            <span class="count-chip">${esc(p.version || '—')}</span>
+            ${pill(meta.label, meta.tone)}
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">${icon('shield', 13)}权限与指纹</button>
+            <button type="button" class="btn" data-nav="plugin">${icon('back', 13)}插件管理</button>
+          </div>
+        </div>
+        ${renderSections}
+      </div>`;
+  }
+
+  function openPluginDrawer(pluginId) {
+    const p = findPluginById(pluginId);
+    if (!p) return;
+    const meta = pluginStatusMeta(p);
+    const caps = Array.isArray(p.declared_capabilities) ? p.declared_capabilities : [];
+    openDrawer(p.name || p.id, `
+      <div class="kv-row"><span>插件 ID</span><b class="mono">${esc(p.id)}</b></div>
+      <div class="kv-row"><span>版本</span><b class="mono">${esc(p.version || '—')}</b></div>
+      <div class="kv-row"><span>侧边栏排序</span><b class="mono">${esc(p.order ?? 0)}</b></div>
+      <div class="kv-row"><span>运行模式</span><b class="mono">${esc(p.mode || 'on_demand')}</b></div>
+      <div class="kv-row"><span>指纹</span><b class="mono">${esc(p.sha256_short || '未校验')}</b></div>
+      <div style="margin-top:16px">
+        <div style="font-size:13px;font-weight:600;margin-bottom:8px">声明能力</div>
+        <div class="plugin-meta-line">${caps.length ? caps.map(c => `<span class="plugin-cap-chip">${esc(c)}</span>`).join('') : '<span class="muted" style="font-size:12px">未声明额外能力</span>'}</div>
+      </div>
+    `, { pill: pill(meta.label, meta.tone) });
   }
 
   function formatVersionTag(raw) {
@@ -5729,8 +6059,12 @@
   }
   function drawMenu(triggerAnim = false) {
     const menu = $('menu');
-    if (!menuBuilt) {
-      menu.innerHTML = `<div class="nav-slider" id="nav-slider" aria-hidden="true"></div>` + NAV_GROUPS.map(([group, items]) => `
+    const ctrlPlugins = getControlPlugins();
+    const pluginsSig = ctrlPlugins.map(p => `${p.id}:${p.name}:${p.order ?? 0}`).join('|');
+    const needRebuild = !menuBuilt || pluginsSig !== lastPluginsSig;
+    if (needRebuild) {
+      lastPluginsSig = pluginsSig;
+      const baseHtml = NAV_GROUPS.map(([group, items]) => `
         <section>
           <h3>${group}</h3>
           ${items.map(([k, label]) => `
@@ -5741,14 +6075,24 @@
           `).join('')}
         </section>
       `).join('');
+      const pluginGroupHtml = ctrlPlugins.length ? `
+        <section id="menu-plugins-section">
+          <h3>插件</h3>
+          ${ctrlPlugins.map(p => {
+            const label = p.name || p.id;
+            return `<button type="button" class="navitem" data-nav="plugin:${esc(p.id)}" data-anim="nudge" title="${esc(label)}">${icon('plugin', 17)}<span>${esc(label)}</span></button>`;
+          }).join('')}
+        </section>` : '';
+      menu.innerHTML = `<div class="nav-slider" id="nav-slider" aria-hidden="true"></div>` + baseHtml + pluginGroupHtml;
       menuBuilt = true;
+      lastNavCount = state.accounts.length;
     }
     const badge = $('nav-badge-people');
     if (badge && lastNavCount !== state.accounts.length) {
       lastNavCount = state.accounts.length;
       badge.textContent = String(state.accounts.length);
     }
-    const pageChanged = lastNavPage !== state.page;
+    const pageChanged = lastNavPage !== state.page || needRebuild;
     if (pageChanged || triggerAnim) {
       lastNavPage = state.page;
       menu.querySelectorAll('.navitem').forEach(btn => {
@@ -5761,30 +6105,36 @@
           setTimeout(() => btn.classList.remove('just-activated'), 520);
         }
       });
-      requestAnimationFrame(() => syncNavSlider(triggerAnim));
+      requestAnimationFrame(() => syncNavSlider(triggerAnim && !needRebuild));
     }
   }
 
   let enterTimer = null;
   function navTo(key) {
-    if (!META[key]) return;
+    const isPluginItem = typeof key === 'string' && key.startsWith('plugin:');
+    const pluginId = isPluginItem ? key.slice(7) : '';
+    const pluginObj = isPluginItem ? findPluginById(pluginId) : null;
+    if (isPluginItem && (!pluginObj || !pluginObj.enabled || !pluginObj.has_control_page)) return;
+    if (!isPluginItem && !META[key]) return;
+    const viewId = isPluginItem ? 'view-plugin-item' : ('view-' + key);
     const changed = state.page !== key;
     document.body.classList.remove('menu-open');
     if (state.page === 'overview' && key !== 'overview') stopRoutingEngine(true);
     state.page = key;
+    if (isPluginItem) state.activePluginId = pluginId;
     document.querySelectorAll('.view').forEach(v => {
-      const match = v.id === 'view-' + key;
+      const match = v.id === viewId;
       v.classList.toggle('active', match);
       v.classList.toggle('entering', match && changed);
     });
     clearTimeout(enterTimer);
     if (changed) {
-      enterTimer = setTimeout(() => { $('view-' + key)?.classList.remove('entering'); }, 960);
+      enterTimer = setTimeout(() => { $(viewId)?.classList.remove('entering'); }, 960);
     }
-    $('crumb-group').textContent = META[key][0];
+    $('crumb-group').textContent = isPluginItem ? '插件' : META[key][0];
     const cp = $('crumb-page');
     if (cp) {
-      cp.textContent = META[key][1];
+      cp.textContent = isPluginItem ? (pluginObj.name || pluginObj.id) : META[key][1];
       if (changed && !reducedMotion()) {
         cp.classList.remove('crumb-roll');
         void cp.offsetWidth;
@@ -5792,11 +6142,12 @@
       }
     }
     drawMenu(changed);
-    RENDERERS[key]();
-    refreshOverflowFades($('view-' + key));
+    if (isPluginItem) renderPluginControlPage(pluginId);
+    else RENDERERS[key]();
+    refreshOverflowFades($(viewId));
     if (changed) {
       drawerSavedScrollY = 0;
-      triggerChartSweepLTR($('view-' + key));
+      triggerChartSweepLTR($(viewId));
       window.scrollTo({ top: 0, behavior: 'instant' });
     }
   }
@@ -5806,6 +6157,7 @@
     const term = q.trim().toLowerCase();
     const items = [
       ...NAV_GROUPS.flatMap(([g, arr]) => arr.map(([k, n]) => ({ label: n, sub: g, act: () => navTo(k) }))),
+      ...getControlPlugins().map(p => ({ label: p.name || p.id, sub: '插件', act: () => navTo('plugin:' + p.id) })),
       ...state.accounts.map(a => ({ label: `${a.name} (${a.node})`, sub: STATES[a.s], act: () => { navTo('people'); openAccountDrawer(a.i); } })),
       ...MODELS.map(m => ({ label: m.name, sub: m.realm, act: () => { navTo('box'); openModelDrawer(m.id, m.realm); } }))
     ].filter(x => !term || (x.label + ' ' + x.sub).toLowerCase().includes(term)).slice(0, 12);
@@ -5829,6 +6181,23 @@
   document.addEventListener('input', e => {
     if (e.target.matches('[data-set-input]')) {
       syncSettingsDirtyUi();
+      return;
+    }
+    if (e.target.id === 'plugin-search-input') {
+      state.pluginQuery = e.target.value;
+      const list = Array.isArray(state.plugins) ? state.plugins : [];
+      if (!list.length) return;
+      const q = state.pluginQuery.trim().toLowerCase();
+      const flt = state.pluginFilter || 'all';
+      const filtered = list.filter(p => {
+        if (flt === 'enabled' && !p.enabled) return false;
+        if (flt === 'disabled' && p.enabled) return false;
+        if (flt === 'attention' && !['untrusted', 'tampered', 'error'].includes(p.state)) return false;
+        if (q && !`${p.id} ${p.name || ''} ${p.description || ''}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const host = $('plugin-list-host');
+      if (host) flipReorderGrid(host, '.plugin-row[data-plugin-row]', 'data-plugin-row', buildPluginRowsHtml(filtered));
     }
   });
 
@@ -6295,6 +6664,39 @@
       const dir = next === 'mobile' ? 'right' : 'left';
       state.settingsTab = next; renderSettings(dir); return;
     }
+    const pTab = e.target.closest('[data-plugin-tab], [data-plugin-tab-jump]');
+    if (pTab) {
+      const order = ['all', 'spec', 'boundary'];
+      const next = pTab.dataset.pluginTab || pTab.dataset.pluginTabJump;
+      if (!order.includes(next) || state.pluginTab === next) return;
+      const dir = order.indexOf(next) > order.indexOf(state.pluginTab) ? 'right' : 'left';
+      state.pluginTab = next; renderPlugin(dir); return;
+    }
+    const pFlt = e.target.closest('[data-plugin-filter]');
+    if (pFlt) {
+      const next = pFlt.dataset.pluginFilter;
+      if (state.pluginFilter === next) return;
+      state.pluginFilter = next;
+      const list = Array.isArray(state.plugins) ? state.plugins : [];
+      document.querySelectorAll('#view-plugin [data-plugin-filter]').forEach(b => b.classList.toggle('on', b.dataset.pluginFilter === next));
+      if (list.length) {
+        const q = String(state.pluginQuery || '').trim().toLowerCase();
+        const filtered = list.filter(p => {
+          if (next === 'enabled' && !p.enabled) return false;
+          if (next === 'disabled' && p.enabled) return false;
+          if (next === 'attention' && !['untrusted', 'tampered', 'error'].includes(p.state)) return false;
+          if (q && !`${p.id} ${p.name || ''} ${p.description || ''}`.toLowerCase().includes(q)) return false;
+          return true;
+        });
+        const host = $('plugin-list-host');
+        if (host) flipReorderGrid(host, '.plugin-row[data-plugin-row]', 'data-plugin-row', buildPluginRowsHtml(filtered));
+      }
+      return;
+    }
+    const pOpen = e.target.closest('[data-plugin-open]');
+    if (pOpen) { navTo('plugin:' + pOpen.dataset.pluginOpen); return; }
+    const pDet = e.target.closest('[data-plugin-detail]');
+    if (pDet) { openPluginDrawer(pDet.dataset.pluginDetail); return; }
     const swToggle = e.target.closest('[data-toggle-setting]');
     if (swToggle) {
       const k = swToggle.dataset.toggleSetting;
@@ -7033,6 +7435,7 @@
         }).catch(err => sonner(err.message, 'error'));
       }
       else if (act === 'copy-sha') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(actEl.dataset.sha || '').then(() => sonner('已复制 SHA-256 校验值')).catch(() => sonner('已复制校验值')); }
+      else if (act === 'copy-plugin-manifest') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(PLUGIN_MANIFEST_TEMPLATE).then(() => sonner('已复制 plugin.json v1 模板')).catch(() => sonner('已复制模板')); }
       else if (act === 'copy-str') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(actEl.dataset.str || '').then(() => sonner('已复制到剪贴板')).catch(() => sonner('已复制')); }
       else if (act === 'copy-json') {
         const lid = actEl.dataset.logIdCopy;
