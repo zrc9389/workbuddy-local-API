@@ -124,6 +124,9 @@
     activePluginId: '',
     plugins: [],
     pluginProtocol: { version: 'v1', transport: 'UDS JSON-RPC', dir: 'data/plugins/' },
+    pluginUploadFile: null,
+    pluginUploadMeta: null,
+    pluginUploadBusy: false,
     cache: { input_tokens: 0, cached_tokens: 0, points: 0, points_estimated: false },
     creditsEstimated: false,
     taskFilter: 'all',
@@ -4436,6 +4439,245 @@
       ]
     }
   }, null, 2);
+  const PLUGIN_PKG_TREE = `<plugin-id>/
+├── plugin.json    # 必填：v1 清单（id、name、version、entry、capabilities）
+├── main.py        # 必填：入口文件（可为 Python / Node / 二进制）
+└── assets/        # 可选：插件附带的只读说明或辅助文件`;
+  const PLUGIN_MAX_ZIP_BYTES = 64 * 1024 * 1024;
+  const PLUGIN_MAX_MANIFEST_BYTES = 128 * 1024;
+  const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+  function fmtFileSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function listZipEntriesBasic(buf) {
+    const view = new DataView(buf);
+    const bytes = new Uint8Array(buf);
+    if (bytes.length < 22) return { ok: false, error: '文件过小，不是合法 ZIP 压缩包', entries: [] };
+    if (view.getUint32(0, true) !== 0x04034b50 && view.getUint32(0, true) !== 0x06054b50) {
+      return { ok: false, error: 'ZIP 文件头签名无效（缺少 PK 标识）', entries: [] };
+    }
+    const maxScan = Math.min(bytes.length, 65557);
+    let eocd = -1;
+    for (let i = bytes.length - 22; i >= bytes.length - maxScan; i--) {
+      if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) return { ok: false, error: '未找到 ZIP 中央目录结尾（EOCD），压缩包可能已损坏', entries: [] };
+    const totalEntries = view.getUint16(eocd + 10, true);
+    const cdSize = view.getUint32(eocd + 12, true);
+    const cdOffset = view.getUint32(eocd + 16, true);
+    if (cdOffset + cdSize > bytes.length) {
+      return { ok: false, error: 'ZIP 中央目录越界，压缩包可能不完整', entries: [] };
+    }
+    const dec = new TextDecoder('utf-8', { fatal: false });
+    const entries = [];
+    let p = cdOffset;
+    for (let i = 0; i < totalEntries && p + 46 <= bytes.length; i++) {
+      if (view.getUint32(p, true) !== 0x02014b50) break;
+      const nameLen = view.getUint16(p + 28, true);
+      const extraLen = view.getUint16(p + 30, true);
+      const commentLen = view.getUint16(p + 32, true);
+      const endName = p + 46 + nameLen;
+      if (endName > bytes.length) break;
+      entries.push(dec.decode(bytes.subarray(p + 46, endName)).replace(/\\/g, '/'));
+      p = endName + extraLen + commentLen;
+    }
+    return { ok: true, error: '', entries, totalEntries };
+  }
+
+  function validatePluginManifestObj(obj) {
+    const errors = [];
+    const warnings = [];
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      return { status: 'error', errors: ['清单根节点必须是 JSON 对象'], warnings, manifest: null };
+    }
+    if (obj.manifest_version !== 1) errors.push(`manifest_version 必须为 1（当前：${obj.manifest_version ?? '缺失'}）`);
+    const id = String(obj.id || '').trim();
+    if (!PLUGIN_ID_RE.test(id)) errors.push('id 非法：仅允许小写字母、数字、-、_，且以字母或数字开头（1–48 字符）');
+    if (!String(obj.name || '').trim()) errors.push('缺少 name 字段');
+    if (!String(obj.version || '').trim()) errors.push('缺少 version 字段');
+    const entry = String(obj.entry || '').trim();
+    if (!entry || entry.includes('..') || /^([a-zA-Z]:|\/|\\)/.test(entry)) {
+      errors.push('entry 必须是包目录内的相对路径，禁止绝对路径或 .. 越界');
+    }
+    const mode = obj.mode == null ? 'on_demand' : String(obj.mode);
+    if (mode !== 'on_demand' && mode !== 'daemon') errors.push(`不支持的 mode：${mode}`);
+    const knownSet = new Set(PLUGIN_CAP_CATALOG.map(c => c.id));
+    const caps = Array.isArray(obj.capabilities) ? obj.capabilities.map(x => String(x || '').trim()).filter(Boolean) : [];
+    const unknownCaps = caps.filter(c => !knownSet.has(c));
+    if (unknownCaps.length) warnings.push(`包含未识别能力：${unknownCaps.join('、')}`);
+    if (obj.public_prefix) {
+      const expected = `/plugins/${id}`;
+      const pf = String(obj.public_prefix).trim();
+      if (id && pf !== expected && !pf.startsWith(`${expected}/`)) {
+        errors.push(`public_prefix 必须位于 ${expected} 下`);
+      }
+    }
+    return {
+      status: errors.length ? 'error' : (warnings.length ? 'warn' : 'ok'),
+      errors,
+      warnings,
+      manifest: {
+        id: id || '—',
+        name: String(obj.name || '—').trim(),
+        version: String(obj.version || '—').trim(),
+        entry: entry || '—',
+        mode,
+        order: Number.isFinite(Number(obj.order)) ? Number(obj.order) : 0,
+        has_control_page: Boolean(obj.has_control_page),
+        capabilities: caps,
+        unknownCaps
+      }
+    };
+  }
+
+  async function inspectPluginLocalFile(file) {
+    const name = String(file?.name || '');
+    const lower = name.toLowerCase();
+    const size = Number(file?.size || 0);
+    if (lower.endsWith('.zip')) {
+      if (size > PLUGIN_MAX_ZIP_BYTES) {
+        return { kind: 'zip', name, size, status: 'error', errors: ['压缩包体积超出 64 MB 上限'], warnings: [], entries: [], manifestFound: false };
+      }
+      const buf = await file.arrayBuffer();
+      const zip = listZipEntriesBasic(buf);
+      if (!zip.ok) {
+        return { kind: 'zip', name, size, status: 'error', errors: [zip.error], warnings: [], entries: [], manifestFound: false };
+      }
+      const badPaths = zip.entries.filter(p => p.includes('..') || /^([a-zA-Z]:|\/)/.test(p));
+      const manifestPaths = zip.entries.filter(p => /^([^/]+\/)?plugin\.json$/i.test(p));
+      const errors = [];
+      const warnings = [];
+      if (badPaths.length) errors.push(`检测到越界或绝对路径条目：${badPaths.slice(0, 3).join('、')}`);
+      if (!manifestPaths.length) errors.push('未在压缩包顶层或单层子目录内检测到 plugin.json');
+      else if (manifestPaths.length > 1) warnings.push(`检测到多个 plugin.json：${manifestPaths.join('、')}`);
+      return {
+        kind: 'zip',
+        name,
+        size,
+        status: errors.length ? 'error' : (warnings.length ? 'warn' : 'ok'),
+        errors,
+        warnings,
+        entries: zip.entries.slice(0, 24),
+        totalEntries: zip.totalEntries,
+        manifestFound: manifestPaths.length > 0,
+        manifestPath: manifestPaths[0] || ''
+      };
+    }
+    if (lower.endsWith('.json')) {
+      if (size > PLUGIN_MAX_MANIFEST_BYTES) {
+        return { kind: 'json', name, size, status: 'error', errors: ['plugin.json 体积超出 128 KB 上限'], warnings: [] };
+      }
+      let txt;
+      try { txt = new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(await file.arrayBuffer())).replace(/^\uFEFF/, ''); }
+      catch { return { kind: 'json', name, size, status: 'error', errors: ['清单文件不是合法 UTF-8 编码'], warnings: [] }; }
+      let parsed;
+      try { parsed = JSON.parse(txt); }
+      catch (err) { return { kind: 'json', name, size, status: 'error', errors: [`JSON 解析失败：${err.message}`], warnings: [] }; }
+      const v = validatePluginManifestObj(parsed);
+      return { kind: 'json', name, size, ...v };
+    }
+    return { kind: 'unknown', name, size, status: 'error', errors: ['仅支持 .zip 插件包或 plugin.json 清单文件'], warnings: [] };
+  }
+
+  function renderPluginImportBody() {
+    const m = state.pluginUploadMeta;
+    const f = state.pluginUploadFile;
+    let previewHtml = '';
+    if (state.pluginUploadBusy) {
+      previewHtml = `<div class="d-card"><div class="d-notice" style="margin:0;display:flex;align-items:center;gap:8px"><span class="spin-ring"></span><span>正在本地校验插件包结构…</span></div></div>`;
+    } else if (m) {
+      const stPill = m.status === 'ok' ? pill('预检通过', 's0') : (m.status === 'warn' ? pill('需确认', 's2') : pill('格式异常', 's1'));
+      const msgs = [
+        ...(m.errors || []).map(x => `<div class="plugin-check-item"><span class="red">×</span><span>${esc(x)}</span></div>`),
+        ...(m.warnings || []).map(x => `<div class="plugin-check-item"><span class="amber">!</span><span>${esc(x)}</span></div>`)
+      ].join('');
+      const detailBlock = m.kind === 'json' && m.manifest
+        ? `
+          <div class="kv-row"><span>插件 ID</span><b class="mono">${esc(m.manifest.id)}</b></div>
+          <div class="kv-row"><span>名称 / 版本</span><b>${esc(m.manifest.name)} · <span class="mono">${esc(m.manifest.version)}</span></b></div>
+          <div class="kv-row"><span>入口文件</span><b class="mono">${esc(m.manifest.entry)}</b></div>
+          <div class="kv-row"><span>运行模式 / 排序</span><b class="mono">${esc(m.manifest.mode)} · #${esc(m.manifest.order)}</b></div>
+          <div class="kv-row"><span>侧边栏控制页</span><b>${m.manifest.has_control_page ? '启用（版本管理下方）' : '无'}</b></div>
+          <div style="display:grid;gap:6px;padding-top:10px">
+            <span class="muted" style="font-size:12px">声明能力</span>
+            <div class="plugin-meta-line">${m.manifest.capabilities.length ? m.manifest.capabilities.map(c => `<span class="plugin-cap-chip">${esc(c)}</span>`).join('') : '<span class="muted" style="font-size:12px">未声明额外能力</span>'}</div>
+          </div>`
+        : m.kind === 'zip'
+          ? `
+            <div class="kv-row"><span>包格式</span><b class="mono">ZIP · ${esc(m.totalEntries ?? m.entries.length)} 项</b></div>
+            <div class="kv-row"><span>清单检测</span><b class="${m.manifestFound ? 'green' : 'red'}">${m.manifestFound ? esc(m.manifestPath || 'plugin.json') : '缺失'}</b></div>
+            ${m.entries?.length ? `<pre class="plugin-entry-list">${esc(m.entries.join('\n'))}${(m.totalEntries || 0) > m.entries.length ? `\n… 其余 ${m.totalEntries - m.entries.length} 项` : ''}</pre>` : ''}`
+          : '';
+      previewHtml = `
+        <div class="d-card" style="display:grid;gap:12px">
+          <div class="d-card-head" style="margin-bottom:0">
+            <span>本地预检结果</span>
+            ${stPill}
+          </div>
+          <div class="kv-row"><span>文件名</span><b class="mono" style="overflow:hidden;text-overflow:ellipsis">${esc(m.name || f?.name || '—')}</b></div>
+          <div class="kv-row"><span>文件体积</span><b class="mono">${esc(fmtFileSize(m.size))}</b></div>
+          ${detailBlock}
+          ${msgs ? `<div class="plugin-check-list" style="padding-top:6px;border-top:1px solid var(--border)">${msgs}</div>` : ''}
+        </div>`;
+    }
+    return `<div style="display:grid;gap:12px">
+      <div class="d-card" style="display:grid;gap:14px">
+        <div class="d-card-head" style="margin-bottom:0">
+          <span>本地插件包导入</span>
+          <div class="plugin-fmt-row"><span class="count-chip">.ZIP 包</span><span class="count-chip">plugin.json</span></div>
+        </div>
+        <input type="file" id="plugin-file-input" accept=".zip,.json" hidden>
+        <div class="dropzone" id="plugin-dropzone" data-action="pick-plugin-file">
+          ${icon('upload', 26)}
+          <b>${f ? esc(f.name) : '点击选择或拖拽本地 .zip 插件包 / plugin.json'}</b>
+          <span class="muted" style="font-size:12px">完整插件使用 .zip（≤ 64 MB）；单独上传 plugin.json 仅做清单预检</span>
+        </div>
+      </div>
+      ${previewHtml}
+      <div class="d-card" style="display:grid;gap:10px">
+        <div class="d-card-head" style="margin-bottom:0"><span>标准包目录结构</span><button type="button" class="btn btn-sm" data-action="copy-plugin-manifest">${icon('copy', 13)}复制模板</button></div>
+        <pre class="plugin-code">${esc(PLUGIN_PKG_TREE)}</pre>
+      </div>
+      <div class="d-notice" style="margin:0">仅在浏览器本地执行格式与路径安全预检，不会执行包内代码。待后端插件模块接入后，导入将默认保持禁用状态并要求人工核准 SHA-256 指纹与能力授权。</div>
+    </div>`;
+  }
+
+  function openPluginImportDrawer(replace = false) {
+    const m = state.pluginUploadMeta;
+    const canSubmit = !!(state.pluginUploadFile && m && m.status !== 'error' && !state.pluginUploadBusy);
+    const foot = `${state.pluginUploadFile ? '<button type="button" class="btn btn-sm" data-action="clear-plugin-file">清除</button>' : ''}<button type="button" class="btn-primary btn-sm" data-action="submit-plugin-file"${canSubmit ? '' : ' disabled'}>确认导入插件</button>`;
+    openDrawer('导入插件', renderPluginImportBody(), {
+      avatar: icon('plugin', 16),
+      pill: pill(m ? (m.kind === 'json' ? '清单预检' : 'ZIP 插件包') : '本地导入', 's5'),
+      foot,
+      replace
+    });
+  }
+
+  async function handlePickedPluginFile(file) {
+    if (!file) return;
+    state.pluginUploadFile = file;
+    state.pluginUploadMeta = null;
+    state.pluginUploadBusy = true;
+    openPluginImportDrawer(true);
+    let result;
+    try {
+      result = await inspectPluginLocalFile(file);
+    } catch (err) {
+      result = { kind: 'unknown', name: file.name, size: file.size, status: 'error', errors: [err?.message || '本地校验失败'], warnings: [] };
+    }
+    if (state.pluginUploadFile !== file || !$('drawer')?.open) return;
+    state.pluginUploadMeta = result;
+    state.pluginUploadBusy = false;
+    openPluginImportDrawer(true);
+    const ok = result?.status === 'ok';
+    sonner(ok ? `已完成本地预检：${file.name}` : `请核对预检结果：${file.name}`, ok ? 'ok' : 'error');
+  }
 
   function getControlPlugins() {
     const list = Array.isArray(state.plugins) ? state.plugins : [];
@@ -4498,8 +4740,8 @@
         <div class="page-head" style="margin-bottom:10px">
           <div><h1>插件</h1></div>
           <div class="head-actions">
+            <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 13)}导入插件</button>
             <button type="button" class="btn" data-action="copy-plugin-manifest">${icon('copy', 13)}复制清单模板</button>
-            <button type="button" class="btn" data-plugin-tab-jump="spec">${icon('shield', 13)}能力规范</button>
           </div>
         </div>
         <div class="kpi-grid plugin-kpi-grid" id="plugin-kpi-host"></div>
@@ -4560,8 +4802,8 @@
           <div class="plugin-steps">
             <div class="plugin-step">
               <span class="plugin-step-num">01</span>
-              <strong>放入插件清单</strong>
-              <span>在 data/plugins/&lt;id&gt;/ 放置 plugin.json 与入口文件，目录名与清单 id 保持一致。</span>
+              <strong>导入 .zip 插件包</strong>
+              <span>包内包含 plugin.json 与入口文件（根目录或单层子目录），目录名与清单 id 保持一致。</span>
             </div>
             <div class="plugin-step">
               <span class="plugin-step-num">02</span>
@@ -4575,7 +4817,8 @@
             </div>
           </div>
           <div class="plugin-empty-actions">
-            <button type="button" class="btn-primary" data-plugin-tab-jump="spec">查看能力与清单模板</button>
+            <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 13)}导入本地插件</button>
+            <button type="button" class="btn" data-plugin-tab-jump="spec">查看格式与清单模板</button>
             <button type="button" class="btn" data-plugin-tab-jump="boundary">了解侧边栏与隔离规则</button>
           </div>
         </section>`;
@@ -4608,9 +4851,10 @@
           </section>
           <section class="panel plugin-spec-card">
             <div class="set-card-head">
-              <div><h3>清单模板 plugin.json</h3><p>v1 最小结构，供后续独立插件仓库直接复用</p></div>
+              <div><h3>包格式与清单模板</h3><p>完整包使用 .zip（≤ 64 MB），单独 plugin.json 仅做字段预检</p></div>
               <button type="button" class="btn btn-sm" data-action="copy-plugin-manifest">${icon('copy', 13)}复制模板</button>
             </div>
+            <pre class="plugin-code">${esc(PLUGIN_PKG_TREE)}</pre>
             <pre class="plugin-code">${esc(PLUGIN_MANIFEST_TEMPLATE)}</pre>
           </section>
         </div>`;
@@ -7436,6 +7680,15 @@
       }
       else if (act === 'copy-sha') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(actEl.dataset.sha || '').then(() => sonner('已复制 SHA-256 校验值')).catch(() => sonner('已复制校验值')); }
       else if (act === 'copy-plugin-manifest') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(PLUGIN_MANIFEST_TEMPLATE).then(() => sonner('已复制 plugin.json v1 模板')).catch(() => sonner('已复制模板')); }
+      else if (act === 'open-plugin-import') { state.pluginUploadFile = null; state.pluginUploadMeta = null; state.pluginUploadBusy = false; openPluginImportDrawer(false); }
+      else if (act === 'pick-plugin-file') { $('plugin-file-input')?.click(); }
+      else if (act === 'clear-plugin-file') { state.pluginUploadFile = null; state.pluginUploadMeta = null; state.pluginUploadBusy = false; openPluginImportDrawer(true); }
+      else if (act === 'submit-plugin-file') {
+        const m = state.pluginUploadMeta;
+        if (!state.pluginUploadFile || !m || m.status === 'error') { sonner('请先选择通过本地预检的插件包', 'error'); return; }
+        const kindLabel = m.kind === 'json' ? '清单预检通过（正式安装需提交包含入口文件的 .zip 包）' : '压缩包预检通过（待后端插件模块接入后完成解压与授权导入）';
+        sonner(kindLabel, 'ok');
+      }
       else if (act === 'copy-str') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(actEl.dataset.str || '').then(() => sonner('已复制到剪贴板')).catch(() => sonner('已复制')); }
       else if (act === 'copy-json') {
         const lid = actEl.dataset.logIdCopy;
@@ -7622,28 +7875,36 @@
       state.uploadedFileName = files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 个文件`;
       openAccountAddDrawer(true);
       sonner(`已选择文件：${state.uploadedFileName}`);
+      return;
+    }
+    if (e.target.id === 'plugin-file-input' && e.target.files?.length) {
+      handlePickedPluginFile(e.target.files[0]);
+      e.target.value = '';
     }
   });
   document.addEventListener('dragover', e => {
-    const dz = e.target.closest('#acc-dropzone');
+    const dz = e.target.closest('#acc-dropzone, #plugin-dropzone');
     if (dz) { e.preventDefault(); dz.classList.add('dragover'); }
   });
   document.addEventListener('dragleave', e => {
-    const dz = e.target.closest('#acc-dropzone');
+    const dz = e.target.closest('#acc-dropzone, #plugin-dropzone');
     if (dz) dz.classList.remove('dragover');
   });
   document.addEventListener('drop', e => {
-    const dz = e.target.closest('#acc-dropzone');
+    const dz = e.target.closest('#acc-dropzone, #plugin-dropzone');
     if (!dz) return;
     e.preventDefault(); dz.classList.remove('dragover');
     const files = e.dataTransfer?.files?.length ? [...e.dataTransfer.files] : [];
-    if (files.length) {
-      state.uploadedFiles = files;
-      state.uploadedFileObj = files[0];
-      state.uploadedFileName = files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 个文件`;
-      openAccountAddDrawer(true);
-      sonner(`已拖入文件：${state.uploadedFileName}`);
+    if (!files.length) return;
+    if (dz.id === 'plugin-dropzone') {
+      handlePickedPluginFile(files[0]);
+      return;
     }
+    state.uploadedFiles = files;
+    state.uploadedFileObj = files[0];
+    state.uploadedFileName = files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 个文件`;
+    openAccountAddDrawer(true);
+    sonner(`已拖入文件：${state.uploadedFileName}`);
   });
 
   function syncLimitTile(id, rawVal) {
