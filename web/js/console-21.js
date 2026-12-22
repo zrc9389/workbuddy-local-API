@@ -2701,7 +2701,7 @@
   }
 
   /* 统一单卡片方块滑移引擎：
-     - 无论是「全部 → 需关注」「升序 ↔ 降序」还是零重叠切换（「需关注 ↔ 正常」「赔钱机场 ↔ 一元机场」），
+     - 无论是「全部 → 需关注」「升序 ↔ 降序」还是零重叠切换（「需关注 ↔ 正常」「订阅 A ↔ 订阅 B」），
        统一采用逐卡片独立 FLIP / 短距横向滑入（translate3d + 微错峰，绝无整页轮播与透明度闪烁）。 */
   function flipReorderGrid(hostEl, itemSelector, keyAttr, nextHtml, silent = false, slideDir = 0) {
     if (!hostEl) return;

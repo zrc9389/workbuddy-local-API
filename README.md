@@ -1,31 +1,24 @@
-# WorkBuddy `V4.0.0-beta.1`
+# WorkBuddy `V4.0.0-beta.2`
 
-WorkBuddy `V4.0.0-beta.1` 是一套基于 **Rust 2024 / Tokio / Axum 0.8** 的单二进制推理网关与运维控制台，配合无构建依赖的原生 HTML / CSS / JavaScript 控制台界面，用于统一管理账号池、节点出口、每日定时任务、用量观测、移动配对与自检更新。
+WorkBuddy `V4.0.0-beta.2` 是一套基于 **Rust 2024 / Tokio / Axum 0.8** 的单二进制推理网关与运维控制台，配合无构建依赖的原生 HTML / CSS / JavaScript 控制台界面，用于统一管理账号池、节点出口、每日定时任务、用量观测、移动配对与自检更新。
 
-> 当前版本为 **`V4.0.0-beta.1`**（测试版，Cargo SemVer 标识为 `4.0.0-beta.1`）。
+> 当前版本为 **`V4.0.0-beta.2`**（预发布测试版，Cargo SemVer 标识为 `4.0.0-beta.2`）。
 
 ## 核心特性
 
-- **单二进制低内存运行时**：8 个 Rust Workspace crate 编排，常驻内存约 `20 MB`（实测 Linux amd64 Release 构建）。
-- **多协议推理网关**：兼容 `/v1/models`、`/v1/chat/completions`、`/v1/responses`（含 `/responses`）与 `/v1/messages`（Anthropic Messages 格式），支持流式 SSE 转发、故障自动切换与 `0–24h` 可调粘性会话。
-- **内置纯 Rust 单出口代理内核（`wb-proxy-core`）**：原生支持 `VLESS / REALITY`、`Hysteria2`、`Trojan`、`Shadowsocks / SS2022`、`VMess`、`SOCKS5`、`HTTP`，遵循 Fail-Closed 单出口隔离原则（避免直连泄露真实出口 IP）。
-- **账号池与 2 秒实时观测**：
-  - 6 态统一语义色契约：正常/成功（绿 `s0`）、报错/超时/隔离/封号（红 `s1`）、跳过/冷却/待执行（橙 `s2`）、执行中（白 `s3`）、停用/休眠/无权限（灰 `s4`）、待回收/低额保护（蓝 `s5`）。
-  - 支持账号级软/硬冷却与模型级冷却（`14003` / `11102` / `6004` / `429`）自动恢复；账号详情抽屉提供 **2 秒同步的「冷却模型与到期时间」面板**。
-  - 支持单账号 JSON 导出（保留初始快照与当前状态）及勾选批量导出 ZIP。
-- **每日任务错峰排程**：
-  - 自动处理签到、活跃上报、猫猫旅行机（系统执行窗 `06:30–12:30`、二段回收窗 `14:00–23:15`，位于 `06:00–23:30` 保护边界内）、成长任务、夜猫子对话与访问令牌续期。
-  - 支持 CST 零点自动滚动、跨号最小 45 秒间隔、失败退避重试、任务后置 `RefreshQueue` 余额校准。
-- **安全控制面与移动端配对**：
-  - 控制台采用 Cookie 会话 + CSRF 校验 + 乐观锁 `expected_revision`；登录防爆破支持 5 次失败触发 5 分钟 IP 锁。
-  - 移动端控制通道基于 `WBS2 P-256 SPAKE2` + `TLS 1.3`（SPKI SHA-256 证书固定与热轮换）。
-  - 数据通过 `SQLite WAL` 持久化，账号凭证独立落盘于 `data/auths/`。
+- **单二进制极低内存运行时**：8 个 Rust Workspace crate 编排，Linux 切换至 `mimalloc v3`（`purge_delay=0`），`ConversationStore` 热缓存收敛至 `4 MiB / 32 条`，实测常驻内存约 `22–28 MB`。
+- **多协议推理网关与缓存优先容错**：兼容 `/v1/models`（保留 `cn:/global:` 前缀）、`/v1/chat/completions`、`/v1/responses`（含 `/responses`）与 `/v1/messages`；支持 SSE 流式转发、`0–24h` 粘性会话持久化、**偶发传输抖动同号退避 `300ms` 重试 1 次保缓存**、**可调连败冷却阈值（3–10 次滑块）**，以及上游单账号 `401/403 → 502` 防外层渠道误熔断。
+- **内置纯 Rust 单出口代理内核（`wb-proxy-core`）**：原生支持 `VLESS / REALITY`、`Hysteria2`、`Trojan`、`Shadowsocks / SS2022`、`VMess`、`SOCKS5`、`HTTP`，默认 Fail-Closed 单出口隔离；TLS 根证书与配置 `OnceLock` 缓存、TCP/Hysteria2 `mport` 错峰竞速与 `AbortOnDrop` 清理、双 `204` 测速重试。
+- **双域模型目录与账号池**：自动校正 `domain ↔ realm`，缺失模型提供 `24h` 宽限保留（`missing_since`）与大小写去重；支持 6 态语义色契约、模型级冷却 2 秒同步抽屉、ZIP 压缩包导入与同名覆盖。
+- **每日任务错峰排程**：令牌续期/签到/活跃/猫猫旅行首窗统一前移至 `05:00 CST`，仅夜猫子限夜间窗口并去掉 `00:00` 处分割线；支持 CST 零点滚动、失败退避与任务后置余额校准。
+- **高信号节流日志与控制台精修**：内置零额外内存表节流日志（覆盖同号重试、切换、失败、`503`、401 续期隔离、冷却、模型同步与任务异常），支持 `1–7 天` 留存、磁盘最低预留保护与每页 `25` 条分页；概览「实时路由」固定 8 槽同轴舞台 +「最近调用」4 行原地轻量粒子消散；完成 `/unslop` + CJK 排印与 `4px` 间距网格精修。
+- **安全控制面与移动端配对**：控制台采用 Cookie 会话 + CSRF 校验 + 乐观锁 `expected_revision` + 登录防爆破 IP 锁；移动端支持 `WBS2 P-256 SPAKE2` + `TLS 1.3` 证书固定与热轮换；数据落盘 `SQLite WAL`，凭证独立隔离存储。
 
 ## 目录结构
 
 ```text
 workbuddy-rs/
-├── Cargo.toml                  # Workspace 清单（version = 4.0.0-beta.1）
+├── Cargo.toml                  # Workspace 清单（version = 4.0.0-beta.2）
 ├── crates/
 │   ├── wb-domain/              # 领域模型、时间工具、配置、任务与积分语义
 │   ├── wb-storage/             # SQLite WAL 持久化与凭证隔离存储
@@ -147,8 +140,8 @@ location /panel/api/events/routing {
 
 ## 常见问题
 
-1. **概览页「上下行」数值一直在波动怎么办？**
-   `sysmon` 读取宿主机 `/proc/net/dev` 统计的是**整台服务器网卡总吞吐**，如果同机运行代理服务或其他进程也会计入曲线；同时建议为 Nginx 开启 `gzip_proxied any;` 与 `application/json` 压缩以减少控制台 2s 轮询带宽。
+1. **概览页「网络速率」统计口径是什么？**
+   当前仅统计**本项目进程自身的网络读写吞吐**，不再混入宿主机其他服务的流量；同时建议为 Nginx 开启 `gzip_proxied any;` 与 `application/json` 压缩以减少控制台 2 秒轮询带宽。
 2. **账号池或账号出口搜索栏被 Chrome 自动填充？**
    可在「系统设置 → 常规设置 → 自动化维护」中开启「禁用搜索栏（防自动填充）」，开启后会移除并隐藏账号池与账号出口处的搜索栏（设置页本身已附带 `autocomplete="off"` 防误填属性）。
 3. **忘记控制台访问密钥？**

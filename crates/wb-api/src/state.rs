@@ -4110,27 +4110,27 @@ mod state_tests {
     #[test]
     fn normalize_account_name_strips_area_code_and_preserves_masked_stars() {
         assert_eq!(normalize_account_name("+85291234567"), "91234567");
-        assert_eq!(normalize_account_name("852****5764"), "****5764");
+        assert_eq!(normalize_account_name("852****0000"), "****0000");
         assert_eq!(normalize_account_name("+86 138****1234"), "138****1234");
         assert_eq!(normalize_account_name("+86-13912345678"), "13912345678");
         assert_eq!(normalize_account_name("138****1234"), "138****1234");
         assert_eq!(normalize_account_name("152****9"), "152****9");
         assert_eq!(normalize_account_name("008613800138000"), "13800138000");
         assert_eq!(
-            pick_preferred_account_name(&[Some("852****5764"), Some("+85291234567")], "uid1"),
+            pick_preferred_account_name(&[Some("852****0000"), Some("+85291234567")], "uid1"),
             "91234567"
         );
         assert_eq!(
-            pick_preferred_account_name(&[Some("852****5764"), Some("user@example.com")], "uid1"),
+            pick_preferred_account_name(&[Some("852****0000"), Some("user@example.com")], "uid1"),
             "user@example.com"
         );
         // 全含星号时绝不返回星号
-        let no_star = pick_preferred_account_name(&[Some("852****5764")], "47e68d51-bd16");
+        let no_star = pick_preferred_account_name(&[Some("852****0000")], "00000000-0000");
         assert!(!no_star.contains('*'));
-        assert_eq!(no_star, "WB-5764");
-        let uid_fb = pick_preferred_account_name(&[Some("****")], "47e68d51-bd16");
+        assert_eq!(no_star, "WB-0000");
+        let uid_fb = pick_preferred_account_name(&[Some("****")], "00000000-0000");
         assert!(!uid_fb.contains('*'));
-        assert_eq!(uid_fb, "acc-47e68d51");
+        assert_eq!(uid_fb, "acc-00000000");
         assert_eq!(format_model_display_name("deepseek-r1", "deepseek-r1"), "DeepSeek-R1");
         assert_eq!(format_model_display_name("glm-5.4", "glm-5.4"), "GLM-5.4");
         assert_eq!(format_model_display_name("balanced-model", "均衡"), "均衡");
