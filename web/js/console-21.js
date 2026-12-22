@@ -275,10 +275,9 @@
     return 0;
   }
 
-  // 对齐原版 Go v3.2.2 账号主状态标签优先级与语义色
+  // 对齐原版 Go v3.2.2 账号主状态标签优先级与语义色；单模型限流绝不修改账号主状态（entry.go:141-143）
   function accountPillMeta(a) {
     if (!a) return { text: '正常', tone: 's0', tip: '', healthy: true };
-    const hasModelCd = Array.isArray(a.modelCooldowns) && a.modelCooldowns.length > 0;
     const isBanned = !!a.banned || a.s === 8;
     const isLocked = a.s === 1;
     if (isBanned) return { text: a.deletionPending ? '封号·删除挂起' : '封号', tone: 's1', tip: '上游封号，无法直接恢复', healthy: false };
@@ -289,9 +288,9 @@
     if (a.importCooldown || a.s === 7) return { text: '冷却', tone: 's5', tip: '未绑定节点', healthy: false };
     const lowQ = isAccLowQuota(a);
     if (lowQ && !a.forceEnabled) return { text: '低额保护', tone: 's6', tip: '余额低于低额保护阈值', healthy: false };
-    if (lowQ && a.forceEnabled) return { text: '强行启用', tone: 's0', tip: '低额保护下人工强行放行', healthy: false };
+    if (lowQ && a.forceEnabled) return { text: '强行启用', tone: 's0', tip: '低额保护下人工强行放行', healthy: true };
     if (a.s === 6) return { text: '节点超时', tone: 's7', tip: '绑定节点测速超时', healthy: false };
-    if (a.s === 2 || hasModelCd) return { text: '限流冷却', tone: 's2', tip: hasModelCd ? `${a.modelCooldowns.length} 个模型限流中，点详情查看恢复时间` : '账号临时限流冷却中', healthy: false };
+    if (a.s === 2) return { text: '限流冷却', tone: 's2', tip: '账号级临时限流冷却中', healthy: false };
     if (a.s === 3) return { text: '执行中', tone: 's3', tip: '', healthy: true };
     return { text: '正常', tone: 's0', tip: '', healthy: true };
   }
@@ -3511,12 +3510,21 @@
       const hm = buildAccountHeatmapHtml(a, true);
       const pct = Math.min(100, Math.round((a.credit || 0) / 100));
       const lowQ = isAccLowQuota(a);
+      const pm = accountPillMeta(a);
+      const mcCnt = Array.isArray(a.modelCooldowns) ? a.modelCooldowns.length : 0;
+      const modelCdChip = mcCnt > 0 && a.s !== 1 && a.s !== 8
+        ? `<button type="button" class="pill s2" data-acc-detail="${a.i}" title="${mcCnt} 个模型限流中，点击查看恢复时间">限流 ${mcCnt}</button>`
+        : '';
+      const showLowForceBtn = lowQ && !a.disabled && !a.importCooldown && a.s !== 1 && a.s !== 8 && a.s !== 9;
+      const forceBtnHtml = showLowForceBtn
+        ? `<button type="button" class="btn btn-sm${a.forceEnabled ? '' : ' btn-primary'}" data-action="force-enable-account" data-acc-id="${a.i}" data-enable="${a.forceEnabled ? '0' : '1'}">${a.forceEnabled ? '关闭' : '启用'}</button>`
+        : '';
       const animCls = silent ? '' : (gridOnly ? 'morph-item' : 'stagger');
       return `
         <article class="panel spotlight acc-card ${animCls} ${a.s === 4 ? 'is-off' : ''}" data-acc-card="${a.i}" data-status="${a.s}" style="--i:${idx}">
           <div class="acc-head">
             <button type="button" class="acc-name" data-acc-detail="${a.i}"><b class="fade-trunc">${esc(a.name)}</b></button>
-            <span data-acc-pill="${a.i}" style="flex:none">${(() => { const pm = accountPillMeta(a); return pill(pm.text, pm.tone, pm.tip); })()}</span>
+            <span data-acc-pill="${a.i}" style="display:inline-flex;align-items:center;gap:6px;flex:none">${modelCdChip}${pill(pm.text, pm.tone, pm.tip)}</span>
           </div>
           <div class="acc-counts">
             <span>成功 <b>${a.ok}</b> · 失败 <b class="${a.bad ? 'red' : ''}">${a.bad}</b></span>
@@ -3536,8 +3544,11 @@
             </div>
           </div>
           <div class="acc-foot">
-            <button class="btn btn-sm" data-acc-detail="${a.i}">详情</button>
-            <button type="button" role="switch" aria-checked="${a.s !== 4 && a.s !== 1 && a.s !== 8 && a.s !== 9}" class="switch-ui" data-acc-toggle="${a.i}" aria-label="启用 ${esc(a.name)}"><i></i></button>
+            <div style="display:inline-flex;align-items:center;gap:6px">
+              <button class="btn btn-sm" data-acc-detail="${a.i}">详情</button>
+              ${forceBtnHtml}
+            </div>
+            <button type="button" role="switch" aria-checked="${!a.disabled && a.s !== 4 && a.s !== 1 && a.s !== 8 && a.s !== 9}" class="switch-ui" data-acc-toggle="${a.i}" aria-label="启用 ${esc(a.name)}"><i></i></button>
           </div>
         </article>
       `;
@@ -4896,37 +4907,44 @@
     return `剩余 ${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
+  function pluginTicketMeta(t) {
+    const st = t.state || (t.need_fix ? 'need' : (t.status === 'import_cooldown' ? 'unbound' : 'ok'));
+    if (st === 'need') return { key: 'need', label: '需补登', tone: 's1', dot: 'err' };
+    if (st === 'unbound') return { key: 'unbound', label: '待绑节点', tone: 's5', dot: 'sky' };
+    return { key: 'ok', label: '正常', tone: 's0', dot: '' };
+  }
+
   function renderPluginTicketDrawerBody(pluginId, t) {
     const hasProxy = !!t.has_proxy || !!t.proxy_id || !!t.http_url;
+    const tm = pluginTicketMeta(t);
     const step1Btns = [
       t.in_vault ? `<button type="button" class="btn-primary btn-sm" data-plugin-act="${esc(pluginId)}" data-act="download_original" data-uid="${esc(t.uid)}">下载原件</button>` : '',
       `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_uid" data-uid="${esc(t.uid)}">复制 UID</button>`,
-      t.has_sms ? `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_sms_url" data-uid="${esc(t.uid)}">复制接码链接</button>` : ''
+      t.has_sms ? `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_sms_url" data-uid="${esc(t.uid)}">接码链接</button>` : ''
     ].filter(Boolean).join('');
     const verifiedSwitch = t.in_vault
-      ? `<div class="plugin-switch-row" style="padding:4px 0 0"><span>已在机器人验号（后续只需发 UID）</span><button type="button" role="switch" aria-checked="${t.verified ? 'true' : 'false'}" class="switch-ui" data-plugin-act="${esc(pluginId)}" data-act="toggle_verified" data-uid="${esc(t.uid)}"><i></i></button></div>`
-      : `<p class="plugin-step-hint">该账号尚未存入原始凭证库，请先保留首次发货文件。</p>`;
+      ? `<div class="plugin-switch-row" style="padding:4px 0 0"><span>已验号</span><button type="button" role="switch" aria-checked="${t.verified ? 'true' : 'false'}" class="switch-ui" data-plugin-act="${esc(pluginId)}" data-act="toggle_verified" data-uid="${esc(t.uid)}"><i></i></button></div>`
+      : '';
     const step2Body = hasProxy
       ? `<div class="plugin-step-line">${esc(t.masked_http_url || '代理已启动')}</div>
          <div class="plugin-step-actions">
            <button type="button" class="btn-primary btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_http_proxy" data-uid="${esc(t.uid)}">复制 HTTP</button>
-           <button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_socks5_proxy" data-uid="${esc(t.uid)}">复制 SOCKS5</button>
-           <button type="button" class="btn btn-sm btn-danger" data-plugin-act="${esc(pluginId)}" data-act="revoke_temp_proxy" data-proxy-id="${esc(t.proxy_id || '')}">关闭代理</button>
+           <button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_socks5_proxy" data-uid="${esc(t.uid)}">SOCKS5</button>
+           <button type="button" class="btn btn-sm btn-danger" data-plugin-act="${esc(pluginId)}" data-act="revoke_temp_proxy" data-proxy-id="${esc(t.proxy_id || '')}">关闭</button>
          </div>`
       : (t.has_node
-        ? `<p class="plugin-step-hint">出口固定为绑定节点 ${esc(t.node_name || '')}，补登直传后自动关闭。</p>
-           <div class="plugin-step-actions"><button type="button" class="btn-primary btn-sm" data-plugin-act="${esc(pluginId)}" data-act="create_temp_proxy" data-uid="${esc(t.uid)}">生成 30 分钟代理</button></div>`
-        : `<p class="plugin-step-hint">该账号未绑定代理节点，已拒绝回退 VPS 直连。</p>`);
+        ? `<div class="plugin-step-actions"><button type="button" class="btn-primary btn-sm" data-plugin-act="${esc(pluginId)}" data-act="create_temp_proxy" data-uid="${esc(t.uid)}">生成代理</button></div>`
+        : `<p class="plugin-step-hint">未绑定节点</p>`);
     const expBadge = hasProxy && t.proxy_expires_ts
       ? `<span class="pill s2 mono" data-proxy-exp-ts="${Number(t.proxy_expires_ts)}">${fmtProxyRemain(t.proxy_expires_ts)}</span>`
       : '';
     return `
       <div class="plugin-drawer-body">
-        <div class="kv-row"><span>状态</span>${t.need_fix ? pill('待补登', 's1') : pill('正常', 's0')}</div>
-        <div class="kv-row"><span>绑定节点</span><b>${esc(t.node_name || '未绑节点')}</b></div>
-        <div class="kv-row"><span>补登历史</span><b>${t.in_vault ? `${Number(t.relogin_count || 0)} 次` : '未入库'}</b></div>
+        <div class="kv-row"><span>状态</span>${pill(tm.label, tm.tone)}</div>
+        <div class="kv-row"><span>节点</span><b>${esc(t.has_node ? (t.node_name || '—') : '未绑定')}</b></div>
+        <div class="kv-row"><span>档案</span><b>${t.in_vault ? `有原件 · ${Number(t.relogin_count || 0)} 次补登` : '无原件'}</b></div>
         <div class="plugin-step-block">
-          <div class="plugin-step-head"><div class="plugin-step-title"><span class="plugin-step-num">1</span><span>发送凭证</span></div></div>
+          <div class="plugin-step-head"><div class="plugin-step-title"><span class="plugin-step-num">1</span><span>凭证</span></div></div>
           <div class="plugin-step-actions">${step1Btns}</div>
           ${verifiedSwitch}
         </div>
@@ -4947,19 +4965,19 @@
 
   function renderPluginTicketRow(pluginId, t) {
     const hasProxy = !!t.has_proxy || !!t.proxy_id || !!t.http_url;
-    const dotCls = t.need_fix ? 'err' : (hasProxy ? 'warn' : '');
+    const tm = pluginTicketMeta(t);
+    const dotCls = hasProxy ? 'warn' : tm.dot;
     const midStatus = hasProxy && t.proxy_expires_ts
       ? `<span class="mono" data-proxy-exp-ts="${Number(t.proxy_expires_ts)}">${fmtProxyRemain(t.proxy_expires_ts)}</span>`
-      : (t.need_fix ? '<span class="red">待补登</span>' : (t.verified ? '已验号' : (t.in_vault ? '原件在库' : '未入库')));
-    const relTxt = t.in_vault && Number(t.relogin_count || 0) > 0 ? `<span>补登 ${Number(t.relogin_count)}</span>` : '';
+      : (tm.key === 'ok' ? '' : `<span class="${tm.key === 'need' ? 'red' : 'sky'}">${tm.label}</span>`);
     const opBtn = hasProxy
       ? `<button type="button" class="btn-primary btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_http_proxy" data-uid="${esc(t.uid)}">复制代理</button>`
-      : (t.need_fix
+      : (tm.key === 'need'
         ? `<button type="button" class="btn-primary btn-sm" data-plugin-open-ticket="${esc(pluginId)}" data-uid="${esc(t.uid)}">补登</button>`
         : `<button type="button" class="btn btn-sm" data-plugin-open-ticket="${esc(pluginId)}" data-uid="${esc(t.uid)}">查看</button>`);
-    return `<div class="plugin-acct-row${t.need_fix ? ' is-need' : ''}" data-plugin-open-ticket="${esc(pluginId)}" data-uid="${esc(t.uid)}">
+    return `<div class="plugin-acct-row${tm.key === 'need' ? ' is-need' : ''}" data-plugin-open-ticket="${esc(pluginId)}" data-uid="${esc(t.uid)}">
       <div class="plugin-acct-name"><span class="plugin-ctrl-dot ${dotCls}"></span><b>${esc(t.name || t.uid)}</b></div>
-      <div class="plugin-acct-mid"><span class="plugin-acct-node">${esc(t.node_name || '未绑节点')}</span>${midStatus}${relTxt}</div>
+      <div class="plugin-acct-mid"><span class="plugin-acct-node">${esc(t.has_node ? (t.node_name || '—') : '未绑节点')}</span>${midStatus}</div>
       <div class="plugin-acct-ops">${opBtn}</div>
     </div>`;
   }
@@ -4967,31 +4985,15 @@
   function buildPluginTicketsInner(pluginId, items) {
     const flt = state.pluginTicketFilter[pluginId] || (items.some(t => t.need_fix) ? 'need' : 'all');
     const q = String(state.pluginTicketQuery[pluginId] || '').trim().toLowerCase();
-    const byNode = !!state.pluginTicketGroupByNode[pluginId];
     const filtered = items.filter(t => {
-      const hasProxy = !!t.has_proxy || !!t.proxy_id || !!t.http_url;
       if (flt === 'need' && !t.need_fix) return false;
-      if (flt === 'verified' && !t.verified) return false;
-      if (flt === 'missing' && t.in_vault) return false;
-      if (flt === 'proxied' && !hasProxy) return false;
       if (q && !`${t.name || ''} ${t.node_name || ''} ${t.uid || ''}`.toLowerCase().includes(q)) return false;
       return true;
     });
     if (!filtered.length) {
-      return `<p class="plugin-empty-line">${flt === 'need' ? '当前没有待补登账号，可切到「全部」查看。' : '没有匹配的账号。'}</p>`;
+      return `<p class="plugin-empty-line">${flt === 'need' ? '没有待补登账号' : '没有匹配的账号'}</p>`;
     }
-    if (!byNode) {
-      return filtered.map(t => renderPluginTicketRow(pluginId, t)).join('');
-    }
-    const groups = new Map();
-    filtered.forEach(t => {
-      const k = t.node_name || '未绑节点';
-      if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(t);
-    });
-    return [...groups.entries()].map(([nodeName, arr]) => `
-      <div class="plugin-group-label"><span>${esc(nodeName)}</span><span>${arr.length} 个</span></div>
-      ${arr.map(t => renderPluginTicketRow(pluginId, t)).join('')}`).join('');
+    return filtered.map(t => renderPluginTicketRow(pluginId, t)).join('');
   }
 
   function renderPluginSchemaSections(pluginId, sections) {
@@ -5046,29 +5048,17 @@
           state.pluginTicketFilter[pluginId] = needCnt > 0 ? 'need' : 'all';
         }
         const curFlt = state.pluginTicketFilter[pluginId];
-        const counts = {
-          need: needCnt,
-          all: items.length,
-          verified: items.filter(t => t.verified).length,
-          proxied: items.filter(t => t.has_proxy || t.proxy_id || t.http_url).length
-        };
         const chips = [
-          ['need', '待补登'],
-          ['all', '全部'],
-          ['verified', '已验号'],
-          ['proxied', '代理中']
-        ].map(([k, lb]) => `<button type="button" class="s-chip ${curFlt === k ? 'on' : ''}" data-plugin-tfilter="${esc(pluginId)}" data-val="${k}">${lb}<b>${counts[k]}</b></button>`).join('');
+          ['need', '需补登', needCnt],
+          ['all', '全部', items.length]
+        ].map(([k, lb, cnt]) => `<button type="button" class="s-chip ${curFlt === k ? 'on' : ''}" data-plugin-tfilter="${esc(pluginId)}" data-val="${k}">${lb}<b>${cnt}</b></button>`).join('');
         const searchBox = state.lockSearchInputs
           ? ''
-          : `<div class="search-box">${icon('find', 14)}<input id="plugin-ticket-search" data-plugin-tsearch="${esc(pluginId)}" type="search" value="${esc(state.pluginTicketQuery[pluginId] || '')}" placeholder="搜索账号或节点" autocomplete="off" data-lpignore="true"></div>`;
-        const byNode = !!state.pluginTicketGroupByNode[pluginId];
+          : `<div class="search-box">${icon('find', 14)}<input id="plugin-ticket-search" data-plugin-tsearch="${esc(pluginId)}" type="search" value="${esc(state.pluginTicketQuery[pluginId] || '')}" placeholder="搜索账号" autocomplete="off" data-lpignore="true"></div>`;
         return `
           <div class="plugin-ctrl-toolbar">
             <div class="plugin-filters">${chips}</div>
-            <div class="plugin-ctrl-toolbar-right">
-              ${searchBox}
-              <button type="button" class="btn btn-sm${byNode ? ' btn-primary' : ''}" data-plugin-tgroup="${esc(pluginId)}">${byNode ? '按节点' : '按节点分组'}</button>
-            </div>
+            ${searchBox ? `<div class="plugin-ctrl-toolbar-right">${searchBox}</div>` : ''}
           </div>
           <section class="plugin-sheet" id="plugin-tickets-host">${buildPluginTicketsInner(pluginId, items)}</section>`;
       }
@@ -5834,8 +5824,8 @@
         <div class="chart-axis" id="acc-drawer-axis">${trend.axisLabels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>绑定出口节点</span>${a.nodeId ? `<button type="button" class="btn btn-sm" data-acc-swap="${a.i}">更换</button>` : ''}</div>
-        <div class="d-stat d-jump" style="min-width:0;overflow:hidden" ${nodeIdx >= 0 ? `data-node-idx="${nodeIdx}"` : `data-acc-swap="${a.i}"`}>
+        <div class="d-card-head"><span>绑定出口节点</span><button type="button" class="btn btn-sm" data-acc-swap="${a.i}">${a.nodeId ? '更换出口' : '绑定出口'}</button></div>
+        <div class="d-stat d-jump" style="min-width:0;overflow:hidden" data-acc-swap="${a.i}">
           <span>当前出口</span>
           <b class="sky node-truncate" title="${esc(a.node || '未绑定（点击绑定）')}">${esc(a.node || '未绑定（点击绑定）')}</b>
         </div>

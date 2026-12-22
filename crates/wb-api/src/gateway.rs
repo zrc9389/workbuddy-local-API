@@ -4152,8 +4152,8 @@ fn record_gateway_failure_with_opts(
         if let Some(b) = acc.hourly_24h.get_mut(cst_hour) {
             b.failed += 1;
         }
-        // 已停用 / 已隔离 / 已封号账号绝不被后续软冷却或 402/404/403/5xx 覆写回 cooldown（防误解封）
-        if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+        // 已停用 / 已隔离 / 已封号 / 未绑节点冷却账号绝不被后续软冷却或 402/404/403/5xx 覆写回 cooldown
+        if acc.disabled || matches!(acc.status.as_str(), "locked" | "banned" | "import_cooldown") {
             return;
         }
         // 对齐 Go v3.2.2 error_policy.go 十路径状态机 + 可配置连败阈值（3~10次，默认5）

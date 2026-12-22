@@ -1940,8 +1940,15 @@ impl ControlRuntime {
                         if s.reason.is_empty() {
                             s.reason = "令牌隔离".into();
                         }
-                    } else if s.state == "disabled" || s.state == "isolated" || s.state == "banned" {
-                        // 账号手动启用或恢复健康后，同步解除旧的停用/隔离槽位状态，避免假“已停用”残留
+                    } else if status == "import_cooldown" {
+                        s.state = "cooldown".into();
+                        s.reason = "未绑定节点".into();
+                    } else if s.state == "disabled"
+                        || s.state == "isolated"
+                        || s.state == "banned"
+                        || (s.state == "cooldown" && s.reason == "未绑定节点")
+                    {
+                        // 账号手动启用、恢复健康或绑定节点后，同步解除旧的停用/隔离/未绑节点槽位状态
                         s.state = "planned".into();
                         s.reason.clear();
                     }
@@ -2338,17 +2345,16 @@ impl ControlRuntime {
                 .accounts
                 .iter()
                 .filter(|a| {
-                    let has_node_proxy = a
+                    let has_bound_node = a
                         .node_id
                         .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .and_then(|nid| self.resolve_node_proxy(nid))
-                        .is_some();
+                        .map(str::trim)
+                        .is_some_and(|nid| !nid.is_empty() && self.data.nodes.iter().any(|n| n.id == nid));
                     let has_direct_proxy = a
                         .proxy_url
                         .as_deref()
                         .is_some_and(Self::is_usable_proxy_uri);
-                    !has_node_proxy && !has_direct_proxy
+                    !has_bound_node && !has_direct_proxy
                 })
                 .map(|a| a.uid.clone())
                 .collect()
@@ -2704,12 +2710,15 @@ impl ControlRuntime {
                 let is_disabled = acc_opt.is_some_and(|a| a.disabled);
                 let is_banned = acc_opt.is_some_and(|a| a.status == "banned");
                 let is_locked = acc_opt.is_some_and(|a| a.status == "locked");
+                let is_unbound = acc_opt.is_some_and(|a| a.status == "import_cooldown");
                 let (slot_state, slot_reason) = if is_disabled {
                     ("disabled", "账号已停用")
                 } else if is_banned {
                     ("banned", "封号")
                 } else if is_locked {
                     ("isolated", "令牌隔离")
+                } else if is_unbound {
+                    ("cooldown", "未绑定节点")
                 } else {
                     ("planned", "")
                 };
@@ -2765,7 +2774,7 @@ impl ControlRuntime {
                     .push(s.scheduled_at);
             }
         }
-        let accs: Vec<(String, String, bool, bool, bool)> = self
+        let accs: Vec<(String, String, bool, bool, bool, bool)> = self
             .data
             .accounts
             .iter()
@@ -2776,6 +2785,7 @@ impl ControlRuntime {
                     a.disabled,
                     a.status == "banned",
                     a.status == "locked",
+                    a.status == "import_cooldown",
                 )
             })
             .collect();
@@ -2784,7 +2794,7 @@ impl ControlRuntime {
             let (win_start, win_end, _deadline) = task_slot_window_bounds(&t.key, now);
             let floor = now + chrono::Duration::seconds(30);
             let lower = win_start.max(floor);
-            for (uid, name, is_disabled, is_banned, is_locked) in &accs {
+            for (uid, name, is_disabled, is_banned, is_locked, is_unbound) in &accs {
                 if existing.contains(uid) {
                     continue;
                 }
@@ -2795,6 +2805,8 @@ impl ControlRuntime {
                     (pick_scattered_slot_time(win_start, win_end, occ), "banned", "封号")
                 } else if *is_locked {
                     (pick_scattered_slot_time(win_start, win_end, occ), "isolated", "令牌隔离")
+                } else if *is_unbound {
+                    (pick_scattered_slot_time(win_start, win_end, occ), "cooldown", "未绑定节点")
                 } else if lower > win_end {
                     (win_end, "skipped", "窗口已过，今日跳过")
                 } else {
@@ -2993,11 +3005,11 @@ impl ControlRuntime {
             return false;
         }
         self.data.last_night_session = Some(night_key);
-        let uids: Vec<(String, String, bool, bool, bool)> = self
+        let uids: Vec<(String, String, bool, bool, bool, bool)> = self
             .data
             .accounts
             .iter()
-            .map(|a| (a.uid.clone(), a.name.clone(), a.disabled, a.status == "banned", a.status == "locked"))
+            .map(|a| (a.uid.clone(), a.name.clone(), a.disabled, a.status == "banned", a.status == "locked", a.status == "import_cooldown"))
             .collect();
         let (win_start, win_end, _) = task_slot_window_bounds("night", now);
         let mut occupied_by_uid: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
@@ -3017,13 +3029,15 @@ impl ControlRuntime {
         shuffled.shuffle(&mut rng);
         if let Some(t) = self.data.tasks.iter_mut().find(|t| t.key == "night") {
             let mut slots = Vec::with_capacity(shuffled.len());
-            for (uid, name, is_disabled, is_banned, is_locked) in shuffled {
+            for (uid, name, is_disabled, is_banned, is_locked, is_unbound) in shuffled {
                 let (slot_state, slot_reason) = if is_disabled {
                     ("disabled", "账号已停用")
                 } else if is_banned {
                     ("banned", "封号")
                 } else if is_locked {
                     ("isolated", "令牌隔离")
+                } else if is_unbound {
+                    ("cooldown", "未绑定节点")
                 } else {
                     ("planned", "")
                 };

@@ -1419,6 +1419,7 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .plugin-ctrl-head-meta { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; min-width: 0; }
 .plugin-ctrl-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
 .plugin-ctrl-dot.warn { background: var(--warn); }
+.plugin-ctrl-dot.sky { background: var(--sky); }
 .plugin-ctrl-dot.err { background: var(--err); }
 .plugin-ctrl-dot.off { background: var(--dim); }
 .plugin-ctrl-empty { min-height: 220px; padding: 40px 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 10px; border-style: dashed; border-color: var(--border-strong); }

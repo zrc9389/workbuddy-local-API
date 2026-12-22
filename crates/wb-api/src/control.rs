@@ -1031,8 +1031,8 @@ async fn force_enable_account(
         }
         let acc = &rt.data.accounts[idx];
         if body.force_enabled {
-            if acc.disabled {
-                return json_err(StatusCode::CONFLICT, "请先解除手动停用，再开启强行启用");
+            if acc.disabled || matches!(acc.status.as_str(), "locked" | "banned" | "import_cooldown") {
+                return json_err(StatusCode::CONFLICT, "当前账号状态不允许强行启用，请先解除停用、补登或绑定出口节点");
             }
             let low_balance = threshold > 0.0
                 && acc.credits_known
@@ -2915,7 +2915,7 @@ pub(crate) async fn run_maintenance_impl(
     }
 
     let should_run_acc = |key: &str, acc: &ManagedAccount| -> bool {
-        if acc.disabled || acc.status == "locked" || acc.status == "banned" {
+        if acc.disabled || matches!(acc.status.as_str(), "locked" | "banned" | "import_cooldown") {
             return false;
         }
         let st = slot_states_by_task

@@ -564,6 +564,7 @@ async fn async_main() -> ExitCode {
                             !acc.disabled
                                 && acc.status != "locked"
                                 && acc.status != "banned"
+                                && acc.status != "import_cooldown"
                                 && !per_acc_next_at.get(&acc.uid).is_some_and(|next| *next > now)
                         })
                         .map(|acc| (acc.clone(), rt.resolve_account_proxy(acc)))
@@ -883,6 +884,7 @@ async fn async_main() -> ExitCode {
                                             && !a.disabled
                                             && a.status != "locked"
                                             && a.status != "banned"
+                                            && a.status != "import_cooldown"
                                     }) {
                                         let eligible = task_kind.is_none_or(|k| k.eligible(acc.realm));
                                         if !eligible || acc.enterprise_id.is_some() {
