@@ -991,14 +991,19 @@
     document.body.appendChild(r);
     setTimeout(() => r.remove(), 700);
   }
-  function positionSubnav(root = document) {
+  function positionSubnav(root = document, instant = false) {
     const nav = root.querySelector('.settings-subnav');
     if (!nav) return;
     const bar = nav.querySelector('.subnav-bar');
     const active = nav.querySelector('.subnav-btn.on');
     if (bar && active) {
+      if (instant) bar.style.transition = 'none';
       bar.style.width = active.offsetWidth + 'px';
       bar.style.transform = `translateX(${active.offsetLeft}px)`;
+      if (instant) {
+        void bar.offsetWidth;
+        bar.style.transition = '';
+      }
     }
   }
   document.addEventListener('pointerdown', e => {
@@ -5070,10 +5075,13 @@
     }).join('');
   }
 
-  function renderPluginControlBody(pluginId, schema, dir = '') {
+  function patchPluginControlBody(root, pluginId, schema, dir = '') {
+    const host = $('plugin-ui-host');
+    if (!host) return;
     const tabs = Array.isArray(schema?.tabs) ? schema.tabs : [];
     if (!tabs.length) {
-      return `<div class="plugin-stack-sections">${renderPluginSchemaSections(pluginId, schema?.sections || [])}</div>`;
+      host.innerHTML = `<div class="plugin-stack-sections">${renderPluginSchemaSections(pluginId, schema?.sections || [])}</div>`;
+      return;
     }
     let activeTab = state.pluginCtrlTabs[pluginId];
     if (!tabs.some(t => t.id === activeTab)) {
@@ -5081,19 +5089,49 @@
       state.pluginCtrlTabs[pluginId] = activeTab;
     }
     const cur = tabs.find(t => t.id === activeTab) || tabs[0];
+    const sig = tabs.map(t => t.id).join('|');
+    const existingNav = host.querySelector('.settings-subnav');
+    const existingTabHost = $('plugin-ctrl-tab-host');
+    const isTicketTab = Array.isArray(cur.sections) && cur.sections.some(s => s?.kind === 'tickets');
+
+    if (
+      existingNav &&
+      existingTabHost &&
+      existingNav.dataset.pluginSubnav === pluginId &&
+      existingNav.dataset.tabsSig === sig
+    ) {
+      // 原位更新激活态与角标，不销毁 .settings-subnav / .subnav-bar，彻底消除刷新抖动
+      existingNav.querySelectorAll('[data-plugin-ctrl-tab]').forEach(btn => {
+        const t = tabs.find(x => x.id === btn.dataset.tabId);
+        if (!t) return;
+        btn.classList.toggle('on', t.id === cur.id);
+        const bdg = Number(t.badge || 0) > 0 ? ` <b class="mono" style="margin-left:4px;color:var(--err)">${Number(t.badge)}</b>` : '';
+        const nextInner = `${esc(t.label || t.id)}${bdg}`;
+        if (btn.innerHTML !== nextInner) btn.innerHTML = nextInner;
+      });
+      existingTabHost.classList.toggle('wide', isTicketTab);
+      existingTabHost.classList.remove('slide-from-left', 'slide-from-right');
+      existingTabHost.innerHTML = renderPluginSchemaSections(pluginId, cur.sections || []);
+      if (dir && !reducedMotion()) {
+        void existingTabHost.offsetWidth;
+        existingTabHost.classList.add(dir === 'right' ? 'slide-from-right' : 'slide-from-left');
+      }
+      requestAnimationFrame(() => positionSubnav(root || host, !dir));
+      return;
+    }
+
     const btns = tabs.map(t => {
       const bdg = Number(t.badge || 0) > 0 ? ` <b class="mono" style="margin-left:4px;color:var(--err)">${Number(t.badge)}</b>` : '';
       return `<button type="button" class="subnav-btn${t.id === cur.id ? ' on' : ''}" data-plugin-ctrl-tab="${esc(pluginId)}" data-tab-id="${esc(t.id)}">${esc(t.label || t.id)}${bdg}</button>`;
     }).join('');
-    const anim = dir && !reducedMotion() ? (dir === 'right' ? ' slide-from-right' : ' slide-from-left') : '';
-    const isTicketTab = Array.isArray(cur.sections) && cur.sections.some(s => s?.kind === 'tickets');
-    return `<div class="plugin-ctrl-tabs-wrap">
-      <div class="settings-subnav" role="tablist" aria-label="插件控制页切换">
+    host.innerHTML = `<div class="plugin-ctrl-tabs-wrap">
+      <div class="settings-subnav" role="tablist" aria-label="插件控制页切换" data-plugin-subnav="${esc(pluginId)}" data-tabs-sig="${esc(sig)}">
         ${btns}
         <span class="subnav-bar"></span>
       </div>
-      <div id="plugin-ctrl-tab-host" class="plugin-stack-sections${isTicketTab ? ' wide' : ''}${anim}">${renderPluginSchemaSections(pluginId, cur.sections || [])}</div>
+      <div id="plugin-ctrl-tab-host" class="plugin-stack-sections${isTicketTab ? ' wide' : ''}">${renderPluginSchemaSections(pluginId, cur.sections || [])}</div>
     </div>`;
+    requestAnimationFrame(() => positionSubnav(root || host, true));
   }
 
   function renderPluginControlPage(pluginId, opts = {}) {
@@ -5101,6 +5139,7 @@
     if (!root) return;
     const p = findPluginById(pluginId);
     if (!p) {
+      delete root.dataset.ctrlPluginId;
       root.innerHTML = `
         <div class="page-head">
           <div><h1>插件控制页</h1></div>
@@ -5115,29 +5154,41 @@
     const meta = pluginStatusMeta(p);
     const dotCls = meta.tone === 's1' ? 'err' : (meta.tone === 's2' ? 'warn' : (meta.tone === 's0' ? '' : 'off'));
     const cached = state.pluginUiCache[pluginId] || null;
-    root.innerHTML = `
-      <div class="plugin-ctrl-shell">
-        <div class="page-head" style="margin-bottom:0">
-          <div class="plugin-ctrl-head-meta">
-            <span class="plugin-ctrl-dot ${dotCls}" title="${esc(meta.label)}"></span>
-            <h1>${esc(p.name || p.id)}</h1>
-            <span class="plugin-row-ver">${esc(p.version || '—')}</span>
+    const sameShell = root.dataset.ctrlPluginId === pluginId && !!$('plugin-ui-host');
+    if (!sameShell) {
+      root.dataset.ctrlPluginId = pluginId;
+      root.innerHTML = `
+        <div class="plugin-ctrl-shell">
+          <div class="page-head" style="margin-bottom:0">
+            <div class="plugin-ctrl-head-meta">
+              <span class="plugin-ctrl-dot ${dotCls}" title="${esc(meta.label)}"></span>
+              <h1>${esc(p.name || p.id)}</h1>
+              <span class="plugin-row-ver">${esc(p.version || '—')}</span>
+            </div>
+            <div class="head-actions">
+              <button type="button" class="btn" data-plugin-refresh-ui="${esc(p.id)}">${icon('reset', 13)}刷新</button>
+              <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">详情</button>
+            </div>
           </div>
-          <div class="head-actions">
-            <button type="button" class="btn" data-plugin-refresh-ui="${esc(p.id)}">${icon('reset', 13)}刷新</button>
-            <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">详情</button>
-          </div>
-        </div>
-        <div id="plugin-ui-host">${renderPluginControlBody(pluginId, cached)}</div>
-      </div>`;
-    requestAnimationFrame(() => positionSubnav(root));
+          <div id="plugin-ui-host"></div>
+        </div>`;
+      patchPluginControlBody(root, pluginId, cached);
+    } else {
+      const dot = root.querySelector('.plugin-ctrl-dot');
+      if (dot) {
+        dot.className = `plugin-ctrl-dot ${dotCls}`;
+        dot.title = meta.label;
+      }
+      if (cached && opts.repaintCached) {
+        patchPluginControlBody(root, pluginId, cached);
+      }
+    }
     if (!opts.skipFetch && window.WB_BRIDGE?.isLive) {
       window.WB_BRIDGE.getPluginUi(pluginId).then(res => {
         if (res && res.ui_schema) {
           state.pluginUiCache[pluginId] = res.ui_schema;
           if (state.page === 'plugin:' + pluginId && $('plugin-ui-host')) {
-            $('plugin-ui-host').innerHTML = renderPluginControlBody(pluginId, res.ui_schema);
-            requestAnimationFrame(() => positionSubnav(root));
+            patchPluginControlBody(root, pluginId, res.ui_schema);
           }
           if ($('drawer')?.open && state.pluginActiveTicket?.pluginId === pluginId) {
             openPluginTicketDrawer(pluginId, state.pluginActiveTicket.uid, true);
@@ -7170,11 +7221,7 @@
       const order = tabs.map(t => t.id);
       const dir = order.indexOf(next) > order.indexOf(curId) ? 'right' : 'left';
       state.pluginCtrlTabs[pid] = next;
-      const host = $('plugin-ui-host');
-      if (host) {
-        host.innerHTML = renderPluginControlBody(pid, schema, dir);
-        requestAnimationFrame(() => positionSubnav($('view-plugin-item') || document));
-      }
+      patchPluginControlBody($('view-plugin-item'), pid, schema, dir);
       return;
     }
     const pTFlt = e.target.closest('[data-plugin-tfilter]');
