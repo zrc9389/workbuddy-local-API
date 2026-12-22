@@ -747,9 +747,10 @@ async fn handle_inference(
         let mut fallback_11128_used = false;
         let mut thinking_strip_retry_used = false;
         let mut refreshed_on_401 = false;
+        let mut same_acc_retry_used = false;
         let mut failover_count = 0usize;
         let mut dead_401_skips = 0usize;
-        let max_attempts = max_failovers * 2 + 10;
+        let max_attempts = max_failovers * 2 + 12;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -773,6 +774,7 @@ async fn handle_inference(
                             active_acc = next_acc;
                             failover_count += 1;
                             refreshed_on_401 = false;
+                            same_acc_retry_used = false;
                             continue;
                         }
                     }
@@ -920,6 +922,25 @@ async fn handle_inference(
                                 _ => None,
                             };
                             let err_now = Utc::now();
+                            if !same_acc_retry_used && is_transient_transport_retryable(err_status, &err_str) {
+                                same_acc_retry_used = true;
+                                tracing::warn!(
+                                    protocol = %protocol.display_name(),
+                                    uid = %active_acc.uid,
+                                    model = %canon_model_key,
+                                    error = %err_str,
+                                    "transient first-frame transport glitch; retrying once on same account to preserve prompt cache"
+                                );
+                                {
+                                    let mut rt = state.runtime.write();
+                                    let prefix = format!("节点瞬断同号重试 · {}", active_acc.name);
+                                    let detail = format!("首帧前偶发抖动（{err_str}），已退避 300ms 同号重试以保缓存");
+                                    rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "告警", "s2", detail, vec![("模型".into(), canon_model_key.clone()), ("账号".into(), active_acc.name.clone())], &prefix, 120, err_now);
+                                }
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
+                                continue;
+                            }
                             record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, err_status, &err_str);
                             last_err = Some((err_status.or(Some(502)), format!("上游流式首帧异常: {err_str}")));
                             if failover_count < max_failovers {
@@ -945,10 +966,17 @@ async fn handle_inference(
                                         active_count,
                                         failover_from.clone(),
                                     );
+                                    {
+                                        let mut rt = state.runtime.write();
+                                        let prefix = format!("请求故障切换 · {} → {}", prev_acc.name, next_acc.name);
+                                        let err_short: String = err_str.chars().take(120).collect();
+                                        rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "告警", "s2", format!("首帧异常：{err_short}"), vec![("原账号".into(), prev_acc.name.clone()), ("目标账号".into(), next_acc.name.clone()), ("模型".into(), canon_model_key.clone())], &prefix, 60, err_now);
+                                    }
                                     failover_from = Some(prev_acc.name);
                                     active_acc = next_acc;
                                     failover_count += 1;
                                     refreshed_on_401 = false;
+                                    same_acc_retry_used = false;
                                     continue;
                                 }
                             }
@@ -984,6 +1012,11 @@ async fn handle_inference(
                             error = %err_str,
                             "upstream 11128/channel block triggered system-to-user fallback retry"
                         );
+                        {
+                            let mut rt = state.runtime.write();
+                            let prefix = format!("11128 指纹自愈重试 · {}", active_acc.name);
+                            rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "告警", "s2", "已自动将 system 迁移至 user 同号重放，不扣罚账号。", vec![("模型".into(), canon_model_key.clone())], &prefix, 300, Utc::now());
+                        }
                         fallback_11128_used = true;
                         emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                         continue;
@@ -1001,6 +1034,11 @@ async fn handle_inference(
                             error = %err_str,
                             "upstream 11150/11133 thinking param rejected; retrying once with thinking stripped and caching 6h"
                         );
+                        {
+                            let mut rt = state.runtime.write();
+                            let prefix = format!("思考参数自愈剥离 · {canon_model_key}");
+                            rt.push_log_throttled("网关", prefix.clone(), "告警", "s2", "上游拒收思考档位参数，已剥离重试并写入 6h 降级缓存。", vec![("模型".into(), canon_model_key.clone())], &prefix, 300, Utc::now());
+                        }
                         thinking_strip_retry_used = true;
                         cache_thinking_strip(&state, &canon_model_key, now);
                         emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
@@ -1026,6 +1064,11 @@ async fn handle_inference(
                             {
                                 Ok(Some(_)) => {
                                     tracing::info!(uid = %active_acc.uid, "refreshed token on 401 (singleflight) and replaying streaming request");
+                                    {
+                                        let mut rt = state.runtime.write();
+                                        let prefix = format!("令牌按需续期成功 · {}", active_acc.name);
+                                        rt.push_log_throttled("账号", prefix.clone(), "完成", "s0", "遇到上游 401，已通过 singleflight 自动续期并原位重放请求。", vec![("账号".into(), active_acc.name.clone())], &prefix, 300, Utc::now());
+                                    }
                                     emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                                     continue;
                                 }
@@ -1035,6 +1078,24 @@ async fn handle_inference(
                         }
                     }
                     let err_now = Utc::now();
+                    if !same_acc_retry_used && is_transient_transport_retryable(status_opt, &err_str) {
+                        same_acc_retry_used = true;
+                        tracing::warn!(
+                            protocol = %protocol.display_name(),
+                            uid = %active_acc.uid,
+                            model = %canon_model_key,
+                            error = %err_str,
+                            "transient streaming transport error; retrying once on same account to preserve prompt cache"
+                        );
+                        {
+                            let mut rt = state.runtime.write();
+                            let prefix = format!("节点瞬断同号重试 · {}", active_acc.name);
+                            rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "告警", "s2", format!("偶发传输抖动（{err_str}），已退避 300ms 同号重试以保缓存。"), vec![("账号".into(), active_acc.name.clone()), ("模型".into(), canon_model_key.clone())], &prefix, 120, err_now);
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
+                        continue;
+                    }
                     record_gateway_failure_with_opts(
                         &state,
                         &active_acc.uid,
@@ -1080,6 +1141,12 @@ async fn handle_inference(
                                 active_count,
                                 failover_from.clone(),
                             );
+                            {
+                                let mut rt = state.runtime.write();
+                                let prefix = format!("请求故障切换 · {} → {}", prev_acc.name, next_acc.name);
+                                let err_short: String = err_str.chars().take(120).collect();
+                                rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "告警", "s2", format!("原账号异常（HTTP {}）：{err_short}", status_opt.unwrap_or(502)), vec![("原账号".into(), prev_acc.name.clone()), ("目标账号".into(), next_acc.name.clone()), ("模型".into(), canon_model_key.clone())], &prefix, 60, err_now);
+                            }
                             failover_from = Some(prev_acc.name);
                             active_acc = next_acc;
                             if is_dead_401_skip {
@@ -1088,6 +1155,7 @@ async fn handle_inference(
                                 failover_count += 1;
                             }
                             refreshed_on_401 = false;
+                            same_acc_retry_used = false;
                             continue;
                         }
                     }
@@ -1122,6 +1190,10 @@ async fn handle_inference(
                     phase: "result".into(),
                 };
                 rt.record_routing_event(ev.clone(), true);
+                let final_code = status_opt.unwrap_or(502);
+                let prefix = format!("推理请求失败 · HTTP {final_code} · {}", ev.account);
+                let err_short: String = err_msg.chars().take(160).collect();
+                rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "异常", "s1", err_short, vec![("状态码".into(), final_code.to_string()), ("账号".into(), ev.account.clone()), ("模型".into(), canon_model_key.clone())], &prefix, 60, fail_now);
                 (ev, qps_now)
             };
             let _ = qps_now;
@@ -1484,7 +1556,8 @@ async fn handle_inference(
         let mut failover_count = 0usize;
         let mut dead_401_skips = 0usize;
         let mut starved_rescue_used = false;
-        let max_attempts = max_failovers * 2 + 10;
+        let mut same_acc_retry_used = false;
+        let max_attempts = max_failovers * 2 + 12;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -1511,6 +1584,7 @@ async fn handle_inference(
                             active_acc = next_acc;
                             failover_count += 1;
                             refreshed_on_401 = false;
+                            same_acc_retry_used = false;
                             continue;
                         }
                     }
@@ -1656,6 +1730,24 @@ async fn handle_inference(
                     }
                     if let Some(err_msg) = stream_err {
                         let err_now = Utc::now();
+                        if !same_acc_retry_used && is_transient_transport_retryable(None, &err_msg) {
+                            same_acc_retry_used = true;
+                            tracing::warn!(
+                                protocol = %protocol.display_name(),
+                                uid = %active_acc.uid,
+                                model = %canon_model_key,
+                                error = %err_msg,
+                                "transient non-stream transport glitch; retrying once on same account to preserve prompt cache"
+                            );
+                            {
+                                let mut rt = state.runtime.write();
+                                let prefix = format!("节点瞬断同号重试 · {}", active_acc.name);
+                                rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "告警", "s2", format!("读取流中途抖动（{err_msg}），已退避 300ms 同号重试以保缓存。"), vec![("账号".into(), active_acc.name.clone()), ("模型".into(), canon_model_key.clone())], &prefix, 120, err_now);
+                            }
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
+                            continue;
+                        }
                         record_gateway_failure(&state, &active_acc.uid, &canon_model_key, err_now, None, &err_msg);
                         last_err = Some((Some(502), format!("上游流式读取异常: {err_msg}")));
                         if failover_count < max_failovers {
@@ -1681,10 +1773,17 @@ async fn handle_inference(
                                     active_count,
                                     failover_from.clone(),
                                 );
+                                {
+                                    let mut rt = state.runtime.write();
+                                    let prefix = format!("请求故障切换 · {} → {}", prev_acc.name, next_acc.name);
+                                    let err_short: String = err_msg.chars().take(120).collect();
+                                    rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "告警", "s2", format!("流式读取异常：{err_short}"), vec![("原账号".into(), prev_acc.name.clone()), ("目标账号".into(), next_acc.name.clone()), ("模型".into(), canon_model_key.clone())], &prefix, 60, err_now);
+                                }
                                 failover_from = Some(prev_acc.name);
                                 active_acc = next_acc;
                                 failover_count += 1;
                                 refreshed_on_401 = false;
+                                same_acc_retry_used = false;
                                 continue;
                             }
                         }
@@ -1778,6 +1877,11 @@ async fn handle_inference(
                             {
                                 Ok(Some(_)) => {
                                     tracing::info!(uid = %active_acc.uid, "refreshed token on 401 (singleflight) and replaying non-stream request");
+                                    {
+                                        let mut rt = state.runtime.write();
+                                        let prefix = format!("令牌按需续期成功 · {}", active_acc.name);
+                                        rt.push_log_throttled("账号", prefix.clone(), "完成", "s0", "遇到上游 401，已通过 singleflight 自动续期并原位重放非流式请求。", vec![("账号".into(), active_acc.name.clone())], &prefix, 300, Utc::now());
+                                    }
                                     emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
                                     continue;
                                 }
@@ -1787,6 +1891,24 @@ async fn handle_inference(
                         }
                     }
                     let err_now = Utc::now();
+                    if !same_acc_retry_used && is_transient_transport_retryable(status_opt, &err_str) {
+                        same_acc_retry_used = true;
+                        tracing::warn!(
+                            protocol = %protocol.display_name(),
+                            uid = %active_acc.uid,
+                            model = %canon_model_key,
+                            error = %err_str,
+                            "transient non-stream transport error; retrying once on same account to preserve prompt cache"
+                        );
+                        {
+                            let mut rt = state.runtime.write();
+                            let prefix = format!("节点瞬断同号重试 · {}", active_acc.name);
+                            rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "告警", "s2", format!("偶发传输抖动（{err_str}），已退避 300ms 同号重试以保缓存。"), vec![("账号".into(), active_acc.name.clone()), ("模型".into(), canon_model_key.clone())], &prefix, 120, err_now);
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        emit_routing_release(&state, protocol, &canon_model_key, &active_acc, false);
+                        continue;
+                    }
                     record_gateway_failure_with_opts(
                         &state,
                         &active_acc.uid,
@@ -1832,6 +1954,12 @@ async fn handle_inference(
                                 active_count,
                                 failover_from.clone(),
                             );
+                            {
+                                let mut rt = state.runtime.write();
+                                let prefix = format!("请求故障切换 · {} → {}", prev_acc.name, next_acc.name);
+                                let err_short: String = err_str.chars().take(120).collect();
+                                rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "告警", "s2", format!("原账号异常（HTTP {}）：{err_short}", status_opt.unwrap_or(502)), vec![("原账号".into(), prev_acc.name.clone()), ("目标账号".into(), next_acc.name.clone()), ("模型".into(), canon_model_key.clone())], &prefix, 60, err_now);
+                            }
                             failover_from = Some(prev_acc.name);
                             active_acc = next_acc;
                             if is_dead_401_skip {
@@ -1840,6 +1968,7 @@ async fn handle_inference(
                                 failover_count += 1;
                             }
                             refreshed_on_401 = false;
+                            same_acc_retry_used = false;
                             continue;
                         }
                     }
@@ -1890,6 +2019,10 @@ async fn handle_inference(
                         phase: "result".into(),
                     };
                     rt.record_routing_event(ev.clone(), true);
+                    let final_code = status_opt.unwrap_or(502);
+                    let prefix = format!("推理请求失败 · HTTP {final_code} · {}", ev.account);
+                    let err_short: String = err_msg.chars().take(160).collect();
+                    rt.push_log_throttled("网关", format!("{prefix} · {canon_model_key}"), "异常", "s1", err_short, vec![("状态码".into(), final_code.to_string()), ("账号".into(), ev.account.clone()), ("模型".into(), canon_model_key.clone())], &prefix, 60, fail_now);
                     ev
                 };
                 if state.routing_tx.receiver_count() > 0 {
@@ -3565,6 +3698,24 @@ fn is_client_request_error(status: Option<u16>, _err_msg: &str) -> bool {
     status == Some(400)
 }
 
+fn is_transient_transport_retryable(status: Option<u16>, err_msg: &str) -> bool {
+    if status.is_some() {
+        return false;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("empty response from upstream")
+        || lower.contains("handshake timeout")
+        || lower.contains("tls handshake")
+        || lower.contains("response line timeout")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("read line:")
+        || lower.contains("proxy dial")
+        || lower.contains("timed out")
+        || lower.contains("eof")
+}
+
 fn is_failover_retryable(status: Option<u16>, err_msg: &str) -> bool {
     let lower = err_msg.to_ascii_lowercase();
     if lower.contains("content_blocked") || lower.contains("11115") {
@@ -3793,7 +3944,7 @@ fn extract_usage_metrics(events: &[CanonicalEvent], total_bytes: u64) -> (u64, u
 }
 
 fn log_upstream_unavailable(state: &AppState, model: &str, realm: &str, global: bool) {
-    let rt = state.runtime.read();
+    let mut rt = state.runtime.write();
     let mut healthy = 0usize;
     let mut cool_soft = 0usize;
     let mut cool_hard = 0usize;
@@ -3814,11 +3965,12 @@ fn log_upstream_unavailable(state: &AppState, model: &str, realm: &str, global: 
             wb_engine::pool::RoutingStatus::Unbound => unbound += 1,
         }
     }
+    let total = rt.pool.accounts.len();
     tracing::warn!(
         model = %model,
         realm = %realm,
         global,
-        total = rt.pool.accounts.len(),
+        total,
         realm_match,
         healthy,
         cool_soft,
@@ -3827,6 +3979,18 @@ fn log_upstream_unavailable(state: &AppState, model: &str, realm: &str, global: 
         disabled,
         unbound,
         "503 upstream_unavailable: no eligible healthy account"
+    );
+    let prefix = format!("无可用健康账号 (503) · {realm}");
+    rt.push_log_throttled(
+        "网关",
+        format!("{prefix} · {model}"),
+        "异常",
+        "s1",
+        format!("池总数 {total} / 匹配域 {realm_match} / 健康 {healthy} / 软冷却 {cool_soft} / 硬冷却 {cool_hard} / 隔离 {quarantined} / 禁用 {disabled}"),
+        vec![("模型".into(), model.to_string()), ("健康".into(), healthy.to_string()), ("隔离".into(), quarantined.to_string())],
+        &prefix,
+        60,
+        Utc::now(),
     );
 }
 
@@ -3958,6 +4122,8 @@ fn record_gateway_failure_with_opts(
     let lower_err = err_msg.to_ascii_lowercase();
     let soft_cd = true;
     let threshold = rt.data.settings.threshold;
+    let fail_cd_threshold = rt.data.settings.consecutive_fail_threshold.clamp(3, 10);
+    let mut pending_log: Option<(&'static str, String, &'static str, &'static str, String, String, i64)> = None;
     let is_hard_credit = status == Some(402)
         || lower_err.contains("insufficient_quota")
         || err_msg.contains("余额不足");
@@ -3978,8 +4144,10 @@ fn record_gateway_failure_with_opts(
     let is_waf_403 = status == Some(403);
     let is_rate_429 = status == Some(429) && !is_model_6004 && !is_model_busy_14003;
     let is_not_found_404 = status == Some(404);
+    let err_short: String = err_msg.chars().take(120).collect();
 
     if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
+        let acc_name = acc.name.clone();
         acc.failed += 1;
         if let Some(b) = acc.hourly_24h.get_mut(cst_hour) {
             b.failed += 1;
@@ -3988,7 +4156,7 @@ fn record_gateway_failure_with_opts(
         if acc.disabled || acc.status == "locked" || acc.status == "banned" {
             return;
         }
-        // 对齐 Go v3.2.2 error_policy.go 十路径状态机 + degrade.go 连败降权
+        // 对齐 Go v3.2.2 error_policy.go 十路径状态机 + 可配置连败阈值（3~10次，默认5）
         if is_hard_credit {
             acc.credits = Some(0.0);
             acc.credits_known = true;
@@ -3998,14 +4166,16 @@ fn record_gateway_failure_with_opts(
             } else {
                 "cooldown".into()
             };
+            pending_log = Some(("账号", format!("余额不足进入休眠 · {acc_name}"), "告警", "s2", format!("上游返回余额不足（{err_short}），已冷却至次日 04:00。"), format!("余额不足进入休眠 · {acc_name}"), 300));
         } else if is_model_busy_14003 || is_model_blocked_11102 || is_model_6004 {
-            // 仅模型级冷却，豁免同账号其他模型
+            pending_log = Some(("网关", format!("模型级限流冷却 · {acc_name} · {canon_model}"), "告警", "s2", format!("模型返回限流/繁忙（{err_short}），仅冷却该模型，豁免同账号其他模型。"), format!("模型级限流冷却 · {acc_name} · {canon_model}"), 120));
         } else if is_session_dead {
             if bump_session_dead {
                 acc.session_dead_streak = acc.session_dead_streak.saturating_add(1);
                 if acc.session_dead_streak >= 3 {
                     acc.status = "locked".into();
                     acc.cooldown_until = None;
+                    pending_log = Some(("账号", format!("鉴权失效已自动隔离 · {acc_name}"), "异常", "s1", format!("连续 3 次 401/12153 鉴权失效（{err_short}），已隔离移出选号池。"), format!("鉴权失效已自动隔离 · {acc_name}"), 0));
                 }
             }
         } else if is_waf_403 {
@@ -4019,6 +4189,7 @@ fn record_gateway_failure_with_opts(
                     acc.status = "cooldown".into();
                 }
             }
+            pending_log = Some(("网关", format!("WAF 403 软冷却 · {acc_name}"), "告警", "s2", format!("触发 WAF 403，已软冷却 60 秒（{err_short}）。"), format!("WAF 403 软冷却 · {acc_name}"), 120));
         } else if is_rate_429 {
             if soft_cd {
                 let until = now + chrono::Duration::minutes(10);
@@ -4029,6 +4200,7 @@ fn record_gateway_failure_with_opts(
                     acc.status = "cooldown".into();
                 }
             }
+            pending_log = Some(("网关", format!("账号 429 软冷却 · {acc_name}"), "告警", "s2", format!("上游返回 429，已冷却 10 分钟（{err_short}）。"), format!("账号 429 软冷却 · {acc_name}"), 120));
         } else if is_not_found_404 {
             // 偶发 404 固定 60s 短软冷却，不参与指数升级
             if soft_cd {
@@ -4041,9 +4213,9 @@ fn record_gateway_failure_with_opts(
                 }
             }
         } else {
-            // 5xx 或未知传输/服务错误：5 连败触发 5 分钟临时降权
+            // 5xx 或同号重试仍失败的传输错误：达到设置中的连败冷却阈值（3~10次，默认5）触发 5 分钟临时降权
             acc.consecutive_fails = acc.consecutive_fails.saturating_add(1);
-            if acc.consecutive_fails >= 5 {
+            if acc.consecutive_fails >= fail_cd_threshold {
                 acc.consecutive_fails = 0;
                 let until = now + chrono::Duration::minutes(5);
                 if acc.cooldown_until.is_none_or(|prev| now >= prev) {
@@ -4052,8 +4224,13 @@ fn record_gateway_failure_with_opts(
                         acc.status = "cooldown".into();
                     }
                 }
+                pending_log = Some(("账号", format!("连败触发冷却 · {acc_name} ({fail_cd_threshold}次)"), "告警", "s2", format!("连续 {fail_cd_threshold} 次失败（{err_short}），已临时冷却 5 分钟。"), format!("连败触发冷却 · {acc_name}"), 60));
             }
         }
+    }
+    if let Some((cat, msg, st, tone, detail, prefix, win)) = pending_log {
+        let extra = vec![("模型".into(), canon_model.clone())];
+        rt.push_log_throttled(cat, msg, st, tone, detail, extra, &prefix, win, now);
     }
     if is_model_busy_14003 {
         rt.pool
@@ -5304,6 +5481,57 @@ mod tests {
         let tried = HashSet::from(["u_failed".to_string()]);
         let picked = pick_failover_account_excluding(&state, &tried, false, "cn", "cn:deepseek-v4.1-flash", now).unwrap();
         assert_eq!(picked.uid, "u_proven", "failover must prefer proven >0ms healthy account over untested 0.0ms account");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r31_transient_retry_and_configurable_consecutive_fail_threshold_and_logs() {
+        assert!(is_transient_transport_retryable(None, "transport: empty response from upstream"));
+        assert!(is_transient_transport_retryable(None, "transport: embedded proxy dial: hy2 port handshake timeout"));
+        assert!(is_transient_transport_retryable(None, "transport: NodeOfficial TLS handshake: EOF"));
+        assert!(!is_transient_transport_retryable(Some(400), "empty response from upstream"));
+        assert!(!is_transient_transport_retryable(Some(502), "bad gateway"));
+        assert!(!is_transient_transport_retryable(None, "HTTP 401 unauthorized"));
+
+        let tmp = std::env::temp_dir().join(format!("wb-r31-cd-{}", Uuid::new_v4()));
+        let state = AppState::open(tmp.clone(), None, wb_domain::config::AppConfig::default(), 27864).unwrap();
+        let now = Utc::now();
+        {
+            let mut rt = state.runtime.write();
+            rt.data.settings.consecutive_fail_threshold = 3;
+            rt.data.accounts.push(crate::state::ManagedAccount::new(
+                "u_cd3".into(),
+                "cd3".into(),
+                wb_domain::account::AccountRealm::CnPersonal,
+                "healthy",
+            ));
+            rt.data.accounts.push(crate::state::ManagedAccount::new(
+                "u_cd8".into(),
+                "cd8".into(),
+                wb_domain::account::AccountRealm::CnPersonal,
+                "healthy",
+            ));
+            rt.sync_account_pool();
+        }
+        record_gateway_failure(&state, "u_cd3", "cn:deepseek-v4.1-flash", now, None, "transport: empty response from upstream");
+        record_gateway_failure(&state, "u_cd3", "cn:deepseek-v4.1-flash", now, None, "transport: empty response from upstream");
+        assert_eq!(state.runtime.read().data.accounts[0].status, "healthy");
+        record_gateway_failure(&state, "u_cd3", "cn:deepseek-v4.1-flash", now, None, "transport: empty response from upstream");
+        {
+            let rt = state.runtime.read();
+            assert_eq!(rt.data.accounts[0].status, "cooldown");
+            assert!(rt.data.logs.iter().any(|l| l.msg.contains("连败触发冷却") && l.msg.contains("(3次)") && l.status == "告警"));
+        }
+        {
+            let mut rt = state.runtime.write();
+            rt.data.settings.consecutive_fail_threshold = 8;
+        }
+        for _ in 0..7 {
+            record_gateway_failure(&state, "u_cd8", "cn:deepseek-v4.1-flash", now, Some(502), "bad gateway");
+        }
+        assert_eq!(state.runtime.read().data.accounts[1].status, "healthy");
+        record_gateway_failure(&state, "u_cd8", "cn:deepseek-v4.1-flash", now, Some(502), "bad gateway");
+        assert_eq!(state.runtime.read().data.accounts[1].status, "cooldown");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

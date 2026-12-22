@@ -1166,6 +1166,8 @@ pub struct SettingsRecord {
     pub sticky_session_hours: u32,
     #[serde(rename = "autoFailoverRetries", default = "default_auto_failover_retries")]
     pub auto_failover_retries: u8,
+    #[serde(rename = "consecutiveFailThreshold", default = "default_consecutive_fail_threshold")]
+    pub consecutive_fail_threshold: u32,
     #[serde(rename = "autoRepairContext", default = "default_true")]
     pub auto_repair_context: bool,
     #[serde(rename = "starvedRescue", default = "default_true")]
@@ -1195,6 +1197,7 @@ impl SettingsRecord {
             queue_timeout_sec: (app.queue_timeout_ms / 1000).max(1),
             sticky_session_hours: app.sticky_session_hours.min(24),
             auto_failover_retries: 2,
+            consecutive_fail_threshold: default_consecutive_fail_threshold(),
             auto_repair_context: true,
             starved_rescue: true,
             log_retention_days: ((app.retention_window_hours / 24).clamp(1, 7)).max(default_log_retention_days()),
@@ -1225,6 +1228,10 @@ fn default_log_retention_days() -> u32 {
 
 fn default_auto_failover_retries() -> u8 {
     2
+}
+
+fn default_consecutive_fail_threshold() -> u32 {
+    5
 }
 
 fn default_true() -> bool {
@@ -1455,7 +1462,7 @@ impl ControlRuntime {
         let final_status = if status.trim().is_empty() {
             norm_status
         } else {
-            norm_status
+            status.trim()
         };
         let entry = LogEntry {
             id: format!("LOG-{:04}", self.log_seq),
@@ -1474,6 +1481,38 @@ impl ControlRuntime {
             extra,
         };
         self.upsert_log(entry, now);
+    }
+
+    /// 节流写入高信号运维日志：在 `window_secs` 内若已存在同分类且同 `dedup_prefix` 前缀的记录则跳过，
+    /// 直接复用 `self.data.logs` 前 40 条，零额外内存表且重启后依然有效。
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_log_throttled(
+        &mut self,
+        category: &str,
+        msg: impl Into<String>,
+        status: &str,
+        tone: &str,
+        detail: impl Into<String>,
+        extra: Vec<(String, String)>,
+        dedup_prefix: &str,
+        window_secs: i64,
+        now: DateTime<Utc>,
+    ) {
+        if !self.data.settings.logging_enabled && tone != "s1" {
+            return;
+        }
+        let norm_cat = canonical_log_category(category);
+        if !dedup_prefix.is_empty() && window_secs > 0 {
+            let dup = self.data.logs.iter().take(40).any(|e| {
+                e.category == norm_cat
+                    && e.msg.starts_with(dedup_prefix)
+                    && (now - e.created_at).num_seconds() < window_secs
+            });
+            if dup {
+                return;
+            }
+        }
+        self.push_log(category, msg, status, tone, detail, extra);
     }
 
     pub fn upsert_log(&mut self, entry: LogEntry, now: DateTime<Utc>) {
@@ -1537,6 +1576,24 @@ impl ControlRuntime {
         if self.data.usage_buckets.len() > 4000 {
             let drain_n = self.data.usage_buckets.len() - 4000;
             self.data.usage_buckets.drain(0..drain_n);
+        }
+        if self.data.logs.capacity() > self.data.logs.len().saturating_mul(2).saturating_add(64) {
+            self.data.logs.shrink_to_fit();
+        }
+        if self.data.usage_buckets.capacity() > self.data.usage_buckets.len().saturating_mul(2).saturating_add(64) {
+            self.data.usage_buckets.shrink_to_fit();
+        }
+        if self.data.recent_routing_events.capacity() > self.data.recent_routing_events.len().saturating_mul(2).saturating_add(64) {
+            self.data.recent_routing_events.shrink_to_fit();
+        }
+        if self.recent_req_timestamps.capacity() > self.recent_req_timestamps.len().saturating_mul(2).saturating_add(64) {
+            self.recent_req_timestamps.shrink_to_fit();
+        }
+        if self.pool.sticky.capacity() > self.pool.sticky.len().saturating_mul(2).saturating_add(32) {
+            self.pool.sticky.shrink_to_fit();
+        }
+        if self.oauth_sessions.capacity() > self.oauth_sessions.len().saturating_mul(2).saturating_add(16) {
+            self.oauth_sessions.shrink_to_fit();
         }
     }
 

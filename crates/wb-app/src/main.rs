@@ -383,6 +383,7 @@ async fn async_main() -> ExitCode {
                     warn!(error = %e, "sqlite compact after disk-guard prune error");
                 }
             }
+            bg_state.conversations.trim_hot();
             trim_heap_memory();
         }
     });
@@ -1021,6 +1022,33 @@ async fn async_main() -> ExitCode {
                                             }
                                         };
                                         tracing::warn!(task = %tkey, uid = %uid, reason = %rsn, auto_isolated = auth_dead, recoverable, "auto task execution failed");
+                                        {
+                                            let log_now = chrono::Utc::now();
+                                            let mut rt = worker_state.runtime.write();
+                                            let acc_lbl = rt
+                                                .data
+                                                .accounts
+                                                .iter()
+                                                .find(|a| a.uid == uid)
+                                                .map(|a| a.name.clone())
+                                                .unwrap_or_else(|| uid.chars().take(8).collect());
+                                            let prefix = format!("自动任务失败 · {tkey} · {acc_lbl}");
+                                            rt.push_log_throttled(
+                                                "任务",
+                                                format!("{prefix} · {rsn}"),
+                                                if auth_dead { "异常" } else { "告警" },
+                                                if auth_dead { "s1" } else { "s2" },
+                                                format!("账号 {acc_lbl} 执行 {tkey} 失败：{rsn}"),
+                                                vec![
+                                                    ("任务".into(), tkey.to_string()),
+                                                    ("账号".into(), acc_lbl),
+                                                    ("可恢复".into(), if recoverable { "是" } else { "否" }.into()),
+                                                ],
+                                                &prefix,
+                                                600,
+                                                log_now,
+                                            );
+                                        }
                                         (
                                             wb_domain::task::TaskExecutionOutcome {
                                                 succeeded: false,

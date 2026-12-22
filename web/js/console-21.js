@@ -138,7 +138,7 @@
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true,
       maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
-      autoFailoverRetries: 2, logRetentionDays: 1, lockSearchInputs: false,
+      autoFailoverRetries: 2, consecutiveFailThreshold: 5, logRetentionDays: 1, lockSearchInputs: false,
       soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
       autoEndpointUrl: '',
       endpoint: '',
@@ -589,6 +589,7 @@
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
         if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
+        if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
         if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));
         if (typeof st.lockSearchInputs === 'boolean') {
           state.settings.lockSearchInputs = st.lockSearchInputs;
@@ -807,6 +808,8 @@
     const stickySessionHours = Number.isFinite(rawSticky) ? Math.min(24, Math.max(0, Math.round(rawSticky))) : 12;
     const rawRetry = Number(s.autoFailoverRetries);
     const autoFailoverRetries = Number.isFinite(rawRetry) ? Math.min(3, Math.max(0, Math.round(rawRetry))) : 2;
+    const rawFailCd = Number(s.consecutiveFailThreshold);
+    const consecutiveFailThreshold = Number.isFinite(rawFailCd) ? Math.min(10, Math.max(3, Math.round(rawFailCd))) : 5;
     const rawRetDays = Number(s.logRetentionDays);
     const logRetentionDays = Number.isFinite(rawRetDays) ? Math.min(7, Math.max(1, Math.round(rawRetDays))) : 1;
     return {
@@ -819,6 +822,7 @@
       queueTimeoutSec,
       stickySessionHours,
       autoFailoverRetries,
+      consecutiveFailThreshold,
       logRetentionDays,
       lockSearchInputs: !!s.lockSearchInputs,
       soft_cooldown: true,
@@ -850,6 +854,7 @@
       queueTimeoutSec: readNum('s-queue', state.settings.queueTimeoutSec),
       stickySessionHours: readNum('s-sticky', state.settings.stickySessionHours),
       autoFailoverRetries: readNum('s-retry', state.settings.autoFailoverRetries),
+      consecutiveFailThreshold: readNum('s-fail-cd', state.settings.consecutiveFailThreshold),
       logRetentionDays: readNum('s-log-days', state.settings.logRetentionDays),
       lockSearchInputs: !!state.settings.lockSearchInputs,
       soft_cooldown: true,
@@ -1417,7 +1422,6 @@
     if (feed && !feed.dataset.animating) {
       feed.innerHTML = renderStreamRows();
     }
-    if ($('rt-cache-count')) $('rt-cache-count').textContent = `${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}`;
   };
   const clearRoutingStageIfIdle = () => {
     const stage = $('rt-stage');
@@ -2101,7 +2105,8 @@
     ? state.rtCache.slice(0, MAX_RT_CACHE_ROWS).map((r, i) => makeStreamRowHtml(r, i)).join('')
     : '<div class="stream-empty">暂无最近调用</div>';
 
-  // 纯合成层 translate3d 轮换（0 强制重排、0 隐式网格行塌缩、0 粒子 canvas 抢主线程；合并同帧高频事件防竞态）
+  // 固定坐标 translate3d 轮换（0 网格塌缩）+ 仅对被挤出的第 5 行执行轻量 dpr=1 粒子消散（防堆积、后台标签超时兜底回收）
+  const activeFeedDust = [];
   function pushRoutingFeedRowAnimated(row) {
     const feed = $('rt-feed');
     if (!feed) return;
@@ -2138,21 +2143,57 @@
       feed._pendingRaf = null;
       const rows = [...feed.querySelectorAll('.stream-row:not([data-leaving="1"])')];
       rows.forEach((el, i) => {
-        el.style.transform = `translate3d(0,${i * RT_FEED_PITCH}px,0)`;
         if (i >= MAX_RT_CACHE_ROWS) {
           el.dataset.leaving = '1';
-          el.style.opacity = '0';
+          // 锚定在末行可见位置原地粒子消散，避免移出 overflow:hidden 被截断
+          el.style.transform = `translate3d(0,${(MAX_RT_CACHE_ROWS - 1) * RT_FEED_PITCH}px,0)`;
           overflow.push(el);
         } else {
+          el.style.transform = `translate3d(0,${i * RT_FEED_PITCH}px,0)`;
           el.style.opacity = '1';
+        }
+      });
+
+      overflow.forEach(el => {
+        const isErr = el.classList.contains('is-err') || el.textContent.includes('502') || el.textContent.includes('503') || el.textContent.includes('429') || el.textContent.includes('异常');
+        const isWarn = !isErr && (el.classList.contains('is-warn') || el.textContent.includes('→'));
+        const accent = isErr ? '#d65a62' : (isWarn ? '#e09145' : '#3fb97a');
+        if (typeof disintegrateElement === 'function' && !document.hidden) {
+          while (activeFeedDust.length >= 2) {
+            const old = activeFeedDust.shift();
+            if (old) {
+              old._erodeToken = (old._erodeToken || 0) + 1;
+              if (old._dustCanvas) { try { old._dustCanvas.remove(); } catch {} old._dustCanvas = null; }
+              old.remove();
+            }
+          }
+          activeFeedDust.push(el);
+          const done = () => {
+            const idx = activeFeedDust.indexOf(el);
+            if (idx >= 0) activeFeedDust.splice(idx, 1);
+            if (el.isConnected) el.remove();
+          };
+          disintegrateElement(el, {
+            mode: 'row',
+            direction: 'down-right',
+            accent,
+            count: 140,
+            dprCap: 1,
+            erodeDur: 280,
+            particleLife: 420,
+            onEroded: done
+          });
+          setTimeout(done, 820);
+        } else {
+          el.style.opacity = '0';
+          setTimeout(() => { if (el.isConnected) el.remove(); }, 280);
         }
       });
     });
 
     setTimeout(() => {
-      overflow.forEach(el => el.remove());
       if (feed._animToken === animToken) delete feed.dataset.animating;
-    }, 320);
+    }, 340);
   }
 
   function renderRoutingEvent(ev) {
@@ -2229,7 +2270,6 @@
       state.rtCache.unshift(row);
       if (state.rtCache.length > MAX_RT_CACHE_ROWS) state.rtCache.length = MAX_RT_CACHE_ROWS;
       state.rtCacheSig = state.rtCache.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
-      if ($('rt-cache-count')) $('rt-cache-count').textContent = `${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}`;
     }
     clearTimeout(rtIdleTimer);
     rtIdleTimer = setTimeout(() => {
@@ -2457,7 +2497,7 @@
         </div>
         <div class="route-stage-wrap"><div class="route-stage${hasLiveRouting() ? '' : ' is-idle'}" id="rt-stage"></div></div>
         <div class="route-dock">
-          <div class="route-dock-head"><span>最近调用</span><span class="mono" id="rt-cache-count">${state.rtCache.length} / ${MAX_RT_CACHE_ROWS}</span></div>
+          <div class="route-dock-head"><span>最近调用</span></div>
           <div class="stream-feed" id="rt-feed">${renderStreamRows()}</div>
         </div>
       </section>
@@ -4195,7 +4235,8 @@
         { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当日志所在磁盘可用空间低于该值时，系统自动删除早期非置顶日志并回收空间，防止写满系统盘。', unit: 'GB', min: 0.5, max: 50, step: 0.5, noInf: true },
         { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '当并发已满或临时无空闲账号时，新请求在队列中等待的最大秒数。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
         { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
-        { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true }
+        { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true },
+        { id: 's-fail-cd', key: 'consecutiveFailThreshold', label: '连败冷却阈值', tip: '单账号在同号重试仍失败后，连续失败达到该次数才进入 5 分钟临时冷却；调大可减少节点偶发丢包导致的频繁换号。', unit: '次', min: 3, max: 10, step: 1, noInf: true, full: true }
       ];
       content = `
         <div class="settings-stack">
@@ -4233,7 +4274,7 @@
               const sliderVal = c.noInf ? Math.max(c.min, Math.min(c.max, isNaN(raw) ? c.min : raw)) : (isInf ? c.max : raw);
               const pct = (((sliderVal - c.min) / Math.max(0.001, c.max - c.min)) * 100).toFixed(1);
               return `
-                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-no-inf="${c.noInf ? '1' : '0'}">
+                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}${c.full ? ';grid-column:1/-1' : ''}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-no-inf="${c.noInf ? '1' : '0'}">
                   <div class="limit-tile-top">
                     <div class="limit-tile-title"><span class="tip-label" data-tip="${c.tip}">${c.label}</span></div>
                   </div>
@@ -4253,7 +4294,7 @@
             }).join('')}
           </div>
           <section class="panel set-card stagger" style="--i:5" data-limit-tile="s-log-days" data-unit="天" data-min="1" data-max="7" data-no-inf="1">
-            <div class="set-card-head"><div><h3>日志保存时间与存储保护</h3></div><span class="count-chip">1–7 天</span></div>
+            <div class="set-card-head"><div><h3>日志保存时间与存储保护</h3></div></div>
             <div class="limit-big-wrap">
               <div class="limit-big-val" id="s-log-days-disp">${Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)))} <small>天</small></div>
               <div class="limit-num-box">
@@ -4607,7 +4648,7 @@
     const padL = 24, padR = mode === 'card' ? 120 : 88, padT = mode === 'card' ? 68 : 48, padB = 40;
     const w = rect.width + padL + padR;
     const h = rect.height + padT + padB;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const dpr = Math.min(opts.dprCap || 2, window.devicePixelRatio || 1);
     const cv = document.createElement('canvas');
     cv.className = 'tg-dust-canvas';
     cv.style.left = (rect.left - padL) + 'px';
@@ -4622,7 +4663,7 @@
     ctx.scale(dpr, dpr);
 
     el.classList.add('tg-eroding');
-    const count = mode === 'card' ? 1180 : 340;
+    const count = opts.count || (mode === 'card' ? 1180 : 340);
     const parts = new Array(count);
     for (let k = 0; k < count; k++) {
       const nx = Math.random();
@@ -4662,8 +4703,17 @@
     const t0 = performance.now();
     let erodedFired = false;
     const maxDur = erodeDur + particleLife + 120;
+    const fallbackRm = setTimeout(() => {
+      if (cv.isConnected) cv.remove();
+      if (el._dustCanvas === cv) el._dustCanvas = null;
+      if (!erodedFired && el._erodeToken === myToken) {
+        erodedFired = true;
+        opts.onEroded?.();
+      }
+    }, maxDur + 140);
     function frame(now) {
       if (el._erodeToken !== myToken) {
+        clearTimeout(fallbackRm);
         cv.remove();
         if (el._dustCanvas === cv) el._dustCanvas = null;
         return;
@@ -4709,6 +4759,7 @@
       ctx.globalAlpha = 1;
       if (alive > 0 && elapsed < maxDur) requestAnimationFrame(frame);
       else {
+        clearTimeout(fallbackRm);
         cv.remove();
         if (el._dustCanvas === cv) el._dustCanvas = null;
       }
@@ -7417,7 +7468,7 @@
         const defaults = {
           threshold: 100, refreshHours: 12, dailyTasks: true,
           maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
-          autoFailoverRetries: 2, logRetentionDays: 1, lockSearchInputs: false,
+          autoFailoverRetries: 2, consecutiveFailThreshold: 5, logRetentionDays: 1, lockSearchInputs: false,
           soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
         };
         const commitLocal = () => {
@@ -7930,6 +7981,7 @@
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
         if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
+        if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
         if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));
         if (typeof st.lockSearchInputs === 'boolean') {
           state.settings.lockSearchInputs = st.lockSearchInputs;

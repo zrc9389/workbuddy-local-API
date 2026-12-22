@@ -3509,6 +3509,24 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             .iter()
             .filter(|m| m.missing_since.is_some())
             .count();
+        if attempted_live {
+            let tone = if any_fetch_ok || fetched_live > 0 { "s0" } else { "s2" };
+            let status_txt = if any_fetch_ok || fetched_live > 0 { "完成" } else { "告警" };
+            let total_models = rt.data.models.len();
+            rt.push_log(
+                "模型",
+                format!("模型目录同步 · 共 {total_models} 个（拉取 {fetched_live}）"),
+                status_txt,
+                tone,
+                format!("拉取 {fetched_live} 个，宽限保留 {grace} 个，满 24h 清理 {pruned_expired} 个。"),
+                vec![
+                    ("模型总数".into(), total_models.to_string()),
+                    ("本次拉取".into(), fetched_live.to_string()),
+                    ("宽限保留".into(), grace.to_string()),
+                    ("清理过期".into(), pruned_expired.to_string()),
+                ],
+            );
+        }
         (next, grace)
     };
     let rev = state.persist_runtime().unwrap_or(1);
@@ -4005,6 +4023,8 @@ struct UpdateSettingsReq {
     sticky_session_hours: Option<i64>,
     #[serde(rename = "autoFailoverRetries")]
     auto_failover_retries: Option<i64>,
+    #[serde(rename = "consecutiveFailThreshold")]
+    consecutive_fail_threshold: Option<i64>,
     #[serde(rename = "autoRepairContext")]
     auto_repair_context: Option<bool>,
     #[serde(rename = "starvedRescue")]
@@ -4114,6 +4134,13 @@ async fn update_settings(
                 if s.auto_failover_retries != nv {
                     s.auto_failover_retries = nv;
                     changed_labels.push(format!("故障切换重试 {nv}次"));
+                }
+            }
+            if let Some(v) = body.consecutive_fail_threshold {
+                let nv = v.clamp(3, 10) as u32;
+                if s.consecutive_fail_threshold != nv {
+                    s.consecutive_fail_threshold = nv;
+                    changed_labels.push(format!("连败冷却阈值 {nv}次"));
                 }
             }
             // 限流软冷却与上下文工具链自愈属于基础保护，始终强制开启，忽略外部关闭请求

@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wb_storage::{Repository, SqliteWalStore};
 
-const MAX_HOT_ENTRIES: usize = 256;
-const MAX_HOT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HOT_ENTRIES: usize = 32;
+const MAX_HOT_BYTES: usize = 4 * 1024 * 1024;
 const CONV_TTL_HOURS: i64 = 24;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +184,30 @@ impl ConversationStore {
         hot.total_bytes = hot.total_bytes.saturating_add(byte_len);
         hot.order.push_back(id.clone());
         hot.map.insert(id, (conv, byte_len));
+    }
+
+    /// 定期回收已过期热缓存条目并收缩容器容量，降低小内存 VPS 的常驻堆占用。
+    pub fn trim_hot(&self) {
+        let now = Utc::now();
+        let mut hot = self.hot.lock();
+        let expired_ids: Vec<String> = hot
+            .map
+            .iter()
+            .filter(|(_, (conv, _))| conv.expires_at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in expired_ids {
+            if let Some((_, sz)) = hot.map.remove(&id) {
+                hot.total_bytes = hot.total_bytes.saturating_sub(sz);
+            }
+            hot.order.retain(|k| k != &id);
+        }
+        if hot.map.capacity() > hot.map.len().saturating_mul(2).saturating_add(16) {
+            hot.map.shrink_to_fit();
+        }
+        if hot.order.capacity() > hot.order.len().saturating_mul(2).saturating_add(16) {
+            hot.order.shrink_to_fit();
+        }
     }
 }
 
