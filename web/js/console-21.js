@@ -2095,7 +2095,7 @@
         <span class="stream-proto">${esc(r.proto)}</span>
         <span style="font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.model)}</span>
         <span class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.account)}</span>
-        <span class="mono hide-md" style="font-size:11.5px;text-align:right">${esc(r.ttft)}</span>
+        <span class="mono hide-md" style="font-size:12px;text-align:right">${esc(r.ttft)}</span>
         <span style="justify-self:end">${pill(r.status, r.tone)}</span>
       </div>
     `;
@@ -3559,7 +3559,7 @@
         <article class="panel spotlight node-card ${enterCls} ${n.st === 'free' ? 'is-free' : ''} ${isTimeout ? 'is-timeout' : ''} ${hiddenCls}" style="--i:${Math.min(i, 24)}" data-node-idx="${n.idx}" tabindex="0">
           <div style="display:flex;align-items:center;gap:10px;min-width:0">
             <div class="node-flag">${icon('node', 16)}</div>
-            <div style="min-width:0;flex:1"><h3 class="fade-trunc" style="font-size:14.5px">${esc(n.name)}</h3></div>
+            <div style="min-width:0;flex:1"><h3 class="fade-trunc" style="font-size:15px;font-weight:600">${esc(n.name)}</h3></div>
           </div>
           <div style="display:grid;gap:6px">
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px"><span class="muted">延迟</span><b class="mono" style="color:${latColor};min-width:56px;text-align:right;white-space:nowrap">${isTimeout ? '超时' : n.ping + ' ms'}</b></div>
@@ -3624,7 +3624,7 @@
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
           <div style="display:flex;align-items:center;gap:10px;min-width:0">
             <div class="model-mark" style="color:${m.color}">${esc((m.name || m.id || 'M')[0])}</div>
-            <div style="min-width:0"><h3 class="fade-trunc" style="font-size:15px">${esc(m.name)}</h3></div>
+            <div style="min-width:0"><h3 class="fade-trunc" style="font-size:16px;font-weight:600">${esc(m.name)}</h3></div>
           </div>
         </div>
         <div class="model-specs">
@@ -3633,7 +3633,7 @@
           <div class="spec-box"><span>调用次数</span><b class="mono">${fmt(m.request_count)} 次</b></div>
         </div>
         <div style="display:flex;align-items:flex-end;justify-content:space-between;margin-top:auto">
-          <div><div class="muted" style="font-size:11px">首字延迟</div><div class="mono" style="font-size:19px;font-weight:700">${m.ttft ? m.ttft + ' ms' : '—'}</div></div>
+          <div><div class="muted" style="font-size:11px">首字延迟</div><div class="mono" style="font-size:20px;font-weight:500">${m.ttft ? m.ttft + ' ms' : '—'}</div></div>
           ${sparkSvg(m.trend, m.color, 110, 32)}
         </div>
       </article>
@@ -3713,7 +3713,7 @@
       return `
         <article class="panel spotlight pts-acc-card ${gridOnly ? 'morph-item' : 'stagger'}" style="--i:${gridOnly ? idx : idx + 2}" data-pkg-acc="${a.i}" role="button" tabindex="0">
           <div class="pts-card-top">
-            <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1"><b class="fade-trunc" style="font-size:15.5px">${esc(a.name)}</b></div>
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1"><b class="fade-trunc" style="font-size:15px;font-weight:600">${esc(a.name)}</b></div>
             ${minD === null ? pill('无生效包', 's4') : pill(minD + '天到期', expTone)}
           </div>
           <div class="pts-card-val-row">
@@ -5030,7 +5030,7 @@
       const active = state.oauthNodeId === id;
       return `<button type="button" class="oauth-node-chip ${active ? 'on' : ''}" data-oauth-node="${esc(id || '')}">
         <span>${esc(n)}</span>
-        <b class="mono" style="font-size:10.5px;flex:none;color:${latencyColor(p)}">${p === null ? '超时' : p + 'ms'}</b>
+        <b class="mono" style="font-size:11px;flex:none;color:${latencyColor(p)}">${p === null ? '超时' : p + 'ms'}</b>
       </button>`;
     }).join('') || '<div class="muted" style="grid-column:1/-1;font-size:12px">暂无可选节点，将使用默认出口</div>';
     if (tab === 'oauth') {
@@ -5504,7 +5504,7 @@
         </div>
         <div class="sub-card-url">
           <span title="${esc(s.url ? '已脱敏显示，点编辑查看完整地址' : '本地内容导入')}">${esc(maskSubUrl(s.url))}</span>
-          ${s.url ? `<button type="button" class="btn btn-sm" style="height:22px;padding:0 7px;font-size:10.5px;flex-shrink:0" data-action="copy-str" data-str="${esc(s.url)}">复制</button>` : ''}
+          ${s.url ? `<button type="button" class="btn btn-sm" style="height:24px;padding:0 8px;font-size:11px;flex-shrink:0" data-action="copy-str" data-str="${esc(s.url)}">复制</button>` : ''}
         </div>
         ${isEditing ? `
           <div style="display:grid;gap:8px;padding-top:8px;border-top:1px solid var(--border)">
