@@ -5062,6 +5062,9 @@
             const checked = fl.default === true || fl.default === 'true' || fl.default === '1';
             return `<div class="plugin-switch-row"><span>${esc(fl.label || fl.name || '')}</span><input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>`;
           }
+          if (fl.type === 'textarea') {
+            return `<label class="field" style="grid-column:1/-1"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><textarea class="d-textarea" name="${esc(fl.name || '')}" rows="${Number(fl.rows || 3)}" autocomplete="off" spellcheck="false" placeholder="${esc(fl.placeholder || '')}">${esc(fl.default ?? '')}</textarea></label>`;
+          }
           const typ = fl.type === 'password' ? 'password' : (fl.type === 'number' ? 'number' : 'text');
           const extra = typ === 'number' ? ` min="${Number(fl.min ?? 1)}" max="${Number(fl.max ?? 999)}"` : '';
           return `<label class="field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><div class="input-wrap"><input name="${esc(fl.name || '')}" type="${typ}"${extra} autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div></label>`;

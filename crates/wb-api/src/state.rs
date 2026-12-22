@@ -3521,6 +3521,10 @@ impl AppState {
             plugins: Arc::new(crate::plugins::PluginSupervisor::new()),
             temp_proxies: Arc::new(crate::temp_proxy::TempProxyManager::new()),
         });
+        let plugins_for_mon = state.plugins.clone();
+        state
+            .sysmon
+            .set_extra_pids_provider(Arc::new(move || plugins_for_mon.running_pids()));
         // 1. 崩溃恢复：继续清理任何因意外中断遗留在 deletion_journal 的待删账号，防止防复活墓碑失效
         state.recover_pending_deletions();
         // 2. 为所有账号确保并持久化独立硬件 DeviceProfile，并注册到 LiveUpstreamClient 出站指纹表

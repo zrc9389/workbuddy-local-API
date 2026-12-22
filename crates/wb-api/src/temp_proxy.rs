@@ -371,7 +371,7 @@ async fn handle_socks5(
     let port = u16::from_be_bytes(pb);
     let target = TargetAddr::new(host, port).map_err(|e| e.to_string())?;
     // Strictly dial through the account's bound proxy node (Fail-Closed).
-    let mut upstream = match egress.dial_tcp(&route_key, target).await {
+    let upstream = match egress.dial_tcp(&route_key, target).await {
         Ok(s) => s,
         Err(e) => {
             let _ = client
@@ -384,8 +384,49 @@ async fn handle_socks5(
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await
         .map_err(|e| e.to_string())?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    metered_tunnel(client, upstream).await;
     Ok(())
+}
+
+/// 双向透传并实时计入进程级上下行字节（避免仅在连接关闭后才统计）。
+async fn metered_tunnel<A, B>(client: A, upstream: B)
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut ur, mut uw) = tokio::io::split(upstream);
+    let c2u = async {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match cr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    wb_domain::net_meter::record_rx(n as u64);
+                    if uw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = uw.shutdown().await;
+    };
+    let u2c = async {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match ur.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    wb_domain::net_meter::record_tx(n as u64);
+                    if cw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = cw.shutdown().await;
+    };
+    tokio::join!(c2u, u2c);
 }
 
 async fn handle_http(
@@ -472,7 +513,7 @@ async fn handle_http(
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        metered_tunnel(client, upstream).await;
         return Ok(());
     }
 
@@ -525,7 +566,7 @@ async fn handle_http(
             .await
             .map_err(|e| e.to_string())?;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    metered_tunnel(client, upstream).await;
     Ok(())
 }
 

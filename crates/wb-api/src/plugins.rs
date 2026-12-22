@@ -261,6 +261,12 @@ impl PluginSupervisor {
         drop(entries);
     }
 
+    pub fn running_pids(&self) -> Vec<u32> {
+        let mut map = self.running.lock();
+        map.retain(|_, p| !matches!(p.child.try_wait(), Ok(Some(_)) | Err(_)));
+        map.values().map(|p| p.child.id()).collect()
+    }
+
     fn endpoint_for(&self, id: &str) -> Option<u16> {
         let mut map = self.running.lock();
         if let Some(p) = map.get_mut(id) {
@@ -1327,6 +1333,40 @@ pub async fn host_push_log(
         detail.chars().take(400).collect::<String>(),
         vec![("插件".into(), pid)],
     );
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HostNetTelemetryReq {
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
+}
+
+pub(crate) async fn host_report_net_bytes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(req): Json<HostNetTelemetryReq>,
+) -> Response {
+    if let Err(e) = require_plugin_host_auth(
+        &state,
+        &headers,
+        peer.as_ref().map(|Extension(c)| c),
+        &[],
+    ) {
+        return e;
+    }
+    const MAX_REPORT: u64 = 512 * 1024 * 1024;
+    let rx = req.rx_bytes.min(MAX_REPORT);
+    let tx = req.tx_bytes.min(MAX_REPORT);
+    if rx > 0 {
+        wb_domain::net_meter::record_rx(rx);
+    }
+    if tx > 0 {
+        wb_domain::net_meter::record_tx(tx);
+    }
     Json(json!({ "ok": true })).into_response()
 }
 

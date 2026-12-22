@@ -132,6 +132,7 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
             axum::routing::delete(crate::plugins::host_revoke_temp_proxy),
         )
         .route("/internal/plugin-host/v1/logs", post(crate::plugins::host_push_log))
+        .route("/internal/plugin-host/v1/telemetry/net", post(crate::plugins::host_report_net_bytes))
         // Version & Routing SSE & Health
         .route("/panel/api/version", get(get_version))
         .route("/panel/api/version/check", get(check_version).post(check_version))
@@ -156,7 +157,7 @@ fn should_meter_gateway_path(path: &str) -> bool {
     matches!(
         path,
         "/responses" | "/v1/responses" | "/v1/chat/completions" | "/v1/messages"
-    )
+    ) || path.starts_with("/plugins/")
 }
 
 #[cfg(test)]
@@ -169,6 +170,7 @@ mod meter_tests {
         assert!(should_meter_gateway_path("/v1/responses"));
         assert!(should_meter_gateway_path("/responses"));
         assert!(should_meter_gateway_path("/v1/messages"));
+        assert!(should_meter_gateway_path("/plugins/demo/upload"));
         assert!(!should_meter_gateway_path("/panel/api/overview"));
         assert!(!should_meter_gateway_path("/panel/api/telemetry"));
         assert!(!should_meter_gateway_path("/panel/api/events/routing"));

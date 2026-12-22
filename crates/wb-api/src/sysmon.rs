@@ -5,7 +5,10 @@
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+type ExtraPidsFn = Arc<dyn Fn() -> Vec<u32> + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemTelemetry {
@@ -55,6 +58,7 @@ struct DiskCacheState {
 pub struct SystemMonitor {
     disk_path: PathBuf,
     min_disk_free_bytes: Mutex<u64>,
+    extra_pids: Mutex<Option<ExtraPidsFn>>,
     cpu: Mutex<CpuSampleState>,
     host_cpu: Mutex<HostCpuSampleState>,
     host_net: Mutex<HostNetSampleState>,
@@ -66,6 +70,7 @@ impl SystemMonitor {
         Self {
             disk_path: disk_path.as_ref().to_path_buf(),
             min_disk_free_bytes: Mutex::new(min_disk_free_bytes),
+            extra_pids: Mutex::new(None),
             cpu: Mutex::new(CpuSampleState {
                 last_wall: None,
                 last_usage_usec: 0,
@@ -94,6 +99,18 @@ impl SystemMonitor {
 
     pub fn set_min_disk_free_bytes(&self, bytes: u64) {
         *self.min_disk_free_bytes.lock() = bytes;
+    }
+
+    pub fn set_extra_pids_provider(&self, provider: ExtraPidsFn) {
+        *self.extra_pids.lock() = Some(provider);
+    }
+
+    fn extra_pids(&self) -> Vec<u32> {
+        self.extra_pids
+            .lock()
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_default()
     }
 
     /// 1-second cached disk space check matching DiskGuard semantics (returns Err when < min).
@@ -134,7 +151,7 @@ impl SystemMonitor {
             if elapsed < Duration::from_secs(1) {
                 return st.last_percent;
             }
-            if let Some(cur_usec) = read_cpu_usage_usec() {
+            if let Some(cur_usec) = read_cpu_usage_usec(&self.extra_pids()) {
                 let delta_usec = cur_usec.saturating_sub(st.last_usage_usec) as f64;
                 let wall_usec = elapsed.as_secs_f64() * 1_000_000.0;
                 let pct = if wall_usec > 0.0 {
@@ -149,7 +166,7 @@ impl SystemMonitor {
             }
             return st.last_percent;
         }
-        if let Some(cur_usec) = read_cpu_usage_usec() {
+        if let Some(cur_usec) = read_cpu_usage_usec(&self.extra_pids()) {
             st.last_wall = Some(now);
             st.last_usage_usec = cur_usec;
         }
@@ -216,7 +233,7 @@ impl SystemMonitor {
     }
 
     pub fn memory_rss_bytes(&self) -> u64 {
-        read_rss_bytes()
+        read_rss_bytes(&self.extra_pids())
     }
 
     pub fn sample(&self, now_unix: i64) -> SystemTelemetry {
@@ -333,44 +350,110 @@ fn read_load_avg_1m() -> f64 {
 }
 
 #[cfg(target_os = "linux")]
-fn read_cpu_usage_usec() -> Option<u64> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+fn collect_process_tree_pids(extra_roots: &[u32]) -> Vec<u32> {
+    use std::collections::{HashSet, VecDeque};
+    let self_pid = std::process::id();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    seen.insert(self_pid);
+    queue.push_back(self_pid);
+    for &p in extra_roots {
+        if p > 0 && seen.insert(p) {
+            queue.push_back(p);
+        }
+    }
+    while let Some(pid) = queue.pop_front() {
+        if seen.len() >= 128 {
+            break;
+        }
+        let task_dir = format!("/proc/{pid}/task");
+        let Ok(rd) = std::fs::read_dir(task_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let children_path = entry.path().join("children");
+            let Ok(txt) = std::fs::read_to_string(children_path) else {
+                continue;
+            };
+            for tok in txt.split_whitespace() {
+                if let Ok(cpid) = tok.parse::<u32>() {
+                    if cpid > 0 && seen.insert(cpid) {
+                        queue.push_back(cpid);
+                        if seen.len() >= 128 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn read_single_stat_ticks(pid: u32, include_children: bool) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rparen = stat.rfind(')')?;
     let tail = stat.get(rparen + 2..)?;
     let fields: Vec<&str> = tail.split_whitespace().collect();
-    if fields.len() > 13 {
-        let utime: u64 = fields[11].parse().ok()?;
-        let stime: u64 = fields[12].parse().ok()?;
-        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        let clk_tck = if ticks > 0 { ticks as u64 } else { 100 };
-        let total_ticks = utime.saturating_add(stime);
-        return Some(total_ticks.saturating_mul(1_000_000) / clk_tck);
+    if fields.len() <= 14 {
+        return None;
     }
-    None
+    let utime: u64 = fields[11].parse().ok()?;
+    let stime: u64 = fields[12].parse().ok()?;
+    let mut total = utime.saturating_add(stime);
+    if include_children {
+        let cutime: u64 = fields[13].parse().unwrap_or(0);
+        let cstime: u64 = fields[14].parse().unwrap_or(0);
+        total = total.saturating_add(cutime).saturating_add(cstime);
+    }
+    Some(total)
+}
+
+#[cfg(target_os = "linux")]
+fn read_cpu_usage_usec(extra_roots: &[u32]) -> Option<u64> {
+    let self_pid = std::process::id();
+    let pids = collect_process_tree_pids(extra_roots);
+    let mut total_ticks = read_single_stat_ticks(self_pid, true)?;
+    for pid in pids {
+        if pid == self_pid {
+            continue;
+        }
+        if let Some(t) = read_single_stat_ticks(pid, false) {
+            total_ticks = total_ticks.saturating_add(t);
+        }
+    }
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let clk_tck = if ticks > 0 { ticks as u64 } else { 100 };
+    Some(total_ticks.saturating_mul(1_000_000) / clk_tck)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_cpu_usage_usec() -> Option<u64> {
+fn read_cpu_usage_usec(_extra_roots: &[u32]) -> Option<u64> {
     None
 }
 
 #[cfg(target_os = "linux")]
-fn read_rss_bytes() -> u64 {
+fn read_rss_bytes(extra_roots: &[u32]) -> u64 {
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
-        return 0;
-    };
-    let mut parts = statm.split_whitespace();
-    let _total_pages = parts.next();
-    let rss_pages = parts
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    rss_pages.saturating_mul(page_size)
+    let mut total_pages = 0u64;
+    for pid in collect_process_tree_pids(extra_roots) {
+        let Ok(statm) = std::fs::read_to_string(format!("/proc/{pid}/statm")) else {
+            continue;
+        };
+        let mut parts = statm.split_whitespace();
+        let _total = parts.next();
+        let rss_pages = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        total_pages = total_pages.saturating_add(rss_pages);
+    }
+    total_pages.saturating_mul(page_size)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_rss_bytes() -> u64 {
+fn read_rss_bytes(_extra_roots: &[u32]) -> u64 {
     0
 }
 
