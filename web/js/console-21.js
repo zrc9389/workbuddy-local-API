@@ -1,5 +1,5 @@
 /**
- * WorkBuddy V4.0.0-beta.2 — 运维控制台主脚本（无构建依赖，原生 ESM/IIFE）。
+ * WorkBuddy V4.0.0-beta.3 — 运维控制台主脚本（无构建依赖，原生 ESM/IIFE）。
  * 覆盖：登录门禁、运行概览与实时路由、每日任务排程、账号池与 2s 同步模型冷却、
  * 出口节点/订阅测速、模型目录、积分与 Token 用量、24h 日志、系统设置、移动端配对与版本管理。
  */
@@ -93,7 +93,7 @@
     accSort: 'id',
     accDir: 1,
     nodeSub: 'all',
-    selVer: 'V4.0.0-beta.2',
+    selVer: 'V4.0.0-beta.3',
     accAddTab: 'oauth',
     oauthLink: '',
     oauthSessionId: '',
@@ -660,7 +660,7 @@
 
       const fmtVerLabel = v => {
         const s = String(v || '').trim();
-        if (!s) return 'V4.0.0-beta.2';
+        if (!s) return 'V4.0.0-beta.3';
         return /^[vV]/.test(s) ? s : `V${s}`;
       };
       if ($('side-ver-label')) $('side-ver-label').textContent = fmtVerLabel(state.versionInfo?.version);
@@ -4440,7 +4440,7 @@
 
   function renderVersionActionBarHtml() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'V4.0.0-beta.2';
+    const ver = vi.version || 'V4.0.0-beta.3';
     const phase = state.verCheckPhase || 'idle';
     if (phase === 'updating' || phase === 'done' || phase === 'update-err') {
       const pct = Math.max(0, Math.min(100, Math.round(state.verUpdatePct || 0)));
@@ -4497,7 +4497,7 @@
 
   function renderVersion() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'V4.0.0-beta.2';
+    const ver = vi.version || 'V4.0.0-beta.3';
     const sha = vi.binary_sha256 || '';
     const releases = Array.isArray(vi.releases) ? vi.releases : [];
     const components = Array.isArray(vi.components) ? vi.components : [];
