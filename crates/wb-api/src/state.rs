@@ -639,6 +639,8 @@ pub struct ManagedAccount {
     pub ok: u64,
     pub failed: u64,
     pub last_seen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<DateTime<Utc>>,
     pub latency_ms: Option<u64>,
     pub source: String,
     #[serde(default)]
@@ -698,7 +700,8 @@ impl ManagedAccount {
             today_bonus: 0.0,
             ok: 0,
             failed: 0,
-            last_seen: "刚刚".to_string(),
+            last_seen: "未调用".to_string(),
+            last_seen_at: None,
             latency_ms: None,
             source: "待校准".to_string(),
             proxy_url: None,
@@ -762,7 +765,6 @@ impl ManagedAccount {
         self.credits_estimated = false;
         self.credits_spent = 0.0;
         self.source = "已确认".into();
-        self.last_seen = "刚刚".into();
         self.credit_state.calibrate(res.credits.round() as i64);
         if !res.credit_packages.is_empty() {
             let mut domain_pkgs: Vec<CreditPackage> = Vec::with_capacity(res.credit_packages.len());

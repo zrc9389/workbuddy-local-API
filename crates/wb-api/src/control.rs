@@ -542,6 +542,33 @@ fn current_web_rev(web_dir: Option<&std::path::Path>) -> Option<String> {
     Some(rev)
 }
 
+fn format_last_seen_rel(dt: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> String {
+    let secs = (now - dt).num_seconds();
+    if secs < 0 {
+        return crate::state::cst_now_dt(dt).format("%m-%d %H:%M").to_string();
+    }
+    if secs < 60 {
+        "刚刚".into()
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} 小时前", secs / 3600)
+    } else {
+        crate::state::cst_now_dt(dt).format("%m-%d %H:%M").to_string()
+    }
+}
+
+fn format_bucket_slot_short(slot: &str) -> Option<String> {
+    let rest = slot.strip_prefix("h:")?;
+    let (date, hour) = rest.split_once('T')?;
+    let mmdd = date.get(5..)?;
+    if hour.len() == 2 && hour.bytes().all(|b| b.is_ascii_digit()) {
+        Some(format!("{mmdd} {hour}:00"))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn build_overview_json(state: &AppState) -> Value {
     let now = Utc::now();
     let snap = state.sysmon.sample(now.timestamp());
@@ -588,6 +615,50 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .collect();
     let accounts = &rt.data.accounts;
     let total_accounts = accounts.len();
+    let now_cst = now + chrono::Duration::hours(8);
+    let valid_24h_slots: std::collections::HashSet<String> = (0..24)
+        .map(|off| format!("h:{}", (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")))
+        .collect();
+    let mut per_acc_hours: HashMap<&str, [(u64, u64); 24]> = HashMap::new();
+    let mut latest_bucket_slot_by_uid: HashMap<&str, &str> = HashMap::new();
+    for b in &rt.data.usage_buckets {
+        if let Some(prev) = latest_bucket_slot_by_uid.get(b.uid.as_str()) {
+            if b.slot.as_str() > *prev {
+                latest_bucket_slot_by_uid.insert(b.uid.as_str(), b.slot.as_str());
+            }
+        } else {
+            latest_bucket_slot_by_uid.insert(b.uid.as_str(), b.slot.as_str());
+        }
+        if !valid_24h_slots.contains(&b.slot) {
+            continue;
+        }
+        if let Some(h_idx) = b
+            .slot
+            .rsplit('T')
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&h| h < 24)
+        {
+            let entry = per_acc_hours.entry(b.uid.as_str()).or_insert([(0u64, 0u64); 24]);
+            let ok = b.requests.saturating_sub(b.errors);
+            entry[h_idx].0 = entry[h_idx].0.saturating_add(ok);
+            entry[h_idx].1 = entry[h_idx].1.saturating_add(b.errors);
+        }
+    }
+    let mut latest_route_by_uid: HashMap<&str, chrono::DateTime<Utc>> = HashMap::new();
+    for ev in &rt.data.recent_routing_events {
+        if ev.uid.is_empty() {
+            continue;
+        }
+        latest_route_by_uid
+            .entry(ev.uid.as_str())
+            .and_modify(|dt| {
+                if ev.time > *dt {
+                    *dt = ev.time;
+                }
+            })
+            .or_insert(ev.time);
+    }
     let accounts_json: Vec<Value> = accounts
         .iter()
         .map(|acc| {
@@ -633,6 +704,33 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
                     "model_cooldowns".into(),
                     Value::Array(std::mem::take(&mut model_cds)),
                 );
+                let derived_h = per_acc_hours
+                    .get(acc.uid.as_str())
+                    .copied()
+                    .unwrap_or([(0u64, 0u64); 24]);
+                let hourly_json: Vec<Value> = (0..24)
+                    .map(|h| json!({ "hour": h, "ok": derived_h[h].0, "failed": derived_h[h].1 }))
+                    .collect();
+                obj.insert("hourly_24h".into(), Value::Array(hourly_json));
+                let effective_last_seen_at = acc
+                    .last_seen_at
+                    .or_else(|| latest_route_by_uid.get(acc.uid.as_str()).copied());
+                if let Some(dt) = effective_last_seen_at {
+                    obj.insert("last_seen_at".into(), json!(dt));
+                    obj.insert("last_seen".into(), json!(format_last_seen_rel(dt, now)));
+                } else if acc.last_seen.trim().is_empty() || acc.last_seen.trim() == "刚刚" {
+                    let fallback = latest_bucket_slot_by_uid
+                        .get(acc.uid.as_str())
+                        .and_then(|s| format_bucket_slot_short(s))
+                        .unwrap_or_else(|| {
+                            if acc.ok == 0 && acc.failed == 0 {
+                                "未调用".into()
+                            } else {
+                                "—".into()
+                            }
+                        });
+                    obj.insert("last_seen".into(), json!(fallback));
+                }
                 let is_manual_dis = acc.disabled && (acc.manual_disabled || acc.disabled_reason.is_none());
                 if acc.node_id.is_none() && (acc.node_name.is_empty() || acc.node_name == "默认出口") {
                     obj.insert("node_name".into(), json!("未绑定"));
@@ -4617,6 +4715,10 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
             "badge": "开发中",
             "tone": "s5",
             "items": [
+                ["BUG 修复", "修复账号最近活跃（last_seen）永久显示“刚刚”及余额刷新误覆盖问题：改为记录真实时间戳 last_seen_at 并按相对时间展示，未调用账号显示“未调用”。"],
+                ["BUG 修复", "修复账号 24 小时热力图（hourly_24h）跨天累加不滚动的问题：overview 接口严格改为从近 24 小时 usage_buckets 派生。"],
+                ["BUG 修复", "修复临时单节点代理未走内置多协议拨号器（wb_proxy_core::dial_proxy）导致 VLESS/Hysteria2/Trojan 节点报连接失败的问题（r16）。"],
+                ["优化", "新增 web_rev 静态资源版本比对与过期页面自动重载，重构插件控制页布局，并将未绑定出口统一规范为“未绑定”（r15）。"],
                 ["优化", "预发布版开发基线已初始化，延续 V4.0.0-beta.2 的低内存与缓存优先架构。"]
             ]
         },
@@ -5237,5 +5339,103 @@ mod zip_tests {
         let hl = view["hour_labels"].as_array().unwrap();
         assert_eq!(hl.len(), 24);
         assert_eq!(hl[23].as_str().unwrap(), format!("{:02}:00", now_cst.hour()));
+    }
+
+    #[test]
+    fn overview_derives_rolling_24h_heatmap_and_relative_last_seen() {
+        let dir = std::env::temp_dir().join(format!("wb-ov-test-{}", uuid::Uuid::new_v4()));
+        let mut cfg = wb_domain::config::AppConfig::default();
+        cfg.update.github_owner.clear();
+        cfg.update.github_repo.clear();
+        let state = AppState::open(dir.clone(), None, cfg, 27864).unwrap();
+        let now = Utc::now();
+        let now_cst = now + chrono::Duration::hours(8);
+        let cur_h = (now_cst.hour() as usize) % 24;
+        let cur_slot = format!("h:{}", now_cst.format("%Y-%m-%dT%H"));
+        let stale_slot = format!("h:{}", (now_cst - chrono::Duration::hours(30)).format("%Y-%m-%dT%H"));
+        let fresh_ts = now - chrono::Duration::minutes(12);
+
+        {
+            let mut rt = state.runtime.write();
+            let mut a_fresh = crate::state::ManagedAccount::new("u-fresh".into(), "fresh".into(), AccountRealm::CnPersonal, "healthy");
+            a_fresh.ok = 5;
+            a_fresh.last_seen = "刚刚".into();
+            a_fresh.last_seen_at = Some(fresh_ts);
+            a_fresh.hourly_24h[cur_h].ok = 99;
+            a_fresh.hourly_24h[(cur_h + 1) % 24].ok = 77;
+
+            let mut a_unused = crate::state::ManagedAccount::new("u-unused".into(), "unused".into(), AccountRealm::CnPersonal, "healthy");
+            a_unused.last_seen = "刚刚".into();
+            a_unused.hourly_24h[cur_h].ok = 12;
+
+            let mut a_bucket = crate::state::ManagedAccount::new("u-bucket".into(), "bucket".into(), AccountRealm::CnPersonal, "healthy");
+            a_bucket.ok = 3;
+            a_bucket.last_seen = "刚刚".into();
+
+            // apply_user_resource must NOT overwrite last_seen
+            a_unused.apply_user_resource(
+                wb_upstream::live_client::UserResource {
+                    credits: 100.0,
+                    credits_total: 100.0,
+                    credit_packages: Vec::new(),
+                    ..Default::default()
+                },
+                now,
+            );
+            assert_eq!(a_unused.last_seen, "刚刚");
+
+            rt.data.accounts = vec![a_fresh, a_unused, a_bucket];
+            rt.data.usage_buckets.push(crate::state::UsageBucketRecord {
+                slot: cur_slot,
+                model: "cn:deepseek-v4.1-flash".into(),
+                uid: "u-fresh".into(),
+                requests: 4,
+                errors: 1,
+                latency_sum_ms: 1000,
+                latency_count: 3,
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                total_tokens: 150,
+                credits_cost: 0.1,
+                cached_tokens: 0,
+                credits_estimated: false,
+            });
+            rt.data.usage_buckets.push(crate::state::UsageBucketRecord {
+                slot: stale_slot.clone(),
+                model: "cn:deepseek-v4.1-flash".into(),
+                uid: "u-bucket".into(),
+                requests: 3,
+                errors: 0,
+                latency_sum_ms: 500,
+                latency_count: 3,
+                prompt_tokens: 10,
+                completion_tokens: 10,
+                total_tokens: 20,
+                credits_cost: 0.0,
+                cached_tokens: 0,
+                credits_estimated: false,
+            });
+        }
+
+        let ov = build_overview_json(&state);
+        let accs = ov["accounts"].as_array().unwrap();
+        let fresh = accs.iter().find(|a| a["uid"] == "u-fresh").unwrap();
+        assert_eq!(fresh["last_seen"], "12 分钟前");
+        let fh = fresh["hourly_24h"].as_array().unwrap();
+        assert_eq!(fh[cur_h]["ok"], 3);
+        assert_eq!(fh[cur_h]["failed"], 1);
+        assert_eq!(fh[(cur_h + 1) % 24]["ok"], 0);
+
+        let unused = accs.iter().find(|a| a["uid"] == "u-unused").unwrap();
+        assert_eq!(unused["last_seen"], "未调用");
+        assert_eq!(unused["hourly_24h"][cur_h]["ok"], 0);
+
+        let bucket = accs.iter().find(|a| a["uid"] == "u-bucket").unwrap();
+        assert_eq!(bucket["last_seen"], format_bucket_slot_short(&stale_slot).unwrap());
+        assert_eq!(bucket["hourly_24h"][cur_h]["ok"], 0);
+
+        assert_eq!(format_last_seen_rel(now - chrono::Duration::seconds(20), now), "刚刚");
+        assert_eq!(format_last_seen_rel(now - chrono::Duration::hours(3), now), "3 小时前");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

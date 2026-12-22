@@ -2524,7 +2524,8 @@ fn record_gateway_success(
 
     let (effective_credit, used_estimate) = if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
         acc.ok += 1;
-        acc.last_seen = "刚刚".into();
+        acc.last_seen_at = Some(now);
+        acc.last_seen = crate::state::cst_now_dt(now).format("%m-%d %H:%M").to_string();
         acc.consecutive_fails = 0;
         acc.session_dead_streak = 0;
         if acc.status == "cooldown" {
@@ -4149,6 +4150,8 @@ fn record_gateway_failure_with_opts(
     if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
         let acc_name = acc.name.clone();
         acc.failed += 1;
+        acc.last_seen_at = Some(now);
+        acc.last_seen = crate::state::cst_now_dt(now).format("%m-%d %H:%M").to_string();
         if let Some(b) = acc.hourly_24h.get_mut(cst_hour) {
             b.failed += 1;
         }

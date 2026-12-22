@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.3-r15';
+  const CLIENT_WEB_REV = '4.0.0-beta.3-r17';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -231,7 +231,7 @@
   const computeAccSig = () => state.accounts.map(a => {
     const hSig = Array.isArray(a.hourly_24h) ? a.hourly_24h.map(b => `${b?.ok || 0}/${b?.failed || 0}`).join(',') : '';
     const cdCnt = (a.cooldownRemainingSec > 0 ? 1 : 0) + ':' + (Array.isArray(a.modelCooldowns) ? a.modelCooldowns.length : 0);
-    return `${a.uid}:${a.s}:${a.credit}:${a.ok}:${a.bad}:${a.ping}:${a.nodeId}:${a.bonus}:${cdCnt}:${hSig}`;
+    return `${a.uid}:${a.s}:${a.credit}:${a.ok}:${a.bad}:${a.time}:${a.ping}:${a.nodeId}:${a.bonus}:${cdCnt}:${hSig}`;
   }).join('|');
   const computeHostSig = () => `${state.host.cpu.join(',')}|${state.host.mem.join(',')}|${state.host.up.join(',')}|${state.host.down.join(',')}`;
   const computeExitSig = () => `${state.nodeSub}|${state.hideTimeoutNodes}|${ALL_NODES.map(n => `${n[3]}:${n[0]}:${n[1]}:${n[4]}`).join(',')}|${state.accounts.map(a => `${a.uid}:${a.nodeId}:${a.ping}`).join(',')}`;
@@ -509,6 +509,7 @@
             ok: a.ok || 0,
             bad: a.failed || 0,
             time: a.last_seen || '',
+            lastSeenAt: a.last_seen_at || null,
             ping: a.latency_ms,
             source: a.source || '',
             creditsEstimated: Boolean(a.credits_estimated || a.source === '估算'),
@@ -3545,7 +3546,7 @@
           </div>
           <div class="acc-counts">
             <span>成功 <b>${a.ok}</b> · 失败 <b class="${a.bad ? 'red' : ''}">${a.bad}</b></span>
-            <span>${esc(a.time || '—')}</span>
+            <span${a.lastSeenAt ? ` title="最近调用：${esc(new Date(a.lastSeenAt).toLocaleString('zh-CN', { hour12: false }))}"` : ''}>${esc(a.time || '—')}</span>
           </div>
           <div class="heatmap" aria-label="24小时请求成功方块进度条">${hm}</div>
           <div class="acc-node-row">
@@ -5905,7 +5906,7 @@
       <div class="d-card">
         <div class="d-card-head"><span>状态信息</span><span class="mono muted">${esc(a.source)}</span></div>
         <div class="kv-row"><span>账号 UID</span><b class="mono">${esc(a.uid)}</b></div>
-        <div class="kv-row"><span>最近活跃</span><b>${esc(a.time || '—')}</b></div>
+        <div class="kv-row"><span>最近活跃</span><b${a.lastSeenAt ? ` title="${esc(new Date(a.lastSeenAt).toLocaleString('zh-CN', { hour12: false }))}"` : ''}>${esc(a.time || '—')}</b></div>
         <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
           <div class="input-wrap" style="flex:1"><input id="acc-notes-input" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(a.history || '')}" placeholder="添加账号备注"></div>
           <button type="button" class="btn btn-sm" data-action="save-acc-notes" data-acc-id="${a.i}">保存备注</button>
@@ -8987,7 +8988,7 @@
             disabledReason: a.disabled_reason || '',
             disabled: !!a.disabled, forceEnabled: !!a.force_enabled,
             credit: a.credits, bonus: a.today_bonus || 0, ok: a.ok || 0, bad: a.failed || 0,
-            time: a.last_seen || '', ping: a.latency_ms, source: a.source || '',
+            time: a.last_seen || '', lastSeenAt: a.last_seen_at || null, ping: a.latency_ms, source: a.source || '',
             creditsEstimated: Boolean(a.credits_estimated || a.source === '估算'),
             hist7, hist30,
             dailyCredits: (a.daily_credits && typeof a.daily_credits === 'object') ? a.daily_credits : {},
