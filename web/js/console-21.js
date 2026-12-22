@@ -4246,7 +4246,8 @@
         { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '当并发已满或临时无空闲账号时，新请求在队列中等待的最大秒数。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
         { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
         { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true },
-        { id: 's-fail-cd', key: 'consecutiveFailThreshold', label: '连败冷却阈值', tip: '单账号在同号重试仍失败后，连续失败达到该次数才进入 5 分钟临时冷却；调大可减少节点偶发丢包导致的频繁换号。', unit: '次', min: 3, max: 10, step: 1, noInf: true, full: true }
+        { id: 's-fail-cd', key: 'consecutiveFailThreshold', label: '连败冷却阈值', tip: '单账号在同号重试仍失败后，连续失败达到该次数才进入 5 分钟临时冷却；调大可减少节点偶发丢包导致的频繁换号。', unit: '次', min: 3, max: 10, step: 1, noInf: true },
+        { id: 's-log-days', key: 'logRetentionDays', label: '日志保存时间', tip: '非置顶运行日志的自动留存天数，超出或磁盘低于最低预留时自动清理早期日志。', unit: '天', min: 1, max: 7, step: 1, noInf: true }
       ];
       content = `
         <div class="settings-stack">
@@ -4273,8 +4274,8 @@
           <section class="panel set-card stagger" style="--i:2">
             <div class="set-card-head"><div><h3>路由与自愈策略</h3></div></div>
             <div class="set-switches-grid">
-              <div class="toggle-row"><div><b class="tip-label" style="font-size:13px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
-              <div class="toggle-row"><div><b style="font-size:13px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
+              <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
+              <div class="toggle-row"><div><b style="font-size:14px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
             </div>
           </section>
           <div class="limit-tile-grid">
@@ -4303,19 +4304,6 @@
               `;
             }).join('')}
           </div>
-          <section class="panel set-card stagger" style="--i:5" data-limit-tile="s-log-days" data-unit="天" data-min="1" data-max="7" data-no-inf="1">
-            <div class="set-card-head"><div><h3>日志保存时间与存储保护</h3></div></div>
-            <div class="limit-big-wrap">
-              <div class="limit-big-val" id="s-log-days-disp">${Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)))} <small>天</small></div>
-              <div class="limit-num-box">
-                <input id="s-log-days" type="number" min="1" max="7" step="1" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)))}" data-limit-input="s-log-days" aria-label="日志保存时间">
-              </div>
-            </div>
-            <div class="ruler-slider-wrap">
-              <input class="range-slider" id="s-log-days-rng" style="--pct:${(((Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1))) - 1) / 6) * 100).toFixed(1)}%" type="range" min="1" max="7" step="1" value="${Math.min(7, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)))}" data-limit-range="s-log-days">
-              <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(7)}</div>
-            </div>
-          </section>
           <section class="panel set-card stagger" style="--i:6">
             <div class="set-card-head"><div><h3>面板访问密钥修改</h3></div></div>
             <div class="form-grid">
@@ -4638,7 +4626,7 @@
   function openPluginImportDrawer(replace = false) {
     const m = state.pluginUploadMeta;
     const canSubmit = !!(state.pluginUploadFile && m && m.status !== 'error' && !state.pluginUploadBusy);
-    const foot = `${state.pluginUploadFile ? '<button type="button" class="btn" data-action="clear-plugin-file">清除</button>' : ''}<button type="button" class="btn-primary" data-action="submit-plugin-file"${canSubmit ? '' : ' disabled'}>确认导入插件</button>`;
+    const foot = `${state.pluginUploadFile ? '<button type="button" class="btn btn-sm" data-action="clear-plugin-file">清除</button>' : ''}<button type="button" class="btn-primary btn-sm" data-action="submit-plugin-file"${canSubmit ? '' : ' disabled'}>确认导入插件</button>`;
     openDrawer('导入插件', renderPluginImportBody(), {
       avatar: icon('plugin', 16),
       foot,
@@ -4717,10 +4705,10 @@
     if (!root) return;
     if (!root.querySelector('.settings-subnav')) {
       root.innerHTML = `
-        <div class="page-head" style="margin-bottom:12px">
+        <div class="page-head" style="margin-bottom:10px">
           <div><h1>插件</h1></div>
           <div class="head-actions">
-            <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 15)}导入插件</button>
+            <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 13)}导入插件</button>
           </div>
         </div>
         <div class="settings-subnav" role="tablist" aria-label="插件视图切换">
@@ -4741,13 +4729,9 @@
       if (!list.length) {
         content = `
           <section class="panel plugin-empty" aria-label="暂无插件">
-            <div class="plugin-empty-ico">${icon('plugin', 26)}</div>
+            <div class="plugin-empty-ico">${icon('plugin', 22)}</div>
             <h2>暂无已安装插件</h2>
             <p>导入 .zip 插件包后，启用且带控制页的插件会自动出现在侧边栏「版本管理」下方。</p>
-            <div class="plugin-empty-actions">
-              <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 15)}导入插件</button>
-              <button type="button" class="btn" data-plugin-tab-jump="spec">查看格式</button>
-            </div>
           </section>`;
       } else {
         const q = String(state.pluginQuery || '').trim().toLowerCase();
@@ -4796,7 +4780,7 @@
             <section class="panel plugin-spec-card">
               <div class="plugin-spec-head">
                 <h3>清单模板 plugin.json</h3>
-                <button type="button" class="btn" data-action="copy-plugin-manifest">${icon('copy', 15)}复制模板</button>
+                <button type="button" class="btn btn-sm" data-action="copy-plugin-manifest">${icon('copy', 13)}复制模板</button>
               </div>
               <pre class="plugin-code">${esc(PLUGIN_MANIFEST_TEMPLATE)}</pre>
             </section>
@@ -4835,7 +4819,7 @@
       root.innerHTML = `
         <div class="page-head">
           <div><h1>插件控制页</h1></div>
-          <div class="head-actions"><button type="button" class="btn" data-nav="plugin">${icon('back', 15)}返回插件</button></div>
+          <div class="head-actions"><button type="button" class="btn" data-nav="plugin">${icon('back', 13)}返回插件</button></div>
         </div>
         <section class="panel plugin-ctrl-empty">
           <h3>未找到对应的插件</h3>
@@ -4851,12 +4835,12 @@
           const kind = sec.kind || 'notice';
           const title = sec.title ? `<h3 style="font-size:16px;font-weight:600;margin-bottom:10px">${esc(sec.title)}</h3>` : '';
           if (kind === 'metrics' && Array.isArray(sec.items)) {
-            return `<section class="kpi-grid">${sec.items.map(it => `<div class="kpi-card"><div class="kpi-top"><span class="kpi-label" style="font-size:14px">${esc(it.label || '')}</span></div><div class="kpi-val">${esc(it.value ?? '—')}</div></div>`).join('')}</section>`;
+            return `<section class="kpi-grid">${sec.items.map(it => `<div class="kpi-card"><div class="kpi-top"><span class="kpi-label">${esc(it.label || '')}</span></div><div class="kpi-val">${esc(it.value ?? '—')}</div></div>`).join('')}</section>`;
           }
           if (kind === 'kv' && Array.isArray(sec.items)) {
-            return `<section class="panel" style="padding:24px">${title}${sec.items.map(it => `<div class="kv-row"><span>${esc(it.label || '')}</span><b class="mono">${esc(it.value ?? '—')}</b></div>`).join('')}</section>`;
+            return `<section class="panel" style="padding:20px 24px">${title}${sec.items.map(it => `<div class="kv-row"><span>${esc(it.label || '')}</span><b class="mono">${esc(it.value ?? '—')}</b></div>`).join('')}</section>`;
           }
-          return `<section class="panel" style="padding:24px">${title}<p style="font-size:14px;color:var(--muted);line-height:1.65">${esc(sec.text || '')}</p></section>`;
+          return `<section class="panel" style="padding:20px 24px">${title}<p style="font-size:13px;color:var(--muted);line-height:1.65">${esc(sec.text || '')}</p></section>`;
         }).join('')
       : `<section class="panel plugin-ctrl-empty"><h3>控制页已就绪</h3><p>当前插件尚未下发界面配置。</p></section>`;
     root.innerHTML = `
@@ -4868,8 +4852,8 @@
             ${pill(meta.label, meta.tone)}
           </div>
           <div class="head-actions">
-            <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">${icon('shield', 15)}详情</button>
-            <button type="button" class="btn" data-nav="plugin">${icon('back', 15)}插件列表</button>
+            <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">${icon('shield', 13)}详情</button>
+            <button type="button" class="btn" data-nav="plugin">${icon('back', 13)}插件列表</button>
           </div>
         </div>
         ${renderSections}
