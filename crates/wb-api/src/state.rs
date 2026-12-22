@@ -686,7 +686,7 @@ impl ManagedAccount {
             force_enabled: false,
             revision: 1,
             node_id: None,
-            node_name: "默认出口".to_string(),
+            node_name: "未绑定".to_string(),
             credits: None,
             credits_total: 0.0,
             credits_expiring: 0.0,

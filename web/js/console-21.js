@@ -6,6 +6,21 @@
 (() => {
   'use strict';
 
+  const CLIENT_WEB_REV = '4.0.0-beta.3-r15';
+  let staleReloadQueued = false;
+  function checkStaleWebRev(serverRev) {
+    const rev = String(serverRev || '').trim();
+    if (!rev || rev === CLIENT_WEB_REV || staleReloadQueued) return;
+    try {
+      if (sessionStorage.getItem('wb_reloaded_rev') === rev) return;
+      if (document.activeElement?.matches?.('input, textarea, select')) return;
+      staleReloadQueued = true;
+      sessionStorage.setItem('wb_reloaded_rev', rev);
+    } catch { return; }
+    if (typeof sonner === 'function') sonner('检测到控制台新版本，正在自动更新…');
+    setTimeout(() => window.location.reload(), 450);
+  }
+
   /* ========================================================================
      1. ICONS & HELPERS
      ======================================================================== */
@@ -130,6 +145,7 @@
     plugins: [],
     pluginsRevision: 1,
     pluginUiCache: {},
+    pluginUiLoading: {},
     pluginProtocol: { version: 'v1', transport: 'UDS JSON-RPC', dir: 'data/plugins/' },
     pluginUploadFile: null,
     pluginUploadMeta: null,
@@ -378,6 +394,7 @@
     try {
       const snap = await window.WB_BRIDGE.syncAll();
       const ov = snap.overview || {};
+      checkStaleWebRev(ov.web_rev);
       const eg = snap.egress || {};
       const st = snap.settings || {};
       const pr = snap.pairing || {};
@@ -3532,8 +3549,8 @@
           </div>
           <div class="heatmap" aria-label="24小时请求成功方块进度条">${hm}</div>
           <div class="acc-node-row">
-            <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1;overflow:hidden">${icon('node', 14)}<span class="fade-trunc">${esc(a.node || '未绑定')}</span></span>
-            <span class="mono" style="font-size:12px;flex:none;white-space:nowrap;color:${latencyColor(a.ping)}">${a.ping === null ? '超时' : a.ping + ' ms'}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1;overflow:hidden">${icon('node', 14)}<span class="fade-trunc${a.nodeId ? '' : ' muted'}">${esc(a.nodeId ? (a.node || '—') : '未绑定')}</span></span>
+            <span class="mono" style="font-size:12px;flex:none;white-space:nowrap;color:${a.nodeId ? latencyColor(a.ping) : 'var(--muted)'}">${a.nodeId ? (a.ping === null ? '超时' : a.ping + ' ms') : '—'}</span>
           </div>
           <div class="acc-balance">
             <div class="acc-bal-top"><small class="muted">剩余积分</small><b class="${lowQ ? 'amber' : ''}">${fmtAccCredit(a)}</b></div>
@@ -4967,19 +4984,27 @@
     const hasProxy = !!t.has_proxy || !!t.proxy_id || !!t.http_url;
     const tm = pluginTicketMeta(t);
     const dotCls = hasProxy ? 'warn' : tm.dot;
-    const midStatus = hasProxy && t.proxy_expires_ts
-      ? `<span class="mono" data-proxy-exp-ts="${Number(t.proxy_expires_ts)}">${fmtProxyRemain(t.proxy_expires_ts)}</span>`
-      : (tm.key === 'ok' ? '' : `<span class="${tm.key === 'need' ? 'red' : 'sky'}">${tm.label}</span>`);
+    const badgeHtml = hasProxy && t.proxy_expires_ts
+      ? `<span class="pill s2 mono" data-proxy-exp-ts="${Number(t.proxy_expires_ts)}">${fmtProxyRemain(t.proxy_expires_ts)}</span>`
+      : (tm.key === 'ok' ? '' : pill(tm.label, tm.tone));
+    const subParts = [t.has_node ? (t.node_name || '已绑节点') : '暂未绑定出口'];
+    if (Number(t.relogin_count || 0) > 0) subParts.push(`补登 ${Number(t.relogin_count)} 次`);
     const opBtn = hasProxy
       ? `<button type="button" class="btn-primary btn-sm" data-plugin-act="${esc(pluginId)}" data-act="copy_http_proxy" data-uid="${esc(t.uid)}">复制代理</button>`
       : (tm.key === 'need'
-        ? `<button type="button" class="btn-primary btn-sm" data-plugin-open-ticket="${esc(pluginId)}" data-uid="${esc(t.uid)}">补登</button>`
+        ? `<button type="button" class="btn-primary btn-sm" data-plugin-open-ticket="${esc(pluginId)}" data-uid="${esc(t.uid)}">处理</button>`
         : `<button type="button" class="btn btn-sm" data-plugin-open-ticket="${esc(pluginId)}" data-uid="${esc(t.uid)}">查看</button>`);
-    return `<div class="plugin-acct-row${tm.key === 'need' ? ' is-need' : ''}" data-plugin-open-ticket="${esc(pluginId)}" data-uid="${esc(t.uid)}">
-      <div class="plugin-acct-name"><span class="plugin-ctrl-dot ${dotCls}"></span><b>${esc(t.name || t.uid)}</b></div>
-      <div class="plugin-acct-mid"><span class="plugin-acct-node">${esc(t.has_node ? (t.node_name || '—') : '未绑节点')}</span>${midStatus}</div>
+    return `<article class="plugin-ticket-card${tm.key === 'need' ? ' is-need' : ''}" data-plugin-open-ticket="${esc(pluginId)}" data-uid="${esc(t.uid)}">
+      <div class="plugin-ticket-main">
+        <div class="plugin-ticket-top">
+          <span class="plugin-ctrl-dot ${dotCls}"></span>
+          <b>${esc(t.name || t.uid)}</b>
+          ${badgeHtml}
+        </div>
+        <div class="plugin-ticket-sub">${esc(subParts.join(' · '))}</div>
+      </div>
       <div class="plugin-acct-ops">${opBtn}</div>
-    </div>`;
+    </article>`;
   }
 
   function buildPluginTicketsInner(pluginId, items) {
@@ -4991,111 +5016,146 @@
       return true;
     });
     if (!filtered.length) {
-      return `<p class="plugin-empty-line">${flt === 'need' ? '没有待补登账号' : '没有匹配的账号'}</p>`;
+      return `<section class="plugin-sheet"><p class="plugin-empty-line">${flt === 'need' ? '没有待补登账号' : '没有匹配的账号'}</p></section>`;
     }
-    return filtered.map(t => renderPluginTicketRow(pluginId, t)).join('');
+    return `<div class="plugin-ticket-grid">${filtered.map(t => renderPluginTicketRow(pluginId, t)).join('')}</div>`;
+  }
+
+  function renderPluginNoteBlock(noteText) {
+    const raw = String(noteText || '').trim();
+    if (!raw) return '';
+    const cmdMatch = raw.match(/(ssh\s+-L\s+[^，。；\n]+)/);
+    if (cmdMatch) {
+      const cmd = cmdMatch[1].trim();
+      return `<div class="plugin-cmd-wrap">
+        <div class="plugin-cmd-label"><span>终端授权命令</span><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(cmd)}">复制</button></div>
+        <code class="plugin-cmd-box">${esc(cmd)}</code>
+      </div>`;
+    }
+    return `<p class="plugin-sheet-note">${esc(raw)}</p>`;
+  }
+
+  function renderPluginSingleSection(pluginId, sec, si) {
+    const kind = sec.kind || 'notice';
+    const headBadge = sec.badge ? pill(sec.badge, sec.badge_tone || 's4') : '';
+    const head = sec.title ? `<div class="plugin-sheet-head"><h3>${esc(sec.title)}</h3>${headBadge}</div>` : '';
+    if (kind === 'grid' && Array.isArray(sec.items)) {
+      return renderPluginSchemaSections(pluginId, sec.items);
+    }
+    if (kind === 'kv' && Array.isArray(sec.items)) {
+      const rows = sec.items.map(it => {
+        const ops = Array.isArray(it.actions) && it.actions.length
+          ? `<span class="plugin-kv-ops">${it.actions.map(a => `<button type="button" class="btn btn-sm${a.danger ? ' btn-danger' : ''}" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}">${esc(a.label || '')}</button>`).join('')}</span>`
+          : '';
+        const valHtml = it.tone
+          ? pill(it.value ?? '—', it.tone)
+          : `<b class="mono" title="${esc(it.value ?? '')}">${esc(it.value ?? '—')}</b>`;
+        return `<div class="kv-row"><span>${esc(it.label || '')}</span><div class="plugin-kv-val">${valHtml}${ops}</div></div>`;
+      }).join('');
+      const note = renderPluginNoteBlock(sec.note);
+      const foot = Array.isArray(sec.actions) && sec.actions.length
+        ? `<div class="plugin-sheet-foot">${sec.actions.map(a => `<button type="button" class="${a.primary ? 'btn-primary' : 'btn'} btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}">${esc(a.label || '')}</button>`).join('')}</div>`
+        : '';
+      return `<section class="plugin-sheet plugin-sheet-flex">${head}<div class="plugin-sheet-body">${rows}${note}</div>${foot}</section>`;
+    }
+    if (kind === 'balance' && Array.isArray(sec.items)) {
+      const cells = sec.items.filter(it => it.label !== '查询状态').map(it =>
+        `<div class="plugin-bal-cell"><span>${esc(it.label || '')}</span><b class="${it.tone === 's0' ? 'green' : ''}">${esc(it.value ?? '—')}</b></div>`
+      ).join('');
+      const pullForm = sec.pull_form ? `
+        <form class="plugin-inline-form" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.pull_form.action || 'api_pull')}">
+          <div class="plugin-inline-form-left">
+            <span>${esc(sec.pull_form.label || '数量')}</span>
+            <input name="count" type="number" min="${Number(sec.pull_form.min || 1)}" max="${Number(sec.pull_form.max || 50)}" value="${Number(sec.pull_form.default || 1)}" autocomplete="off">
+          </div>
+          <div class="plugin-actions-row">
+            ${Array.isArray(sec.actions) ? sec.actions.map(a => `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}">${esc(a.label || '')}</button>`).join('') : ''}
+            <button type="submit" class="btn-primary btn-sm">${esc(sec.pull_form.submit_label || '拉取')}</button>
+          </div>
+        </form>` : '';
+      const hint = sec.hint ? `<p class="plugin-sheet-note">${esc(sec.hint)}</p>` : '';
+      return `<section class="plugin-sheet plugin-sheet-flex">${head}<div class="plugin-bal-grid">${cells}</div>${hint}${pullForm}</section>`;
+    }
+    if (kind === 'tickets' && Array.isArray(sec.items)) {
+      const items = sec.items;
+      const needCnt = items.filter(t => t.need_fix).length;
+      if (!state.pluginTicketFilter[pluginId]) {
+        state.pluginTicketFilter[pluginId] = needCnt > 0 ? 'need' : 'all';
+      }
+      const curFlt = state.pluginTicketFilter[pluginId];
+      const chips = [
+        ['need', '需补登', needCnt],
+        ['all', '全部', items.length]
+      ].map(([k, lb, cnt]) => `<button type="button" class="s-chip ${curFlt === k ? 'on' : ''}" data-plugin-tfilter="${esc(pluginId)}" data-val="${k}">${lb}<b>${cnt}</b></button>`).join('');
+      const searchBox = state.lockSearchInputs
+        ? ''
+        : `<div class="search-box">${icon('find', 14)}<input id="plugin-ticket-search" data-plugin-tsearch="${esc(pluginId)}" type="search" value="${esc(state.pluginTicketQuery[pluginId] || '')}" placeholder="搜索账号" autocomplete="off" data-lpignore="true"></div>`;
+      return `
+        <div class="plugin-ctrl-toolbar">
+          <div class="plugin-filters">${chips}</div>
+          ${searchBox ? `<div class="plugin-ctrl-toolbar-right">${searchBox}</div>` : ''}
+        </div>
+        <div id="plugin-tickets-host">${buildPluginTicketsInner(pluginId, items)}</div>`;
+    }
+    if (kind === 'table' && Array.isArray(sec.columns)) {
+      if (!Array.isArray(sec.rows) || !sec.rows.length) {
+        return `<section class="plugin-sheet">${head}<p class="plugin-empty-line">${esc(sec.empty_text || '暂无记录')}</p></section>`;
+      }
+      const thead = `<tr>${sec.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr>`;
+      const rows = sec.rows.map(r => `<tr>${(r.cells || []).map(cell => {
+        if (cell && typeof cell === 'object') {
+          return `<td>${cell.tone ? pill(cell.text ?? '—', cell.tone) : `<span class="${cell.mono ? 'mono' : ''}">${esc(cell.text ?? '—')}</span>`}</td>`;
+        }
+        return `<td>${esc(cell ?? '—')}</td>`;
+      }).join('')}${r.action ? `<td><button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(r.action.action || '')}" data-count="${esc(r.action.count ?? '')}" data-request-id="${esc(r.action.request_id || '')}">${esc(r.action.label || '操作')}</button></td>` : (sec.has_action_col ? '<td class="muted">—</td>' : '')}</tr>`).join('');
+      return `<section class="plugin-sheet">${head}<div class="plugin-table-wrap"><table class="data-table"><thead>${thead}</thead><tbody>${rows}</tbody></table></div></section>`;
+    }
+    if (kind === 'form' && Array.isArray(sec.fields)) {
+      const fid = `plugin-form-${pluginId}-${si}`;
+      const isSingleTextarea = sec.fields.length === 1 && sec.fields[0]?.type === 'textarea';
+      const fieldsHtml = sec.fields.map(fl => {
+        if (fl.type === 'checkbox') {
+          const checked = fl.default === true || fl.default === 'true' || fl.default === '1';
+          return `<div class="plugin-switch-row"><span>${esc(fl.label || fl.name || '')}</span><input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>`;
+        }
+        if (fl.type === 'textarea') {
+          return `<label class="field plugin-textarea-field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><textarea class="d-textarea plugin-textarea" name="${esc(fl.name || '')}" rows="${Number(fl.rows || 4)}" autocomplete="off" spellcheck="false" placeholder="${esc(fl.placeholder || '')}">${esc(fl.default ?? '')}</textarea></label>`;
+        }
+        const typ = fl.type === 'password' ? 'password' : (fl.type === 'number' ? 'number' : 'text');
+        const extra = typ === 'number' ? ` min="${Number(fl.min ?? 1)}" max="${Number(fl.max ?? 999)}"` : '';
+        return `<label class="field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><div class="input-wrap"><input name="${esc(fl.name || '')}" type="${typ}"${extra} autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div></label>`;
+      }).join('');
+      return `<section class="plugin-sheet plugin-sheet-flex">${head}<form class="plugin-form-fill" id="${esc(fid)}" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.action || 'save_config')}"><div class="plugin-sheet-body plugin-form-body"><div class="${isSingleTextarea ? 'plugin-form-single' : 'plugin-form-grid'}">${fieldsHtml}</div></div><div class="plugin-sheet-foot"><button type="submit" class="btn-primary btn-sm">${esc(sec.submit_label || '保存')}</button></div></form></section>`;
+    }
+    if (kind === 'actions' && Array.isArray(sec.items)) {
+      return `<section class="plugin-sheet">${head}<div class="plugin-sheet-body" style="padding:14px 20px"><div class="plugin-actions-row">${sec.items.map(it => `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(it.action || it.id || '')}" data-count="${esc(it.count ?? '')}">${esc(it.label || '')}</button>`).join('')}</div></div></section>`;
+    }
+    return `<section class="plugin-sheet">${head}<p class="plugin-sheet-note" style="border-top:0;font-size:13px">${esc(sec.text || '')}</p></section>`;
   }
 
   function renderPluginSchemaSections(pluginId, sections) {
     if (!Array.isArray(sections) || !sections.length) {
+      if (state.pluginUiLoading[pluginId]) {
+        return `<section class="plugin-sheet"><p class="plugin-empty-line">正在加载控制页…</p></section>`;
+      }
       return `<section class="panel plugin-ctrl-empty"><h3>控制页已就绪</h3><p>当前插件尚未下发界面配置。</p></section>`;
     }
-    return sections.map((sec, si) => {
-      const kind = sec.kind || 'notice';
-      const headBadge = sec.badge ? pill(sec.badge, sec.badge_tone || 's4') : '';
-      const head = sec.title ? `<div class="plugin-sheet-head"><h3>${esc(sec.title)}</h3>${headBadge}</div>` : '';
-      if (kind === 'grid' && Array.isArray(sec.items)) {
-        return renderPluginSchemaSections(pluginId, sec.items);
+    const blocks = [];
+    for (let i = 0; i < sections.length; i++) {
+      const a = sections[i];
+      const b = sections[i + 1];
+      const canPair = a && b && a.kind === 'kv' && (
+        b.kind === 'balance' ||
+        (b.kind === 'form' && Array.isArray(b.fields) && b.fields.length === 1 && b.fields[0]?.type === 'textarea')
+      );
+      if (canPair) {
+        blocks.push(`<div class="plugin-pair-grid">${renderPluginSingleSection(pluginId, a, i)}${renderPluginSingleSection(pluginId, b, i + 1)}</div>`);
+        i++;
+      } else {
+        blocks.push(renderPluginSingleSection(pluginId, a, i));
       }
-      if (kind === 'kv' && Array.isArray(sec.items)) {
-        const rows = sec.items.map(it => {
-          const ops = Array.isArray(it.actions) && it.actions.length
-            ? `<span class="plugin-kv-ops">${it.actions.map(a => `<button type="button" class="btn btn-sm${a.danger ? ' btn-danger' : ''}" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}">${esc(a.label || '')}</button>`).join('')}</span>`
-            : '';
-          const valHtml = it.tone
-            ? pill(it.value ?? '—', it.tone)
-            : `<b class="mono" title="${esc(it.value ?? '')}">${esc(it.value ?? '—')}</b>`;
-          return `<div class="kv-row"><span>${esc(it.label || '')}</span><div class="plugin-kv-val">${valHtml}${ops}</div></div>`;
-        }).join('');
-        const note = sec.note ? `<p class="plugin-sheet-note">${esc(sec.note)}</p>` : '';
-        const foot = Array.isArray(sec.actions) && sec.actions.length
-          ? `<div class="plugin-sheet-foot">${sec.actions.map(a => `<button type="button" class="${a.primary ? 'btn-primary' : 'btn'} btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}">${esc(a.label || '')}</button>`).join('')}</div>`
-          : '';
-        return `<section class="plugin-sheet">${head}<div class="plugin-sheet-body">${rows}</div>${note}${foot}</section>`;
-      }
-      if (kind === 'balance' && Array.isArray(sec.items)) {
-        const cells = sec.items.filter(it => it.label !== '查询状态').map(it =>
-          `<div class="plugin-bal-item"><span>${esc(it.label || '')}</span><b class="${it.tone === 's0' ? 'green' : ''}">${esc(it.value ?? '—')}</b></div>`
-        ).join('');
-        const pullForm = sec.pull_form ? `
-          <form class="plugin-inline-form" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.pull_form.action || 'api_pull')}">
-            <div class="plugin-inline-form-left">
-              <span>${esc(sec.pull_form.label || '数量')}</span>
-              <input name="count" type="number" min="${Number(sec.pull_form.min || 1)}" max="${Number(sec.pull_form.max || 50)}" value="${Number(sec.pull_form.default || 1)}" autocomplete="off">
-            </div>
-            <div class="plugin-actions-row">
-              ${Array.isArray(sec.actions) ? sec.actions.map(a => `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}">${esc(a.label || '')}</button>`).join('') : ''}
-              <button type="submit" class="btn-primary btn-sm">${esc(sec.pull_form.submit_label || '拉取')}</button>
-            </div>
-          </form>` : '';
-        const hint = sec.hint ? `<p class="plugin-sheet-note">${esc(sec.hint)}</p>` : '';
-        return `<section class="plugin-sheet">${head}<div class="plugin-bal-line">${cells}</div>${pullForm}${hint}</section>`;
-      }
-      if (kind === 'tickets' && Array.isArray(sec.items)) {
-        const items = sec.items;
-        const needCnt = items.filter(t => t.need_fix).length;
-        if (!state.pluginTicketFilter[pluginId]) {
-          state.pluginTicketFilter[pluginId] = needCnt > 0 ? 'need' : 'all';
-        }
-        const curFlt = state.pluginTicketFilter[pluginId];
-        const chips = [
-          ['need', '需补登', needCnt],
-          ['all', '全部', items.length]
-        ].map(([k, lb, cnt]) => `<button type="button" class="s-chip ${curFlt === k ? 'on' : ''}" data-plugin-tfilter="${esc(pluginId)}" data-val="${k}">${lb}<b>${cnt}</b></button>`).join('');
-        const searchBox = state.lockSearchInputs
-          ? ''
-          : `<div class="search-box">${icon('find', 14)}<input id="plugin-ticket-search" data-plugin-tsearch="${esc(pluginId)}" type="search" value="${esc(state.pluginTicketQuery[pluginId] || '')}" placeholder="搜索账号" autocomplete="off" data-lpignore="true"></div>`;
-        return `
-          <div class="plugin-ctrl-toolbar">
-            <div class="plugin-filters">${chips}</div>
-            ${searchBox ? `<div class="plugin-ctrl-toolbar-right">${searchBox}</div>` : ''}
-          </div>
-          <section class="plugin-sheet" id="plugin-tickets-host">${buildPluginTicketsInner(pluginId, items)}</section>`;
-      }
-      if (kind === 'table' && Array.isArray(sec.columns)) {
-        if (!Array.isArray(sec.rows) || !sec.rows.length) {
-          return `<section class="plugin-sheet">${head}<p class="plugin-empty-line">${esc(sec.empty_text || '暂无记录')}</p></section>`;
-        }
-        const thead = `<tr>${sec.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr>`;
-        const rows = sec.rows.map(r => `<tr>${(r.cells || []).map(cell => {
-          if (cell && typeof cell === 'object') {
-            return `<td>${cell.tone ? pill(cell.text ?? '—', cell.tone) : `<span class="${cell.mono ? 'mono' : ''}">${esc(cell.text ?? '—')}</span>`}</td>`;
-          }
-          return `<td>${esc(cell ?? '—')}</td>`;
-        }).join('')}${r.action ? `<td><button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(r.action.action || '')}" data-count="${esc(r.action.count ?? '')}" data-request-id="${esc(r.action.request_id || '')}">${esc(r.action.label || '操作')}</button></td>` : (sec.has_action_col ? '<td class="muted">—</td>' : '')}</tr>`).join('');
-        return `<section class="plugin-sheet">${head}<div class="plugin-table-wrap"><table class="data-table"><thead>${thead}</thead><tbody>${rows}</tbody></table></div></section>`;
-      }
-      if (kind === 'form' && Array.isArray(sec.fields)) {
-        const fid = `plugin-form-${pluginId}-${si}`;
-        const fieldsHtml = sec.fields.map(fl => {
-          if (fl.type === 'checkbox') {
-            const checked = fl.default === true || fl.default === 'true' || fl.default === '1';
-            return `<div class="plugin-switch-row"><span>${esc(fl.label || fl.name || '')}</span><input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>`;
-          }
-          if (fl.type === 'textarea') {
-            return `<label class="field" style="grid-column:1/-1"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><textarea class="d-textarea" name="${esc(fl.name || '')}" rows="${Number(fl.rows || 3)}" autocomplete="off" spellcheck="false" placeholder="${esc(fl.placeholder || '')}">${esc(fl.default ?? '')}</textarea></label>`;
-          }
-          const typ = fl.type === 'password' ? 'password' : (fl.type === 'number' ? 'number' : 'text');
-          const extra = typ === 'number' ? ` min="${Number(fl.min ?? 1)}" max="${Number(fl.max ?? 999)}"` : '';
-          return `<label class="field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><div class="input-wrap"><input name="${esc(fl.name || '')}" type="${typ}"${extra} autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div></label>`;
-        }).join('');
-        return `<section class="plugin-sheet">${head}<form id="${esc(fid)}" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.action || 'save_config')}"><div class="plugin-sheet-body"><div class="plugin-form-grid">${fieldsHtml}</div></div><div class="plugin-sheet-foot"><button type="submit" class="btn-primary btn-sm">${esc(sec.submit_label || '保存')}</button></div></form></section>`;
-      }
-      if (kind === 'actions' && Array.isArray(sec.items)) {
-        return `<section class="plugin-sheet">${head}<div class="plugin-sheet-body" style="padding:14px 20px"><div class="plugin-actions-row">${sec.items.map(it => `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(it.action || it.id || '')}" data-count="${esc(it.count ?? '')}">${esc(it.label || '')}</button>`).join('')}</div></div></section>`;
-      }
-      return `<section class="plugin-sheet">${head}<p class="plugin-sheet-note" style="border-top:0;font-size:13px">${esc(sec.text || '')}</p></section>`;
-    }).join('');
+    }
+    return blocks.join('');
   }
 
   function patchPluginControlBody(root, pluginId, schema, dir = '') {
@@ -5207,7 +5267,12 @@
       }
     }
     if (!opts.skipFetch && window.WB_BRIDGE?.isLive) {
+      if (!cached) {
+        state.pluginUiLoading[pluginId] = true;
+        patchPluginControlBody(root, pluginId, null);
+      }
       window.WB_BRIDGE.getPluginUi(pluginId).then(res => {
+        state.pluginUiLoading[pluginId] = false;
         if (res && res.ui_schema) {
           state.pluginUiCache[pluginId] = res.ui_schema;
           if (state.page === 'plugin:' + pluginId && $('plugin-ui-host')) {
@@ -5216,8 +5281,15 @@
           if ($('drawer')?.open && state.pluginActiveTicket?.pluginId === pluginId) {
             openPluginTicketDrawer(pluginId, state.pluginActiveTicket.uid, true);
           }
+        } else if (!cached && state.page === 'plugin:' + pluginId && $('plugin-ui-host')) {
+          patchPluginControlBody(root, pluginId, null);
         }
-      }).catch(() => {});
+      }).catch(() => {
+        state.pluginUiLoading[pluginId] = false;
+        if (!cached && state.page === 'plugin:' + pluginId && $('plugin-ui-host')) {
+          patchPluginControlBody(root, pluginId, null);
+        }
+      });
     }
   }
 
@@ -5803,7 +5875,7 @@
       <div class="drawer-stats">
         <div class="d-stat"><span>剩余积分</span><b class="${lowQ ? 'amber' : ''}">${fmtAccCredit(a)}</b></div>
         <div class="d-stat"><span>今日奖励</span><b class="green">${a.bonus ? '+' + a.bonus : '—'}</b></div>
-        <div class="d-stat"><span>出口延迟</span><b style="color:${latencyColor(a.ping)}">${a.ping === null ? '超时' : a.ping + 'ms'}</b></div>
+        <div class="d-stat"><span>出口延迟</span><b style="color:${a.nodeId ? latencyColor(a.ping) : 'var(--muted)'}">${a.nodeId ? (a.ping === null ? '超时' : a.ping + 'ms') : '—'}</b></div>
         <div class="d-stat"><span>24h 成功率</span><b>${succRate}</b></div>
       </div>
       <div class="d-card">
@@ -8855,6 +8927,7 @@
       }
       const tel = snap.telemetry || {};
       const ov = snap.overview || {};
+      checkStaleWebRev(ov.web_rev);
 
       // Host telemetry & side RSS
       if (ov.host && Array.isArray(ov.host.mem) && ov.host.mem.length > 0) {

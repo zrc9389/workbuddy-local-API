@@ -517,6 +517,31 @@ async fn auth_change_password(
     }
 }
 
+fn current_web_rev(web_dir: Option<&std::path::Path>) -> Option<String> {
+    let index_path = web_dir?.join("index.html");
+    let mtime = std::fs::metadata(&index_path).ok()?.modified().ok()?;
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::path::PathBuf, std::time::SystemTime, String)>>,
+    > = std::sync::OnceLock::new();
+    let mut guard = CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock().ok()?;
+    if let Some((ref p, t, ref rev)) = *guard {
+        if *p == index_path && t == mtime {
+            return Some(rev.clone());
+        }
+    }
+    let html = std::fs::read_to_string(&index_path).ok()?;
+    let marker = "console-21.js?v=";
+    let pos = html.find(marker)?;
+    let tail = &html[pos + marker.len()..];
+    let end = tail.find(['"', '\'', '&', ' ']).unwrap_or(tail.len());
+    let rev = tail[..end].trim().to_string();
+    if rev.is_empty() {
+        return None;
+    }
+    *guard = Some((index_path, mtime, rev.clone()));
+    Some(rev)
+}
+
 pub(crate) fn build_overview_json(state: &AppState) -> Value {
     let now = Utc::now();
     let snap = state.sysmon.sample(now.timestamp());
@@ -609,6 +634,9 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
                     Value::Array(std::mem::take(&mut model_cds)),
                 );
                 let is_manual_dis = acc.disabled && (acc.manual_disabled || acc.disabled_reason.is_none());
+                if acc.node_id.is_none() && (acc.node_name.is_empty() || acc.node_name == "默认出口") {
+                    obj.insert("node_name".into(), json!("未绑定"));
+                }
                 obj.insert("import_cooldown".into(), json!(acc.status == "import_cooldown"));
                 obj.insert("banned".into(), json!(acc.status == "banned"));
                 obj.insert("deletion_pending".into(), json!(pending_deletions.contains(&acc.uid)));
@@ -649,6 +677,7 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
 
     json!({
         "revision": rt.data.revision,
+        "web_rev": current_web_rev(state.web_dir.as_deref()),
         "server_now_ms": now.timestamp_millis(),
         "accounts": accounts_json,
         "total_accounts": total_accounts,
@@ -1251,7 +1280,7 @@ async fn bind_account(
                         rt.data.accounts.iter_mut().find(|a| a.uid == prev_owner)
                     {
                         prev_acc.node_id = None;
-                        prev_acc.node_name = "默认出口".into();
+                        prev_acc.node_name = "未绑定".into();
                         prev_acc.proxy_url = None;
                         prev_acc.latency_ms = None;
                         prev_acc.revision += 1;
@@ -1310,7 +1339,7 @@ async fn bind_account(
             }
             let acc_name = rt.data.accounts[acc_idx].name.clone();
             rt.data.accounts[acc_idx].node_id = None;
-            rt.data.accounts[acc_idx].node_name = "默认出口".into();
+            rt.data.accounts[acc_idx].node_name = "未绑定".into();
             rt.data.accounts[acc_idx].latency_ms = None;
             rt.data.accounts[acc_idx].proxy_url = None;
             if rt.data.accounts[acc_idx].status == "node_timeout" {
