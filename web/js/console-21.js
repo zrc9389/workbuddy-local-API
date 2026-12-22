@@ -4589,7 +4589,7 @@
     const f = state.pluginUploadFile;
     let previewHtml = '';
     if (state.pluginUploadBusy) {
-      previewHtml = `<div class="d-card"><div class="d-notice" style="margin:0;display:flex;align-items:center;gap:8px"><span class="spin-ring"></span><span>正在本地校验插件包结构…</span></div></div>`;
+      previewHtml = `<div class="d-card"><div class="d-notice" style="margin:0;display:flex;align-items:center;gap:10px"><span class="spin-ring"></span><span>正在校验插件包…</span></div></div>`;
     } else if (m) {
       const stPill = m.status === 'ok' ? pill('预检通过', 's0') : (m.status === 'warn' ? pill('需确认', 's2') : pill('格式异常', 's1'));
       const msgs = [
@@ -4599,61 +4599,48 @@
       const detailBlock = m.kind === 'json' && m.manifest
         ? `
           <div class="kv-row"><span>插件 ID</span><b class="mono">${esc(m.manifest.id)}</b></div>
-          <div class="kv-row"><span>名称 / 版本</span><b>${esc(m.manifest.name)} · <span class="mono">${esc(m.manifest.version)}</span></b></div>
+          <div class="kv-row"><span>名称与版本</span><b>${esc(m.manifest.name)} · <span class="mono">${esc(m.manifest.version)}</span></b></div>
           <div class="kv-row"><span>入口文件</span><b class="mono">${esc(m.manifest.entry)}</b></div>
-          <div class="kv-row"><span>运行模式 / 排序</span><b class="mono">${esc(m.manifest.mode)} · #${esc(m.manifest.order)}</b></div>
-          <div class="kv-row"><span>侧边栏控制页</span><b>${m.manifest.has_control_page ? '启用（版本管理下方）' : '无'}</b></div>
-          <div style="display:grid;gap:6px;padding-top:10px">
-            <span class="muted" style="font-size:12px">声明能力</span>
-            <div class="plugin-meta-line">${m.manifest.capabilities.length ? m.manifest.capabilities.map(c => `<span class="plugin-cap-chip">${esc(c)}</span>`).join('') : '<span class="muted" style="font-size:12px">未声明额外能力</span>'}</div>
-          </div>`
+          <div class="kv-row"><span>侧边栏控制页</span><b>${m.manifest.has_control_page ? '显示在版本管理下方' : '无'}</b></div>
+          ${m.manifest.capabilities.length ? `<div class="kv-row"><span>声明能力</span><div class="plugin-cap-list-inline">${m.manifest.capabilities.map(c => `<span>${esc(c)}</span>`).join('')}</div></div>` : ''}`
         : m.kind === 'zip'
           ? `
-            <div class="kv-row"><span>包格式</span><b class="mono">ZIP · ${esc(m.totalEntries ?? m.entries.length)} 项</b></div>
+            <div class="kv-row"><span>包内条目</span><b class="mono">${esc(m.totalEntries ?? m.entries.length)} 项</b></div>
             <div class="kv-row"><span>清单检测</span><b class="${m.manifestFound ? 'green' : 'red'}">${m.manifestFound ? esc(m.manifestPath || 'plugin.json') : '缺失'}</b></div>
             ${m.entries?.length ? `<pre class="plugin-entry-list">${esc(m.entries.join('\n'))}${(m.totalEntries || 0) > m.entries.length ? `\n… 其余 ${m.totalEntries - m.entries.length} 项` : ''}</pre>` : ''}`
           : '';
       previewHtml = `
-        <div class="d-card" style="display:grid;gap:12px">
-          <div class="d-card-head" style="margin-bottom:0">
-            <span>本地预检结果</span>
+        <div class="d-card" style="display:grid;gap:8px">
+          <div class="d-card-head">
+            <span>本地校验结果</span>
             ${stPill}
           </div>
           <div class="kv-row"><span>文件名</span><b class="mono" style="overflow:hidden;text-overflow:ellipsis">${esc(m.name || f?.name || '—')}</b></div>
-          <div class="kv-row"><span>文件体积</span><b class="mono">${esc(fmtFileSize(m.size))}</b></div>
+          <div class="kv-row"><span>文件大小</span><b class="mono">${esc(fmtFileSize(m.size))}</b></div>
           ${detailBlock}
-          ${msgs ? `<div class="plugin-check-list" style="padding-top:6px;border-top:1px solid var(--border)">${msgs}</div>` : ''}
+          ${msgs ? `<div class="plugin-check-list" style="padding-top:12px;border-top:1px solid var(--border)">${msgs}</div>` : ''}
         </div>`;
     }
-    return `<div style="display:grid;gap:12px">
-      <div class="d-card" style="display:grid;gap:14px">
-        <div class="d-card-head" style="margin-bottom:0">
-          <span>本地插件包导入</span>
-          <div class="plugin-fmt-row"><span class="count-chip">.ZIP 包</span><span class="count-chip">plugin.json</span></div>
-        </div>
+    return `<div class="plugin-drawer-body" style="display:grid;gap:16px">
+      <div class="d-card" style="display:grid;gap:16px">
         <input type="file" id="plugin-file-input" accept=".zip,.json" hidden>
         <div class="dropzone" id="plugin-dropzone" data-action="pick-plugin-file">
-          ${icon('upload', 26)}
-          <b>${f ? esc(f.name) : '点击选择或拖拽本地 .zip 插件包 / plugin.json'}</b>
-          <span class="muted" style="font-size:12px">完整插件使用 .zip（≤ 64 MB）；单独上传 plugin.json 仅做清单预检</span>
+          ${icon('upload', 28)}
+          <b>${f ? esc(f.name) : '点击选择或拖拽插件包'}</b>
+          <span>支持 .zip 插件包 或 plugin.json 清单</span>
         </div>
       </div>
       ${previewHtml}
-      <div class="d-card" style="display:grid;gap:10px">
-        <div class="d-card-head" style="margin-bottom:0"><span>标准包目录结构</span><button type="button" class="btn btn-sm" data-action="copy-plugin-manifest">${icon('copy', 13)}复制模板</button></div>
-        <pre class="plugin-code">${esc(PLUGIN_PKG_TREE)}</pre>
-      </div>
-      <div class="d-notice" style="margin:0">仅在浏览器本地执行格式与路径安全预检，不会执行包内代码。待后端插件模块接入后，导入将默认保持禁用状态并要求人工核准 SHA-256 指纹与能力授权。</div>
+      <div class="d-notice" style="margin:0">仅在本地校验格式与路径，不会执行包内代码。</div>
     </div>`;
   }
 
   function openPluginImportDrawer(replace = false) {
     const m = state.pluginUploadMeta;
     const canSubmit = !!(state.pluginUploadFile && m && m.status !== 'error' && !state.pluginUploadBusy);
-    const foot = `${state.pluginUploadFile ? '<button type="button" class="btn btn-sm" data-action="clear-plugin-file">清除</button>' : ''}<button type="button" class="btn-primary btn-sm" data-action="submit-plugin-file"${canSubmit ? '' : ' disabled'}>确认导入插件</button>`;
+    const foot = `${state.pluginUploadFile ? '<button type="button" class="btn" data-action="clear-plugin-file">清除</button>' : ''}<button type="button" class="btn-primary" data-action="submit-plugin-file"${canSubmit ? '' : ' disabled'}>确认导入插件</button>`;
     openDrawer('导入插件', renderPluginImportBody(), {
       avatar: icon('plugin', 16),
-      pill: pill(m ? (m.kind === 'json' ? '清单预检' : 'ZIP 插件包') : '本地导入', 's5'),
       foot,
       replace
     });
@@ -4703,30 +4690,23 @@
 
   function buildPluginRowsHtml(items) {
     if (!items.length) {
-      return `<section class="panel plugin-ctrl-empty"><p>当前筛选条件下没有匹配的插件。</p></section>`;
+      return `<section class="panel plugin-ctrl-empty"><p>没有匹配的插件。</p></section>`;
     }
     return items.map(p => {
       const meta = pluginStatusMeta(p);
-      const caps = Array.isArray(p.declared_capabilities) ? p.declared_capabilities : [];
-      const orderNum = Number(p.order) || 0;
       return `
         <article class="plugin-row" data-plugin-row="${esc(p.id)}">
           <div class="plugin-row-main">
             <div class="plugin-row-title">
               <b>${esc(p.name || p.id)}</b>
-              <span class="count-chip">${esc(p.version || '—')}</span>
+              <span class="plugin-row-ver">${esc(p.version || '—')}</span>
               ${pill(meta.label, meta.tone)}
-              ${p.has_control_page ? `<span class="count-chip">侧边栏 #${esc(orderNum)}</span>` : ''}
             </div>
             <p class="plugin-row-desc">${esc(p.description || '暂无说明')}</p>
-            <div class="plugin-meta-line">
-              ${p.sha256_short ? `<span class="plugin-cap-chip">sha256:${esc(p.sha256_short)}</span>` : ''}
-              ${caps.map(c => `<span class="plugin-cap-chip">${esc(c)}</span>`).join('')}
-            </div>
           </div>
           <div class="plugin-row-ops">
-            ${p.enabled && p.has_control_page ? `<button type="button" class="btn btn-sm" data-plugin-open="${esc(p.id)}">控制页</button>` : ''}
-            <button type="button" class="btn btn-sm" data-plugin-detail="${esc(p.id)}">详情</button>
+            ${p.enabled && p.has_control_page ? `<button type="button" class="btn" data-plugin-open="${esc(p.id)}">控制页</button>` : ''}
+            <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">详情</button>
           </div>
         </article>`;
     }).join('');
@@ -4737,165 +4717,98 @@
     if (!root) return;
     if (!root.querySelector('.settings-subnav')) {
       root.innerHTML = `
-        <div class="page-head" style="margin-bottom:10px">
+        <div class="page-head" style="margin-bottom:12px">
           <div><h1>插件</h1></div>
           <div class="head-actions">
-            <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 13)}导入插件</button>
-            <button type="button" class="btn" data-action="copy-plugin-manifest">${icon('copy', 13)}复制清单模板</button>
+            <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 15)}导入插件</button>
           </div>
         </div>
-        <div class="kpi-grid plugin-kpi-grid" id="plugin-kpi-host"></div>
         <div class="settings-subnav" role="tablist" aria-label="插件视图切换">
           <button type="button" class="subnav-btn" data-plugin-tab="all">插件列表</button>
-          <button type="button" class="subnav-btn" data-plugin-tab="spec">能力与清单</button>
-          <button type="button" class="subnav-btn" data-plugin-tab="boundary">挂载与隔离</button>
+          <button type="button" class="subnav-btn" data-plugin-tab="spec">格式说明</button>
           <span class="subnav-bar"></span>
         </div>
         <div id="plugin-panel-host"></div>
       `;
     }
-    if (!['all', 'spec', 'boundary'].includes(state.pluginTab)) state.pluginTab = 'all';
+    if (state.pluginTab !== 'all' && state.pluginTab !== 'spec') state.pluginTab = 'all';
     const list = Array.isArray(state.plugins) ? state.plugins : [];
-    const ctrlList = getControlPlugins();
     const enabledCount = list.filter(p => p && p.enabled).length;
-    const proto = state.pluginProtocol || { version: 'v1', transport: 'UDS JSON-RPC', dir: 'data/plugins/' };
-    const kpiHost = $('plugin-kpi-host');
-    if (kpiHost) {
-      kpiHost.innerHTML = `
-        <div class="kpi-card"><div class="kpi-top"><span class="kpi-label">已挂载</span><span class="count-chip">目录</span></div><div class="kpi-val">${list.length}<small>${esc(proto.dir)}</small></div></div>
-        <div class="kpi-card"><div class="kpi-top"><span class="kpi-label">已启用</span><span class="count-chip">默认禁用</span></div><div class="kpi-val ${enabledCount ? 'green' : ''}">${enabledCount}<small>核准后启用</small></div></div>
-        <div class="kpi-card"><div class="kpi-top"><span class="kpi-label">侧边栏控制页</span><span class="count-chip">动态菜单</span></div><div class="kpi-val ${ctrlList.length ? 'sky' : ''}">${ctrlList.length}<small>版本管理下方</small></div></div>
-        <div class="kpi-card"><div class="kpi-top"><span class="kpi-label">扩展协议</span><span class="count-chip">外置进程</span></div><div class="kpi-val" style="font-size:22px">UDS ${esc(proto.version)}<small>声明式 UI</small></div></div>
-      `;
-    }
     root.querySelectorAll('[data-plugin-tab]').forEach(b => b.classList.toggle('on', b.dataset.pluginTab === state.pluginTab));
 
     let content = '';
     if (state.pluginTab === 'all') {
-      const q = String(state.pluginQuery || '').trim().toLowerCase();
-      const flt = state.pluginFilter || 'all';
-      const filtered = list.filter(p => {
-        if (flt === 'enabled' && !p.enabled) return false;
-        if (flt === 'disabled' && p.enabled) return false;
-        if (flt === 'attention' && !['untrusted', 'tampered', 'error'].includes(p.state)) return false;
-        if (q && !`${p.id} ${p.name || ''} ${p.description || ''}`.toLowerCase().includes(q)) return false;
-        return true;
-      });
-      const counts = {
-        all: list.length,
-        enabled: enabledCount,
-        disabled: Math.max(0, list.length - enabledCount),
-        attention: list.filter(p => ['untrusted', 'tampered', 'error'].includes(p.state)).length
-      };
-      const chips = [
-        ['all', '全部'],
-        ['enabled', '已启用'],
-        ['disabled', '已停用'],
-        ['attention', '需关注']
-      ].map(([k, lb]) => `<button type="button" class="s-chip ${flt === k ? 'on' : ''}" data-plugin-filter="${k}">${lb}<b>${counts[k]}</b></button>`).join('');
-      const emptyBlock = `
-        <section class="panel plugin-empty" aria-label="插件列表空态">
-          <div class="plugin-empty-head">
-            <h2>当前未挂载任何插件</h2>
-            <p>控制台已预留插件管理页与侧边栏动态挂载位置；后续建立独立插件仓库并接入后端模块后，将插件包放入 <code class="mono">data/plugins/&lt;id&gt;/</code> 即可在此识别、授权并管理。</p>
-          </div>
-          <div class="plugin-steps">
-            <div class="plugin-step">
-              <span class="plugin-step-num">01</span>
-              <strong>导入 .zip 插件包</strong>
-              <span>包内包含 plugin.json 与入口文件（根目录或单层子目录），目录名与清单 id 保持一致。</span>
+      if (!list.length) {
+        content = `
+          <section class="panel plugin-empty" aria-label="暂无插件">
+            <div class="plugin-empty-ico">${icon('plugin', 26)}</div>
+            <h2>暂无已安装插件</h2>
+            <p>导入 .zip 插件包后，启用且带控制页的插件会自动出现在侧边栏「版本管理」下方。</p>
+            <div class="plugin-empty-actions">
+              <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 15)}导入插件</button>
+              <button type="button" class="btn" data-plugin-tab-jump="spec">查看格式</button>
             </div>
-            <div class="plugin-step">
-              <span class="plugin-step-num">02</span>
-              <strong>核对指纹与能力</strong>
-              <span>默认保持禁用状态；人工确认 SHA-256 指纹及所需最小能力子集后才允许启用。</span>
+          </section>`;
+      } else {
+        const q = String(state.pluginQuery || '').trim().toLowerCase();
+        const flt = state.pluginFilter || 'all';
+        const filtered = list.filter(p => {
+          if (flt === 'enabled' && !p.enabled) return false;
+          if (flt === 'disabled' && p.enabled) return false;
+          if (flt === 'attention' && !['untrusted', 'tampered', 'error'].includes(p.state)) return false;
+          if (q && !`${p.id} ${p.name || ''} ${p.description || ''}`.toLowerCase().includes(q)) return false;
+          return true;
+        });
+        const counts = {
+          all: list.length,
+          enabled: enabledCount,
+          disabled: Math.max(0, list.length - enabledCount),
+          attention: list.filter(p => ['untrusted', 'tampered', 'error'].includes(p.state)).length
+        };
+        const chips = [
+          ['all', '全部'],
+          ['enabled', '已启用'],
+          ['disabled', '已停用'],
+          ['attention', '需关注']
+        ].map(([k, lb]) => `<button type="button" class="s-chip ${flt === k ? 'on' : ''}" data-plugin-filter="${k}">${lb}<b>${counts[k]}</b></button>`).join('');
+        content = `
+          <div class="plugin-stack">
+            <div class="plugin-toolbar">
+              <div class="plugin-filters">${chips}</div>
+              <div class="search-box">${icon('find', 15)}<input id="plugin-search-input" type="search" value="${esc(state.pluginQuery || '')}" placeholder="搜索插件" autocomplete="off" data-lpignore="true"></div>
             </div>
-            <div class="plugin-step">
-              <span class="plugin-step-num">03</span>
-              <strong>挂载侧边栏控制页</strong>
-              <span>启用且声明控制页的插件会按 order 升序自动出现在「版本管理」下方的新菜单中。</span>
-            </div>
-          </div>
-          <div class="plugin-empty-actions">
-            <button type="button" class="btn-primary" data-action="open-plugin-import">${icon('upload', 13)}导入本地插件</button>
-            <button type="button" class="btn" data-plugin-tab-jump="spec">查看格式与清单模板</button>
-            <button type="button" class="btn" data-plugin-tab-jump="boundary">了解侧边栏与隔离规则</button>
-          </div>
-        </section>`;
-      content = `
-        <div class="plugin-stack">
-          <div class="plugin-toolbar">
-            <div class="plugin-filters">${chips}</div>
-            <div class="search-box">${icon('find', 14)}<input id="plugin-search-input" type="search" value="${esc(state.pluginQuery || '')}" placeholder="筛选插件名称或 ID" autocomplete="off" data-lpignore="true"></div>
-          </div>
-          <div id="plugin-list-host" class="plugin-list">${list.length ? buildPluginRowsHtml(filtered) : emptyBlock}</div>
-        </div>`;
-    } else if (state.pluginTab === 'spec') {
-      content = `
-        <div class="plugin-spec-grid">
-          <section class="panel plugin-spec-card">
-            <div class="set-card-head">
-              <div><h3>宿主白名单能力</h3><p>插件只能申请以下声明能力，严禁直接读写 SQLite 与凭据目录</p></div>
-              <span class="count-chip">${PLUGIN_CAP_CATALOG.length} 项</span>
-            </div>
-            <div class="plugin-cap-list">
-              ${PLUGIN_CAP_CATALOG.map(c => `
-                <div class="plugin-cap-item">
-                  <div>
-                    <code>${esc(c.id)}</code>
-                    <p>${esc(c.label)}：${esc(c.desc)}</p>
-                  </div>
-                  ${pill(c.risk, c.tone)}
-                </div>`).join('')}
-            </div>
-          </section>
-          <section class="panel plugin-spec-card">
-            <div class="set-card-head">
-              <div><h3>包格式与清单模板</h3><p>完整包使用 .zip（≤ 64 MB），单独 plugin.json 仅做字段预检</p></div>
-              <button type="button" class="btn btn-sm" data-action="copy-plugin-manifest">${icon('copy', 13)}复制模板</button>
-            </div>
-            <pre class="plugin-code">${esc(PLUGIN_PKG_TREE)}</pre>
-            <pre class="plugin-code">${esc(PLUGIN_MANIFEST_TEMPLATE)}</pre>
-          </section>
-        </div>`;
+            <div id="plugin-list-host" class="plugin-list">${buildPluginRowsHtml(filtered)}</div>
+          </div>`;
+      }
     } else {
       content = `
         <div class="plugin-stack">
-          <div class="plugin-boundary-grid">
-            <section class="panel plugin-rule">
-              <h3>侧边栏动态挂载</h3>
-              <p>插件管理入口保留在「控制 → 插件」；单个插件的控制页面按 order 升序自动放在「版本管理」下方的新增「插件」菜单中。没有已启用控制页时自动隐藏，不占侧栏空间。</p>
+          <div class="plugin-spec-top">
+            <section class="panel plugin-spec-card">
+              <div class="plugin-spec-head"><h3>插件包格式</h3></div>
+              <p class="plugin-spec-text">完整插件使用 .zip 压缩包（上限 64 MB），包内包含 plugin.json 与入口文件；单独选择 plugin.json 仅做字段校验。</p>
+              <pre class="plugin-code">${esc(PLUGIN_PKG_TREE)}</pre>
+              <div class="plugin-spec-divider">
+                <h4>菜单位置与隔离</h4>
+                <p class="plugin-spec-text">管理入口固定在「控制」。启用且声明控制页的插件，会按排序依次出现在「版本管理」下方。插件仅通过声明式界面展示，不注入脚本，也不直接读写凭据目录。</p>
+              </div>
             </section>
-            <section class="panel plugin-rule">
-              <h3>凭据与代理隔离</h3>
-              <p>账号直传或补登代理类插件不直接访问 auths/ 或原始订阅链接，一律通过宿主白名单能力（如单号导出、一次性 TTL 临时代理端口）受控交互，守住单出口隔离底线。</p>
-            </section>
-            <section class="panel plugin-rule">
-              <h3>声明式界面防注入</h3>
-              <p>单个插件控制页仅支持 JSON UI Schema（提示、指标、键值、表单），禁止注入第三方可执行脚本，防止劫持管理会话与 CSRF 令牌。</p>
-            </section>
-            <section class="panel plugin-rule">
-              <h3>外置进程边界说明</h3>
-              <p>采用外置子进程（UDS JSON-RPC）隔离故障、内存与依赖，未安装时主进程零开销；但外置进程不是操作系统级沙箱，仅应挂载可信插件包。</p>
+            <section class="panel plugin-spec-card">
+              <div class="plugin-spec-head">
+                <h3>清单模板 plugin.json</h3>
+                <button type="button" class="btn" data-action="copy-plugin-manifest">${icon('copy', 15)}复制模板</button>
+              </div>
+              <pre class="plugin-code">${esc(PLUGIN_MANIFEST_TEMPLATE)}</pre>
             </section>
           </div>
-          <section class="panel plugin-nav-preview" aria-label="侧边栏挂载结构示意">
-            <div class="plugin-nav-mock">
-              <div class="plugin-nav-mock-grp">
-                <h4>控制</h4>
-                <div class="plugin-nav-mock-item">${icon('settings', 14)}<span>系统设置</span></div>
-                <div class="plugin-nav-mock-item is-on">${icon('plugin', 14)}<span>插件</span></div>
-                <div class="plugin-nav-mock-item">${icon('version', 14)}<span>版本管理</span></div>
-              </div>
-              <div class="plugin-nav-mock-grp" style="border-top:1px solid var(--border);padding-top:8px">
-                <h4>插件</h4>
-                <div class="plugin-nav-mock-item is-slot">${icon('plugin', 14)}<span>控制页 #1（按 order）</span></div>
-                <div class="plugin-nav-mock-item is-slot">${icon('plugin', 14)}<span>控制页 #2（依次排列）</span></div>
-              </div>
-            </div>
-            <div style="display:grid;gap:8px;min-width:0">
-              <div style="display:flex;align-items:center;gap:8px"><h3 style="font-size:16px;font-weight:600">侧边栏结构示意</h3><span class="count-chip">自动生成</span></div>
-              <p style="font-size:13px;color:var(--muted);line-height:1.65;max-width:560px">上方左侧展示未来接入插件后的真实菜单层级：主管理页面固定在「控制」内，所有已启用且声明 <code class="mono">has_control_page: true</code> 的插件控制页会在「版本管理」下方按顺序展开，并同步进入 Cmd+K 快速跳转。</p>
+          <section class="panel plugin-spec-card">
+            <div class="plugin-spec-head"><h3>可申请的宿主能力</h3></div>
+            <div class="plugin-cap-grid">
+              ${PLUGIN_CAP_CATALOG.map(c => `
+                <div class="plugin-cap-row">
+                  <code>${esc(c.id)}</code>
+                  <span>${esc(c.label)}：${esc(c.desc)}</span>
+                </div>`).join('')}
             </div>
           </section>
         </div>`;
@@ -4922,11 +4835,11 @@
       root.innerHTML = `
         <div class="page-head">
           <div><h1>插件控制页</h1></div>
-          <div class="head-actions"><button type="button" class="btn" data-nav="plugin">${icon('back', 13)}返回插件管理</button></div>
+          <div class="head-actions"><button type="button" class="btn" data-nav="plugin">${icon('back', 15)}返回插件</button></div>
         </div>
         <section class="panel plugin-ctrl-empty">
           <h3>未找到对应的插件</h3>
-          <p>该插件可能已被停用或移除，请返回插件管理页确认当前挂载状态。</p>
+          <p>该插件可能已停用或移除，请返回插件列表确认状态。</p>
         </section>`;
       return;
     }
@@ -4936,27 +4849,27 @@
     const renderSections = sections.length
       ? sections.map(sec => {
           const kind = sec.kind || 'notice';
-          const title = sec.title ? `<h3 style="font-size:15px;font-weight:600;margin-bottom:8px">${esc(sec.title)}</h3>` : '';
+          const title = sec.title ? `<h3 style="font-size:16px;font-weight:600;margin-bottom:10px">${esc(sec.title)}</h3>` : '';
           if (kind === 'metrics' && Array.isArray(sec.items)) {
-            return `<section class="kpi-grid">${sec.items.map(it => `<div class="kpi-card"><div class="kpi-top"><span class="kpi-label">${esc(it.label || '')}</span></div><div class="kpi-val">${esc(it.value ?? '—')}${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</div></div>`).join('')}</section>`;
+            return `<section class="kpi-grid">${sec.items.map(it => `<div class="kpi-card"><div class="kpi-top"><span class="kpi-label" style="font-size:14px">${esc(it.label || '')}</span></div><div class="kpi-val">${esc(it.value ?? '—')}</div></div>`).join('')}</section>`;
           }
           if (kind === 'kv' && Array.isArray(sec.items)) {
-            return `<section class="panel" style="padding:20px 24px">${title}${sec.items.map(it => `<div class="kv-row"><span>${esc(it.label || '')}</span><b class="mono">${esc(it.value ?? '—')}</b></div>`).join('')}</section>`;
+            return `<section class="panel" style="padding:24px">${title}${sec.items.map(it => `<div class="kv-row"><span>${esc(it.label || '')}</span><b class="mono">${esc(it.value ?? '—')}</b></div>`).join('')}</section>`;
           }
-          return `<section class="panel" style="padding:20px 24px"><div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px">${title}${pill(sec.tone === 's1' ? '异常' : sec.tone === 's2' ? '注意' : '信息', sec.tone || 's4')}</div><p style="font-size:13px;color:var(--muted);line-height:1.65">${esc(sec.text || '')}</p></section>`;
+          return `<section class="panel" style="padding:24px">${title}<p style="font-size:14px;color:var(--muted);line-height:1.65">${esc(sec.text || '')}</p></section>`;
         }).join('')
-      : `<section class="panel plugin-ctrl-empty"><h3>声明式控制页已就绪</h3><p>当前插件尚未下发 UI Schema 区块；后续接入插件运行时后会在此按安全结构渲染表单、状态卡片与操作按钮。</p></section>`;
+      : `<section class="panel plugin-ctrl-empty"><h3>控制页已就绪</h3><p>当前插件尚未下发界面配置。</p></section>`;
     root.innerHTML = `
       <div class="plugin-ctrl-shell">
         <div class="page-head">
           <div class="plugin-ctrl-head-meta">
             <h1>${esc(p.name || p.id)}</h1>
-            <span class="count-chip">${esc(p.version || '—')}</span>
+            <span class="plugin-row-ver">${esc(p.version || '—')}</span>
             ${pill(meta.label, meta.tone)}
           </div>
           <div class="head-actions">
-            <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">${icon('shield', 13)}权限与指纹</button>
-            <button type="button" class="btn" data-nav="plugin">${icon('back', 13)}插件管理</button>
+            <button type="button" class="btn" data-plugin-detail="${esc(p.id)}">${icon('shield', 15)}详情</button>
+            <button type="button" class="btn" data-nav="plugin">${icon('back', 15)}插件列表</button>
           </div>
         </div>
         ${renderSections}
@@ -4969,16 +4882,16 @@
     const meta = pluginStatusMeta(p);
     const caps = Array.isArray(p.declared_capabilities) ? p.declared_capabilities : [];
     openDrawer(p.name || p.id, `
-      <div class="kv-row"><span>插件 ID</span><b class="mono">${esc(p.id)}</b></div>
-      <div class="kv-row"><span>版本</span><b class="mono">${esc(p.version || '—')}</b></div>
-      <div class="kv-row"><span>侧边栏排序</span><b class="mono">${esc(p.order ?? 0)}</b></div>
-      <div class="kv-row"><span>运行模式</span><b class="mono">${esc(p.mode || 'on_demand')}</b></div>
-      <div class="kv-row"><span>指纹</span><b class="mono">${esc(p.sha256_short || '未校验')}</b></div>
-      <div style="margin-top:16px">
-        <div style="font-size:13px;font-weight:600;margin-bottom:8px">声明能力</div>
-        <div class="plugin-meta-line">${caps.length ? caps.map(c => `<span class="plugin-cap-chip">${esc(c)}</span>`).join('') : '<span class="muted" style="font-size:12px">未声明额外能力</span>'}</div>
+      <div class="plugin-drawer-body">
+        <div class="kv-row"><span>状态</span>${pill(meta.label, meta.tone)}</div>
+        <div class="kv-row"><span>插件 ID</span><b class="mono">${esc(p.id)}</b></div>
+        <div class="kv-row"><span>版本</span><b class="mono">${esc(p.version || '—')}</b></div>
+        <div class="kv-row"><span>菜单排序</span><b class="mono">${esc(p.order ?? 0)}</b></div>
+        <div class="kv-row"><span>运行模式</span><b class="mono">${esc(p.mode || 'on_demand')}</b></div>
+        <div class="kv-row"><span>校验指纹</span><b class="mono">${esc(p.sha256_short || '未校验')}</b></div>
+        <div class="kv-row"><span>声明能力</span><div class="plugin-cap-list-inline">${caps.length ? caps.map(c => `<span>${esc(c)}</span>`).join('') : '<span class="muted">无</span>'}</div></div>
       </div>
-    `, { pill: pill(meta.label, meta.tone) });
+    `);
   }
 
   function formatVersionTag(raw) {
@@ -6910,7 +6823,7 @@
     }
     const pTab = e.target.closest('[data-plugin-tab], [data-plugin-tab-jump]');
     if (pTab) {
-      const order = ['all', 'spec', 'boundary'];
+      const order = ['all', 'spec'];
       const next = pTab.dataset.pluginTab || pTab.dataset.pluginTabJump;
       if (!order.includes(next) || state.pluginTab === next) return;
       const dir = order.indexOf(next) > order.indexOf(state.pluginTab) ? 'right' : 'left';
