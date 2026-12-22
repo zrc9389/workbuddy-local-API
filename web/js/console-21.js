@@ -2093,7 +2093,7 @@
       <div class="stream-row" data-tone="${esc(r.tone || 's0')}" style="transform:translate3d(0,${idx * RT_FEED_PITCH}px,0)">
         <time>${esc(r.time)}</time>
         <span class="stream-proto">${esc(r.proto)}</span>
-        <span style="font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.model)}</span>
+        <span style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.model)}</span>
         <span class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.account)}</span>
         <span class="mono hide-md" style="font-size:12px;text-align:right">${esc(r.ttft)}</span>
         <span style="justify-self:end">${pill(r.status, r.tone)}</span>
@@ -3413,7 +3413,7 @@
                   <div class="stacked-meter">${segs}</div>
                   <div class="task-foot-meta">
                     <div class="task-seg-legend">${metaTags}</div>
-                    <span class="mono task-duration" style="font-size:11.5px">${t.duration}</span>
+                    <span class="mono task-duration" style="font-size:12px">${t.duration}</span>
                   </div>
                 </div>
               </article>
@@ -3426,7 +3426,7 @@
                       <button type="button" class="tq-win-tab is-exec${tw === 'exec' ? ' on' : ''}" data-travel-win="exec"><span class="tq-live-dot" style="background:${(t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)'}"></span>执行窗</button>
                       <button type="button" class="tq-win-tab is-rec${tw === 'rec' ? ' on' : ''}" data-travel-win="rec"><span class="tq-live-dot" style="background:${(t.in_off_window && t.rec_lit) ? 'var(--sky)' : 'var(--dim)'}"></span>回收窗</button>
                     </div>
-                    <button type="button" class="muted" style="font-size:11.5px;white-space:nowrap" data-task-sched="${i}:-1">排程 ↗</button>
+                    <button type="button" class="muted" style="font-size:12px;white-space:nowrap" data-task-sched="${i}:-1">排程 ↗</button>
                   </div>`;
                 })() : `<div class="tq-head" style="cursor:pointer" data-task-sched="${i}:-1" title="查看今日全部账号排程"><div style="display:inline-flex;align-items:center;gap:6px"><span class="tq-live-dot" style="background:${(t.in_off_window && t.rec_lit && !t.sys_lit) ? 'var(--sky)' : (t.in_off_window && t.sys_lit) ? 'var(--task-run)' : 'var(--dim)'}"></span><b>执行窗</b></div><span>今日排程 ↗</span></div>`}
                 <div class="tq-list" id="tq-list-${i}">${renderTaskQueueRows(t, i)}</div>
@@ -3474,7 +3474,7 @@
           <div class="acc-balance">
             <div class="acc-bal-top"><small class="muted">剩余积分</small><b class="${lowQ ? 'amber' : ''}">${fmtAccCredit(a)}</b></div>
             <div class="meter"><i class="${lowQ ? 'is-low' : ''}" style="width:${pct}%"></i></div>
-            <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted)">
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted)">
               <span>今日奖励</span>
               <span class="${a.bonus ? 'green mono' : ''}">${a.bonus ? '+' + a.bonus : '—'}</span>
             </div>
@@ -3584,7 +3584,7 @@
       <div class="page-head">
         <h1>账号出口</h1>
         <div class="head-actions">
-          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-2);cursor:pointer;margin-right:4px">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink-2);cursor:pointer;margin-right:4px">
             <span>隐藏超时</span>
             <button type="button" role="switch" aria-checked="${state.hideTimeoutNodes}" class="switch-ui" data-action="toggle-hide-timeout"><i></i></button>
           </label>
@@ -3845,12 +3845,12 @@
 
       <div class="usage-main">
         <section class="panel spotlight chart-card ${inPlace ? '' : 'stagger'}" style="--i:4">
-          <div class="card-head"><h3>Token 消耗趋势</h3><span class="mono muted" id="usage-range-hint" style="font-size:11.5px">${is24 ? '24 小时 · 6 段坐标' : '近 6 小时'}</span></div>
+          <div class="card-head"><h3>Token 消耗趋势</h3><span class="mono muted" id="usage-range-hint" style="font-size:12px">${is24 ? '24 小时 · 6 段坐标' : '近 6 小时'}</span></div>
           <div id="usage-trend-chart-box">${interactiveLineChart({ values: tokSeries, labels: tLabels, color: '#3fb97a', unit: ' Token', w: 660, h: 175, yMinZero: true })}</div>
           <div class="chart-axis" id="usage-trend-axis">${axisLabels.map(l => `<span>${esc(l)}</span>`).join('')}</div>
         </section>
         <section class="panel spotlight chart-card ${inPlace ? '' : 'stagger'}" style="--i:5">
-          <div class="card-head"><h3>模型占比</h3><span class="muted" style="font-size:11.5px">前 5</span></div>
+          <div class="card-head"><h3>模型占比</h3><span class="muted" style="font-size:12px">前 5</span></div>
           <div class="stacked-meter" id="usage-top5-meter" style="margin-bottom:14px">
             ${top5Models.map(m => `<span class="sm-seg" style="width:${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%;background:${m.color}" data-tip="${esc(m.name)} · ${m.req} 次"></span>`).join('')}
           </div>
@@ -3858,7 +3858,7 @@
             ${top5Models.map(m => {
               const pct = (Number(m.req || 0) / top5Denom * 100).toFixed(1);
               return `<button type="button" class="rank-item" data-usage-model="${esc(m.id)}">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12.5px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
               </button>`;
             }).join('') || '<div class="muted" style="padding:18px 0;text-align:center;font-size:12px">暂无模型请求</div>'}
           </div>
@@ -3922,7 +3922,7 @@
       const top5Html = top5Models.map(m => {
         const pct = (Number(m.req || 0) / top5Denom * 100).toFixed(1);
         return `<button type="button" class="rank-item" data-usage-model="${esc(m.id)}">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12.5px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
         </button>`;
       }).join('') || '<div class="muted" style="padding:18px 0;text-align:center;font-size:12px">暂无模型请求</div>';
       if ($('usage-top5-list')) flipReorderGrid($('usage-top5-list'), '.rank-item[data-usage-model]', 'data-usage-model', top5Html, false);
@@ -4251,11 +4251,11 @@
             <section class="panel set-card stagger" style="--i:1">
               <div class="set-card-head"><div><h3>自动化维护</h3></div><span id="daily-status-pill">${pill(s.dailyTasks ? '已开启' : '已暂停', s.dailyTasks ? 's0' : 's4')}</span></div>
               <div class="toggle-row">
-                <div><b style="font-size:13.5px">自动执行每日任务</b></div>
+                <div><b style="font-size:14px">自动执行每日任务</b></div>
                 <button type="button" role="switch" aria-checked="${s.dailyTasks}" class="switch-ui" data-action="toggle-daily"><i></i></button>
               </div>
               <div class="toggle-row" style="margin-top:8px">
-                <div><b class="tip-label" style="font-size:13.5px" data-tip="开启后隐藏并移除账号池与账号出口处的搜索栏（防止 Chrome 等浏览器误自动填充），并清空当前搜索词；关闭后恢复。">禁用搜索栏（防自动填充）</b></div>
+                <div><b class="tip-label" style="font-size:14px" data-tip="开启后隐藏并移除账号池与账号出口处的搜索栏（防止 Chrome 等浏览器误自动填充），并清空当前搜索词；关闭后恢复。">禁用搜索栏（防自动填充）</b></div>
                 <button type="button" role="switch" aria-checked="${hideSearch}" class="switch-ui" data-action="toggle-lock-search"><i></i></button>
               </div>
             </section>
@@ -4527,7 +4527,7 @@
               <div class="kv-row">
                 <span>SHA-256</span>
                 <span style="display:inline-flex;align-items:center;gap:8px">
-                  <code class="mono" style="font-size:11.5px;color:var(--ink-2)">${sha ? esc(sha.slice(0, 18)) + '…' : '—'}</code>
+                  <code class="mono" style="font-size:12px;color:var(--ink-2)">${sha ? esc(sha.slice(0, 18)) + '…' : '—'}</code>
                   ${sha ? `<button class="btn btn-sm" data-action="copy-sha" data-sha="${esc(sha)}">复制</button>` : ''}
                 </span>
               </div>
@@ -4537,7 +4537,7 @@
           <div class="ver-action-bar" id="ver-action-bar">${renderVersionActionBarHtml()}</div>
         </section>
 
-        <section class="panel ver-changelog-card stagger" style="--i:1;padding:22px">
+        <section class="panel ver-changelog-card stagger" style="--i:1;padding:20px 24px">
           <div class="card-head" style="margin-bottom:12px;flex:none"><h3>版本变更记录</h3></div>
           <div class="ver-tabs" id="ver-tabs">
             ${releases.map(r => `<button type="button" class="ver-tab ${curVer === r.ver ? 'on' : ''}" data-sel-ver="${esc(r.ver)}">${esc(r.ver)}</button>`).join('')}
@@ -5059,7 +5059,7 @@
             return `
             <div class="d-notice" style="margin:0;display:grid;gap:8px">
               <div style="display:flex;justify-content:space-between;align-items:center"><b style="color:var(--accent);font-size:12px">授权链接已生成${state.oauthStatus ? ' · ' + esc(state.oauthStatus) : ''}</b><button type="button" class="btn btn-sm" data-action="copy-str" data-str="${esc(state.oauthLink)}">复制链接</button></div>
-              ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" class="mono" style="font-size:11.5px;color:var(--sky);word-break:break-all;text-decoration:underline">${esc(safeUrl)}</a>` : `<span class="mono" style="font-size:11.5px;color:var(--muted);word-break:break-all">${esc(state.oauthLink)}</span>`}
+              ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener" class="mono" style="font-size:12px;color:var(--sky);word-break:break-all;text-decoration:underline">${esc(safeUrl)}</a>` : `<span class="mono" style="font-size:12px;color:var(--muted);word-break:break-all">${esc(state.oauthLink)}</span>`}
             </div>`;
           })() : ''}
         </div>`;
@@ -5154,7 +5154,7 @@
         ${candidates.map((n, k) => `
           <button type="button" class="d-option" data-apply-node="${idx}:${n.j}">
             <span style="display:flex;align-items:center;gap:9px">${icon('node', 15)}<span><b>${esc(n.name)}</b>${k === 0 ? ' <span class="vtag feat">推荐最低延迟</span>' : ''}</span></span>
-            <span class="mono" style="font-size:12.5px;color:${latencyColor(n.ping)}">${n.ping} ms</span>
+            <span class="mono" style="font-size:13px;color:${latencyColor(n.ping)}">${n.ping} ms</span>
           </button>
         `).join('') || '<div class="d-notice">暂无空闲节点可切换</div>'}
       </div>
@@ -5198,7 +5198,7 @@
           const col = p.days <= 3 ? 'var(--err)' : p.days <= 7 ? 'var(--task-skip)' : 'var(--accent)';
           return `<div style="padding:11px 0;border-top:1px solid var(--border)">
             <div class="pkg-row-head"><b class="fade-trunc">${esc(p.name)}</b>${pill('剩 ' + p.days + ' 天', tone)}</div>
-            <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin:5px 0 6px;white-space:nowrap"><span class="mono">${fmt(Math.round(p.remain))} / ${fmt(Math.round(p.total))}</span><span class="mono">${pct}%</span></div>
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin:5px 0 6px;white-space:nowrap"><span class="mono">${fmt(Math.round(p.remain))} / ${fmt(Math.round(p.total))}</span><span class="mono">${pct}%</span></div>
             <div class="stacked-meter thin"><span class="sm-seg" style="width:${pct}%;background:${col}"></span></div>
           </div>`;
         }).join('') || '<div class="d-notice">暂无生效积分包</div>'}
@@ -5278,7 +5278,7 @@
           ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}${isTravel ? ` is-clickable${effMode === 'rec' ? ' is-selected' : ''}` : ''}" id="drawer-tl-rec"${isTravel ? ` data-travel-drawer-win="${i}:rec" title="点击切换到回收窗"` : ''}></span>` : ''}
           <span class="timeline-now"></span>
         </div>
-        <div class="muted" style="font-size:11.5px;margin-top:8px;white-space:nowrap;overflow:hidden">官方 ${t.offWin} · 系统 ${t.sysWin}${t.recWin ? ` · 回收 ${t.recWin}` : ''}</div>
+        <div class="muted" style="font-size:12px;margin-top:8px;white-space:nowrap;overflow:hidden">官方 ${t.offWin} · 系统 ${t.sysWin}${t.recWin ? ` · 回收 ${t.recWin}` : ''}</div>
       </div>
       <div class="d-card">
         <div class="d-card-head" style="margin-bottom:10px">
@@ -5631,7 +5631,7 @@
         const lines = String(e.detail || '').split('\n').map(s => s.trim()).filter(Boolean);
         tasksHtml = lines.map(line => {
           const m = line.match(/^([^（(]+)[（(]([^）)]+)[）)]\s*·\s*(.+)$/);
-          if (!m) return `<div class="lp-task-row is-static"><span style="font-size:12.5px;color:var(--ink-2)">${esc(line)}</span></div>`;
+          if (!m) return `<div class="lp-task-row is-static"><span style="font-size:13px;color:var(--ink-2)">${esc(line)}</span></div>`;
           const [, tName, tSt, tRest] = m;
           const stTone = tSt.includes('执行') ? 's3' : tSt.includes('完成') ? 's0' : tSt.includes('错') || tSt.includes('异常') ? 's1' : tSt.includes('停') ? 's4' : 's5';
           return `
@@ -5640,7 +5640,7 @@
                 <b>${esc(tName)}</b>
                 ${pill(tSt, stTone)}
               </div>
-              <div class="mono muted" style="font-size:11.5px">${esc(tRest)}</div>
+              <div class="mono muted" style="font-size:12px">${esc(tRest)}</div>
             </div>
           `;
         }).join('') || '<div class="d-notice">当日暂无分项任务记录</div>';
