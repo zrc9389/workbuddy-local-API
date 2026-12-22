@@ -1240,21 +1240,29 @@ pub async fn host_create_temp_proxy(
     ) {
         return e;
     }
-    let node_id = {
+    let (node_id, node_uri) = {
         let rt = state.runtime.read();
-        rt.data
-            .accounts
-            .iter()
-            .find(|a| a.uid == req.uid)
+        let acc = rt.data.accounts.iter().find(|a| a.uid == req.uid);
+        let nid = acc
             .and_then(|a| a.node_id.clone())
+            .filter(|s| !s.trim().is_empty());
+        let uri = nid
+            .as_deref()
+            .and_then(|id| rt.data.nodes.iter().find(|n| n.id == id).map(|n| n.uri.clone()))
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| acc.and_then(|a| a.proxy_url.clone()).filter(|u| !u.trim().is_empty()));
+        (nid, uri)
     };
-    let Some(nid) = node_id.filter(|s| !s.trim().is_empty()) else {
+    let Some(nid) = node_id else {
         return json_err(StatusCode::BAD_REQUEST, "该账号未绑定任何代理节点，拒绝回退直连 VPS");
+    };
+    let Some(nuri) = node_uri.filter(|u| wb_proxy_core::is_supported_proxy_uri(u)) else {
+        return json_err(StatusCode::BAD_REQUEST, "该账号绑定节点缺少可用代理协议 URI，无法创建临时代理");
     };
     let host = resolve_public_host(&state);
     match state
         .temp_proxies
-        .create(state.egress.clone(), req.uid, nid, host, req.ttl_secs)
+        .create(req.uid, nid, nuri, host, req.ttl_secs)
         .await
     {
         Ok(view) => Json(json!(view)).into_response(),

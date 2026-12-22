@@ -1,7 +1,8 @@
 //! 绑定单账号原节点的临时随机账密代理（HTTP / SOCKS5 双协议自适应，Fail-Closed）。
 //!
-//! 仅用于补登等短时场景：所有出站流量强制经 `InProcessEgress::dial_tcp("acct:<uid>", target)`
-//! 透传，账号无绑定节点或节点不可达时直接拒绝连接，绝不回退 VPS 直连 IP。
+//! 仅用于补登等短时场景：所有出站流量强制经 `wb_proxy_core::dial_proxy`（支持
+//! VLESS/REALITY、Hysteria2、Trojan、SS、VMess、SOCKS5、HTTP）透传至账号绑定的
+//! 原始出口节点；节点缺失、协议不支持或不可达时直接拒绝连接，绝不回退 VPS 直连 IP。
 
 use std::{
     collections::HashMap,
@@ -22,7 +23,9 @@ use tokio::{
     sync::{Notify, Semaphore},
 };
 use uuid::Uuid;
-use wb_egress::{EgressDialer, InProcessEgress, TargetAddr};
+use wb_proxy_core::{BoxedProxyStream, dial_proxy, is_supported_proxy_uri};
+
+const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 const MAX_ACTIVE_TEMP_PROXIES: usize = 8;
 const MAX_TUNNELS_PER_PROXY: usize = 16;
@@ -118,9 +121,9 @@ impl TempProxyManager {
 
     pub async fn create(
         self: &Arc<Self>,
-        egress: InProcessEgress,
         uid: String,
         node_id: String,
+        node_uri: String,
         public_host: String,
         ttl_secs: Option<u64>,
     ) -> Result<TempProxyView, String> {
@@ -185,7 +188,7 @@ impl TempProxyManager {
             );
         }
 
-        let route_key = format!("acct:{uid}");
+        let node_uri = Arc::new(node_uri);
         let user_bytes = Arc::new(user.into_bytes());
         let pass_bytes = Arc::new(pass.into_bytes());
         let mgr = self.clone();
@@ -205,17 +208,21 @@ impl TempProxyManager {
                             drop(stream);
                             continue;
                         };
-                        let eg = egress.clone();
-                        let rk = route_key.clone();
+                        let nu = node_uri.clone();
                         let ub = user_bytes.clone();
                         let pb = pass_bytes.clone();
                         let cn = cancel.clone();
                         tokio::spawn(async move {
                             let _p = permit;
-                            let _ = tokio::select! {
+                            let res = tokio::select! {
                                 _ = cn.notified() => Ok(()),
-                                r = handle_client(stream, eg, rk, ub, pb) => r,
+                                r = handle_client(stream, nu, ub, pb) => r,
                             };
+                            if let Err(e) = res {
+                                if e.contains("dial failed") || e.contains("unsupported") || e.contains("no bound") {
+                                    tracing::warn!(port = port, error = %e, "temp proxy outbound dial failed");
+                                }
+                            }
                         });
                     }
                 }
@@ -258,10 +265,22 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
+async fn dial_bound_node(node_uri: &str, host: &str, port: u16) -> Result<BoxedProxyStream, String> {
+    let trimmed = node_uri.trim();
+    if trimmed.is_empty() {
+        return Err("account has no bound node URI".into());
+    }
+    if !is_supported_proxy_uri(trimmed) {
+        return Err("unsupported bound node protocol".into());
+    }
+    dial_proxy(trimmed, host, port, DIAL_TIMEOUT)
+        .await
+        .map_err(|e| format!("bound egress dial failed: {e}"))
+}
+
 async fn handle_client(
     client: TcpStream,
-    egress: InProcessEgress,
-    route_key: String,
+    node_uri: Arc<String>,
     user: Arc<Vec<u8>>,
     pass: Arc<Vec<u8>>,
 ) -> Result<(), String> {
@@ -271,16 +290,15 @@ async fn handle_client(
         .await
         .map_err(|e| format!("peek: {e}"))?;
     if first[0] == 0x05 {
-        handle_socks5(client, egress, route_key, user, pass).await
+        handle_socks5(client, node_uri, user, pass).await
     } else {
-        handle_http(client, egress, route_key, user, pass).await
+        handle_http(client, node_uri, user, pass).await
     }
 }
 
 async fn handle_socks5(
     mut client: TcpStream,
-    egress: InProcessEgress,
-    route_key: String,
+    node_uri: Arc<String>,
     user: Arc<Vec<u8>>,
     pass: Arc<Vec<u8>>,
 ) -> Result<(), String> {
@@ -369,15 +387,14 @@ async fn handle_socks5(
     let mut pb = [0u8; 2];
     client.read_exact(&mut pb).await.map_err(|e| e.to_string())?;
     let port = u16::from_be_bytes(pb);
-    let target = TargetAddr::new(host, port).map_err(|e| e.to_string())?;
-    // Strictly dial through the account's bound proxy node (Fail-Closed).
-    let upstream = match egress.dial_tcp(&route_key, target).await {
+    // Strictly dial through the account's bound proxy node via embedded pure-Rust kernel (Fail-Closed).
+    let upstream = match dial_bound_node(&node_uri, &host, port).await {
         Ok(s) => s,
         Err(e) => {
             let _ = client
                 .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
-            return Err(format!("bound egress dial failed: {e}"));
+            return Err(e);
         }
     };
     client
@@ -431,8 +448,7 @@ where
 
 async fn handle_http(
     mut client: TcpStream,
-    egress: InProcessEgress,
-    route_key: String,
+    node_uri: Arc<String>,
     user: Arc<Vec<u8>>,
     pass: Arc<Vec<u8>>,
 ) -> Result<(), String> {
@@ -493,14 +509,13 @@ async fn handle_http(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(target_str, 443)?;
-        let target = TargetAddr::new(host, port).map_err(|e| e.to_string())?;
-        let mut upstream = match egress.dial_tcp(&route_key, target).await {
+        let mut upstream = match dial_bound_node(&node_uri, &host, port).await {
             Ok(s) => s,
             Err(e) => {
                 let _ = client
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     .await;
-                return Err(format!("bound egress dial failed: {e}"));
+                return Err(e);
             }
         };
         client
@@ -531,14 +546,13 @@ async fn handle_http(
         Some(q) => format!("{}?{q}", parsed.path()),
         None => parsed.path().to_string(),
     };
-    let target = TargetAddr::new(host, port).map_err(|e| e.to_string())?;
-    let mut upstream = match egress.dial_tcp(&route_key, target).await {
+    let mut upstream = match dial_bound_node(&node_uri, &host, port).await {
         Ok(s) => s,
         Err(e) => {
             let _ = client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
-            return Err(format!("bound egress dial failed: {e}"));
+            return Err(e);
         }
     };
     let mut rebuilt = format!("{method} {path} {ver}\r\n");
@@ -601,9 +615,14 @@ mod tests {
     #[tokio::test]
     async fn http_proxy_rejects_missing_auth_and_fails_closed_when_unbound() {
         let mgr = Arc::new(TempProxyManager::new());
-        let egress = InProcessEgress::new();
         let view = mgr
-            .create(egress, "no-node-uid".into(), "missing".into(), "127.0.0.1".into(), Some(60))
+            .create(
+                "no-node-uid".into(),
+                "missing".into(),
+                String::new(),
+                "127.0.0.1".into(),
+                Some(60),
+            )
             .await
             .unwrap();
         // Missing Proxy-Authorization -> 407
