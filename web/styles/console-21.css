@@ -413,7 +413,7 @@ svg.fx-svg-redraw {
   transition: border-color 0.18s ease, background 0.18s ease;
 }
 .pill::before { content: ''; width: 5px; height: 5px; border-radius: 1px; background: var(--tone); flex: none; }
-.pill.s0, .pill.s1, .pill.s2, .pill.s3, .pill.s5 { color: var(--tone); border-color: color-mix(in srgb, var(--tone) 34%, transparent); background: color-mix(in srgb, var(--tone) 8%, transparent); }
+.pill.s0, .pill.s1, .pill.s2, .pill.s3, .pill.s5, .pill.s6, .pill.s7 { color: var(--tone); border-color: color-mix(in srgb, var(--tone) 34%, transparent); background: color-mix(in srgb, var(--tone) 8%, transparent); }
 .pill.s4 { color: var(--muted); border-color: rgba(255, 255, 255, 0.09); background: rgba(255, 255, 255, 0.024); }
 .trend-chip {
   display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border-radius: var(--r-sm);
@@ -428,6 +428,8 @@ svg.fx-svg-redraw {
 .s3 { --tone: var(--task-run); }
 .s4 { --tone: var(--muted); }
 .s5 { --tone: var(--sky); }
+.s6 { --tone: var(--warn); }
+.s7 { --tone: #e06c75; }
 .pill.s3 { color: var(--ink); border-color: rgba(240, 239, 233, 0.36); background: rgba(240, 239, 233, 0.08); }
 
 /* Precision Framed Segmented Instrument Meter */

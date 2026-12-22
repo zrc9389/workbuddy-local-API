@@ -55,13 +55,13 @@
     if (!Number.isFinite(v)) return '0';
     return Number.isInteger(v) ? fmt(v) : v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
   };
-  const pill = (text, tone = 's4') => `<span class="pill ${tone}">${esc(text)}</span>`;
+  const pill = (text, tone = 's4', tip = '') => `<span class="pill ${tone}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(text)}</span>`;
   const reducedMotion = () => !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
   /* ========================================================================
      2. DATA & STATE (100% REAL BACKEND HYDRATED — ZERO DEMO DATA)
      ======================================================================== */
-  const STATES = ['正常', '令牌隔离', '限流冷却', '执行中', '已停用', '低额保护', '节点超时'];
+  const STATES = ['正常', '令牌隔离', '限流冷却', '执行中', '已停用', '低额保护', '节点超时', '冷却', '封号', '系统停用', '强行启用', '删除挂起'];
   const REGION_GROUP = { '香港': '香港', '东京': '日本', '大阪': '日本', '新加坡': '新加坡', '首尔': '韩国' };
 
   const ALL_NODES = [];
@@ -264,13 +264,36 @@
   };
 
   function statusFromRust(statusStr) {
-    if (statusStr === 'locked' || statusStr === 'banned') return 1;
-    if (statusStr === 'cooldown' || statusStr === 'import_cooldown') return 2;
+    if (statusStr === 'banned') return 8;
+    if (statusStr === 'locked') return 1;
+    if (statusStr === 'import_cooldown') return 7;
+    if (statusStr === 'cooldown') return 2;
     if (statusStr === 'running') return 3;
     if (statusStr === 'disabled') return 4;
     if (statusStr === 'low_quota') return 5;
     if (statusStr === 'node_timeout') return 6;
     return 0;
+  }
+
+  // 对齐原版 Go v3.2.2 账号主状态标签优先级与语义色
+  function accountPillMeta(a) {
+    if (!a) return { text: '正常', tone: 's0', tip: '', healthy: true };
+    const hasModelCd = Array.isArray(a.modelCooldowns) && a.modelCooldowns.length > 0;
+    const isBanned = !!a.banned || a.s === 8;
+    const isLocked = a.s === 1;
+    if (isBanned) return { text: a.deletionPending ? '封号·删除挂起' : '封号', tone: 's1', tip: '上游封号，无法直接恢复', healthy: false };
+    if (isLocked) return { text: a.deletionPending ? '隔离·删除挂起' : '令牌隔离', tone: 's1', tip: '令牌失效，需重新授权', healthy: false };
+    if (a.deletionPending) return { text: '删除挂起', tone: 's1', tip: '正在等待清理完成', healthy: false };
+    if (a.systemDisabled || a.s === 9) return { text: '系统停用', tone: 's4', tip: a.disabledReason || '系统自动停用', healthy: false };
+    if (a.disabled || a.s === 4) return { text: '已停用', tone: 's4', tip: '', healthy: false };
+    if (a.importCooldown || a.s === 7) return { text: '冷却', tone: 's5', tip: '未绑定节点', healthy: false };
+    const lowQ = isAccLowQuota(a);
+    if (lowQ && !a.forceEnabled) return { text: '低额保护', tone: 's6', tip: '余额低于低额保护阈值', healthy: false };
+    if (lowQ && a.forceEnabled) return { text: '强行启用', tone: 's0', tip: '低额保护下人工强行放行', healthy: false };
+    if (a.s === 6) return { text: '节点超时', tone: 's7', tip: '绑定节点测速超时', healthy: false };
+    if (a.s === 2 || hasModelCd) return { text: '限流冷却', tone: 's2', tip: hasModelCd ? `${a.modelCooldowns.length} 个模型限流中，点详情查看恢复时间` : '账号临时限流冷却中', healthy: false };
+    if (a.s === 3) return { text: '执行中', tone: 's3', tip: '', healthy: true };
+    return { text: '正常', tone: 's0', tip: '', healthy: true };
   }
 
   function isAccEstimated(a) {
@@ -457,6 +480,12 @@
             node: a.node_name || '',
             nodeId: a.node_id || null,
             s: sCode,
+            banned: !!a.banned || a.status === 'banned',
+            importCooldown: !!a.import_cooldown || a.status === 'import_cooldown',
+            deletionPending: !!a.deletion_pending,
+            manualDisabled: !!a.manual_disabled,
+            systemDisabled: !!a.system_disabled,
+            disabledReason: a.disabled_reason || '',
             disabled: !!a.disabled,
             forceEnabled: !!a.force_enabled,
             credit: a.credits,
@@ -721,7 +750,7 @@
     const ok = state.accounts.reduce((s, a) => s + a.ok, 0);
     const bad = state.accounts.reduce((s, a) => s + a.bad, 0);
     const req = ok + bad;
-    const available = state.accounts.filter(a => a.s === 0).length;
+    const available = state.accounts.filter(a => accountPillMeta(a).healthy).length;
     const credit = state.accounts.reduce((s, a) => s + (a.credit || 0), 0);
     const bonus = state.accounts.reduce((s, a) => s + (a.bonus || 0), 0);
     const unknown = state.accounts.filter(a => a.credit === null).length;
@@ -3471,10 +3500,11 @@
     const t = totals();
     const list = state.accounts
       .filter(a => {
-        if (state.accFilter === 'issue' && a.s === 0) return false;
-        if (state.accFilter === 'ok' && a.s !== 0) return false;
+        const pm = accountPillMeta(a);
+        if (state.accFilter === 'issue' && pm.healthy) return false;
+        if (state.accFilter === 'ok' && !pm.healthy) return false;
         const q = state.accQuery.trim().toLowerCase();
-        return !q || [a.name, a.node, a.uid, STATES[a.s]].join(' ').toLowerCase().includes(q);
+        return !q || [a.name, a.node, a.uid, pm.text].join(' ').toLowerCase().includes(q);
       })
       .sort((a, b) => state.accDir * (state.accSort === 'credit' ? (a.credit ?? -1) - (b.credit ?? -1) : a.i - b.i));
     const cardsHtml = list.map((a, idx) => {
@@ -3486,7 +3516,7 @@
         <article class="panel spotlight acc-card ${animCls} ${a.s === 4 ? 'is-off' : ''}" data-acc-card="${a.i}" data-status="${a.s}" style="--i:${idx}">
           <div class="acc-head">
             <button type="button" class="acc-name" data-acc-detail="${a.i}"><b class="fade-trunc">${esc(a.name)}</b></button>
-            <span data-acc-pill="${a.i}" style="flex:none">${pill(STATES[a.s], 's' + a.s)}</span>
+            <span data-acc-pill="${a.i}" style="flex:none">${(() => { const pm = accountPillMeta(a); return pill(pm.text, pm.tone, pm.tip); })()}</span>
           </div>
           <div class="acc-counts">
             <span>成功 <b>${a.ok}</b> · 失败 <b class="${a.bad ? 'red' : ''}">${a.bad}</b></span>
@@ -3507,7 +3537,7 @@
           </div>
           <div class="acc-foot">
             <button class="btn btn-sm" data-acc-detail="${a.i}">详情</button>
-            <button type="button" role="switch" aria-checked="${a.s !== 4 && a.s !== 1}" class="switch-ui" data-acc-toggle="${a.i}" aria-label="启用 ${esc(a.name)}"><i></i></button>
+            <button type="button" role="switch" aria-checked="${a.s !== 4 && a.s !== 1 && a.s !== 8 && a.s !== 9}" class="switch-ui" data-acc-toggle="${a.i}" aria-label="启用 ${esc(a.name)}"><i></i></button>
           </div>
         </article>
       `;
@@ -5827,7 +5857,7 @@
       _accUid: a.uid,
       replace,
       avatar: icon('people', 16),
-      pill: pill(STATES[a.s], 's' + a.s),
+      pill: (() => { const pm = accountPillMeta(a); return pill(pm.text, pm.tone, pm.tip); })(),
       foot: `<div style="display:flex;gap:8px;width:100%;justify-content:space-between;flex-wrap:wrap">
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn btn-sm" data-action="refresh-account-credits" data-acc-id="${a.i}">${icon('reset', 13)}校准余额</button>
@@ -5966,7 +5996,7 @@
       <div class="d-card">
         <div class="d-card-head"><span>当前绑定节点</span>${a.ping === null ? pill('超时', 's1') : pill(a.ping + ' ms', a.ping >= 800 ? 's2' : 's0')}</div>
         <div class="kv-row"><span>节点名称</span><b>${esc(a.node || '未绑定')}</b></div>
-        <div class="kv-row"><span>账号状态</span><b>${STATES[a.s]}</b></div>
+        <div class="kv-row"><span>账号状态</span><b>${esc(accountPillMeta(a).text)}</b></div>
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>可选空闲节点（按延迟升序）</span><span class="count-chip">${candidates.length} 可用</span></div>
@@ -6648,7 +6678,7 @@
     const items = [
       ...NAV_GROUPS.flatMap(([g, arr]) => arr.map(([k, n]) => ({ label: n, sub: g, act: () => navTo(k) }))),
       ...getControlPlugins().map(p => ({ label: p.name || p.id, sub: '插件', act: () => navTo('plugin:' + p.id) })),
-      ...state.accounts.map(a => ({ label: `${a.name} (${a.node})`, sub: STATES[a.s], act: () => { navTo('people'); openAccountDrawer(a.i); } })),
+      ...state.accounts.map(a => ({ label: `${a.name} (${a.node})`, sub: accountPillMeta(a).text, act: () => { navTo('people'); openAccountDrawer(a.i); } })),
       ...MODELS.map(m => ({ label: m.name, sub: m.realm, act: () => { navTo('box'); openModelDrawer(m.id, m.realm); } }))
     ].filter(x => !term || (x.label + ' ' + x.sub).toLowerCase().includes(term)).slice(0, 12);
     $('cmdk-list').innerHTML = items.map((x, i) => `<button type="button" class="cmd-item ${i === 0 ? 'active' : ''}" data-cmd-idx="${i}"><span>${esc(x.label)}</span><small>${esc(x.sub)}</small></button>`).join('');
@@ -8886,6 +8916,12 @@
           return {
             i: idx, uid: a.uid, revision: a.revision || 1, name: a.name || a.uid,
             node: a.node_name || '', nodeId: a.node_id || null, s: sCode,
+            banned: !!a.banned || a.status === 'banned',
+            importCooldown: !!a.import_cooldown || a.status === 'import_cooldown',
+            deletionPending: !!a.deletion_pending,
+            manualDisabled: !!a.manual_disabled,
+            systemDisabled: !!a.system_disabled,
+            disabledReason: a.disabled_reason || '',
             disabled: !!a.disabled, forceEnabled: !!a.force_enabled,
             credit: a.credits, bonus: a.today_bonus || 0, ok: a.ok || 0, bad: a.failed || 0,
             time: a.last_seen || '', ping: a.latency_ms, source: a.source || '',

@@ -613,6 +613,10 @@ pub struct ManagedAccount {
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
+    pub manual_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    #[serde(default)]
     pub force_enabled: bool,
     pub revision: u64,
     pub node_id: Option<String>,
@@ -677,6 +681,8 @@ impl ManagedAccount {
             realm,
             status: status.to_string(),
             disabled: status == "disabled",
+            manual_disabled: status == "disabled",
+            disabled_reason: None,
             force_enabled: false,
             revision: 1,
             node_id: None,
@@ -2327,13 +2333,35 @@ impl ControlRuntime {
         } else {
             HashSet::new()
         };
+        let direct_unbound: HashSet<String> = if has_nodes {
+            self.data
+                .accounts
+                .iter()
+                .filter(|a| {
+                    let has_node_proxy = a
+                        .node_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .and_then(|nid| self.resolve_node_proxy(nid))
+                        .is_some();
+                    let has_direct_proxy = a
+                        .proxy_url
+                        .as_deref()
+                        .is_some_and(Self::is_usable_proxy_uri);
+                    !has_node_proxy && !has_direct_proxy
+                })
+                .map(|a| a.uid.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut active_uids = HashSet::with_capacity(self.data.accounts.len());
         let threshold = self.data.settings.threshold;
         for acc in &mut self.data.accounts {
             active_uids.insert(acc.uid.clone());
-            // 冷却到期自动自愈（对齐 Go v3.2.2 Cooldown 墙钟恢复）
+            // 冷却到期自动自愈（对齐 Go v3.2.2 Cooldown 墙钟恢复；未绑节点 import_cooldown 无定时到期）
             if !acc.disabled
-                && (acc.status == "cooldown" || acc.status == "import_cooldown")
+                && acc.status == "cooldown"
                 && acc.cooldown_until.is_some_and(|u| now >= u)
             {
                 acc.status = "healthy".into();
@@ -2350,6 +2378,21 @@ impl ControlRuntime {
             let low_balance = threshold > 0.0
                 && acc.credits_known
                 && acc.credits.is_some_and(|c| c < threshold);
+            // 对齐原版 Go v3.2.2：节点池非空且账号未单独绑定出口节点时，置入无到期时间的 import_cooldown（蓝色「冷却」）
+            if !acc.disabled && !matches!(acc.status.as_str(), "locked" | "banned") {
+                if has_nodes && direct_unbound.contains(&acc.uid) {
+                    if acc.status != "import_cooldown" {
+                        acc.status = "import_cooldown".into();
+                        acc.cooldown_until = None;
+                    }
+                } else if acc.status == "import_cooldown" {
+                    acc.status = if low_balance && !acc.force_enabled {
+                        "low_quota".into()
+                    } else {
+                        "healthy".into()
+                    };
+                }
+            }
             let routing = if acc.disabled {
                 PoolRoutingStatus::Disabled
             } else if acc.status == "locked" || acc.status == "banned" {

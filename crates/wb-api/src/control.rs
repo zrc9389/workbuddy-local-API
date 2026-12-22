@@ -552,6 +552,15 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .take(MAX_ROUTING_CACHE_ROWS)
         .cloned()
         .collect();
+    let pending_deletions: std::collections::HashSet<String> = state
+        .store
+        .get(crate::state::DELETION_JOURNAL_KV_KEY)
+        .ok()
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let accounts = &rt.data.accounts;
     let total_accounts = accounts.len();
     let accounts_json: Vec<Value> = accounts
@@ -599,6 +608,15 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
                     "model_cooldowns".into(),
                     Value::Array(std::mem::take(&mut model_cds)),
                 );
+                let is_manual_dis = acc.disabled && (acc.manual_disabled || acc.disabled_reason.is_none());
+                obj.insert("import_cooldown".into(), json!(acc.status == "import_cooldown"));
+                obj.insert("banned".into(), json!(acc.status == "banned"));
+                obj.insert("deletion_pending".into(), json!(pending_deletions.contains(&acc.uid)));
+                obj.insert("manual_disabled".into(), json!(is_manual_dis));
+                obj.insert("system_disabled".into(), json!(acc.disabled && !is_manual_dis));
+                if let Some(ref dr) = acc.disabled_reason {
+                    obj.insert("disabled_reason".into(), json!(dr));
+                }
             }
             v
         })
@@ -1110,9 +1128,13 @@ async fn update_account(
                 let was = acc.disabled;
                 acc.disabled = disabled;
                 if disabled {
+                    acc.manual_disabled = true;
+                    acc.disabled_reason = None;
                     acc.force_enabled = false;
                     acc.status = "disabled".into();
                 } else {
+                    acc.manual_disabled = false;
+                    acc.disabled_reason = None;
                     if was {
                         reenabled = true;
                     }
@@ -1251,9 +1273,15 @@ async fn bind_account(
             rt.data.accounts[acc_idx].node_id = Some(nid.clone());
             rt.data.accounts[acc_idx].node_name = node_name.clone();
             rt.data.accounts[acc_idx].latency_ms = node_lat;
-            if node_lat.is_none() && rt.data.accounts[acc_idx].status == "healthy" {
+            if node_lat.is_none()
+                && (rt.data.accounts[acc_idx].status == "healthy"
+                    || rt.data.accounts[acc_idx].status == "import_cooldown")
+            {
                 rt.data.accounts[acc_idx].status = "node_timeout".into();
-            } else if node_lat.is_some() && rt.data.accounts[acc_idx].status == "node_timeout" {
+            } else if node_lat.is_some()
+                && (rt.data.accounts[acc_idx].status == "node_timeout"
+                    || rt.data.accounts[acc_idx].status == "import_cooldown")
+            {
                 rt.data.accounts[acc_idx].status = "healthy".into();
             }
             if crate::state::ControlRuntime::is_usable_proxy_uri(&node_uri) {
