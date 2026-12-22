@@ -4785,16 +4785,6 @@
               <pre class="plugin-code">${esc(PLUGIN_MANIFEST_TEMPLATE)}</pre>
             </section>
           </div>
-          <section class="panel plugin-spec-card">
-            <div class="plugin-spec-head"><h3>可申请的宿主能力</h3></div>
-            <div class="plugin-cap-grid">
-              ${PLUGIN_CAP_CATALOG.map(c => `
-                <div class="plugin-cap-row">
-                  <code>${esc(c.id)}</code>
-                  <span>${esc(c.label)}：${esc(c.desc)}</span>
-                </div>`).join('')}
-            </div>
-          </section>
         </div>`;
     }
 

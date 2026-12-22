@@ -1412,10 +1412,6 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .plugin-spec-divider { border-top: 1px solid var(--border); padding-top: 14px; display: grid; gap: 6px; }
 .plugin-spec-divider h4 { font-size: 14px; font-weight: 600; color: var(--ink); }
 .plugin-code { margin: 0; padding: 14px 16px; border-radius: var(--r-md); background: var(--bg); border: 1px solid var(--border); color: var(--ink-2); font: 400 12px/1.65 var(--mono); overflow-x: auto; white-space: pre; }
-.plugin-cap-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 32px; }
-.plugin-cap-row { display: grid; gap: 4px; padding: 12px 0; border-bottom: 1px solid var(--border); min-width: 0; }
-.plugin-cap-row code { font: 500 13px var(--mono); color: var(--ink); }
-.plugin-cap-row span { font-size: 13px; color: var(--muted); line-height: 1.5; }
 .plugin-cap-list-inline { display: flex; flex-wrap: wrap; gap: 6px 12px; font: 400 12px var(--mono); color: var(--ink-2); }
 .plugin-ctrl-shell { display: grid; gap: 16px; }
 .plugin-ctrl-head-meta { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; min-width: 0; }
@@ -1697,7 +1693,7 @@ body.console-locked .canvas { opacity: 0 !important; }
   .page-head { flex-wrap: wrap; gap: 10px; }
   .head-actions { flex-wrap: wrap; width: 100%; }
   .toolbar, .sub-link-bar, .plugin-toolbar { flex-direction: column; align-items: stretch; gap: 10px; }
-  .plugin-cap-grid, .plugin-row { grid-template-columns: 1fr; }
+  .plugin-row { grid-template-columns: 1fr; }
   .plugin-row-ops { justify-content: flex-start; flex-wrap: wrap; }
   .toolbar-right, .search-box { width: 100%; }
 }
