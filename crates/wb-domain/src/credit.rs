@@ -157,7 +157,7 @@ impl CreditState {
         usage_tokens: u64,
         now: DateTime<Utc>,
     ) -> f64 {
-        if !self.credits_known {
+        if !self.credits_known || (has_credit && credit == 0.0) {
             return 0.0;
         }
         let before = self.credits;
@@ -335,6 +335,17 @@ mod tests {
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap()
     }
+    #[test]
+    fn free_request_does_not_consume_a_learned_unit_price() {
+        let mut s = CreditState::default();
+        s.calibrate(100);
+        s.record_credit_spend(2.0, true, 1000, now());
+        assert_eq!(s.record_credit_spend(0.0, true, 500, now()), 0.0);
+        assert_eq!(s.credits, 98);
+        assert_eq!(s.record_credit_spend(0.0, false, 500, now()), 1.0);
+        assert_eq!(s.credits, 97);
+    }
+
     #[test]
     fn unknown_zero_and_formula_are_distinct() {
         let mut s = CreditState::default();

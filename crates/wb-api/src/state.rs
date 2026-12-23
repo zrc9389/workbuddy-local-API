@@ -1403,7 +1403,51 @@ pub struct OAuthLoginSession {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteAttempt {
+    pub attempt_id: u32,
+    pub uid: String,
+    pub account: String,
+    pub node_id: Option<String>,
+    pub node: String,
+    pub started_at: DateTime<Utc>,
+    pub queue_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub status: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouteTrace {
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub attempt_id: u32,
+    #[serde(default)]
+    pub attempts: Vec<RouteAttempt>,
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub upstream_status: Option<u16>,
+    #[serde(default)]
+    pub client_status: Option<u16>,
+}
+
+#[derive(Debug, Default)]
+pub struct LiveRoutes {
+    pub sequence: u64,
+    pub active: HashMap<String, RoutingEvent>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RequestHour {
+    pub requests: u64,
+    pub successes: u64,
+    pub attempts: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingEvent {
+    #[serde(flatten, default)]
+    pub trace: RouteTrace,
     pub time: DateTime<Utc>,
     pub protocol: String,
     pub model: String,
@@ -1412,6 +1456,8 @@ pub struct RoutingEvent {
     pub node_id: Option<String>,
     pub node: String,
     pub ttft_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub status: u16,
     pub active: usize,
     pub qps: f64,
@@ -1479,6 +1525,10 @@ pub struct PersistedRuntime {
     #[serde(default)]
     pub recent_routing_events: VecDeque<RoutingEvent>,
     #[serde(default)]
+    pub request_hours: BTreeMap<i64, RequestHour>,
+    #[serde(default)]
+    pub request_hours_initialized: bool,
+    #[serde(default)]
     pub last_auto_dispatch_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub next_auto_gap_secs: Option<i64>,
@@ -1495,6 +1545,43 @@ pub struct PersistedRuntime {
 }
 
 impl PersistedRuntime {
+    pub(crate) fn record_request(&mut self, ev: &RoutingEvent) {
+        let hour = ev.time.timestamp().div_euclid(3600);
+        self.request_hours_initialized = true;
+        self.request_hours.retain(|h, _| *h > hour - 24 && *h <= hour);
+        let entry = self.request_hours.entry(hour).or_default();
+        entry.requests += 1;
+        entry.successes += u64::from(ev.status < 400);
+        entry.attempts += ev.trace.attempts.len().max(1) as u64;
+    }
+
+    pub(crate) fn seed_request_hours(&mut self, now: DateTime<Utc>) {
+        if self.request_hours_initialized || self.usage_buckets.is_empty() {
+            return;
+        }
+        let current = now.timestamp().div_euclid(3600);
+        for b in &self.usage_buckets {
+            let Some(slot) = b.slot.strip_prefix("h:") else {
+                continue;
+            };
+            let Ok(ts) = chrono::NaiveDateTime::parse_from_str(
+                &format!("{slot}:00:00"),
+                "%Y-%m-%dT%H:%M:%S",
+            ) else {
+                continue;
+            };
+            let h = ts.and_utc().timestamp().div_euclid(3600) - 8;
+            if h <= current - 24 || h > current {
+                continue;
+            }
+            let entry = self.request_hours.entry(h).or_default();
+            entry.requests += b.requests;
+            entry.successes += b.requests.saturating_sub(b.errors);
+            entry.attempts += b.requests;
+        }
+        self.request_hours_initialized = true;
+    }
+
     pub fn default_with_config(app: AppConfig, mobile_port: u16) -> Self {
         let now = Utc::now();
         let auto_endpoint = std::env::var("WB_MOBILE_PUBLIC_URL")
@@ -1553,6 +1640,8 @@ impl PersistedRuntime {
             usage_buckets: Vec::new(),
             credit_snapshots: HashMap::new(),
             recent_routing_events: VecDeque::new(),
+            request_hours: BTreeMap::new(),
+            request_hours_initialized: false,
             last_auto_dispatch_at: None,
             next_auto_gap_secs: None,
             model_costs: HashMap::new(),
@@ -1578,6 +1667,7 @@ pub struct ControlRuntime {
     pub recent_req_timestamps: VecDeque<DateTime<Utc>>,
     pub last_cst_day: NaiveDate,
     pub active_streams: usize,
+    pub routes: LiveRoutes,
     pub log_seq: u64,
     /// 多协议代理内核（mihomo）为 vless/vmess/trojan/ss/hysteria2 节点映射的本地混合代理地址（`node_id -> http://127.0.0.1:<port>`）
     pub local_node_proxies: HashMap<String, String>,
@@ -2535,6 +2625,7 @@ impl ControlRuntime {
         if count_live {
             self.recent_req_timestamps.push_back(ev.time);
             ev.qps = self.current_qps(ev.time);
+            self.data.record_request(&ev);
         }
         self.data.recent_routing_events.push_front(ev);
         while self.data.recent_routing_events.len() > MAX_ROUTING_RECENT {
@@ -3678,6 +3769,7 @@ impl AppState {
                 })
                 .max();
         }
+        persisted.seed_request_hours(now);
         let mut runtime = ControlRuntime {
             data: persisted,
             pool: AccountPool::default(),
@@ -3692,6 +3784,7 @@ impl AppState {
             recent_req_timestamps: VecDeque::new(),
             last_cst_day: init_last_cst_day,
             active_streams: 0,
+            routes: LiveRoutes::default(),
             log_seq,
             local_node_proxies: HashMap::new(),
         };
@@ -4556,6 +4649,7 @@ mod state_tests {
             recent_req_timestamps: VecDeque::new(),
             last_cst_day: cst_date(now),
             active_streams: 0,
+            routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
         };
@@ -4628,6 +4722,7 @@ mod state_tests {
             recent_req_timestamps: VecDeque::new(),
             last_cst_day: cst_date(Utc::now()),
             active_streams: 0,
+            routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
         };
@@ -4987,6 +5082,7 @@ mod state_tests {
             recent_req_timestamps: VecDeque::new(),
             last_cst_day: cst_date(Utc::now()),
             active_streams: 0,
+            routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
         };
@@ -5035,6 +5131,7 @@ mod state_tests {
             recent_req_timestamps: VecDeque::new(),
             last_cst_day: cst_date(Utc::now()),
             active_streams: 0,
+            routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
         };
@@ -5093,6 +5190,7 @@ mod state_tests {
             recent_req_timestamps: VecDeque::new(),
             last_cst_day: cst_date(now),
             active_streams: 0,
+            routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
         };
@@ -5299,6 +5397,7 @@ mod state_tests {
             recent_req_timestamps: VecDeque::new(),
             last_cst_day: cst_date(now),
             active_streams: 0,
+            routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
         };
@@ -5408,6 +5507,7 @@ mod state_tests {
             recent_req_timestamps: VecDeque::new(),
             last_cst_day: chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
             active_streams: 0,
+            routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
         };

@@ -5,7 +5,8 @@
 //! 2. 严格 SemVer 正式版校验（拒绝 draft / prerelease 标签），只匹配同平台架构独立二进制资产；
 //! 3. 仅允许经 `check_release` 校验并缓存的 `UpdateArtifact` 进入安装流程，拒绝客户端任意 URL；
 //! 4. 流式下载（上限 512 MiB）并同步计算 SHA-256，校验失败拒绝落盘；
-//! 5. `.bak` / `.bak.prev` 符号链接防护 + 原子 rename 替换，替换失败自动回滚至原二进制。
+//! 5. `.bak` / `.bak.prev` 符号链接防护 + 原子 rename 替换，替换失败自动回滚至原二进制；
+//! 6. 仅替换单个运行二进制文件，绝不解压或覆写 `data/plugins/`、`data/auths/`、`state.db` 或用户数据目录。
 
 use std::{
     cmp::Ordering,
@@ -549,8 +550,18 @@ pub async fn download_and_install_artifact(
     install_res
 }
 
-/// 原子替换运行二进制：拒绝符号链接/目录备份、轮转 `.bak` -> `.bak.prev`、替换失败自动回滚。
+/// 原子替换运行二进制：拒绝符号链接/目录备份、拒绝触碰 `data/plugins/`、轮转 `.bak` -> `.bak.prev`、替换失败自动回滚。
 pub fn atomic_replace_with_backup(staged_tmp: &Path, executable: &Path) -> Result<(), UpdateError> {
+    let comps: Vec<String> = executable
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    if comps.windows(2).any(|w| w[0] == "data" && w[1] == "plugins") {
+        return Err(UpdateError::new(
+            "protected_path",
+            "refusing to replace a path inside data/plugins",
+        ));
+    }
     let st = fs::symlink_metadata(executable).map_err(|_| {
         UpdateError::new(
             "executable_unavailable",
@@ -1145,6 +1156,44 @@ mod tests {
         assert!(!dir.join("wb-app.bak.prev").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_replace_never_touches_data_plugins_or_vault() {
+        let dir = std::env::temp_dir().join(format!("wb-upd-plug-{}", uuid::Uuid::new_v4()));
+        let bin_dir = dir.join("bin");
+        let plugin_dir = dir.join("data/plugins/demo");
+        let vault_dir = plugin_dir.join("data/vault");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        let exe = bin_dir.join("wb-app");
+        let staged = bin_dir.join("wb-app.tmp");
+        let manifest = plugin_dir.join("plugin.json");
+        let plugin_bin = plugin_dir.join("demo-bin");
+        let cfg = plugin_dir.join("data/config.json");
+        let vault_file = vault_dir.join("original.json");
+        fs::write(&exe, b"host-v1").unwrap();
+        fs::write(&staged, b"host-v2").unwrap();
+        fs::write(&manifest, b"{\"id\":\"demo\"}").unwrap();
+        fs::write(&plugin_bin, b"plugin-bin-bytes").unwrap();
+        fs::write(&cfg, b"{\"k\":\"keep\"}").unwrap();
+        fs::write(&vault_file, b"{\"cred\":\"keep\"}").unwrap();
+
+        atomic_replace_with_backup(&staged, &exe).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"host-v2");
+        assert_eq!(fs::read(&manifest).unwrap(), b"{\"id\":\"demo\"}");
+        assert_eq!(fs::read(&plugin_bin).unwrap(), b"plugin-bin-bytes");
+        assert_eq!(fs::read(&cfg).unwrap(), b"{\"k\":\"keep\"}");
+        assert_eq!(fs::read(&vault_file).unwrap(), b"{\"cred\":\"keep\"}");
+
+        let staged_plug = plugin_dir.join("demo-bin.tmp");
+        fs::write(&staged_plug, b"bad").unwrap();
+        let err = atomic_replace_with_backup(&staged_plug, &plugin_bin).unwrap_err();
+        assert_eq!(err.code, "protected_path");
+        assert_eq!(fs::read(&plugin_bin).unwrap(), b"plugin-bin-bytes");
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

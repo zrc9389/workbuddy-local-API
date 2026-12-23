@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.3-r18';
+  const CLIENT_WEB_REV = '4.0.0-beta.3-r19';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -630,17 +630,7 @@
 
       const routingSrc = snap.routing || ov.routing;
       if (routingSrc) {
-        state.rtActiveCount = Number(routingSrc.active_streams || 0);
-        state.rtQps = Number(routingSrc.qps || 0);
-        if (Array.isArray(routingSrc.recent)) {
-          const freshEvs = filterFreshLiveRoutingEvents(routingSrc.recent, state.rtActiveCount);
-          state.rtFeed = freshEvs.slice(0, MAX_RT_COL_ITEMS).map(formatRoutingRow);
-          syncRoutingEntitiesFromEvents(freshEvs, false);
-        }
-        if (Array.isArray(routingSrc.cached_recent)) {
-          state.rtCache = routingSrc.cached_recent.slice(0, MAX_RT_CACHE_ROWS).map(formatRoutingRow);
-          state.rtCacheSig = state.rtCache.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
-        }
+        applyRoutingSnapshot(routingSrc, false);
       }
 
       if (st.threshold != null && !state.settingsDirty) {
@@ -747,18 +737,27 @@
     const timeStr = cst.toISOString().slice(11, 19);
     const proto = String(ev.protocol || 'OpenAI').toLowerCase().includes('claude') ? 'Claude' : 'OpenAI';
     const isFail = Number(ev.status || 200) >= 400;
-    const isFailover = !!ev.failover_from;
+    const attempts = Array.isArray(ev.attempts) ? ev.attempts : [];
+    const isFailover = !!ev.failover_from || new Set(attempts.map(a => a.uid).filter(Boolean)).size > 1;
     const resolvedAcc = ev.uid ? state.accounts.find(a => a.uid === ev.uid) : null;
     const displayAcc = resolvedAcc?.name || ev.account || ev.uid || '—';
-    const accText = isFailover ? `${ev.failover_from} → ${displayAcc}` : displayAcc;
+    const accText = attempts.length > 1
+      ? attempts.map(a => a.account || a.uid || '—').join(' → ')
+      : (ev.failover_from ? `${ev.failover_from} → ${displayAcc}` : displayAcc);
+    const mapped = ev.client_status && ev.status && ev.status !== ev.client_status;
+    const statusText = mapped && ev.client_status !== 200
+      ? `${ev.status}→${ev.client_status}`
+      : (isFail ? `ERR ${ev.status}` : (isFailover ? '已回退' : '200 OK'));
     return {
+      key: ev.request_id || `${ev.time || ''}|${ev.model || ''}|${ev.uid || ''}|${ev.status || ''}`,
       time: timeStr,
       proto,
       model: ev.model || '—',
       account: accText,
       ttft: (ev.ttft_ms || 0) + 'ms',
-      status: isFail ? `ERR ${ev.status}` : (isFailover ? '已回退' : '200 OK'),
-      tone: isFail ? 's1' : (isFailover ? 's2' : 's0')
+      status: statusText,
+      tone: isFail ? 's1' : (isFailover ? 's2' : 's0'),
+      event: ev
     };
   }
 
@@ -1487,7 +1486,7 @@
   const syncRoutingCache = (events) => {
     if (!Array.isArray(events)) return;
     const rows = events.slice(0, MAX_RT_CACHE_ROWS).map(formatRoutingRow);
-    const sig = rows.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
+    const sig = rows.map(r => `${r.key}:${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
     if (sig === state.rtCacheSig) return;
     state.rtCacheSig = sig;
     state.rtCache = rows;
@@ -1581,8 +1580,65 @@
     accSlots: new Map(),
     modelSlots: new Map(),
     accLastUsed: new Map(),
-    modelLastUsed: new Map()
+    modelLastUsed: new Map(),
+    active: new Map(),
+    sequence: -1,
+    epoch: null
   };
+  function updateRtHiddenCounter() {
+    const el = $('rt-hidden');
+    if (!el) return;
+    const activeVals = [...rtEngine.active.values()];
+    const activeModels = new Set(activeVals.map(ev => ev.model).filter(Boolean));
+    const activeAccounts = new Set(activeVals.map(ev => ev.uid || ev.account).filter(Boolean));
+    const pending = Math.max(0, state.rtActiveCount - rtEngine.active.size);
+    const parts = [];
+    if (pending > 0) parts.push(`等待派发 ${pending}`);
+    if (activeModels.size > MAX_RT_COL_ITEMS) parts.push(`另有 ${activeModels.size - MAX_RT_COL_ITEMS} 个模型`);
+    if (activeAccounts.size > MAX_RT_COL_ITEMS) parts.push(`另有 ${activeAccounts.size - MAX_RT_COL_ITEMS} 个账号`);
+    el.textContent = parts.join(' · ');
+  }
+  function applyRoutingSnapshot(snap, allowStageAnim = true) {
+    if (!snap) return;
+    const epoch = snap.epoch || null;
+    if (epoch && rtEngine.epoch && epoch !== rtEngine.epoch) {
+      rtEngine.sequence = -1;
+      rtEngine.active.clear();
+      clearRtEntityTimers();
+    }
+    const hasSeq = snap.sequence != null;
+    const seq = hasSeq ? Number(snap.sequence) : rtEngine.sequence;
+    if (hasSeq && rtEngine.epoch === epoch && seq < rtEngine.sequence) return;
+    if (epoch) rtEngine.epoch = epoch;
+    if (hasSeq) rtEngine.sequence = seq;
+    state.rtActiveCount = Math.max(0, Number(snap.active_streams || 0));
+    state.rtQps = Number(snap.qps || 0);
+    if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
+    if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
+    if (Array.isArray(snap.active_routes)) {
+      rtEngine.active = new Map(
+        snap.active_routes.filter(e => e && e.request_id).map(e => [e.request_id, e])
+      );
+    }
+    if (Array.isArray(snap.cached_recent)) {
+      syncRoutingCache(snap.cached_recent);
+    }
+    const activeList = [...rtEngine.active.values()];
+    const recentLive = Array.isArray(snap.recent)
+      ? filterFreshLiveRoutingEvents(snap.recent, state.rtActiveCount)
+      : [];
+    const mergedLive = [...activeList, ...recentLive.filter(e => !e.request_id || !rtEngine.active.has(e.request_id))];
+    if (!mergedLive.length && state.rtActiveCount === 0) {
+      clearRoutingStageIfIdle();
+    } else if (activeList.length || state.rtActiveCount === 0 || state.rtFeed.length === 0) {
+      state.rtFeed = mergedLive.slice(0, MAX_RT_COL_ITEMS).map(formatRoutingRow);
+      syncRoutingEntitiesFromEvents(mergedLive, allowStageAnim && state.page === 'overview' && state.ovTab === 'core');
+      syncRoutingIdleState();
+    } else {
+      syncRoutingIdleState();
+    }
+    updateRtHiddenCounter();
+  }
   const routingAccounts = () => state.accounts.filter(a => a.s !== 4);
   const hasLiveRouting = () => state.rtActiveCount > 0 || state.rtFeed.length > 0 || state.rtAccUids.length > 0 || state.rtModelIds.length > 0;
 
@@ -1711,7 +1767,8 @@
     });
   }
 
-  const rtKeySafe = s => String(s || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  // Reversible codepoint encoding keeps dots, underscores, Unicode and realm prefixes distinct.
+  const rtKeySafe = s => Array.from(String(s || ''), c => c.codePointAt(0).toString(16)).join('-');
 
   function ensureRoutingSlot(kind, key) {
     const slotMap = kind === 'acc' ? rtEngine.accSlots : rtEngine.modelSlots;
@@ -1857,6 +1914,11 @@
       usedMap.set(itemKey, performance.now());
     }
 
+    // 阻止退场粒子覆盖刚分配到同一槽位的新活跃卡片
+    listEl.querySelectorAll(`[data-eroding="1"][data-rt-slot="${slotIdx}"]`).forEach(el => {
+      if (typeof cancelDisintegrate === 'function') cancelDisintegrate(el);
+      el.remove();
+    });
     // 空列首个节点入场：先清残留退场幽灵节点，保证严格落在 slot 3 与网关水平同轴
     if (!listEl.querySelector('.rt-node:not([data-eroding="1"])')) {
       listEl.querySelectorAll('.rt-node[data-eroding="1"]').forEach(el => {
@@ -2163,7 +2225,7 @@
 
   function makeStreamRowHtml(r, idx = 0) {
     return `
-      <div class="stream-row" data-tone="${safeTone(r.tone)}" style="transform:translate3d(0,${idx * RT_FEED_PITCH}px,0)">
+      <div class="stream-row clickable" tabindex="0" role="button" data-route-key="${esc(r.key || '')}" title="${esc(r.account)} · 点击查看路由详情" data-tone="${safeTone(r.tone)}" style="transform:translate3d(0,${idx * RT_FEED_PITCH}px,0)">
         <time>${esc(r.time)}</time>
         <span class="stream-proto">${esc(r.proto)}</span>
         <span style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.model)}</span>
@@ -2173,6 +2235,49 @@
       </div>
     `;
   }
+
+  function showRouteDetails(el) {
+    const key = el?.dataset?.routeKey;
+    if (!key) return;
+    const row = state.rtCache.find(r => r.key === key);
+    if (!row || !row.event) return;
+    const ev = row.event;
+    const attempts = Array.isArray(ev.attempts) ? ev.attempts : [];
+    const txt = v => esc(v ?? '—');
+    const ms = v => (v == null || v === '') ? '—' : `${txt(v)} ms`;
+    const cliStatus = ev.client_status === 200 && Number(ev.status) >= 400
+      ? 'HTTP 200（流内失败）'
+      : txt(ev.client_status ?? ev.status);
+    openDrawer('路由详情', `
+      <div class="d-section" style="overflow-wrap:anywhere">
+        <div class="kv-row"><span>模型</span><b>${txt(ev.model)}</b></div>
+        <div class="kv-row"><span>请求 ID</span><b class="mono">${txt(ev.request_id || '—')}</b></div>
+        <div class="kv-row"><span>结果</span><b>${pill(row.status, row.tone)}</b></div>
+        <div class="kv-row"><span>上游 / 对外</span><b>${txt(ev.upstream_status ?? ev.status)} / ${cliStatus}</b></div>
+        <div class="kv-row"><span>首字 / 总耗时</span><b class="mono">${ms(ev.ttft_ms || null)} / ${ms(ev.duration_ms)}</b></div>
+      </div>
+      <div class="d-section">
+        <h3 style="margin-bottom:8px">上游尝试（${attempts.length}）</h3>
+        ${attempts.length
+          ? attempts.map(a => `<div class="d-stat" style="margin-top:8px">
+              <b>#${txt(a.attempt_id)} · ${txt(a.account)} · ${txt(a.status)}</b>
+              <p class="muted">${txt(a.node)} · 出口排队 ${ms(a.queue_ms)} · 耗时 ${ms(a.duration_ms)}</p>
+            </div>`).join('')
+          : '<p class="muted">此记录无逐跳尝试明细</p>'}
+      </div>
+    `);
+  }
+  document.addEventListener('click', e => {
+    const el = e.target.closest?.('[data-route-key]');
+    if (el) showRouteDetails(el);
+  });
+  document.addEventListener('keydown', e => {
+    const el = e.target.closest?.('[data-route-key]');
+    if (el && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      showRouteDetails(el);
+    }
+  });
 
   const renderStreamRows = () => state.rtCache.length
     ? state.rtCache.slice(0, MAX_RT_CACHE_ROWS).map((r, i) => makeStreamRowHtml(r, i)).join('')
@@ -2271,6 +2376,11 @@
 
   function renderRoutingEvent(ev) {
     if (!ev) return;
+    if (ev.sequence != null && Number(ev.sequence) > 0) {
+      const seq = Number(ev.sequence);
+      if (seq <= rtEngine.sequence) return;
+      rtEngine.sequence = seq;
+    }
     state.rtActiveCount = Math.max(0, Number(ev.active || 0));
     state.rtQps = Number(ev.qps || 0);
     if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
@@ -2279,6 +2389,11 @@
     const isRelease = ev.phase === 'release';
     const isDispatch = !isRelease && (ev.phase === 'dispatch' || Number(ev.status || 0) === 0);
     const isAttemptFail = ev.phase === 'attempt_fail';
+    if (ev.request_id) {
+      if (isDispatch) rtEngine.active.set(ev.request_id, ev);
+      else rtEngine.active.delete(ev.request_id);
+    }
+    updateRtHiddenCounter();
     const targetAcc = resolveRoutingAccount(ev);
     const targetModel = resolveRoutingModel(ev.model, ev);
     const accKey = targetAcc.uid || targetAcc.name;
@@ -2295,15 +2410,6 @@
       if (prevModT) { clearTimeout(prevModT); rtEngine.modelIdleTimers.delete(targetModel.id); }
       rtEngine.accInFlight.set(accKey, (rtEngine.accInFlight.get(accKey) || 0) + 1);
       rtEngine.modelInFlight.set(targetModel.id, (rtEngine.modelInFlight.get(targetModel.id) || 0) + 1);
-      // 异常断线兜底：避免极端丢帧时单卡永驻
-      rtEngine.accIdleTimers.set(accKey, setTimeout(() => {
-        rtEngine.accInFlight.delete(accKey);
-        dissolveRoutingEntity('acc', accKey, accColor);
-      }, RT_ENTITY_STALE_SAFETY_MS));
-      rtEngine.modelIdleTimers.set(targetModel.id, setTimeout(() => {
-        rtEngine.modelInFlight.delete(targetModel.id);
-        dissolveRoutingEntity('model', targetModel.id, targetModel.color || '#6b9bd2');
-      }, RT_ENTITY_STALE_SAFETY_MS));
     } else {
       const nextAccCnt = state.rtActiveCount === 0 ? 0 : Math.max(0, (rtEngine.accInFlight.get(accKey) || 1) - 1);
       const nextModCnt = state.rtActiveCount === 0 ? 0 : Math.max(0, (rtEngine.modelInFlight.get(targetModel.id) || 1) - 1);
@@ -2416,27 +2522,8 @@
         onSnapshot: snap => {
           if (!snap) return;
           rtEngine.reconnectAttempts = 0;
-          clearRtEntityTimers();
           setRoutingPillState('实时已连', false);
-          state.rtActiveCount = Number(snap.active_streams || 0);
-          state.rtQps = Number(snap.qps || 0);
-          if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
-          if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
-          if (Array.isArray(snap.cached_recent)) {
-            syncRoutingCache(snap.cached_recent);
-          }
-          if (Array.isArray(snap.recent)) {
-            const liveEvs = filterFreshLiveRoutingEvents(snap.recent, state.rtActiveCount);
-            if (!liveEvs.length && state.rtActiveCount === 0) {
-              clearRoutingStageIfIdle();
-            } else {
-              state.rtFeed = liveEvs.slice(0, MAX_RT_COL_ITEMS).map(formatRoutingRow);
-              syncRoutingEntitiesFromEvents(liveEvs, true);
-              syncRoutingIdleState();
-            }
-          } else {
-            syncRoutingIdleState();
-          }
+          applyRoutingSnapshot(snap, true);
         },
         onRouting: ev => {
           rtEngine.reconnectAttempts = 0;
@@ -2565,6 +2652,7 @@
             <div class="route-metrics-inline">
               <span>并发 <b id="rt-active-num">${state.rtActiveCount}</b></span>
               <span>速率 <b id="rt-qps-num">${state.rtQps}</b> req/s</span>
+              <span class="muted" id="rt-hidden"></span>
             </div>
           </div>
         </div>
@@ -9002,29 +9090,7 @@
         });
       }
       if (ov.routing) {
-        state.rtActiveCount = Number(ov.routing.active_streams || 0);
-        state.rtQps = Number(ov.routing.qps || 0);
-        if ($('rt-active-num')) $('rt-active-num').textContent = state.rtActiveCount;
-        if ($('rt-qps-num')) $('rt-qps-num').textContent = state.rtQps;
-        if (Array.isArray(ov.routing.cached_recent)) {
-          syncRoutingCache(ov.routing.cached_recent);
-        }
-        if (Array.isArray(ov.routing.recent)) {
-          const liveEvs = filterFreshLiveRoutingEvents(ov.routing.recent, state.rtActiveCount);
-          if (!liveEvs.length && state.rtActiveCount === 0) {
-            clearRoutingStageIfIdle();
-          } else if (state.rtActiveCount === 0 || state.rtFeed.length === 0) {
-            if (liveEvs.length) {
-              state.rtFeed = liveEvs.slice(0, MAX_RT_COL_ITEMS).map(formatRoutingRow);
-              syncRoutingEntitiesFromEvents(liveEvs, state.page === 'overview' && state.ovTab === 'core');
-            }
-            syncRoutingIdleState();
-          } else {
-            syncRoutingIdleState();
-          }
-        } else {
-          syncRoutingIdleState();
-        }
+        applyRoutingSnapshot(ov.routing, state.page === 'overview' && state.ovTab === 'core');
       }
 
       // Tasks (always synced every 3s for real-time lighting & rotation)

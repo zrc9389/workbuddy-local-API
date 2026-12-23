@@ -1054,8 +1054,25 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
             out.push(leftover);
         }
         if let Some(instr) = instructions {
-            // Per-request instructions precede the input, including system/developer history.
-            out.insert(0, json!({"role": "system", "content": instr}));
+            // Preserve distinct top-level instructions and leading system/developer prompts;
+            // only deduplicate when the leading message is an exact copy.
+            let duplicate = out.first().is_some_and(|msg| {
+                let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+                if !role.eq_ignore_ascii_case("system") && !role.eq_ignore_ascii_case("developer") {
+                    return false;
+                }
+                match msg.get("content") {
+                    Some(Value::String(s)) => s == &instr,
+                    Some(Value::Array(parts)) if parts.len() == 1 => {
+                        parts[0].get("type").and_then(Value::as_str) == Some("text")
+                            && parts[0].get("text").and_then(Value::as_str) == Some(instr.as_str())
+                    }
+                    _ => false,
+                }
+            });
+            if !duplicate {
+                out.insert(0, json!({"role": "system", "content": instr}));
+            }
         }
         *msgs = out;
     } else if let Some(instr) = instructions {
@@ -1500,6 +1517,39 @@ mod tests {
             convert_responses_request_to_chat(&mut request);
             assert_eq!(request["messages"].as_array().unwrap().len(), 2);
         }
+    }
+
+    #[test]
+    fn responses_preserves_distinct_instructions_and_deduplicates_equal_leading_prompts() {
+        for role in ["system", "developer"] {
+            for content in [
+                json!("use Chinese"),
+                json!([{"type":"input_text","text":"use Chinese"}]),
+            ] {
+                let mut req = json!({"instructions":"use JSON", "messages":[
+                    {"role":role,"content":content}, {"role":"user","content":"hi"}
+                ]});
+                convert_responses_request_to_chat(&mut req);
+                assert_eq!(
+                    req["messages"][0],
+                    json!({"role":"system","content":"use JSON"})
+                );
+                assert_eq!(req["messages"][1]["role"], role);
+                assert!(req["messages"][1]["content"].to_string().contains("use Chinese"));
+                assert_eq!(req["messages"][2]["content"], "hi");
+
+                let mut duplicate = json!({"instructions":"use Chinese", "messages":[
+                    {"role":role,"content":content}, {"role":"user","content":"hi"}
+                ]});
+                convert_responses_request_to_chat(&mut duplicate);
+                assert_eq!(duplicate["messages"].as_array().unwrap().len(), 2);
+                assert_eq!(duplicate["messages"][0]["role"], role);
+            }
+        }
+        let mut user = json!({"instructions":"same","messages":[{"role":"user","content":"same"}]});
+        convert_responses_request_to_chat(&mut user);
+        assert_eq!(user["messages"][0]["role"], "system");
+        assert_eq!(user["messages"][1]["role"], "user");
     }
 
     #[test]

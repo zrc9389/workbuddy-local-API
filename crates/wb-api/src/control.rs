@@ -739,22 +739,7 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         }
     }
     let rt = state.runtime.read();
-    let qps = rt.peek_qps(now);
-    let recent_routes: Vec<_> = rt
-        .data
-        .recent_routing_events
-        .iter()
-        .filter(|e| e.live && (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS)
-        .take(MAX_CACHED_LIVE_ROUTES)
-        .cloned()
-        .collect();
-    let cached_routes: Vec<_> = rt
-        .data
-        .recent_routing_events
-        .iter()
-        .take(MAX_ROUTING_CACHE_ROWS)
-        .cloned()
-        .collect();
+    let routing = routing_snapshot(&rt, now, state.started_at);
     let pending_deletions: std::collections::HashSet<String> = state
         .store
         .get(crate::state::DELETION_JOURNAL_KV_KEY)
@@ -916,8 +901,9 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
     let today_bonus: f64 = accounts.iter().map(|a| a.today_bonus).sum();
     let usage_24h = build_usage_view(&rt.data, "24H");
     let usage_6h = build_usage_view(&rt.data, "6H");
-    let req_24h = usage_24h["req"].as_u64().unwrap_or(0);
-    let ok_24h = usage_24h["ok"].as_u64().unwrap_or(0);
+    let logical = request_stats(&rt.data, now, &usage_24h);
+    let req_24h = logical["req"].as_u64().unwrap_or(0);
+    let ok_24h = logical["ok"].as_u64().unwrap_or(0);
     let cache_points = usage_24h["points"].as_f64().unwrap_or(0.0);
     let (cache_inp_24h, cache_hit_24h) = if !rt.data.usage_buckets.is_empty() {
         (
@@ -973,12 +959,9 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
             "disk_guard_ok": snap.disk_guard_ok,
             "active_streams": rt.active_streams,
         },
-        "routing": {
-            "active_streams": rt.active_streams,
-            "qps": qps,
-            "recent": recent_routes,
-            "cached_recent": cached_routes,
-        },
+        "routing": routing,
+        "request_stats_24h": logical,
+        "attempts_24h": logical["attempts"],
         "usage": {
             "24H": usage_24h,
             "6H": usage_6h
@@ -5164,14 +5147,14 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
             "badge": "开发中",
             "tone": "s5",
             "items": [
+                ["实时路由", "r19 择优移植 PR #1（感谢 @147896vbn）：新增请求级 sequence/epoch 与 active_routes 活动快照（长流中刷新/重连/SSE 积压可原子恢复）、首帧前取消 release 释放、取消 120s 强退并显示 8 槽溢出数量、可逆端口编码消除相近模型 DOM 冲突、槽位粒子防覆盖、最近调用点击展开完整尝试链详情，以及客户端请求与上游尝试分列统计（request_stats_24h）。"],
+                ["BUG 修复", "r19 修复 wb-domain 显式返回 0 积分仍误走历史单价估算的问题，以及 Responses 顶层 instructions 与首条相同 system/developer 重复注入的问题（保留不同指令两者共存）。"],
+                ["插件保护", "r19 在应用内自更新器（updater.rs）加固路径防护并补充回归测试：自更新仅原子替换单个 wb-app 二进制并轮转 .bak，严禁触碰或覆写 data/plugins/、config.json、rclone.conf 与 vault/ 凭证库。"],
                 ["安全", "r18 加固插件与认证边界：tone/badge_tone 白名单防 DOM 注入、公开插件路由防 CRLF/路径穿越、本地插件严格 HTTP 分帧与 16 MiB 上限、整包指纹（跳过顶层 data/）、登录限流可信代理解析（WB_TRUSTED_PROXIES）、logout CSRF、日志与上游错误脱敏、公网订阅总截止时间。"],
                 ["BUG 修复", "r18 修复 Responses 流式序列/工具 ID 稳定性/断流判定/长回复截断/usage 丢失/显式 0 积分、热缓存 4 MiB 配额、切号与出口锁并发一致性、模型目录部分失败误删、可恢复任务 retry_wait、旅行状态机与 403/空响应分类、旧会话流式 BLOB 读取与背压队列。"],
-                ["优化", "r18 清理 wb-egress 遗留 matrix/mihomo/空 feature 与废弃存储接口，新增推理请求脱敏来源日志。"],
-                ["BUG 修复", "修复账号最近活跃（last_seen）永久显示“刚刚”及余额刷新误覆盖问题：改为记录真实时间戳 last_seen_at 并按相对时间展示，未调用账号显示“未调用”。"],
-                ["BUG 修复", "修复账号 24 小时热力图（hourly_24h）跨天累加不滚动的问题：overview 接口严格改为从近 24 小时 usage_buckets 派生。"],
-                ["BUG 修复", "修复临时单节点代理未走内置多协议拨号器（wb_proxy_core::dial_proxy）导致 VLESS/Hysteria2/Trojan 节点报连接失败的问题（r16）。"],
-                ["优化", "新增 web_rev 静态资源版本比对与过期页面自动重载，重构插件控制页布局，并将未绑定出口统一规范为“未绑定”（r15）。"],
-                ["优化", "预发布版开发基线已初始化，延续 V4.0.0-beta.2 的低内存与缓存优先架构。"]
+                ["BUG 修复", "r17 修复账号最近活跃（last_seen）永久显示“刚刚”及余额刷新误覆盖问题（改为真实 last_seen_at 相对时间，未调用显示“未调用”），并将账号 24h 热力图严格改为从近 24 小时 usage_buckets 派生。"],
+                ["BUG 修复", "r16 修复临时单节点代理未走内置多协议拨号器（wb_proxy_core::dial_proxy）导致 VLESS/Hysteria2/Trojan 节点报连接失败的问题；r15 新增 web_rev 过期前端自动重载、重构插件控制页并统一未绑定出口文案。"],
+                ["优化", "r18 清理 wb-egress 遗留 matrix/mihomo/空 feature 与废弃存储接口，新增推理请求脱敏来源日志。"]
             ]
         },
         {
@@ -5350,31 +5333,11 @@ async fn get_routing_recent(State(state): State<Arc<AppState>>, headers: HeaderM
     if let Err(e) = require_session(&state, &headers) {
         return e;
     }
-    let now = Utc::now();
-    let mut rt = state.runtime.write();
-    let qps = rt.current_qps(now);
-    let active_streams = rt.active_streams;
-    let recent: Vec<_> = rt
-        .data
-        .recent_routing_events
-        .iter()
-        .filter(|e| e.live && (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS)
-        .take(MAX_CACHED_LIVE_ROUTES)
-        .cloned()
-        .collect();
-    let cached_recent: Vec<_> = rt
-        .data
-        .recent_routing_events
-        .iter()
-        .take(MAX_ROUTING_CACHE_ROWS)
-        .cloned()
-        .collect();
-    Json(json!({
-        "active_streams": active_streams,
-        "qps": qps,
-        "recent": recent,
-        "cached_recent": cached_recent,
-    }))
+    Json(routing_snapshot(
+        &state.runtime.read(),
+        Utc::now(),
+        state.started_at,
+    ))
     .into_response()
 }
 
@@ -5675,52 +5638,37 @@ async fn routing_events_sse(
     headers: HeaderMap,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, Response> {
     let _sess = require_session(&state, &headers)?;
-    let now = Utc::now();
-    let snapshot_json = {
-        let mut rt = state.runtime.write();
-        let qps = rt.current_qps(now);
-        let active_streams = rt.active_streams;
-        let recent: Vec<_> = rt
-            .data
-            .recent_routing_events
-            .iter()
-            .filter(|e| e.live && (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS)
-            .take(MAX_CACHED_LIVE_ROUTES)
-            .cloned()
-            .collect();
-        let cached_recent: Vec<_> = rt
-            .data
-            .recent_routing_events
-            .iter()
-            .take(MAX_ROUTING_CACHE_ROWS)
-            .cloned()
-            .collect();
-        json!({
-            "active_streams": active_streams,
-            "qps": qps,
-            "recent": recent,
-            "cached_recent": cached_recent,
-        })
-        .to_string()
-    };
+    // Subscribe before taking the snapshot so no event between snapshot and stream is missed;
+    // events <= watermark sequence are skipped, and lag/gap resubscribes + resends a full snapshot.
     let rx = state.routing_tx.subscribe();
-    let shutdown = state.shutdown_notify.clone();
-    let init = stream::once(async move {
-        Ok::<Event, Infallible>(Event::default().event("snapshot").data(snapshot_json))
-    });
-    let updates = stream::unfold((rx, shutdown), |(mut rx, shutdown)| async move {
+    let (sequence, first) = routing_snapshot_event(&state);
+    let init = stream::once(async move { Ok::<Event, Infallible>(first) });
+    let updates = stream::unfold((rx, state, sequence), |(mut rx, state, sequence)| async move {
         loop {
-            tokio::select! {
-                _ = shutdown.notified() => return None,
-                msg = rx.recv() => match msg {
-                    Ok(ev) => {
-                        let data = serde_json::to_string(&ev).unwrap_or_default();
-                        return Some((Ok(Event::default().event("routing").data(data)), (rx, shutdown)));
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            let message = tokio::select! {
+                _ = state.shutdown_notify.notified() => return None,
+                msg = rx.recv() => msg,
+            };
+            let (next, event) = match message {
+                Ok(ev) if ev.trace.sequence > 0 && ev.trace.sequence <= sequence => continue,
+                Ok(ev) if ev.trace.sequence == 0 || ev.trace.sequence == sequence + 1 => {
+                    let next_seq = if ev.trace.sequence > 0 {
+                        ev.trace.sequence
+                    } else {
+                        sequence
+                    };
+                    (
+                        next_seq,
+                        Event::default().event("routing").json_data(&ev).ok()?,
+                    )
                 }
-            }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                _ => {
+                    rx = state.routing_tx.subscribe();
+                    routing_snapshot_event(&state)
+                }
+            };
+            return Some((Ok(event), (rx, state, next)));
         }
     });
     Ok(
@@ -5730,6 +5678,86 @@ async fn routing_events_sse(
                 .text("ping"),
         ),
     )
+}
+
+fn routing_snapshot_event(state: &AppState) -> (u64, Event) {
+    let rt = state.runtime.read();
+    let snap = routing_snapshot(&rt, Utc::now(), state.started_at);
+    (
+        rt.routes.sequence,
+        Event::default().event("snapshot").data(snap.to_string()),
+    )
+}
+
+fn routing_snapshot(
+    rt: &crate::state::ControlRuntime,
+    now: chrono::DateTime<Utc>,
+    epoch: chrono::DateTime<Utc>,
+) -> Value {
+    let mut active: Vec<_> = rt.routes.active.values().collect();
+    active.sort_unstable_by_key(|ev| std::cmp::Reverse(ev.trace.sequence));
+    let recent: Vec<_> = rt
+        .data
+        .recent_routing_events
+        .iter()
+        .filter(|e| e.live && (now - e.time).num_seconds() <= LIVE_ROUTE_TTL_SECS)
+        .take(MAX_CACHED_LIVE_ROUTES)
+        .collect();
+    let cached: Vec<_> = rt
+        .data
+        .recent_routing_events
+        .iter()
+        .take(MAX_ROUTING_CACHE_ROWS)
+        .collect();
+    json!({
+        "epoch": epoch,
+        "sequence": rt.routes.sequence,
+        "active_routes": active,
+        "active_streams": rt.active_streams,
+        "qps": rt.peek_qps(now),
+        "recent": recent,
+        "cached_recent": cached,
+    })
+}
+
+fn request_stats(
+    data: &crate::state::PersistedRuntime,
+    now: chrono::DateTime<Utc>,
+    usage: &Value,
+) -> Value {
+    if !data.request_hours_initialized {
+        return json!({
+            "req": usage["req"],
+            "ok": usage["ok"],
+            "fail": usage["fail"],
+            "attempts": usage["req"],
+            "trend": usage["trend"],
+            "rate_trend": usage["rate_trend"],
+        });
+    }
+    let current = now.timestamp().div_euclid(3600);
+    let mut trend = [0u64; 24];
+    let mut rates = [0.0f64; 24];
+    let (mut ok, mut attempts) = (0u64, 0u64);
+    for (i, slot) in (current - 23..=current).enumerate() {
+        if let Some(hour) = data.request_hours.get(&slot) {
+            trend[i] = hour.requests;
+            ok = ok.saturating_add(hour.successes);
+            attempts = attempts.saturating_add(hour.attempts);
+            if hour.requests > 0 {
+                rates[i] = ((hour.successes as f64 / hour.requests as f64) * 1000.0).round() / 10.0;
+            }
+        }
+    }
+    let req = trend.iter().sum::<u64>();
+    json!({
+        "req": req,
+        "ok": ok,
+        "fail": req.saturating_sub(ok),
+        "attempts": attempts,
+        "trend": trend,
+        "rate_trend": rates,
+    })
 }
 
 #[cfg(test)]

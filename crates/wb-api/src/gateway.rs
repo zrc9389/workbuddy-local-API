@@ -387,6 +387,24 @@ async fn try_switch_failover(
     None
 }
 
+#[derive(Default)]
+struct RouteTracker {
+    request_id: String,
+    current: Option<RoutingEvent>,
+    attempt_start: Option<std::time::Instant>,
+    queue_ms: u64,
+    retired: bool,
+}
+
+impl RouteTracker {
+    fn new(id: &str) -> Self {
+        Self {
+            request_id: id.into(),
+            ..Default::default()
+        }
+    }
+}
+
 struct ActiveStreamGuard {
     state: Arc<AppState>,
     uid: Option<String>,
@@ -394,6 +412,7 @@ struct ActiveStreamGuard {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     _egress_permit: Option<wb_egress::EgressGuardPermit>,
     resolved_proxy: Option<String>,
+    route: RouteTracker,
 }
 
 impl ActiveStreamGuard {
@@ -416,6 +435,24 @@ impl Drop for ActiveStreamGuard {
             if let Some(ref uid) = self.uid {
                 if let Some(acc_rt) = rt.pool.accounts.get_mut(uid) {
                     acc_rt.concurrency = acc_rt.concurrency.saturating_sub(1);
+                }
+            }
+            if !self.route.retired {
+                self.route.retired = true;
+                if let Some(mut ev) = self.route.current.take() {
+                    if ev.phase == "dispatch"
+                        && !ev.trace.request_id.is_empty()
+                        && rt.routes.active.remove(&ev.trace.request_id).is_some()
+                    {
+                        rt.routes.sequence += 1;
+                        ev.trace.sequence = rt.routes.sequence;
+                        ev.time = Utc::now();
+                        ev.phase = "release".into();
+                        ev.status = 0;
+                        ev.active = rt.active_streams;
+                        ev.qps = rt.current_qps(ev.time);
+                        let _ = self.state.routing_tx.send(ev);
+                    }
                 }
             }
         }
@@ -828,6 +865,8 @@ async fn handle_inference(
         trace.set_selection(Some(&acc.uid), acc.node_id.as_deref(), sticky_hit);
     }
 
+    let req_id = format!("wb_{}", Uuid::new_v4().simple());
+
     // 立即建立 RAII ActiveStreamGuard，确保后续 egress_guard.acquire_for().await 被取消时也能回收并发计数
     let mut guard = ActiveStreamGuard {
         state: state.clone(),
@@ -836,13 +875,18 @@ async fn handle_inference(
         _permit: permit,
         _egress_permit: None,
         resolved_proxy: None,
+        route: RouteTracker::new(&req_id),
     };
 
     // Acquire per-egress-key anti-concurrency guard when an account is bound to an exit node.
     if let Some(ref acc) = selected {
         let key = guard.resolve_egress(acc);
+        let q_started = Instant::now();
         match state.egress_guard.acquire_for(&key, &acc.uid).await {
-            Ok(p) => guard._egress_permit = Some(p),
+            Ok(p) => {
+                guard.route.queue_ms = q_started.elapsed().as_millis() as u64;
+                guard._egress_permit = Some(p);
+            }
             Err(_) => {
                 drop(guard);
                 return error_resp(
@@ -854,7 +898,6 @@ async fn handle_inference(
         }
     }
 
-    let req_id = format!("wb_{}", Uuid::new_v4().simple());
     let mut failover_from: Option<String> = None;
 
     let mut resp_headers = HeaderMap::new();
@@ -1000,11 +1043,10 @@ async fn handle_inference(
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = guard.resolved_proxy.clone();
             emit_routing_dispatch(
-                &state,
+                &mut guard,
                 protocol,
                 &canon_model_key,
                 &active_acc,
-                active_count,
                 failover_from.clone(),
             );
             // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
@@ -1107,13 +1149,12 @@ async fn handle_inference(
                                 .await
                                 {
                                     emit_routing_attempt_fail(
-                                        &state,
+                                        &mut guard,
                                         protocol,
                                         &canon_model_key,
                                         &prev_acc,
                                         err_status.unwrap_or(502),
                                         started.elapsed().as_millis().max(1) as u64,
-                                        active_count,
                                         failover_from.clone(),
                                     );
                                     {
@@ -1366,13 +1407,12 @@ async fn handle_inference(
                         .await
                         {
                             emit_routing_attempt_fail(
-                                &state,
+                                &mut guard,
                                 protocol,
                                 &canon_model_key,
                                 &prev_acc,
                                 status_opt.unwrap_or(502),
                                 started.elapsed().as_millis().max(1) as u64,
-                                active_count,
                                 failover_from.clone(),
                             );
                             {
@@ -1427,29 +1467,29 @@ async fn handle_inference(
             }
             let ttft_ms = started.elapsed().as_millis().max(1) as u64;
             let fail_now = Utc::now();
-            let (ev, qps_now) = {
+            let final_status = status_opt.unwrap_or(502);
+            let ev = RoutingEvent {
+                trace: Default::default(),
+                time: fail_now,
+                protocol: protocol.display_name().into(),
+                model: canon_model_key.clone(),
+                uid: active_acc.uid,
+                account: active_acc.name,
+                node_id: active_acc.node_id,
+                node: active_acc.node_name,
+                ttft_ms,
+                duration_ms: Some(ttft_ms),
+                status: final_status,
+                active: 0,
+                qps: 0.0,
+                failover_from,
+                live: true,
+                phase: "result".into(),
+            };
+            let ev = finalize_routing_result(&mut guard, ev, final_status, false, started);
+            {
                 let mut rt = state.runtime.write();
-                let qps_now = rt.current_qps(fail_now);
-                let live_active = rt.active_streams.saturating_sub(1);
-                let ev = RoutingEvent {
-                    time: fail_now,
-                    protocol: protocol.display_name().into(),
-                    model: canon_model_key.clone(),
-                    uid: active_acc.uid,
-                    account: active_acc.name,
-                    node_id: active_acc.node_id,
-                    node: active_acc.node_name,
-                    ttft_ms,
-                    status: status_opt.unwrap_or(502),
-                    active: live_active,
-                    qps: qps_now,
-                    failover_from,
-                    live: true,
-                    phase: "result".into(),
-                };
-                rt.record_routing_event(ev.clone(), true);
-                let final_code = status_opt.unwrap_or(502);
-                let prefix = format!("推理请求失败 · HTTP {final_code} · {}", ev.account);
+                let prefix = format!("推理请求失败 · HTTP {final_status} · {}", ev.account);
                 let err_short = upstream_error_for_log(&err_msg);
                 rt.push_log_throttled(
                     "网关",
@@ -1458,7 +1498,7 @@ async fn handle_inference(
                     "s1",
                     err_short,
                     vec![
-                        ("状态码".into(), final_code.to_string()),
+                        ("状态码".into(), final_status.to_string()),
                         ("账号".into(), ev.account.clone()),
                         ("模型".into(), canon_model_key.clone()),
                     ],
@@ -1466,11 +1506,6 @@ async fn handle_inference(
                     60,
                     fail_now,
                 );
-                (ev, qps_now)
-            };
-            let _ = qps_now;
-            if state.routing_tx.receiver_count() > 0 {
-                let _ = state.routing_tx.send(ev);
             }
             drop(guard);
             let http_code = match status_opt {
@@ -1689,32 +1724,25 @@ async fn handle_inference(
                         &state_bg, &acc.uid, &canon_bg, done_now, st_opt, &err_msg,
                     );
                 }
-                let ev = {
-                    let mut rt = state_bg.runtime.write();
-                    let qps_now = rt.current_qps(done_now);
-                    let live_active = rt.active_streams.saturating_sub(1);
-                    let ev = RoutingEvent {
-                        time: done_now,
-                        protocol: protocol.display_name().into(),
-                        model: canon_bg,
-                        uid: acc.uid,
-                        account: acc.name,
-                        node_id: acc.node_id,
-                        node: acc.node_name,
-                        ttft_ms,
-                        status: st_opt.unwrap_or(502),
-                        active: live_active,
-                        qps: qps_now,
-                        failover_from,
-                        live: true,
-                        phase: "result".into(),
-                    };
-                    rt.record_routing_event(ev.clone(), true);
-                    ev
+                let ev = RoutingEvent {
+                    trace: Default::default(),
+                    time: done_now,
+                    protocol: protocol.display_name().into(),
+                    model: canon_bg,
+                    uid: acc.uid,
+                    account: acc.name,
+                    node_id: acc.node_id,
+                    node: acc.node_name,
+                    ttft_ms,
+                    duration_ms: Some(started.elapsed().as_millis().max(1) as u64),
+                    status: st_opt.unwrap_or(502),
+                    active: 0,
+                    qps: 0.0,
+                    failover_from,
+                    live: true,
+                    phase: "result".into(),
                 };
-                if state_bg.routing_tx.receiver_count() > 0 {
-                    let _ = state_bg.routing_tx.send(ev);
-                }
+                let _ = finalize_routing_result(&mut guard, ev, 200, false, started);
                 drop(guard);
                 drop(ingested);
                 return;
@@ -1746,9 +1774,7 @@ async fn handle_inference(
                 cached_tok,
                 credit_opt,
             );
-            if state_bg.routing_tx.receiver_count() > 0 {
-                let _ = state_bg.routing_tx.send(routing_ev);
-            }
+            let _ = finalize_routing_result(&mut guard, routing_ev, 200, true, started);
             drop(guard);
             drop(ingested);
         });
@@ -1906,11 +1932,10 @@ async fn handle_inference(
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = guard.resolved_proxy.clone();
             emit_routing_dispatch(
-                &state,
+                &mut guard,
                 protocol,
                 &canon_model_key,
                 &active_acc,
-                active_count,
                 failover_from.clone(),
             );
             // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
@@ -2025,13 +2050,12 @@ async fn handle_inference(
                             .await
                             {
                                 emit_routing_attempt_fail(
-                                    &state,
+                                    &mut guard,
                                     protocol,
                                     &canon_model_key,
                                     &prev_acc,
                                     502,
                                     started.elapsed().as_millis().max(1) as u64,
-                                    active_count,
                                     failover_from.clone(),
                                 );
                                 {
@@ -2272,13 +2296,12 @@ async fn handle_inference(
                         .await
                         {
                             emit_routing_attempt_fail(
-                                &state,
+                                &mut guard,
                                 protocol,
                                 &canon_model_key,
                                 &prev_acc,
                                 status_opt.unwrap_or(502),
                                 started.elapsed().as_millis().max(1) as u64,
-                                active_count,
                                 failover_from.clone(),
                             );
                             {
@@ -2354,29 +2377,29 @@ async fn handle_inference(
                 }
                 let ttft_ms = started.elapsed().as_millis().max(1) as u64;
                 let fail_now = Utc::now();
-                let ev = {
+                let final_status = status_opt.unwrap_or(502);
+                let ev = RoutingEvent {
+                    trace: Default::default(),
+                    time: fail_now,
+                    protocol: protocol.display_name().into(),
+                    model: canon_model_key.clone(),
+                    uid: active_acc.uid,
+                    account: active_acc.name,
+                    node_id: active_acc.node_id,
+                    node: active_acc.node_name,
+                    ttft_ms,
+                    duration_ms: Some(ttft_ms),
+                    status: final_status,
+                    active: 0,
+                    qps: 0.0,
+                    failover_from,
+                    live: true,
+                    phase: "result".into(),
+                };
+                let ev = finalize_routing_result(&mut guard, ev, final_status, false, started);
+                {
                     let mut rt = state.runtime.write();
-                    let qps_now = rt.current_qps(fail_now);
-                    let live_active = rt.active_streams.saturating_sub(1);
-                    let ev = RoutingEvent {
-                        time: fail_now,
-                        protocol: protocol.display_name().into(),
-                        model: canon_model_key.clone(),
-                        uid: active_acc.uid,
-                        account: active_acc.name,
-                        node_id: active_acc.node_id,
-                        node: active_acc.node_name,
-                        ttft_ms,
-                        status: status_opt.unwrap_or(502),
-                        active: live_active,
-                        qps: qps_now,
-                        failover_from,
-                        live: true,
-                        phase: "result".into(),
-                    };
-                    rt.record_routing_event(ev.clone(), true);
-                    let final_code = status_opt.unwrap_or(502);
-                    let prefix = format!("推理请求失败 · HTTP {final_code} · {}", ev.account);
+                    let prefix = format!("推理请求失败 · HTTP {final_status} · {}", ev.account);
                     let err_short = upstream_error_for_log(&err_msg);
                     rt.push_log_throttled(
                         "网关",
@@ -2385,7 +2408,7 @@ async fn handle_inference(
                         "s1",
                         err_short,
                         vec![
-                            ("状态码".into(), final_code.to_string()),
+                            ("状态码".into(), final_status.to_string()),
                             ("账号".into(), ev.account.clone()),
                             ("模型".into(), canon_model_key.clone()),
                         ],
@@ -2393,10 +2416,6 @@ async fn handle_inference(
                         60,
                         fail_now,
                     );
-                    ev
-                };
-                if state.routing_tx.receiver_count() > 0 {
-                    let _ = state.routing_tx.send(ev);
                 }
                 drop(guard);
                 let http_code = match status_opt {
@@ -2477,9 +2496,7 @@ async fn handle_inference(
         credit_opt,
     );
 
-    if state.routing_tx.receiver_count() > 0 {
-        let _ = state.routing_tx.send(routing_ev);
-    }
+    let _ = finalize_routing_result(&mut guard, routing_ev, 200, true, started);
 
     let headers = resp_headers;
 
@@ -2939,6 +2956,7 @@ fn record_gateway_success(
     let qps = rt.current_qps(now);
     let live_active = rt.active_streams.saturating_sub(1);
     let ev = RoutingEvent {
+        trace: Default::default(),
         time: Utc::now(),
         protocol: protocol.display_name().into(),
         model: canon_model,
@@ -2947,6 +2965,7 @@ fn record_gateway_success(
         node_id,
         node: node_name,
         ttft_ms,
+        duration_ms: Some(ttft_ms),
         status: 200,
         active: live_active,
         qps,
@@ -2959,22 +2978,38 @@ fn record_gateway_success(
 }
 
 fn emit_routing_dispatch(
-    state: &Arc<AppState>,
+    guard: &mut ActiveStreamGuard,
     protocol: GatewayProtocol,
     canon_model: &str,
     acc: &crate::state::ManagedAccount,
-    _active_count: usize,
     failover_from: Option<String>,
 ) {
-    if state.routing_tx.receiver_count() == 0 {
-        return;
-    }
     let now = Utc::now();
-    let (qps, live_active) = {
-        let mut rt = state.runtime.write();
-        (rt.current_qps(now), rt.active_streams)
-    };
-    let _ = state.routing_tx.send(RoutingEvent {
+    let mut trace = guard
+        .route
+        .current
+        .take()
+        .map(|ev| ev.trace)
+        .unwrap_or_else(|| crate::state::RouteTrace {
+            request_id: guard.route.request_id.clone(),
+            ..Default::default()
+        });
+    trace.attempt_id += 1;
+    trace.upstream_status = None;
+    trace.attempts.push(crate::state::RouteAttempt {
+        attempt_id: trace.attempt_id,
+        uid: acc.uid.clone(),
+        account: acc.name.clone(),
+        node_id: acc.node_id.clone(),
+        node: acc.node_name.clone(),
+        started_at: now,
+        queue_ms: std::mem::take(&mut guard.route.queue_ms),
+        duration_ms: None,
+        status: None,
+    });
+    guard.route.attempt_start = Some(std::time::Instant::now());
+    let mut ev = RoutingEvent {
+        trace,
         time: now,
         protocol: protocol.display_name().into(),
         model: canon_model.to_string(),
@@ -2983,34 +3018,57 @@ fn emit_routing_dispatch(
         node_id: acc.node_id.clone(),
         node: acc.node_name.clone(),
         ttft_ms: 0,
+        duration_ms: None,
         status: 0,
-        active: live_active,
-        qps,
+        active: 0,
+        qps: 0.0,
         failover_from,
         live: true,
         phase: "dispatch".into(),
-    });
+    };
+    let mut rt = guard.state.runtime.write();
+    rt.routes.sequence += 1;
+    ev.trace.sequence = rt.routes.sequence;
+    ev.active = rt.active_streams;
+    ev.qps = rt.current_qps(now);
+    rt.routes
+        .active
+        .insert(ev.trace.request_id.clone(), ev.clone());
+    let _ = guard.state.routing_tx.send(ev.clone());
+    guard.route.current = Some(ev);
 }
 
 fn emit_routing_attempt_fail(
-    state: &Arc<AppState>,
+    guard: &mut ActiveStreamGuard,
     protocol: GatewayProtocol,
     canon_model: &str,
     acc: &crate::state::ManagedAccount,
     status: u16,
     ttft_ms: u64,
-    _active_count: usize,
     failover_from: Option<String>,
 ) {
-    if state.routing_tx.receiver_count() == 0 {
-        return;
-    }
     let now = Utc::now();
-    let (qps, live_active) = {
-        let mut rt = state.runtime.write();
-        (rt.current_qps(now), rt.active_streams)
-    };
-    let _ = state.routing_tx.send(RoutingEvent {
+    let att_dur = guard
+        .route
+        .attempt_start
+        .take()
+        .map(|s| s.elapsed().as_millis().max(1) as u64);
+    let mut trace = guard
+        .route
+        .current
+        .take()
+        .map(|ev| ev.trace)
+        .unwrap_or_else(|| crate::state::RouteTrace {
+            request_id: guard.route.request_id.clone(),
+            ..Default::default()
+        });
+    trace.upstream_status = Some(status);
+    if let Some(last) = trace.attempts.last_mut() {
+        last.duration_ms = att_dur;
+        last.status = Some(status);
+    }
+    let mut ev = RoutingEvent {
+        trace,
         time: now,
         protocol: protocol.display_name().into(),
         model: canon_model.to_string(),
@@ -3019,13 +3077,83 @@ fn emit_routing_attempt_fail(
         node_id: acc.node_id.clone(),
         node: acc.node_name.clone(),
         ttft_ms,
+        duration_ms: att_dur,
         status,
-        active: live_active,
-        qps,
+        active: 0,
+        qps: 0.0,
         failover_from,
         live: true,
         phase: "attempt_fail".into(),
-    });
+    };
+    let mut rt = guard.state.runtime.write();
+    rt.routes.sequence += 1;
+    ev.trace.sequence = rt.routes.sequence;
+    ev.active = rt.active_streams;
+    ev.qps = rt.current_qps(now);
+    rt.routes.active.remove(&ev.trace.request_id);
+    let _ = guard.state.routing_tx.send(ev.clone());
+    guard.route.current = Some(ev);
+}
+
+fn finalize_routing_result(
+    guard: &mut ActiveStreamGuard,
+    mut ev: RoutingEvent,
+    client_status: u16,
+    replace_recent_front: bool,
+    started: std::time::Instant,
+) -> RoutingEvent {
+    guard.route.retired = true;
+    let att_dur = guard
+        .route
+        .attempt_start
+        .take()
+        .map(|s| s.elapsed().as_millis().max(1) as u64);
+    let total_dur = started.elapsed().as_millis().max(1) as u64;
+    if let Some(prev) = guard.route.current.take() {
+        ev.trace = prev.trace;
+    } else if ev.trace.request_id.is_empty() {
+        ev.trace.request_id = guard.route.request_id.clone();
+    }
+    ev.trace.upstream_status = Some(ev.status);
+    ev.trace.client_status = Some(client_status);
+    if let Some(last) = ev.trace.attempts.last_mut() {
+        last.duration_ms = att_dur.or(last.duration_ms);
+        last.status = Some(ev.status);
+    }
+    ev.duration_ms = Some(total_dur);
+    ev.phase = "result".into();
+    let mut rt = guard.state.runtime.write();
+    rt.routes.sequence += 1;
+    ev.trace.sequence = rt.routes.sequence;
+    rt.routes.active.remove(&ev.trace.request_id);
+    ev.active = rt.active_streams.saturating_sub(1);
+    if replace_recent_front {
+        // record_gateway_success already pushed the attempt count (1) and QPS timestamp;
+        // enrich the record with full trace/attempts/sequence and add any extra failover attempts.
+        ev.qps = rt.current_qps(ev.time);
+        let extra_attempts = ev.trace.attempts.len().saturating_sub(1) as u64;
+        if extra_attempts > 0 {
+            let hour = ev.time.timestamp().div_euclid(3600);
+            if let Some(h) = rt.data.request_hours.get_mut(&hour) {
+                h.attempts = h.attempts.saturating_add(extra_attempts);
+            }
+        }
+        if let Some(front) = rt.data.recent_routing_events.front_mut() {
+            if front.uid == ev.uid && front.model == ev.model && front.trace.request_id.is_empty() {
+                *front = ev.clone();
+            }
+        }
+    } else {
+        rt.record_routing_event(ev.clone(), true);
+        ev.qps = rt.current_qps(ev.time);
+        if let Some(front) = rt.data.recent_routing_events.front_mut() {
+            if front.trace.request_id == ev.trace.request_id {
+                front.qps = ev.qps;
+            }
+        }
+    }
+    let _ = guard.state.routing_tx.send(ev.clone());
+    ev
 }
 
 fn emit_routing_release(
@@ -3035,20 +3163,30 @@ fn emit_routing_release(
     acc: &crate::state::ManagedAccount,
     ending: bool,
 ) {
-    if state.routing_tx.receiver_count() == 0 {
-        return;
-    }
     let now = Utc::now();
-    let (qps, live_active) = {
-        let mut rt = state.runtime.write();
-        let active = if ending {
-            rt.active_streams.saturating_sub(1)
-        } else {
-            rt.active_streams
-        };
-        (rt.current_qps(now), active)
+    let mut rt = state.runtime.write();
+    let active = if ending {
+        rt.active_streams.saturating_sub(1)
+    } else {
+        rt.active_streams
     };
+    let req_key = rt
+        .routes
+        .active
+        .iter()
+        .find(|(_, v)| v.uid == acc.uid && v.model == canon_model)
+        .map(|(k, _)| k.clone());
+    let mut trace = crate::state::RouteTrace::default();
+    if let Some(k) = req_key {
+        if let Some(removed) = rt.routes.active.remove(&k) {
+            trace = removed.trace;
+        }
+    }
+    rt.routes.sequence += 1;
+    trace.sequence = rt.routes.sequence;
+    let qps = rt.current_qps(now);
     let _ = state.routing_tx.send(RoutingEvent {
+        trace,
         time: now,
         protocol: protocol.display_name().into(),
         model: canon_model.to_string(),
@@ -3057,8 +3195,9 @@ fn emit_routing_release(
         node_id: acc.node_id.clone(),
         node: acc.node_name.clone(),
         ttft_ms: 0,
+        duration_ms: None,
         status: 0,
-        active: live_active,
+        active,
         qps,
         failover_from: None,
         live: true,
@@ -5476,6 +5615,7 @@ mod tests {
             _permit: None,
             _egress_permit: None,
             resolved_proxy: None,
+            route: RouteTracker::default(),
         };
         let mut a = make();
         let mut b = make();
@@ -6933,5 +7073,119 @@ mod protocol_regression {
                 || text == "[DONE]"
                 || text.contains("\"finish_reason\":\"stop\"")));
         }
+    }
+
+    #[test]
+    fn r19_routing_lifecycle_tracks_active_attempts_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("wb-rt-r19-{}", uuid::Uuid::new_v4()));
+        let state = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        let a1 = crate::state::ManagedAccount::new(
+            "u1".into(),
+            "acc1".into(),
+            wb_domain::account::AccountRealm::CnPersonal,
+            "healthy",
+        );
+        let a2 = crate::state::ManagedAccount::new(
+            "u2".into(),
+            "acc2".into(),
+            wb_domain::account::AccountRealm::CnPersonal,
+            "healthy",
+        );
+        {
+            let mut rt = state.runtime.write();
+            rt.active_streams = 1;
+            rt.data.accounts = vec![a1.clone(), a2.clone()];
+        }
+        let mut guard = ActiveStreamGuard {
+            state: state.clone(),
+            uid: Some("u1".into()),
+            total_bytes: 0,
+            _permit: None,
+            _egress_permit: None,
+            resolved_proxy: None,
+            route: RouteTracker::new("wb_test_1"),
+        };
+        guard.route.queue_ms = 17;
+        // 0 SSE receivers: active_routes must still record the live dispatch.
+        emit_routing_dispatch(&mut guard, GatewayProtocol::Chat, "cn:m1", &a1, None);
+        {
+            let rt = state.runtime.read();
+            assert_eq!(rt.routes.active.len(), 1);
+            assert_eq!(rt.routes.sequence, 1);
+            assert_eq!(rt.routes.active["wb_test_1"].trace.attempts[0].queue_ms, 17);
+        }
+        emit_routing_attempt_fail(&mut guard, GatewayProtocol::Chat, "cn:m1", &a1, 429, 25, None);
+        assert!(state.runtime.read().routes.active.is_empty());
+        assert_eq!(state.runtime.read().routes.sequence, 2);
+
+        emit_routing_dispatch(
+            &mut guard,
+            GatewayProtocol::Chat,
+            "cn:m1",
+            &a2,
+            Some("acc1".into()),
+        );
+        let res_ev = RoutingEvent {
+            trace: Default::default(),
+            time: Utc::now(),
+            protocol: "OpenAI".into(),
+            model: "cn:m1".into(),
+            uid: "u2".into(),
+            account: "acc2".into(),
+            node_id: None,
+            node: "n2".into(),
+            ttft_ms: 40,
+            duration_ms: None,
+            status: 200,
+            active: 0,
+            qps: 0.0,
+            failover_from: Some("acc1".into()),
+            live: true,
+            phase: "result".into(),
+        };
+        let done = finalize_routing_result(&mut guard, res_ev, 200, false, Instant::now());
+        assert_eq!(done.trace.request_id, "wb_test_1");
+        assert_eq!(done.trace.attempts.len(), 2);
+        assert_eq!(done.trace.attempts[0].status, Some(429));
+        assert_eq!(done.trace.attempts[1].status, Some(200));
+        assert_eq!(done.trace.sequence, 4);
+        assert!(state.runtime.read().routes.active.is_empty());
+        let hour = done.time.timestamp().div_euclid(3600);
+        let stat = state.runtime.read().data.request_hours[&hour].clone();
+        assert_eq!(stat.requests, 1);
+        assert_eq!(stat.successes, 1);
+        assert_eq!(stat.attempts, 2);
+        drop(guard);
+        assert_eq!(state.runtime.read().routes.sequence, 4);
+
+        // Cancelled before finish: Drop emits release and removes active route.
+        let mut rx = state.routing_tx.subscribe();
+        {
+            let mut g2 = ActiveStreamGuard {
+                state: state.clone(),
+                uid: Some("u1".into()),
+                total_bytes: 0,
+                _permit: None,
+                _egress_permit: None,
+                resolved_proxy: None,
+                route: RouteTracker::new("wb_test_drop"),
+            };
+            state.runtime.write().active_streams = 1;
+            emit_routing_dispatch(&mut g2, GatewayProtocol::Chat, "cn:m1", &a1, None);
+            assert!(state.runtime.read().routes.active.contains_key("wb_test_drop"));
+        }
+        assert!(!state.runtime.read().routes.active.contains_key("wb_test_drop"));
+        let ev1 = rx.try_recv().unwrap();
+        let ev2 = rx.try_recv().unwrap();
+        assert_eq!(ev1.phase, "dispatch");
+        assert_eq!(ev2.phase, "release");
+        assert!(ev2.trace.sequence > ev1.trace.sequence);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

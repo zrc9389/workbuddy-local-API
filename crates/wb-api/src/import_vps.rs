@@ -697,6 +697,7 @@ pub fn import_vps_snapshot(
                             bucket_events.push((
                                 last_seen,
                                 RoutingEvent {
+                                    trace: Default::default(),
                                     time: last_seen,
                                     protocol: proto.into(),
                                     model: m_name,
@@ -705,6 +706,7 @@ pub fn import_vps_snapshot(
                                     node_id: acc.node_id.clone(),
                                     node: acc.node_name.clone(),
                                     ttft_ms,
+                                    duration_ms: None,
                                     status: if e > 0 && q <= e { 502 } else { 200 },
                                     active: 0,
                                     qps: 0.0,
@@ -900,6 +902,9 @@ pub fn import_vps_snapshot(
         }
         if !usage_buckets.is_empty() {
             rt.data.usage_buckets = usage_buckets;
+            rt.data.request_hours.clear();
+            rt.data.request_hours_initialized = false;
+            rt.data.seed_request_hours(now);
             rt.data.hourly_requests_24h = hourly_24h;
             rt.data.requests_24h = total_req;
             rt.data.success_24h = total_ok;
