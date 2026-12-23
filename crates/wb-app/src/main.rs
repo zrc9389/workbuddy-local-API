@@ -1,4 +1,4 @@
-//! WorkBuddy V4.0.0-beta.3 单二进制服务端入口。
+//! WorkBuddy V4.0.0-beta.4 单二进制服务端入口。
 //! 负责参数解析、存储与凭证初始化、内置纯 Rust 代理内核启动、定时维护调度器及 HTTP / Mobile TLS 监听托管。
 
 use std::{
@@ -25,8 +25,8 @@ const RESTART_EXIT_CODE: u8 = 75;
 #[derive(Debug, Parser)]
 #[command(
     name = "workbuddy",
-    version = "V4.0.0-beta.3",
-    about = "WorkBuddy V4.0.0-beta.3 single-binary VPS backend"
+    version = "V4.0.0-beta.4",
+    about = "WorkBuddy V4.0.0-beta.4 single-binary VPS backend"
 )]
 struct Cli {
     /// Path to optional JSON config file.
@@ -1427,7 +1427,7 @@ async fn async_main() -> ExitCode {
         listen = %local_http,
         data_dir = %cli.data_dir.display(),
         web_dir = ?cli.web_dir,
-        "WorkBuddy V4.0.0-beta.3 HTTP control & inference server started"
+        "WorkBuddy V4.0.0-beta.4 HTTP control & inference server started"
     );
     {
         let st_plug = state.clone();
@@ -1448,7 +1448,7 @@ async fn async_main() -> ExitCode {
                 info!(
                     mobile_listen = %bound,
                     spki_sha256 = %state.mobile_tls.spki_base64url(),
-                    "WorkBuddy V4.0.0-beta.3 Mobile TLS 1.3 (WBS2 P-256 SPAKE2) server started"
+                    "WorkBuddy V4.0.0-beta.4 Mobile TLS 1.3 (WBS2 P-256 SPAKE2) server started"
                 );
                 let mobile_router = build_mobile_router(state.clone())
                     .into_make_service_with_connect_info::<MobilePeerAddr>();
@@ -1501,7 +1501,7 @@ async fn async_main() -> ExitCode {
     state.plugins.stop_all();
     state.temp_proxies.revoke_all();
     let _ = state.persist_runtime();
-    info!("WorkBuddy V4.0.0-beta.3 graceful shutdown complete");
+    info!("WorkBuddy V4.0.0-beta.4 graceful shutdown complete");
 
     if state.restart_requested.load(Ordering::Relaxed) {
         // 无 systemd 托管时默认使用 Unix exec 原地替换进程镜像，保证“更新并重启”真实恢复在线；
