@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -44,9 +44,18 @@ pub struct SqliteWalStore {
     path: PathBuf,
     reader: Mutex<Connection>,
     write_lock: Arc<Mutex<()>>,
-    writer: mpsc::Sender<WriteJob>,
+    writer: mpsc::SyncSender<WriteJob>,
     revision: Arc<AtomicU64>,
 }
+
+const WRITE_QUEUE_CAPACITY: usize = 64;
+const MAX_RETAINED_LOG_ROWS: i64 = 1000;
+const MAX_RETAINED_LOG_BYTES: i64 = 16 * 1024 * 1024;
+
+fn invalid_data(message: impl Into<String>) -> StorageError {
+    StorageError::Io(io::Error::new(io::ErrorKind::InvalidData, message.into()))
+}
+
 impl SqliteWalStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
@@ -61,7 +70,7 @@ impl SqliteWalStore {
             conn.query_row("SELECT COALESCE(MAX(revision),0) FROM revisions", [], |r| {
                 r.get::<_, i64>(0)
             })? as u64;
-        let (tx, rx) = mpsc::channel::<WriteJob>();
+        let (tx, rx) = mpsc::sync_channel::<WriteJob>(WRITE_QUEUE_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
         let thread_path = path.clone();
         let write_lock = Arc::new(Mutex::new(()));
@@ -132,31 +141,122 @@ impl SqliteWalStore {
             revision: rev_atomic,
         })
     }
-    /// 按 key 前缀列出 `kv` 表中的匹配记录（复用只读连接，用于定期清理过期 `conv/*` 等）。
-    pub fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let upper = prefix_upper_bound(prefix);
+    /// Return a value only when its serialized size is within `max_len`.
+    /// Oversized BLOBs are rejected by SQLite before materializing their bytes.
+    pub fn get_bounded(&self, key: &str, max_len: usize) -> Result<Option<Vec<u8>>> {
         let c = self.reader.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        if let Some(hi) = upper {
-            let mut stmt = c.prepare("SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2")?;
-            let rows = stmt.query_map(params![prefix, hi], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            for row in rows {
-                let item: (String, Vec<u8>) = row?;
-                if item.0.starts_with(prefix) {
-                    out.push(item);
-                }
+        let max_len = i64::try_from(max_len).unwrap_or(i64::MAX);
+        let row: Option<Option<Vec<u8>>> = c
+            .query_row(
+                "SELECT CASE WHEN length(value) <= ?2 THEN value ELSE NULL END
+                 FROM kv WHERE key = ?1",
+                params![key, max_len],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some(Some(bytes)) => Ok(Some(bytes)),
+            Some(None) => Err(invalid_data(format!(
+                "stored value for {key} exceeds {max_len} bytes"
+            ))),
+        }
+    }
+
+    /// Return the byte length of a stored value without loading its contents.
+    pub fn value_len(&self, key: &str) -> Result<Option<usize>> {
+        let c = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let len: Option<i64> = c
+            .query_row(
+                "SELECT length(value) FROM kv WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        len.map(|n| {
+            usize::try_from(n).map_err(|_| invalid_data(format!("invalid value length for {key}")))
+        })
+        .transpose()
+    }
+
+    /// Stream a value through a bounded 64 KiB reader while retaining a stable
+    /// SQLite snapshot. The callback receives the exact BLOB length so callers
+    /// can choose whether small values also need a cache copy.
+    pub fn read_value_with<T, F>(&self, key: &str, max_len: usize, parse: F) -> Result<Option<T>>
+    where
+        F: FnOnce(&mut dyn Read, usize) -> Result<T>,
+    {
+        let conn = Connection::open(&self.path)?;
+        configure(&conn)?;
+        conn.execute_batch("BEGIN DEFERRED;")?;
+        let result = (|| -> Result<Option<T>> {
+            let row: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT rowid, length(value) FROM kv WHERE key = ?1",
+                    params![key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((rowid, raw_len)) = row else {
+                return Ok(None);
+            };
+            let len = usize::try_from(raw_len)
+                .map_err(|_| invalid_data(format!("invalid value length for {key}")))?;
+            if len > max_len {
+                return Err(invalid_data(format!(
+                    "stored value for {key} exceeds {max_len} bytes"
+                )));
             }
-        } else {
-            let mut stmt = c.prepare("SELECT key, value FROM kv WHERE key >= ?1")?;
-            let rows = stmt.query_map(params![prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            for row in rows {
-                let item: (String, Vec<u8>) = row?;
-                if item.0.starts_with(prefix) {
-                    out.push(item);
-                }
+            let blob = conn.blob_open(rusqlite::MAIN_DB, "kv", "value", rowid, true)?;
+            let mut reader = BufReader::with_capacity(64 * 1024, blob);
+            parse(&mut reader, len).map(Some)
+        })();
+        let _ = conn.execute_batch("ROLLBACK;");
+        result
+    }
+    /// 分页读取区间 (after, end) 内各记录的最后 64 字节。仅用于 BLOB 尾部元数据。
+    /// 采用主键游标，前一页的过期记录被删除也不会使下一页漏项。
+    pub fn value_tails_page(&self, after: &str, end: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let c = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = {
+            let mut stmt = c.prepare(
+                "SELECT key, rowid, length(value) FROM kv
+                 WHERE key > ?1 AND key < ?2 ORDER BY key LIMIT 128",
+            )?;
+            let rows = stmt.query_map(params![after, end], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (key, rowid, len) in rows {
+            let take = len.clamp(0, 64) as usize;
+            let mut tail = vec![0u8; take];
+            if take > 0 {
+                let blob = c.blob_open(rusqlite::MAIN_DB, "kv", "value", rowid, true)?;
+                blob.read_at_exact(&mut tail, len as usize - take)?;
             }
+            out.push((key, tail));
         }
         Ok(out)
+    }
+    /// 已序列化的大快照直接移交写线程，避免排队时复制整个 BLOB。
+    pub fn put_owned(&self, key: &str, value: Vec<u8>) -> Result<u64> {
+        let (tx, rx) = mpsc::channel();
+        self.writer
+            .send(WriteJob {
+                key: key.into(),
+                value: Some(value),
+                reply: tx,
+            })
+            .map_err(|_| StorageError::WriterStopped)?;
+        let rev = rx.recv().map_err(|_| StorageError::WriterStopped)??;
+        self.revision.fetch_max(rev, Ordering::SeqCst);
+        Ok(rev)
     }
     /// 非阻塞温和 WAL 检查点（不阻塞并发读写）。
     pub fn checkpoint_passive(&self) -> Result<()> {
@@ -243,8 +343,10 @@ impl SqliteWalStore {
                 "DELETE FROM usage_buckets WHERE last_seen < ?1",
                 params![cut24],
             )?;
-            r.ops_deleted =
-                conn.execute("DELETE FROM ops_logs WHERE created_at < ?1", params![cut_logs])?;
+            r.ops_deleted = conn.execute(
+                "DELETE FROM ops_logs WHERE created_at < ?1",
+                params![cut_logs],
+            )?;
             r.req_deleted = conn.execute(
                 "DELETE FROM req_error_logs WHERE created_at < ?1",
                 params![cut_logs],
@@ -301,18 +403,6 @@ fn configure(c: &Connection) -> rusqlite::Result<()> {
         "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=4194304;",
     )
 }
-fn prefix_upper_bound(prefix: &str) -> Option<String> {
-    let mut bytes = prefix.as_bytes().to_vec();
-    while let Some(last) = bytes.pop() {
-        if last < 0xFF {
-            bytes.push(last + 1);
-            if let Ok(s) = String::from_utf8(bytes.clone()) {
-                return Some(s);
-            }
-        }
-    }
-    None
-}
 fn create_schema(c: &Connection) -> rusqlite::Result<()> {
     for table in SqliteWalStore::tables() {
         let sql=match *table{"revisions"=>"CREATE TABLE IF NOT EXISTS revisions(revision INTEGER PRIMARY KEY, created_at INTEGER NOT NULL)".to_owned(),"credit_daily_snapshots"=>"CREATE TABLE IF NOT EXISTS credit_daily_snapshots(uid TEXT NOT NULL, day TEXT NOT NULL, credits INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(uid,day))".to_owned(), "usage_buckets"=>"CREATE TABLE IF NOT EXISTS usage_buckets(id INTEGER PRIMARY KEY, last_seen INTEGER NOT NULL, bytes BLOB NOT NULL)".to_owned(), "ops_logs"=>"CREATE TABLE IF NOT EXISTS ops_logs(id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, bytes BLOB NOT NULL)".to_owned(), "req_error_logs"=>"CREATE TABLE IF NOT EXISTS req_error_logs(id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, bytes BLOB NOT NULL)".to_owned(), "maintenance_status"=>"CREATE TABLE IF NOT EXISTS maintenance_status(id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, bytes BLOB NOT NULL)".to_owned(), "daily_history"=>"CREATE TABLE IF NOT EXISTS daily_history(id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, bytes BLOB NOT NULL)".to_owned(), "maintenance_cooldown"=>"CREATE TABLE IF NOT EXISTS maintenance_cooldown(id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, bytes BLOB NOT NULL)".to_owned(), _=>format!("CREATE TABLE IF NOT EXISTS {table}(id INTEGER PRIMARY KEY, bytes BLOB NOT NULL)")};
@@ -332,19 +422,34 @@ fn trim_logs(c: &Connection, r: &mut RetentionReport) -> rusqlite::Result<()> {
                 [],
                 |x| Ok((x.get(0)?, x.get(1)?)),
             )?;
-            if n <= 1000 && bytes <= 16 * 1024 * 1024 {
+            if n <= MAX_RETAINED_LOG_ROWS && bytes <= MAX_RETAINED_LOG_BYTES {
                 break;
             }
-            let id: Option<i64> = c
-                .query_row(
-                    &format!("SELECT id FROM {table} ORDER BY created_at ASC,id ASC LIMIT 1"),
-                    [],
-                    |x| x.get(0),
-                )
-                .optional()?;
-            let Some(id) = id else { break };
-            c.execute(&format!("DELETE FROM {table} WHERE id=?1"), params![id])?;
-            r.hard_cap_deleted += 1;
+            // Delete every prefix row whose remaining suffix still violates either cap.
+            // One window scan avoids O(n^2) repeated COUNT/SUM passes on a large backlog.
+            let sql = format!(
+                "DELETE FROM {table} WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id,
+                            COUNT(*) OVER (
+                                ORDER BY created_at ASC, id ASC
+                                ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+                            ) AS remaining_count,
+                            COALESCE(SUM(length(bytes)) OVER (
+                                ORDER BY created_at ASC, id ASC
+                                ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+                            ), 0) AS remaining_bytes
+                        FROM {table}
+                    )
+                    WHERE remaining_count > ?1 OR remaining_bytes > ?2
+                )"
+            );
+            let deleted =
+                c.execute(&sql, params![MAX_RETAINED_LOG_ROWS, MAX_RETAINED_LOG_BYTES])?;
+            r.hard_cap_deleted += deleted;
+            if deleted == 0 {
+                break;
+            }
         }
     }
     Ok(())
@@ -360,17 +465,7 @@ impl Repository for SqliteWalStore {
         )
     }
     fn put(&self, key: &str, value: &[u8]) -> Result<u64> {
-        let (tx, rx) = mpsc::channel();
-        self.writer
-            .send(WriteJob {
-                key: key.into(),
-                value: Some(value.to_vec()),
-                reply: tx,
-            })
-            .map_err(|_| StorageError::WriterStopped)?;
-        let rev = rx.recv().map_err(|_| StorageError::WriterStopped)??;
-        self.revision.fetch_max(rev, Ordering::SeqCst);
-        Ok(rev)
+        self.put_owned(key, value.to_vec())
     }
     fn delete(&self, key: &str) -> Result<()> {
         let (tx, rx) = mpsc::channel();
@@ -548,18 +643,7 @@ impl CredentialFileStore {
             else {
                 continue;
             };
-            let stamp = stem
-                .rsplit_once('-')
-                .and_then(|(left, last)| {
-                    last.parse::<i64>().ok().or_else(|| {
-                        if last.len() == 8 && last.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            left.rsplit_once('-').and_then(|(_, ts)| ts.parse::<i64>().ok())
-                        } else {
-                            None
-                        }
-                    })
-                });
-            let Some(stamp) = stamp else {
+            let Some(stamp) = quarantine_timestamp(stem) else {
                 continue;
             };
             if now.timestamp() >= stamp.saturating_add(7 * 24 * 3600) {
@@ -569,6 +653,21 @@ impl CredentialFileStore {
         }
         Ok(n)
     }
+}
+
+fn quarantine_timestamp(stem: &str) -> Option<i64> {
+    let (left, last) = stem.rsplit_once('-')?;
+    // Collision names are `workbuddy-{uid}-{timestamp}-{8 hex}.json`. Check
+    // that shape first because an all-digit random suffix would otherwise be
+    // parsed as an epoch timestamp and pruned immediately.
+    if last.len() == 8
+        && last.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some((_, timestamp)) = left.rsplit_once('-')
+        && let Ok(timestamp) = timestamp.parse::<i64>()
+    {
+        return Some(timestamp);
+    }
+    last.parse::<i64>().ok()
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MigrationReport {
@@ -639,6 +738,89 @@ mod tests {
         }
     }
     #[test]
+    fn bounded_write_queue_applies_backpressure_without_losing_jobs() {
+        let p = temp("wal-queue");
+        let s = Arc::new(SqliteWalStore::open(&p).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(WRITE_QUEUE_CAPACITY * 2));
+        let mut hs = Vec::new();
+        for i in 0..WRITE_QUEUE_CAPACITY * 2 {
+            let s = s.clone();
+            let barrier = barrier.clone();
+            hs.push(thread::spawn(move || {
+                barrier.wait();
+                s.put_owned(&format!("queued/{i}"), vec![i as u8; 1024])
+                    .unwrap();
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(s.revision().unwrap(), (WRITE_QUEUE_CAPACITY * 2) as u64);
+        assert_eq!(s.get("queued/0").unwrap().unwrap().len(), 1024);
+        drop(s);
+        let _ = fs::remove_file(&p);
+        for suffix in ["db-wal", "db-shm"] {
+            let _ = fs::remove_file(p.with_extension(suffix));
+        }
+    }
+    #[test]
+    fn value_tail_page_reads_suffix_without_returning_the_large_prefix() {
+        let p = temp("blob-tail");
+        let s = SqliteWalStore::open(&p).unwrap();
+        let mut value = vec![b'x'; 2 * 1024 * 1024];
+        let suffix = br#","expires_at":"2030-01-01T00:00:00Z"}"#;
+        let keep = 64 - suffix.len();
+        value.extend_from_slice(&vec![b' '; keep]);
+        value.extend_from_slice(suffix);
+        s.put("conv/large", &value).unwrap();
+        s.put("conv/short", b"{}").unwrap();
+        let page = s.value_tails_page("conv/", "conv0").unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].1.len(), 64);
+        assert!(page[0].1.ends_with(suffix));
+        assert_eq!(page[1], ("conv/short".into(), b"{}".to_vec()));
+        drop(s);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", p.display()));
+        }
+    }
+    #[test]
+    fn bounded_value_reads_reject_oversized_blobs_before_invoking_parser() {
+        let p = temp("bounded-read");
+        let s = SqliteWalStore::open(&p).unwrap();
+        s.put("conv/limited", br#"{"n":42}"#).unwrap();
+        assert_eq!(s.value_len("conv/limited").unwrap(), Some(8));
+        assert_eq!(
+            s.get_bounded("conv/limited", 8).unwrap().unwrap(),
+            br#"{"n":42}"#
+        );
+        let parsed: serde_json::Value = s
+            .read_value_with("conv/limited", 8, |reader, len| {
+                assert_eq!(len, 8);
+                let mut raw = String::new();
+                reader.read_to_string(&mut raw)?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed["n"], 42);
+        assert!(s.get_bounded("conv/limited", 7).is_err());
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let result = s.read_value_with::<(), _>("conv/limited", 7, |_, _| {
+            called.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(StorageError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        drop(s);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", p.display()));
+        }
+    }
+
+    #[test]
     fn credentials_are_atomic_and_quarantine_prunable() {
         let root = temp("cred");
         let c = CredentialFileStore::new(&root).unwrap();
@@ -651,8 +833,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(c.load("u1").unwrap().unwrap().uid, "u1");
-        c.quarantine("u1", Utc::now() - Duration::days(8)).unwrap();
-        assert_eq!(c.prune_quarantine(Utc::now()).unwrap(), 1);
+        let now = Utc::now();
+        c.quarantine("u1", now - Duration::days(8)).unwrap();
+        assert_eq!(c.prune_quarantine(now).unwrap(), 1);
+        let collision = root
+            .join("deleted-accounts")
+            .join(format!("workbuddy-u2-{}-12345678.json", now.timestamp()));
+        fs::write(&collision, b"quarantine-copy").unwrap();
+        assert_eq!(c.prune_quarantine(now).unwrap(), 0);
+        assert!(collision.exists());
+        assert_eq!(c.prune_quarantine(now + Duration::days(8)).unwrap(), 1);
+        assert!(!collision.exists());
         c.save(&Credential {
             uid: "u2".into(),
             access_token: "old".into(),
@@ -770,7 +961,45 @@ mod tests {
         }
     }
     #[test]
-    fn revisions_prune_keeps_monotonic_revision_and_prefix_list_works() {
+    fn retained_logs_trim_large_backlog_to_byte_cap() {
+        let db = temp("log-cap-bytes");
+        let store = SqliteWalStore::open(&db).unwrap();
+        let now = Utc::now().timestamp();
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            let payload = vec![0x5au8; 20 * 1024];
+            for i in 0..1500 {
+                conn.execute(
+                    "INSERT INTO ops_logs(created_at,bytes) VALUES(?1,?2)",
+                    params![now + i, payload],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT;").unwrap();
+        }
+        store
+            .append_retained_record("ops_logs", now + 1501, &[1])
+            .unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let (count, bytes): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(length(bytes)), 0) FROM ops_logs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 820);
+        assert!(bytes <= MAX_RETAINED_LOG_BYTES);
+        drop(conn);
+        drop(store);
+        let _ = fs::remove_file(&db);
+        for suffix in ["db-wal", "db-shm"] {
+            let _ = fs::remove_file(db.with_extension(suffix));
+        }
+    }
+    #[test]
+    fn revisions_prune_keeps_monotonic_revision() {
         let db = temp("rev-prune");
         let store = SqliteWalStore::open(&db).unwrap();
         for i in 0..10 {
@@ -778,8 +1007,6 @@ mod tests {
         }
         store.put("other/keep", b"x").unwrap();
         assert_eq!(store.revision().unwrap(), 11);
-        let listed = store.list_prefix("conv/").unwrap();
-        assert_eq!(listed.len(), 10);
         store.retain(Utc::now()).unwrap();
         store.checkpoint_passive().unwrap();
         let conn = Connection::open(&db).unwrap();

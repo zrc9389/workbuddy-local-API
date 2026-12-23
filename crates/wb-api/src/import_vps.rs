@@ -89,7 +89,8 @@ pub fn import_vps_snapshot(
     }
 
     // 2.5 Pre-load deleted-accounts-blacklist.json before building/saving any credentials
-    let mut preloaded_blacklist: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut preloaded_blacklist: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     if let Ok(bytes) = fs::read(var.join("deleted-accounts-blacklist.json")) {
         if let Ok(bl) = serde_json::from_slice::<Value>(&bytes) {
             if let Some(arr) = bl.get("accounts").and_then(Value::as_array) {
@@ -111,17 +112,30 @@ pub fn import_vps_snapshot(
     let meta_canonical = fs::canonicalize(&meta_dir).ok();
     if let Some(providers) = meta_json.get("providers").and_then(Value::as_array) {
         for p in providers {
-            let Some(pid) = p.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            let Some(pid) = p
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
             };
-            let Some(rel) = p.get("file").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            let Some(rel) = p
+                .get("file")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
             };
             let rel_path = Path::new(rel);
             if rel_path.is_absolute()
-                || rel_path
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+                || rel_path.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
             {
                 continue;
             }
@@ -146,9 +160,13 @@ pub fn import_vps_snapshot(
             if let Ok(parsed) = wb_egress::parse_subscription(pid, &raw_text) {
                 for spec in parsed.nodes {
                     let clean = clean_node_name(&spec.name);
-                    uri_by_prov_raw.insert((pid.to_string(), spec.name.clone()), spec.endpoint.clone());
-                    uri_by_prov_clean.insert((pid.to_string(), clean.clone()), spec.endpoint.clone());
-                    uri_by_raw.entry(spec.name).or_insert_with(|| spec.endpoint.clone());
+                    uri_by_prov_raw
+                        .insert((pid.to_string(), spec.name.clone()), spec.endpoint.clone());
+                    uri_by_prov_clean
+                        .insert((pid.to_string(), clean.clone()), spec.endpoint.clone());
+                    uri_by_raw
+                        .entry(spec.name)
+                        .or_insert_with(|| spec.endpoint.clone());
                     uri_by_clean.entry(clean).or_insert(spec.endpoint);
                 }
             }
@@ -175,10 +193,7 @@ pub fn import_vps_snapshot(
                 .and_then(Value::as_str)
                 .unwrap_or("direct")
                 .to_ascii_lowercase();
-            let provider = n
-                .get("provider")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let provider = n.get("provider").and_then(Value::as_str).map(str::to_owned);
             if let Some(ref pid) = provider {
                 *node_count_by_sub.entry(pid.clone()).or_insert(0) += 1;
             }
@@ -187,10 +202,7 @@ pub fn import_vps_snapshot(
             let mut latest_latency = None;
             let mut latest_time = None;
             let mut last_ok = true;
-            if let Some(entries) = hist_map
-                .and_then(|m| m.get(id))
-                .and_then(Value::as_array)
-            {
+            if let Some(entries) = hist_map.and_then(|m| m.get(id)).and_then(Value::as_array) {
                 for h in entries {
                     let delay = h.get("delay").and_then(Value::as_u64).unwrap_or(0);
                     let st = h.get("status").and_then(Value::as_str).unwrap_or("ok");
@@ -280,7 +292,11 @@ pub fn import_vps_snapshot(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id)
                 .to_string();
-            let url = p.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            let url = p
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let updated_at = p
                 .get("last_refresh_at")
                 .or_else(|| p.get("updated_at"))
@@ -314,10 +330,14 @@ pub fn import_vps_snapshot(
 
         for path in auth_paths {
             let Ok(bytes) = fs::read(&path) else { continue };
-            let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { continue };
+            let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
             let account = &doc["account"];
             let auth = &doc["auth"];
-            let Some(uid) = account["uid"].as_str() else { continue };
+            let Some(uid) = account["uid"].as_str() else {
+                continue;
+            };
             if wb_domain::account::validate_uid(uid).is_err() || preloaded_blacklist.contains(uid) {
                 continue;
             }
@@ -354,10 +374,7 @@ pub fn import_vps_snapshot(
             let src = &state_json["accounts"][uid];
             let manual_disabled = src["manual_disabled"].as_bool().unwrap_or(false);
             let raw_disabled = src["disabled"].as_bool().unwrap_or(false);
-            let reason_lower = src["reason"]
-                .as_str()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let reason_lower = src["reason"].as_str().unwrap_or("").to_ascii_lowercase();
             let is_token_isolated = !manual_disabled
                 && (reason_lower.contains("12153")
                     || reason_lower.contains("session dead")
@@ -457,9 +474,10 @@ pub fn import_vps_snapshot(
                     node.account_name = Some(nickname.clone());
                     acc.latency_ms = node.latency_ms;
                     if wb_proxy_core::is_supported_proxy_uri(&node.uri) {
-                        let is_legacy_loopback = acc.proxy_url.as_deref().is_some_and(|u| {
-                            u.contains("127.0.0.1:") || u.contains("localhost:")
-                        });
+                        let is_legacy_loopback = acc
+                            .proxy_url
+                            .as_deref()
+                            .is_some_and(|u| u.contains("127.0.0.1:") || u.contains("localhost:"));
                         if is_legacy_loopback {
                             acc.proxy_url = None;
                         }
@@ -474,10 +492,17 @@ pub fn import_vps_snapshot(
                     let mid = dpv["machine_id"].as_str()?.trim().to_ascii_lowercase();
                     let sid = dpv["session_id"].as_str()?.trim().to_ascii_lowercase();
                     let wid = dpv["web_machine_id"].as_str()?.trim().to_ascii_lowercase();
-                    let os_ver = dpv["os_version"].as_str().unwrap_or("10.0.22621").to_string();
+                    let os_ver = dpv["os_version"]
+                        .as_str()
+                        .unwrap_or("10.0.22621")
+                        .to_string();
                     let cores = dpv["cpu_cores"].as_u64().unwrap_or(8).clamp(4, 32) as u8;
                     let mem = dpv["memory_size"].as_u64().unwrap_or(16).clamp(8, 64) as u8;
-                    let plat = if os_ver.starts_with("10.0.19") { "Windows 10" } else { "Windows 11" };
+                    let plat = if os_ver.starts_with("10.0.19") {
+                        "Windows 10"
+                    } else {
+                        "Windows 11"
+                    };
                     let dp = wb_domain::account::DeviceProfile {
                         machine_id: mid,
                         session_id: sid,
@@ -492,8 +517,8 @@ pub fn import_vps_snapshot(
                     };
                     dp.validate().ok().map(|()| dp)
                 });
-            let dp_final = imported_dp
-                .or_else(|| wb_domain::account::DeviceProfile::generate(&[]).ok());
+            let dp_final =
+                imported_dp.or_else(|| wb_domain::account::DeviceProfile::generate(&[]).ok());
             acc.device_profile = dp_final.clone();
             if let Some(ref dp) = dp_final {
                 state.upstream.register_device_profile(uid, dp.clone());
@@ -523,7 +548,9 @@ pub fn import_vps_snapshot(
 
     // 5. Import 53 real models from panel-models-cache.json + model_latencies
     let mut imported_models = Vec::new();
-    let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa", "#a78bfa"];
+    let palette = [
+        "#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa", "#a78bfa",
+    ];
     if let Ok(bytes) = fs::read(var.join("panel-models-cache.json")) {
         if let Ok(mc) = serde_json::from_slice::<Value>(&bytes) {
             let lat_map = state_json.get("model_latencies").and_then(Value::as_object);
@@ -543,8 +570,15 @@ pub fn import_vps_snapshot(
                             if id.is_empty() || !seen.insert(id.to_string()) {
                                 continue;
                             }
-                            let name = m.get("Name").and_then(Value::as_str).unwrap_or(id).to_string();
-                            let ctx_n = m.get("ContextWindow").and_then(Value::as_u64).unwrap_or(128000);
+                            let name = m
+                                .get("Name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(id)
+                                .to_string();
+                            let ctx_n = m
+                                .get("ContextWindow")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(128000);
                             let out_n = m.get("MaxTokens").and_then(Value::as_u64).unwrap_or(32000);
                             let tier = m
                                 .get("DefaultEffort")
@@ -632,7 +666,9 @@ pub fn import_vps_snapshot(
                         if let Ok(h) = hour_str.parse::<usize>() {
                             if h < 24 {
                                 hourly_24h[h] += q;
-                                if let Some(acc) = imported_accounts.iter_mut().find(|a| a.uid == uid) {
+                                if let Some(acc) =
+                                    imported_accounts.iter_mut().find(|a| a.uid == uid)
+                                {
                                     if let Some(hb) = acc.hourly_24h.get_mut(h) {
                                         hb.ok += q.saturating_sub(e) as u32;
                                         hb.failed += e as u32;
@@ -648,7 +684,11 @@ pub fn import_vps_snapshot(
                     {
                         if let Some(acc) = imported_accounts.iter().find(|a| a.uid == uid) {
                             let ttft_ms = if ln > 0 { l / ln } else { 0 };
-                            let proto = if model.contains("claude") { "Claude" } else { "OpenAI" };
+                            let proto = if model.contains("claude") {
+                                "Claude"
+                            } else {
+                                "OpenAI"
+                            };
                             let m_name = imported_models
                                 .iter()
                                 .find(|m| m.id == model)
@@ -686,7 +726,11 @@ pub fn import_vps_snapshot(
                         prompt_tokens: p,
                         completion_tokens: c,
                         total_tokens: t,
-                        credits_cost: if cost.is_finite() && cost >= 0.0 { cost } else { 0.0 },
+                        credits_cost: if cost.is_finite() && cost >= 0.0 {
+                            cost
+                        } else {
+                            0.0
+                        },
                         cached_tokens: ch,
                         credits_estimated: false,
                     });
@@ -713,7 +757,9 @@ pub fn import_vps_snapshot(
         for f in files {
             if let Ok(text) = fs::read_to_string(&f) {
                 for line in text.lines() {
-                    let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
                     let created_at = v["time"]
                         .as_str()
                         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -886,7 +932,8 @@ pub fn import_vps_snapshot(
                         }
                     }
                     // Backfill multi-day credit_snapshots from daily_history daily gained delta (read-only reconstruction)
-                    let cur_total_credits: f64 = rt.data.accounts.iter().filter_map(|a| a.credits).sum();
+                    let cur_total_credits: f64 =
+                        rt.data.accounts.iter().filter_map(|a| a.credits).sum();
                     if cur_total_credits > 0.0 && !days.is_empty() {
                         let mut running = cur_total_credits;
                         for (day_str, day_obj) in days.iter().rev() {
@@ -927,7 +974,9 @@ pub fn import_vps_snapshot(
                                     .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
                                     .map(|d| d.with_timezone(&Utc));
                                 let belongs_to_current = match upd {
-                                    Some(dt) if key == "night" => wb_domain::cst_night_session_key(dt) == cur_night_key,
+                                    Some(dt) if key == "night" => {
+                                        wb_domain::cst_night_session_key(dt) == cur_night_key
+                                    }
                                     Some(dt) => cst_date_str(dt) == today_cst,
                                     None => false,
                                 };
@@ -937,9 +986,15 @@ pub fn import_vps_snapshot(
                                 has_today_row = true;
                                 let raw_st = r["state"].as_str().unwrap_or("pending");
                                 let msg = r["message"].as_str().unwrap_or("").to_string();
-                                let fail_kind = r["failure_kind"].as_str().unwrap_or("").to_ascii_lowercase();
-                                let skip_reason = r["skip_reason"].as_str().unwrap_or("").to_ascii_lowercase();
-                                let disabled_skip = r["disabled_skipped"].as_bool().unwrap_or(false) || skip_reason == "disabled";
+                                let fail_kind = r["failure_kind"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let skip_reason =
+                                    r["skip_reason"].as_str().unwrap_or("").to_ascii_lowercase();
+                                let disabled_skip =
+                                    r["disabled_skipped"].as_bool().unwrap_or(false)
+                                        || skip_reason == "disabled";
                                 let lower_msg = msg.to_lowercase();
                                 let is_isolated = fail_kind == "isolated"
                                     || lower_msg.contains("12153")
@@ -948,9 +1003,12 @@ pub fn import_vps_snapshot(
                                     || lower_msg.contains("re-login required")
                                     || lower_msg.contains("invalid refresh token");
                                 let is_banned = fail_kind == "banned" || lower_msg.contains("封号");
-                                let is_node_timeout = fail_kind == "node_timeout" || lower_msg.contains("节点超时");
+                                let is_node_timeout =
+                                    fail_kind == "node_timeout" || lower_msg.contains("节点超时");
                                 let is_traveling = key == "travel"
-                                    && (skip_reason == "traveling" || msg.contains("旅行中") || msg.contains("待回收"));
+                                    && (skip_reason == "traveling"
+                                        || msg.contains("旅行中")
+                                        || msg.contains("待回收"));
                                 let st = if disabled_skip {
                                     "disabled".to_string()
                                 } else if is_banned {
@@ -961,20 +1019,25 @@ pub fn import_vps_snapshot(
                                     "node_timeout".to_string()
                                 } else if is_traveling {
                                     "waiting_claim".to_string()
-                                } else if raw_st == "skipped" && (skip_reason == "cooldown" || msg.contains("冷却")) {
+                                } else if raw_st == "skipped"
+                                    && (skip_reason == "cooldown" || msg.contains("冷却"))
+                                {
                                     "cooldown".to_string()
                                 } else {
                                     raw_st.to_string()
                                 };
                                 match st.as_str() {
                                     "done" => today_done += 1,
-                                    "failed" | "node_timeout" | "isolated" | "banned" => today_fail += 1,
+                                    "failed" | "node_timeout" | "isolated" | "banned" => {
+                                        today_fail += 1
+                                    }
                                     "skipped" | "cooldown" => today_skip += 1,
                                     _ => {}
                                 }
                                 step_account_states.insert((key.to_string(), u.to_string()), st);
                                 if !msg.is_empty() {
-                                    step_account_reasons.insert((key.to_string(), u.to_string()), msg);
+                                    step_account_reasons
+                                        .insert((key.to_string(), u.to_string()), msg);
                                 }
                                 if let Some(delta) = r["credits_delta"].as_f64() {
                                     if let Some(a) = data.accounts.iter_mut().find(|x| x.uid == u) {
@@ -991,7 +1054,11 @@ pub fn import_vps_snapshot(
                                 .as_u64()
                                 .or_else(|| s["duration_ms"].as_u64())
                                 .unwrap_or(0);
-                            task.duration = if dur > 0 { format!("{dur} ms") } else { "—".into() };
+                            task.duration = if dur > 0 {
+                                format!("{dur} ms")
+                            } else {
+                                "—".into()
+                            };
                         } else {
                             task.processed = 0;
                             task.skip = 0;
@@ -1026,16 +1093,17 @@ pub fn import_vps_snapshot(
                         if let Some(slots) = plan.get("slots").and_then(Value::as_object) {
                             for (tkey, sval) in slots {
                                 let planned_ts = sval["planned_at"].as_i64().unwrap_or(0);
-                                let dt = Utc
-                                    .timestamp_opt(planned_ts, 0)
-                                    .single()
-                                    .unwrap_or(now);
+                                let dt = Utc.timestamp_opt(planned_ts, 0).single().unwrap_or(now);
                                 let second_at = sval["second_at"]
                                     .as_i64()
                                     .filter(|&x| x > 0)
                                     .and_then(|ts| Utc.timestamp_opt(ts, 0).single());
                                 let cst = cst_now_dt(dt);
-                                let mapped_key = if tkey == "blackcat" { "night" } else { tkey.as_str() };
+                                let mapped_key = if tkey == "blackcat" {
+                                    "night"
+                                } else {
+                                    tkey.as_str()
+                                };
                                 let real_state = if is_disabled {
                                     "disabled".into()
                                 } else {
@@ -1052,21 +1120,23 @@ pub fn import_vps_snapshot(
                                         .cloned()
                                         .unwrap_or_default()
                                 };
-                                by_task.entry(mapped_key.to_string()).or_default().push(ManagedTaskSlot {
-                                    uid: uid.clone(),
-                                    name: name.clone(),
-                                    task: mapped_key.to_string(),
-                                    time: cst.format("%H:%M").to_string(),
-                                    state: real_state,
-                                    scheduled_at: dt,
-                                    second_at,
-                                    retry_at: None,
-                                    retry_done: false,
-                                    carried_over: false,
-                                    downtime_missed: false,
-                                    reason,
-                                    credits_delta: None,
-                                });
+                                by_task.entry(mapped_key.to_string()).or_default().push(
+                                    ManagedTaskSlot {
+                                        uid: uid.clone(),
+                                        name: name.clone(),
+                                        task: mapped_key.to_string(),
+                                        time: cst.format("%H:%M").to_string(),
+                                        state: real_state,
+                                        scheduled_at: dt,
+                                        second_at,
+                                        retry_at: None,
+                                        retry_done: false,
+                                        carried_over: false,
+                                        downtime_missed: false,
+                                        reason,
+                                        credits_delta: None,
+                                    },
+                                );
                                 report.schedule_slots_imported += 1;
                             }
                         }
@@ -1095,25 +1165,43 @@ pub fn import_vps_snapshot(
                 if let Some(v) = cfg.pointer("/pool/credit_floor").and_then(Value::as_f64) {
                     s.threshold = v;
                 }
-                if let Some(v) = cfg.pointer("/panel/subscription_refresh_hours").and_then(Value::as_u64) {
+                if let Some(v) = cfg
+                    .pointer("/panel/subscription_refresh_hours")
+                    .and_then(Value::as_u64)
+                {
                     s.refresh_hours = v.max(1) as u32;
                 }
-                if let Some(v) = cfg.pointer("/resources/max_body_mb").and_then(Value::as_u64) {
+                if let Some(v) = cfg
+                    .pointer("/resources/max_body_mb")
+                    .and_then(Value::as_u64)
+                {
                     s.max_body_mb = v.max(1);
                     s.app.max_body_bytes = s.max_body_mb * 1024 * 1024;
                 }
-                if let Some(v) = cfg.pointer("/resources/max_concurrent").and_then(Value::as_u64) {
+                if let Some(v) = cfg
+                    .pointer("/resources/max_concurrent")
+                    .and_then(Value::as_u64)
+                {
                     s.max_concurrent = v.max(1) as u32;
                     s.app.max_concurrent = s.max_concurrent;
                 }
-                if let Some(v) = cfg.pointer("/resources/min_disk_free_gb").and_then(Value::as_u64) {
+                if let Some(v) = cfg
+                    .pointer("/resources/min_disk_free_gb")
+                    .and_then(Value::as_u64)
+                {
                     s.min_disk_free_gb = v.max(1) as f64;
                 }
-                if let Some(v) = cfg.pointer("/resources/queue_timeout_sec").and_then(Value::as_u64) {
+                if let Some(v) = cfg
+                    .pointer("/resources/queue_timeout_sec")
+                    .and_then(Value::as_u64)
+                {
                     s.queue_timeout_sec = v.max(5);
                     s.app.queue_timeout_ms = s.queue_timeout_sec * 1000;
                 }
-                if let Some(v) = cfg.pointer("/features/sanitize_blacklist_fingerprints").and_then(Value::as_bool) {
+                if let Some(v) = cfg
+                    .pointer("/features/sanitize_blacklist_fingerprints")
+                    .and_then(Value::as_bool)
+                {
                     s.sanitize_fingerprints = v;
                     s.app.sanitize_fingerprints = v;
                 }
@@ -1273,7 +1361,10 @@ mod tests {
         assert!(state.runtime.read().data.logs[0].pinned);
         assert_eq!(rep.tombstones_imported, 1);
         assert_eq!(state.runtime.read().data.accounts[0].packages.len(), 1);
-        assert_eq!(state.runtime.read().data.accounts[0].node_name, "香港节点01");
+        assert_eq!(
+            state.runtime.read().data.accounts[0].node_name,
+            "香港节点01"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1305,13 +1396,20 @@ mod tests {
         assert_eq!(rep.real_node_uris_hydrated, 1);
         let rt = state.runtime.read();
         let node = rt.data.nodes.iter().find(|n| n.id == "n1").unwrap();
-        assert!(wb_proxy_core::is_supported_proxy_uri(&node.uri), "uri={}", node.uri);
+        assert!(
+            wb_proxy_core::is_supported_proxy_uri(&node.uri),
+            "uri={}",
+            node.uri
+        );
         assert!(node.uri.contains("security=reality"));
         assert!(node.uri.contains("pbk=pubkey123"));
         assert!(node.uri.contains("sid=ab12cd34"));
         assert!(node.uri.contains("flow=xtls-rprx-vision"));
         let acc = rt.data.accounts.iter().find(|a| a.uid == "u1").unwrap();
-        assert!(acc.proxy_url.is_none(), "legacy loopback proxy_url should be cleared");
+        assert!(
+            acc.proxy_url.is_none(),
+            "legacy loopback proxy_url should be cleared"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

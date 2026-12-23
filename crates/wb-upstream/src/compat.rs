@@ -44,14 +44,8 @@ pub fn split_realm_prefix(model: &str) -> (Option<ExplicitRealm>, &str) {
     (first_realm, cur)
 }
 
-const UPSTREAM_REASONING_PREFIXES: &[&str] = &[
-    "kimi",
-    "glm",
-    "minimax",
-    "mimo",
-    "step",
-    "space-bunny",
-];
+const UPSTREAM_REASONING_PREFIXES: &[&str] =
+    &["kimi", "glm", "minimax", "mimo", "step", "space-bunny"];
 
 pub fn reads_upstream_reasoning(model: &str) -> bool {
     let (_, bare) = split_realm_prefix(model);
@@ -141,11 +135,7 @@ pub fn validate_strict_history(payload: &Value) -> Result<(), String> {
         }
         if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
             for tc in tcs {
-                let id = tc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                let id = tc.get("id").and_then(Value::as_str).unwrap_or("").trim();
                 if id.is_empty() {
                     return Err("tool_call missing id in history".into());
                 }
@@ -351,7 +341,11 @@ fn repack_tool_result_blocks(messages: Vec<Value>) -> Vec<Value> {
         let mut want: HashSet<String> = HashSet::new();
         if let Some(tcs) = messages[i].get("tool_calls").and_then(Value::as_array) {
             for tc in tcs {
-                if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Some(id) = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     want.insert(id.to_string());
                 }
             }
@@ -537,10 +531,7 @@ pub fn clamp_gpt_min_max_tokens(payload: &mut Value) {
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
-    let model = obj
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let model = obj.get("model").and_then(Value::as_str).unwrap_or("");
     let (_, bare) = split_realm_prefix(model);
     if !bare.to_ascii_lowercase().contains("gpt-") {
         return;
@@ -628,8 +619,12 @@ pub fn convert_anthropic_request_to_chat(payload: &mut Value) {
                 continue;
             }
             if let Some(input_schema) = t.remove("input_schema") {
-                let name = t.remove("name").unwrap_or_else(|| Value::String(String::new()));
-                let desc = t.remove("description").unwrap_or_else(|| Value::String(String::new()));
+                let name = t
+                    .remove("name")
+                    .unwrap_or_else(|| Value::String(String::new()));
+                let desc = t
+                    .remove("description")
+                    .unwrap_or_else(|| Value::String(String::new()));
                 t.clear();
                 t.insert("type".into(), Value::String("function".into()));
                 t.insert(
@@ -689,14 +684,8 @@ pub fn convert_anthropic_request_to_chat(payload: &mut Value) {
                             }
                         }
                         Some("tool_use") => {
-                            let id = pobj
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("call_0");
-                            let name = pobj
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
+                            let id = pobj.get("id").and_then(Value::as_str).unwrap_or("call_0");
+                            let name = pobj.get("name").and_then(Value::as_str).unwrap_or("");
                             let args = pobj
                                 .get("input")
                                 .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
@@ -829,8 +818,12 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
                 continue;
             }
             if t.get("type").and_then(Value::as_str) == Some("function") && t.contains_key("name") {
-                let name = t.remove("name").unwrap_or_else(|| Value::String(String::new()));
-                let desc = t.remove("description").unwrap_or_else(|| Value::String(String::new()));
+                let name = t
+                    .remove("name")
+                    .unwrap_or_else(|| Value::String(String::new()));
+                let desc = t
+                    .remove("description")
+                    .unwrap_or_else(|| Value::String(String::new()));
                 let params = t
                     .remove("parameters")
                     .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
@@ -848,6 +841,17 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
         }
     }
 
+    if !obj.contains_key("messages") {
+        match obj.remove("input") {
+            Some(Value::Array(items)) => {
+                obj.insert("messages".into(), Value::Array(items));
+            }
+            Some(Value::String(text)) => {
+                obj.insert("messages".into(), json!([{"role":"user", "content":text}]));
+            }
+            _ => {}
+        }
+    }
     if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
         let mut out: Vec<Value> = Vec::with_capacity(msgs.len() + 1);
         let mut early_outputs: std::collections::HashMap<String, Value> =
@@ -924,10 +928,7 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
                     }
                 }
                 Some("function_call_output") => {
-                    let call_id = iobj
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let call_id = iobj.get("call_id").and_then(Value::as_str).unwrap_or("");
                     if !call_id.is_empty() && !seen_output_ids.insert(call_id.to_string()) {
                         continue;
                     }
@@ -996,7 +997,9 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
                         for p in parts.iter_mut() {
                             if let Some(pobj) = p.as_object_mut() {
                                 match pobj.get("type").and_then(Value::as_str) {
-                                    Some("input_text") | Some("output_text") | Some("reasoning_text") => {
+                                    Some("input_text")
+                                    | Some("output_text")
+                                    | Some("reasoning_text") => {
                                         pobj.insert("type".into(), Value::String("text".into()));
                                         if pobj
                                             .get("text")
@@ -1017,7 +1020,11 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
                                         pobj.insert("type".into(), Value::String("text".into()));
                                         pobj.insert(
                                             "text".into(),
-                                            Value::String(if rtxt.is_empty() { " ".into() } else { rtxt }),
+                                            Value::String(if rtxt.is_empty() {
+                                                " ".into()
+                                            } else {
+                                                rtxt
+                                            }),
                                         );
                                     }
                                     Some("input_image") => {
@@ -1027,7 +1034,10 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
                                             .map(str::to_owned)
                                         {
                                             pobj.clear();
-                                            pobj.insert("type".into(), Value::String("image_url".into()));
+                                            pobj.insert(
+                                                "type".into(),
+                                                Value::String("image_url".into()),
+                                            );
                                             pobj.insert("image_url".into(), json!({"url": url}));
                                         }
                                     }
@@ -1044,11 +1054,8 @@ pub fn convert_responses_request_to_chat(payload: &mut Value) {
             out.push(leftover);
         }
         if let Some(instr) = instructions {
-            let has_sys = out.first().and_then(|m| m.get("role")).and_then(Value::as_str)
-                .is_some_and(|r| r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer"));
-            if !has_sys {
-                out.insert(0, json!({"role": "system", "content": instr}));
-            }
+            // Per-request instructions precede the input, including system/developer history.
+            out.insert(0, json!({"role": "system", "content": instr}));
         }
         *msgs = out;
     } else if let Some(instr) = instructions {
@@ -1193,7 +1200,14 @@ fn sanitize_schema_node(
         }
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                sanitize_schema_node(item, defs, depth + 1, expansions, visiting, had_unresolved_ref);
+                sanitize_schema_node(
+                    item,
+                    defs,
+                    depth + 1,
+                    expansions,
+                    visiting,
+                    had_unresolved_ref,
+                );
             }
         }
         _ => {}
@@ -1319,7 +1333,10 @@ mod tests {
 
     #[test]
     fn split_realm_prefix_parses_cn_and_global() {
-        assert_eq!(split_realm_prefix("cn:glm-5.2"), (Some(ExplicitRealm::Cn), "glm-5.2"));
+        assert_eq!(
+            split_realm_prefix("cn:glm-5.2"),
+            (Some(ExplicitRealm::Cn), "glm-5.2")
+        );
         assert_eq!(
             split_realm_prefix("global:claude-sonnet-4-5"),
             (Some(ExplicitRealm::Global), "claude-sonnet-4-5")
@@ -1398,7 +1415,8 @@ mod tests {
         guard_empty_text_parts(&mut p);
         assert_eq!(p["messages"][0]["content"][0]["text"], " ");
         assert_eq!(p["messages"][0]["content"][1]["text"], " ");
-        let parsed: Vec<Value> = serde_json::from_str(p["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let parsed: Vec<Value> =
+            serde_json::from_str(p["messages"][1]["content"].as_str().unwrap()).unwrap();
         assert_eq!(parsed[0]["text"], " ");
         assert_eq!(p["messages"][2]["content"], "normal text");
     }
@@ -1435,7 +1453,10 @@ mod tests {
         normalize_tool_choice(&mut p);
         clamp_gpt_min_max_tokens(&mut p);
         assert_eq!(p["max_tokens"], 16);
-        assert_eq!(p["tool_choice"], json!({"type": "function", "function": {"name": "search"}}));
+        assert_eq!(
+            p["tool_choice"],
+            json!({"type": "function", "function": {"name": "search"}})
+        );
     }
 
     #[test]
@@ -1462,6 +1483,23 @@ mod tests {
         normalize_deepseek_thinking_and_backfill(&mut off);
         assert_eq!(off["thinking"]["type"], "disabled");
         assert!(off.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn responses_instructions_precede_existing_system_or_developer() {
+        for role in ["system", "developer", "user"] {
+            let mut request =
+                json!({"instructions":"current", "input":[{"role":role,"content":"history"}]});
+            convert_responses_request_to_chat(&mut request);
+            assert_eq!(
+                request["messages"][0],
+                json!({"role":"system","content":"current"})
+            );
+            assert_eq!(request["messages"][1]["content"], "history");
+            assert!(request.get("instructions").is_none());
+            convert_responses_request_to_chat(&mut request);
+            assert_eq!(request["messages"].as_array().unwrap().len(), 2);
+        }
     }
 
     #[test]
@@ -1518,15 +1556,18 @@ mod tests {
         ensure_min_output_budget(&mut missing, Some(32768));
         assert_eq!(missing["max_tokens"], 32768);
 
-        let mut low_budget = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "high", "max_tokens": 256});
+        let mut low_budget =
+            json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "high", "max_tokens": 256});
         ensure_min_output_budget(&mut low_budget, Some(65536));
         assert_eq!(low_budget["max_tokens"], 8192);
 
-        let mut capped = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "max", "max_tokens": 256});
+        let mut capped =
+            json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "max", "max_tokens": 256});
         ensure_min_output_budget(&mut capped, Some(10000));
         assert_eq!(capped["max_tokens"], 10000);
 
-        let mut probe = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "high", "max_tokens": 8});
+        let mut probe =
+            json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "high", "max_tokens": 8});
         ensure_min_output_budget(&mut probe, Some(65536));
         assert_eq!(probe["max_tokens"], 8);
 
@@ -1583,14 +1624,21 @@ mod tests {
             json!({"model": "glm-5.4", "thinking": {"type": "enabled", "budget_tokens": 0}, "reasoning_effort": "high"}),
         ] {
             normalize_thinking_and_effort(&mut body, "cn", &[], "");
-            assert!(body.get("reasoning_effort").is_none(), "expected none removed: {body}");
+            assert!(
+                body.get("reasoning_effort").is_none(),
+                "expected none removed: {body}"
+            );
             if let Some(th) = body.get("thinking").and_then(Value::as_object) {
-                assert!(th.get("budget_tokens").is_none(), "expected zero budget removed: {body}");
+                assert!(
+                    th.get("budget_tokens").is_none(),
+                    "expected zero budget removed: {body}"
+                );
             }
         }
 
         // DeepSeek adaptive thinking preserved untouched
-        let mut adaptive = json!({"model": "deepseek-v4.1-flash", "thinking": {"type": "adaptive"}});
+        let mut adaptive =
+            json!({"model": "deepseek-v4.1-flash", "thinking": {"type": "adaptive"}});
         normalize_thinking_and_effort(&mut adaptive, "cn", &[], "");
         assert_eq!(adaptive["thinking"]["type"], "adaptive");
         assert!(adaptive.get("reasoning_effort").is_none());

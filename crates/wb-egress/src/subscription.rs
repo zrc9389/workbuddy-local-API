@@ -1,443 +1,25 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashMap,
     net::{IpAddr, Ipv6Addr},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
 };
 
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 use wb_domain::NodeSpec;
 
-use crate::{EgressError, NodeId, NodeLatency, Result};
+use crate::{EgressError, NodeId, Result};
 
 pub const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
-const MAX_LATENCY_HISTORY: usize = 10;
-const MAX_REDIRECTS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedSubscription {
     pub provider_id: String,
     pub nodes: Vec<NodeSpec>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ImportReport {
-    pub added: usize,
-    pub updated: usize,
-    pub unchanged: usize,
-    pub renamed: Vec<(NodeId, NodeId)>,
-    pub node_ids: Vec<NodeId>,
-}
-
-#[derive(Clone)]
-struct StoredNode {
-    provider_id: String,
-    spec: NodeSpec,
-}
-
-#[derive(Clone, Default)]
-struct StoreState {
-    nodes: HashMap<NodeId, StoredNode>,
-    latency: HashMap<NodeId, VecDeque<NodeLatency>>,
-}
-
-#[derive(Default, Clone)]
-pub struct SubscriptionStore(Arc<Mutex<StoreState>>);
-
-#[derive(Debug, Clone, Default)]
-pub struct SubscriptionLoadConfig {
-    pub cache_dir: PathBuf,
-    pub allowed_hosts: HashSet<String>,
-}
-
-impl SubscriptionStore {
-    /// Load over HTTP(S), limiting body size and redirects. Every DNS result
-    /// must be public, preventing redirects or rebinding into private networks.
-    pub async fn fetch(
-        &self,
-        provider_id: &str,
-        url: &str,
-        config: &SubscriptionLoadConfig,
-    ) -> Result<ParsedSubscription> {
-        let mut current = Url::parse(url)
-            .map_err(|_| EgressError::Subscription("invalid subscription URL".into()))?;
-        if !matches!(current.scheme(), "http" | "https")
-            || current.username() != ""
-            || current.password().is_some()
-        {
-            return Err(EgressError::Subscription(
-                "subscription URL must be HTTP(S) without embedded credentials".into(),
-            ));
-        }
-        for redirect in 0..=MAX_REDIRECTS {
-            validate_fetch_target(&current, &config.allowed_hosts).await?;
-            let response = fetch_once(&current, config).await?;
-            if (300..400).contains(&response.status) {
-                if redirect == MAX_REDIRECTS {
-                    return Err(EgressError::Subscription(
-                        "subscription redirect limit exceeded".into(),
-                    ));
-                }
-                let location = response
-                    .location
-                    .ok_or_else(|| EgressError::Subscription("redirect has no Location".into()))?;
-                current = current
-                    .join(&location)
-                    .map_err(|_| EgressError::Subscription("invalid redirect Location".into()))?;
-                continue;
-            }
-            if !(200..300).contains(&response.status) {
-                return Err(EgressError::Subscription(format!(
-                    "subscription returned HTTP {}",
-                    response.status
-                )));
-            }
-            let text = String::from_utf8(response.body)
-                .map_err(|_| EgressError::Subscription("subscription body is not UTF-8".into()))?;
-            let parsed = parse_subscription(provider_id, &text)?;
-            let filename = stable_node_id(provider_id, current.as_str());
-            let cache_path = config.cache_dir.join(format!("{filename}.subscription"));
-            if let Some(parent) = cache_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let temp_path = cache_path.with_extension(format!(
-                "subscription.{}-{nonce}.tmp",
-                std::process::id()
-            ));
-            if let Err(err) = tokio::fs::write(&temp_path, text.as_bytes()).await {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                return Err(err.into());
-            }
-            if let Err(err) = tokio::fs::rename(&temp_path, &cache_path).await {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                return Err(err.into());
-            }
-            return Ok(parsed);
-        }
-        Err(EgressError::Subscription(
-            "subscription redirect limit exceeded".into(),
-        ))
-    }
-
-    pub fn nodes(&self) -> HashMap<NodeId, NodeSpec> {
-        self.0
-            .lock()
-            .nodes
-            .iter()
-            .map(|(id, node)| (id.clone(), node.spec.clone()))
-            .collect()
-    }
-
-    pub fn record_latency(&self, node_id: &str, elapsed: Duration) {
-        let mut state = self.0.lock();
-        if !state.nodes.contains_key(node_id) {
-            return;
-        }
-        let item = NodeLatency::from_duration(node_id.to_owned(), elapsed);
-        let history = state.latency.entry(node_id.to_owned()).or_default();
-        history.push_back(item);
-        while history.len() > MAX_LATENCY_HISTORY {
-            history.pop_front();
-        }
-    }
-
-    pub fn latency_history(&self, node_id: &str) -> Vec<NodeLatency> {
-        self.0
-            .lock()
-            .latency
-            .get(node_id)
-            .map(|items| items.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// Import atomically. Existing IDs with changed content require `force`.
-    pub fn import(&self, parsed: ParsedSubscription, force: bool) -> Result<ImportReport> {
-        let mut live = self.0.lock();
-        let mut staged = live.clone();
-        let incoming_ids: HashSet<NodeId> =
-            parsed.nodes.iter().map(|node| node.id.clone()).collect();
-        let old_provider_nodes: Vec<_> = staged
-            .nodes
-            .iter()
-            .filter(|(_, node)| node.provider_id == parsed.provider_id)
-            .map(|(id, node)| (id.clone(), node.spec.clone()))
-            .collect();
-        let mut report = ImportReport::default();
-        let renames = find_renames(&old_provider_nodes, &parsed.nodes, &incoming_ids);
-        let mut used_old = HashSet::new();
-        for (old_id, new_id) in renames {
-            if !used_old.insert(old_id.clone()) {
-                continue;
-            }
-            staged.nodes.remove(&old_id);
-            if let Some(mut history) = staged.latency.remove(&old_id) {
-                while history.len() > MAX_LATENCY_HISTORY {
-                    history.pop_front();
-                }
-                for item in &mut history {
-                    item.node_id = new_id.clone();
-                }
-                staged
-                    .latency
-                    .entry(new_id.clone())
-                    .or_default()
-                    .append(&mut history);
-                let target = staged
-                    .latency
-                    .get_mut(&new_id)
-                    .expect("history entry inserted");
-                while target.len() > MAX_LATENCY_HISTORY {
-                    target.pop_front();
-                }
-            }
-            report.renamed.push((old_id, new_id));
-        }
-
-        let mut seen_batch: HashMap<NodeId, NodeSpec> = HashMap::new();
-        for node in parsed.nodes {
-            if let Some(prev) = seen_batch.get(&node.id) {
-                if *prev != node && !force {
-                    return Err(EgressError::NodeConflict(node.id));
-                }
-                continue;
-            }
-            seen_batch.insert(node.id.clone(), node.clone());
-            if let Some(existing) = staged.nodes.get(&node.id) {
-                if existing.spec == node {
-                    report.unchanged += 1;
-                } else if force {
-                    staged.nodes.insert(
-                        node.id.clone(),
-                        StoredNode {
-                            provider_id: parsed.provider_id.clone(),
-                            spec: node.clone(),
-                        },
-                    );
-                    report.updated += 1;
-                } else {
-                    return Err(EgressError::NodeConflict(node.id));
-                }
-            } else {
-                staged.nodes.insert(
-                    node.id.clone(),
-                    StoredNode {
-                        provider_id: parsed.provider_id.clone(),
-                        spec: node.clone(),
-                    },
-                );
-                report.added += 1;
-            }
-            report.node_ids.push(node.id);
-        }
-        *live = staged;
-        Ok(report)
-    }
-}
-
-struct FetchResponse {
-    status: u16,
-    location: Option<String>,
-    body: Vec<u8>,
-}
-
-async fn validate_fetch_target(url: &Url, allowed_hosts: &HashSet<String>) -> Result<()> {
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err(EgressError::Subscription(
-            "redirect target must be HTTP(S) without embedded credentials".into(),
-        ));
-    }
-    if let Some(host) = url.host_str() {
-        let bare = strip_ipv6_brackets(host);
-        if !allowed_hosts.is_empty()
-            && !allowed_hosts
-                .iter()
-                .any(|allowed| bare.eq_ignore_ascii_case(strip_ipv6_brackets(allowed)))
-        {
-            return Err(EgressError::Subscription(format!(
-                "subscription host {host} is outside allowlist"
-            )));
-        }
-        if is_obfuscated_ipv4(bare) {
-            return Err(EgressError::PrivateAddress(host.into()));
-        }
-        let norm = bare.trim_end_matches('.').to_ascii_lowercase();
-        if norm == "localhost" || norm.ends_with(".localhost") || norm.ends_with(".local") {
-            return Err(EgressError::PrivateAddress(host.into()));
-        }
-        if let Ok(ip) = bare.parse::<IpAddr>() {
-            if !is_public_address(ip) || is_fake_ip(ip) {
-                return Err(EgressError::PrivateAddress(host.into()));
-            }
-        } else {
-            let port = url
-                .port_or_known_default()
-                .ok_or_else(|| EgressError::Subscription("subscription URL has no port".into()))?;
-            let addrs = tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::net::lookup_host((bare, port)),
-            )
-            .await
-            .map_err(|_| EgressError::Timeout)??
-            .collect::<Vec<_>>();
-            if addrs.is_empty()
-                || addrs
-                    .iter()
-                    .any(|addr| !is_public_address(addr.ip()) || is_fake_ip(addr.ip()))
-            {
-                return Err(EgressError::PrivateAddress(host.into()));
-            }
-        }
-        Ok(())
-    } else {
-        Err(EgressError::Subscription(
-            "subscription URL has no host".into(),
-        ))
-    }
-}
-
-async fn fetch_once(url: &Url, config: &SubscriptionLoadConfig) -> Result<FetchResponse> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if url.scheme() == "https" {
-        return Err(EgressError::UnsupportedProtocol(
-            "HTTPS subscription fetch requires a TLS connector".into(),
-        ));
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| EgressError::Subscription("subscription URL has no host".into()))?;
-    let bare = strip_ipv6_brackets(host);
-    if is_obfuscated_ipv4(bare) {
-        return Err(EgressError::PrivateAddress(host.to_owned()));
-    }
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| EgressError::Subscription("subscription URL has no port".into()))?;
-    let addrs = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((bare, port)),
-    )
-    .await
-    .map_err(|_| EgressError::Timeout)??
-    .collect::<Vec<_>>();
-    if addrs.is_empty()
-        || addrs
-            .iter()
-            .any(|addr| !is_public_address(addr.ip()) || is_fake_ip(addr.ip()))
-    {
-        return Err(EgressError::PrivateAddress(host.to_owned()));
-    }
-    let addr = addrs
-        .first()
-        .ok_or_else(|| EgressError::Subscription("subscription host has no addresses".into()))?;
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(addr),
-    )
-    .await
-    .map_err(|_| EgressError::Timeout)??;
-    let path = if url.path().is_empty() {
-        "/"
-    } else {
-        url.path()
-    };
-    let target = if let Some(query) = url.query() {
-        format!("{path}?{query}")
-    } else {
-        path.to_owned()
-    };
-    let auth = if !url.username().is_empty() || url.password().is_some() {
-        let userpass = format!("{}:{}", url.username(), url.password().unwrap_or_default());
-        format!(
-            "Authorization: Basic {}\r\n",
-            STANDARD.encode(userpass.as_bytes())
-        )
-    } else {
-        String::new()
-    };
-    let host_header = if url.port().is_some() {
-        format!("{host}:{port}")
-    } else {
-        host.to_owned()
-    };
-    let request = format!(
-        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\n{auth}Accept: */*\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(request.as_bytes()).await?;
-    let mut bytes = Vec::new();
-    let read = tokio::time::timeout(
-        Duration::from_secs(20),
-        stream
-            .take((MAX_SUBSCRIPTION_BYTES + 32 * 1024 + 1) as u64)
-            .read_to_end(&mut bytes),
-    )
-    .await
-    .map_err(|_| EgressError::Timeout)??;
-    let _ = read;
-    if bytes.len() > MAX_SUBSCRIPTION_BYTES + 32 * 1024 {
-        return Err(EgressError::Subscription(
-            "subscription response exceeds size limit".into(),
-        ));
-    }
-    let split = bytes
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| EgressError::Protocol("incomplete HTTP response headers".into()))?;
-    if split > 16 * 1024 {
-        return Err(EgressError::Protocol(
-            "HTTP response headers exceed limit".into(),
-        ));
-    }
-    let headers = std::str::from_utf8(&bytes[..split])
-        .map_err(|_| EgressError::Protocol("invalid HTTP response headers".into()))?;
-    let status = headers
-        .lines()
-        .next()
-        .and_then(|line| line.split_ascii_whitespace().nth(1))
-        .and_then(|status| status.parse().ok())
-        .ok_or_else(|| EgressError::Protocol("invalid HTTP status line".into()))?;
-    let location = headers.lines().skip(1).find_map(|line| {
-        line.split_once(':')
-            .filter(|(name, _)| name.eq_ignore_ascii_case("location"))
-            .map(|(_, value)| value.trim().to_owned())
-    });
-    let is_chunked = headers.lines().skip(1).any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-        })
-    });
-    let raw_body = &bytes[split + 4..];
-    let body = if is_chunked {
-        decode_chunked_body(raw_body, MAX_SUBSCRIPTION_BYTES)?
-    } else {
-        raw_body.to_vec()
-    };
-    if body.len() > MAX_SUBSCRIPTION_BYTES {
-        return Err(EgressError::Subscription(
-            "subscription body exceeds 4 MiB".into(),
-        ));
-    }
-    let _ = config;
-    Ok(FetchResponse {
-        status,
-        location,
-        body,
-    })
 }
 
 pub fn stable_node_id(provider_id: &str, raw_name: &str) -> NodeId {
@@ -888,7 +470,10 @@ fn parse_yaml_flow_map(input: &str) -> Result<HashMap<String, YamlVal>> {
         }
         let v = raw_v.trim();
         if v.starts_with('{') && v.ends_with('}') {
-            map.insert(key, YamlVal::Map(parse_yaml_flow_map(v).unwrap_or_default()));
+            map.insert(
+                key,
+                YamlVal::Map(parse_yaml_flow_map(v).unwrap_or_default()),
+            );
         } else {
             map.insert(key, YamlVal::Str(unquote_yaml(v)));
         }
@@ -984,7 +569,10 @@ fn split_yaml_kv(s: &str) -> Option<(&str, &str)> {
 }
 
 fn ystr<'a>(m: &'a HashMap<String, YamlVal>, key: &str) -> Option<&'a str> {
-    m.get(key).and_then(YamlVal::as_str).map(str::trim).filter(|s| !s.is_empty())
+    m.get(key)
+        .and_then(YamlVal::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn ybool(m: &HashMap<String, YamlVal>, key: &str) -> bool {
@@ -999,7 +587,10 @@ fn ymap<'a>(m: &'a HashMap<String, YamlVal>, key: &str) -> Option<&'a HashMap<St
 }
 
 fn parse_first_port(m: &HashMap<String, YamlVal>) -> Option<u16> {
-    if let Some(p) = ystr(m, "port").and_then(|v| v.parse::<u16>().ok()).filter(|p| *p > 0) {
+    if let Some(p) = ystr(m, "port")
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+    {
         return Some(p);
     }
     for key in ["mport", "ports"] {
@@ -1055,7 +646,9 @@ fn build_node_from_yaml(provider: &str, m: &HashMap<String, YamlVal>) -> Option<
             let insecure = ybool(m, "skip-cert-verify");
             let ws = ymap(m, "ws-opts");
             let ws_path = ws.and_then(|w| ystr(w, "path"));
-            let ws_host = ws.and_then(|w| ymap(w, "headers")).and_then(|h| ystr(h, "host"));
+            let ws_host = ws
+                .and_then(|w| ymap(w, "headers"))
+                .and_then(|h| ystr(h, "host"));
             {
                 let mut qp = url.query_pairs_mut();
                 qp.append_pair("security", sec);
@@ -1093,7 +686,9 @@ fn build_node_from_yaml(provider: &str, m: &HashMap<String, YamlVal>) -> Option<
             let insecure = ybool(m, "skip-cert-verify");
             let ws = ymap(m, "ws-opts");
             let ws_path = ws.and_then(|w| ystr(w, "path"));
-            let ws_host = ws.and_then(|w| ymap(w, "headers")).and_then(|h| ystr(h, "host"));
+            let ws_host = ws
+                .and_then(|w| ymap(w, "headers"))
+                .and_then(|h| ystr(h, "host"));
             {
                 let mut qp = url.query_pairs_mut();
                 if let Some(v) = sni {
@@ -1156,7 +751,9 @@ fn build_node_from_yaml(provider: &str, m: &HashMap<String, YamlVal>) -> Option<
                 .unwrap_or(0);
             let net = ystr(m, "network").unwrap_or("tcp");
             let tls_str = if ybool(m, "tls") { "tls" } else { "" };
-            let sni = ystr(m, "servername").or_else(|| ystr(m, "sni")).unwrap_or("");
+            let sni = ystr(m, "servername")
+                .or_else(|| ystr(m, "sni"))
+                .unwrap_or("");
             let ws = ymap(m, "ws-opts");
             let ws_path = ws.and_then(|w| ystr(w, "path")).unwrap_or("");
             let ws_host = ws
@@ -1177,7 +774,10 @@ fn build_node_from_yaml(provider: &str, m: &HashMap<String, YamlVal>) -> Option<
                 "tls": tls_str,
                 "sni": sni,
             });
-            format!("vmess://{}", STANDARD.encode(payload.to_string().as_bytes()))
+            format!(
+                "vmess://{}",
+                STANDARD.encode(payload.to_string().as_bytes())
+            )
         }
         "http" | "https" | "socks5" | "socks5h" => {
             let mut url = Url::parse(&format!("{kind}://{url_host}:{port}")).ok()?;
@@ -1273,45 +873,9 @@ fn is_obfuscated_ipv4(host: &str) -> bool {
     if parts.len() < 4 {
         return true;
     }
-    parts.iter().any(|p| {
-        p.starts_with("0x")
-            || p.starts_with("0X")
-            || (p.len() > 1 && p.starts_with('0'))
-    })
-}
-
-fn decode_chunked_body(raw: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let rem = &raw[pos..];
-        let Some(crlf) = rem.windows(2).position(|w| w == b"\r\n") else {
-            return Err(EgressError::Protocol("incomplete chunked size line".into()));
-        };
-        let line = std::str::from_utf8(&rem[..crlf])
-            .map_err(|_| EgressError::Protocol("invalid chunk size encoding".into()))?;
-        let size_hex = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| EgressError::Protocol("invalid chunk size".into()))?;
-        pos += crlf + 2;
-        if size == 0 {
-            return Ok(out);
-        }
-        if out.len().saturating_add(size) > limit {
-            return Err(EgressError::Subscription(
-                "subscription body exceeds 4 MiB".into(),
-            ));
-        }
-        let end = pos
-            .checked_add(size)
-            .and_then(|v| v.checked_add(2))
-            .ok_or_else(|| EgressError::Protocol("chunk length overflow".into()))?;
-        if end > raw.len() || &raw[pos + size..end] != b"\r\n" {
-            return Err(EgressError::Protocol("truncated chunked body".into()));
-        }
-        out.extend_from_slice(&raw[pos..pos + size]);
-        pos = end;
-    }
+    parts
+        .iter()
+        .any(|p| p.starts_with("0x") || p.starts_with("0X") || (p.len() > 1 && p.starts_with('0')))
 }
 
 fn strip_yaml_comment(value: &str) -> &str {
@@ -1460,50 +1024,4 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     let is_6to4 = segments[0] == 0x2002;
     let is_nat64 = segments[0] == 0x0064 && segments[1] == 0xff9b;
     global_unicast && !docs && !special_2001 && !is_6to4 && !is_nat64 && !ip.is_multicast()
-}
-
-fn find_renames(
-    old_nodes: &[(NodeId, NodeSpec)],
-    incoming: &[NodeSpec],
-    incoming_ids: &HashSet<NodeId>,
-) -> Vec<(NodeId, NodeId)> {
-    let mut proposals = Vec::new();
-    for new in incoming
-        .iter()
-        .filter(|node| old_nodes.iter().all(|(id, _)| id != &node.id))
-    {
-        let new_chars: Vec<char> = new.name.chars().collect();
-        let mut scores: Vec<(usize, f64, &NodeId)> = old_nodes
-            .iter()
-            .filter(|(id, _)| !incoming_ids.contains(id))
-            .filter_map(|(id, old)| {
-                let old_chars: Vec<char> = old.name.chars().collect();
-                let prefix = old_chars
-                    .iter()
-                    .zip(&new_chars)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let max_len = old_chars.len().max(new_chars.len()).max(1);
-                let ratio = prefix as f64 / max_len as f64;
-                (prefix >= 4 && ratio >= 0.6).then_some((prefix, ratio, id))
-            })
-            .collect();
-        scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-        let Some(best) = scores.first() else { continue };
-        let unique = scores
-            .get(1)
-            .is_none_or(|next| next.1 < best.1 || next.0 < best.0);
-        if unique {
-            proposals.push((best.2.clone(), new.id.clone(), best.1));
-        }
-    }
-    proposals.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let mut old_seen = HashSet::new();
-    let mut new_seen = HashSet::new();
-    proposals
-        .into_iter()
-        .filter_map(|(old, new, _)| {
-            (old_seen.insert(old.clone()) && new_seen.insert(new.clone())).then_some((old, new))
-        })
-        .collect()
 }

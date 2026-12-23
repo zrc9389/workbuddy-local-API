@@ -255,21 +255,26 @@ mod integration_tests {
             }])
             .await
             .unwrap();
-        state.runtime.write().data.nodes.push(crate::state::ManagedNode {
-            id: "node-hk-01".into(),
-            name: "香港 01".into(),
-            uri: "direct://127.0.0.1:0".into(),
-            protocol: "direct".into(),
-            region: "香港".into(),
-            status: "idle".into(),
-            latency_ms: None,
-            account_uid: None,
-            account_name: None,
-            subscription_id: None,
-            revision: 1,
-            node_history: Vec::new(),
-            sampled_at: None,
-        });
+        state
+            .runtime
+            .write()
+            .data
+            .nodes
+            .push(crate::state::ManagedNode {
+                id: "node-hk-01".into(),
+                name: "香港 01".into(),
+                uri: "direct://127.0.0.1:0".into(),
+                protocol: "direct".into(),
+                region: "香港".into(),
+                status: "idle".into(),
+                latency_ms: None,
+                account_uid: None,
+                account_name: None,
+                subscription_id: None,
+                revision: 1,
+                node_history: Vec::new(),
+                sampled_at: None,
+            });
 
         // Bind uid_alpha_1 -> node-hk-01 (200)
         let resp = app
@@ -433,7 +438,10 @@ mod integration_tests {
             .next()
             .unwrap()
             .to_string();
-        let csrf = json_body(resp).await["csrf_token"].as_str().unwrap().to_string();
+        let csrf = json_body(resp).await["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // 1. Initial import
         let resp = app
@@ -458,13 +466,7 @@ mod integration_tests {
         assert_eq!(r1["imported"].as_array().unwrap().len(), 1);
         assert_eq!(r1["overwritten"].as_array().unwrap().len(), 0);
 
-        let orig_fp = state
-            .runtime
-            .read()
-            .data
-            .accounts[0]
-            .device_profile
-            .clone();
+        let orig_fp = state.runtime.read().data.accounts[0].device_profile.clone();
         {
             let mut rt = state.runtime.write();
             rt.data.accounts[0].status = "locked".into();
@@ -534,7 +536,10 @@ mod integration_tests {
             assert_eq!(rt.data.accounts.len(), 1);
             assert_eq!(rt.data.accounts[0].uid, "ov_uid_2");
             assert_eq!(rt.data.accounts[0].credits, Some(500.0));
-            assert_eq!(rt.data.accounts[0].realm, wb_domain::account::AccountRealm::Global);
+            assert_eq!(
+                rt.data.accounts[0].realm,
+                wb_domain::account::AccountRealm::Global
+            );
         }
         assert_eq!(
             state.creds.load("ov_uid_2").unwrap().unwrap().access_token,
@@ -897,7 +902,10 @@ mod integration_tests {
             .next()
             .unwrap()
             .to_string();
-        let csrf = json_body(resp).await["csrf_token"].as_str().unwrap().to_string();
+        let csrf = json_body(resp).await["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // Import healthy account + locked account + node + model
         let _ = app
@@ -984,7 +992,8 @@ mod integration_tests {
                             "queueTimeoutSec": 0,
                             "minDiskFreeGb": 1.5,
                             "threshold": 200.0
-                        }).to_string(),
+                        })
+                        .to_string(),
                     ))
                     .unwrap(),
             )
@@ -996,9 +1005,20 @@ mod integration_tests {
         assert_eq!(sj["maxConcurrent"], 0);
         assert_eq!(sj["queueTimeoutSec"], 0);
         assert_eq!(sj["minDiskFreeGb"], 1.5);
-        assert!(state.gateway_sem.read().is_none(), "maxConcurrent=0 must remove semaphore limit");
+        assert!(
+            state.gateway_sem.read().is_none(),
+            "maxConcurrent=0 must remove semaphore limit"
+        );
         assert_eq!(
-            state.runtime.read().data.accounts.iter().find(|a| a.uid == "acc_ok_1").unwrap().status,
+            state
+                .runtime
+                .read()
+                .data
+                .accounts
+                .iter()
+                .find(|a| a.uid == "acc_ok_1")
+                .unwrap()
+                .status,
             "low_quota",
             "threshold change must immediately reevaluate low_quota"
         );
@@ -1014,7 +1034,10 @@ mod integration_tests {
                     .header(header::COOKIE, &cookie)
                     .header("X-CSRF-Token", &csrf)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({ "expected_revision": rev_before_pause, "dailyTasks": false }).to_string()))
+                    .body(Body::from(
+                        json!({ "expected_revision": rev_before_pause, "dailyTasks": false })
+                            .to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -1033,7 +1056,9 @@ mod integration_tests {
                     .header(header::COOKIE, &cookie)
                     .header("X-CSRF-Token", &csrf)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({"hideTimeoutNodes": true, "rtProtocol": "Claude"}).to_string()))
+                    .body(Body::from(
+                        json!({"hideTimeoutNodes": true, "rtProtocol": "Claude"}).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -1065,7 +1090,8 @@ mod integration_tests {
                     .header("X-CSRF-Token", &csrf)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        json!({"name": "测试订阅", "content": "http://proxy.example.com:18080"}).to_string(),
+                        json!({"name": "测试订阅", "content": "http://proxy.example.com:18080"})
+                            .to_string(),
                     ))
                     .unwrap(),
             )
@@ -1126,7 +1152,9 @@ mod integration_tests {
         assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
 
         // 8. --no-auto-upstream strictly rejects run_maintenance with 409 (no fake success)
-        state.no_auto_upstream.store(true, std::sync::atomic::Ordering::Relaxed);
+        state
+            .no_auto_upstream
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let resp = app
             .clone()
             .oneshot(
@@ -1173,7 +1201,10 @@ mod integration_tests {
             .next()
             .unwrap()
             .to_string();
-        let csrf = json_body(resp).await["csrf_token"].as_str().unwrap().to_string();
+        let csrf = json_body(resp).await["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // Import account -> initial snapshot persisted automatically
         let _ = app
@@ -1239,26 +1270,47 @@ mod integration_tests {
         // Credit history 7D=7 pts, 30D=6 checkpoints
         let r7 = json_body(
             app.clone()
-                .oneshot(Request::builder().uri("/panel/api/credits/history?range=7D").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::builder()
+                        .uri("/panel/api/credits/history?range=7D")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap(),
-        ).await;
+        )
+        .await;
         assert_eq!(r7["points"].as_array().unwrap().len(), 7);
         let r30 = json_body(
             app.clone()
-                .oneshot(Request::builder().uri("/panel/api/credits/history?range=30D").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::builder()
+                        .uri("/panel/api/credits/history?range=30D")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap(),
-        ).await;
+        )
+        .await;
         assert_eq!(r30["points"].as_array().unwrap().len(), 6);
 
         // Usage 24H via /panel/api/overview -> 6 axis labels + today_tokens present
         let ov_u = json_body(
             app.clone()
-                .oneshot(Request::builder().uri("/panel/api/overview").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::builder()
+                        .uri("/panel/api/overview")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap(),
-        ).await;
+        )
+        .await;
         let ru = &ov_u["usage"]["24H"];
         assert_eq!(ru["labels"].as_array().unwrap().len(), 6);
         assert_eq!(ru["trend"].as_array().unwrap().len(), 24);
@@ -1276,10 +1328,20 @@ mod integration_tests {
         ] {
             let resp = app
                 .clone()
-                .oneshot(Request::builder().uri(dead).header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::builder()
+                        .uri(dead)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "expected 404 for removed route {dead}");
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 for removed route {dead}"
+            );
         }
         for dead_post in [
             "/panel/api/egress/probe",
@@ -1289,10 +1351,22 @@ mod integration_tests {
         ] {
             let resp = app
                 .clone()
-                .oneshot(Request::builder().method(Method::POST).uri(dead_post).header(header::COOKIE, &cookie).header("X-CSRF-Token", &csrf).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(dead_post)
+                        .header(header::COOKIE, &cookie)
+                        .header("X-CSRF-Token", &csrf)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "expected 404 for removed POST route {dead_post}");
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 for removed POST route {dead_post}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1552,7 +1626,10 @@ mod integration_tests {
         let j2 = json_body(resp2).await;
         let rid2 = j2["id"].as_str().unwrap().to_string();
         let saved2 = state.conversations.load(&rid2, chrono::Utc::now()).unwrap();
-        assert!(saved2.messages.len() >= 4, "turn 2 must include stitched turn 1 history");
+        assert!(
+            saved2.messages.len() >= 4,
+            "turn 2 must include stitched turn 1 history"
+        );
 
         // 3. Model policy disable blocks model with 403
         let login = app
@@ -1577,7 +1654,10 @@ mod integration_tests {
             .next()
             .unwrap()
             .to_string();
-        let csrf = json_body(login).await["csrf_token"].as_str().unwrap().to_string();
+        let csrf = json_body(login).await["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let pol = app
             .clone()
             .oneshot(
@@ -1634,7 +1714,7 @@ mod integration_tests {
         );
 
         // 4. Crash-safe deletion journal recovery cleans up pending account on reopen
-        state.record_pending_deletion_journal("ghost_acc");
+        state.record_pending_deletion_journal("ghost_acc").unwrap();
         {
             let mut rt = state.runtime.write();
             rt.data.accounts.push(state::ManagedAccount::new(
@@ -1679,7 +1759,10 @@ mod integration_tests {
             .next()
             .unwrap()
             .to_string();
-        let csrf = json_body(login).await["csrf_token"].as_str().unwrap().to_string();
+        let csrf = json_body(login).await["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // Matching revision -> 200 OK (no RwLock deadlock!)
         let ok_resp = tokio::time::timeout(
@@ -1739,7 +1822,10 @@ mod integration_tests {
             AccountRealm::CnPersonal
         );
         assert_eq!(
-            state::reconcile_account_realm(AccountRealm::Enterprise, Some("https://www.workbuddy.cn")),
+            state::reconcile_account_realm(
+                AccountRealm::Enterprise,
+                Some("https://www.workbuddy.cn")
+            ),
             AccountRealm::Enterprise
         );
         assert_eq!(
@@ -1752,15 +1838,33 @@ mod integration_tests {
         );
 
         // 2. Canonical /v1/models ID (no double prefix) & display formatting
-        assert_eq!(state::canonical_api_model_id("CN", "deepseek-v4.1-flash"), "cn:deepseek-v4.1-flash");
-        assert_eq!(state::canonical_api_model_id("CN", "cn:deepseek-v4.1-flash"), "cn:deepseek-v4.1-flash");
-        assert_eq!(state::canonical_api_model_id("GLOBAL", "gpt-5.4"), "global:gpt-5.4");
-        assert_eq!(state::canonical_api_model_id("GLOBAL", "global:gpt-5.4"), "global:gpt-5.4");
+        assert_eq!(
+            state::canonical_api_model_id("CN", "deepseek-v4.1-flash"),
+            "cn:deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            state::canonical_api_model_id("CN", "cn:deepseek-v4.1-flash"),
+            "cn:deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            state::canonical_api_model_id("GLOBAL", "gpt-5.4"),
+            "global:gpt-5.4"
+        );
+        assert_eq!(
+            state::canonical_api_model_id("GLOBAL", "global:gpt-5.4"),
+            "global:gpt-5.4"
+        );
         assert_eq!(state::format_token_limit(0), "");
         assert_eq!(state::format_token_limit(1_048_576), "1M");
         assert_eq!(state::format_token_limit(393_216), "393K");
-        assert_eq!(state::format_model_display_name("quick-answer", "quick-answer"), "Quick-Answer");
-        assert_eq!(state::format_model_display_name("hy4-preview-f", "hy4-preview-f"), "Hy4-Preview-F");
+        assert_eq!(
+            state::format_model_display_name("quick-answer", "quick-answer"),
+            "Quick-Answer"
+        );
+        assert_eq!(
+            state::format_model_display_name("hy4-preview-f", "hy4-preview-f"),
+            "Hy4-Preview-F"
+        );
 
         // 3. 24h missing-model grace window & non-destructive upsert
         let dir = std::env::temp_dir().join(format!("wb-r27-models-{}", uuid::Uuid::new_v4()));
@@ -1795,13 +1899,32 @@ mod integration_tests {
             t0,
         );
         assert_eq!((fetched, pruned), (2, 0));
-        rt.data.models.iter_mut().find(|m| m.id == "m-drop").unwrap().ttft = 777;
-        rt.data.models.iter_mut().find(|m| m.id == "m-drop").unwrap().ctx = "0".into();
+        rt.data
+            .models
+            .iter_mut()
+            .find(|m| m.id == "m-drop")
+            .unwrap()
+            .ttft = 777;
+        rt.data
+            .models
+            .iter_mut()
+            .find(|m| m.id == "m-drop")
+            .unwrap()
+            .ctx = "0".into();
 
         // Empty sync must NOT mark missing or overwrite timestamps
-        let (f_empty, p_empty) = rt.apply_realm_model_sync("CN", vec![], t0 + chrono::Duration::minutes(10));
+        let (f_empty, p_empty) =
+            rt.apply_realm_model_sync("CN", vec![], t0 + chrono::Duration::minutes(10));
         assert_eq!((f_empty, p_empty), (0, 0));
-        assert!(rt.data.models.iter().find(|m| m.id == "m-drop").unwrap().missing_since.is_none());
+        assert!(
+            rt.data
+                .models
+                .iter()
+                .find(|m| m.id == "m-drop")
+                .unwrap()
+                .missing_since
+                .is_none()
+        );
 
         // Next successful sync omits m-drop -> marked missing_since (NOT deleted!), m-keep resets only_reasoning=false
         let t1 = t0 + chrono::Duration::hours(1);
@@ -1828,10 +1951,27 @@ mod integration_tests {
         assert_eq!(drop_m.missing_since, Some(t1));
         assert_eq!(drop_m.ttft, 777);
 
-        // At 23h59m still preserved; at 24h pruned cleanly
-        assert_eq!(rt.prune_expired_missing_models(t1 + chrono::Duration::minutes(24 * 60 - 1)), 0);
+        let list = || {
+            vec![UpstreamModel {
+                id: "M-KEEP".into(),
+                ..Default::default()
+            }]
+        };
+        let due = t1 + chrono::Duration::hours(24);
+        assert_eq!(
+            rt.apply_realm_model_sync("CN", list(), due - chrono::Duration::minutes(1))
+                .1,
+            0
+        );
+        assert_eq!(rt.apply_realm_model_sync("GLOBAL", list(), due).1, 0);
+        assert_eq!(rt.merge_realm_model_snapshot("CN", list(), due, false).1, 0);
+        assert_eq!(rt.apply_realm_model_sync("CN", vec![], due).1, 0);
         assert!(rt.data.models.iter().any(|m| m.id == "m-drop"));
-        assert_eq!(rt.prune_expired_missing_models(t1 + chrono::Duration::hours(24)), 1);
+        let confirmed = vec![UpstreamModel {
+            id: "m-keep".into(),
+            ..Default::default()
+        }];
+        assert_eq!(rt.apply_realm_model_sync("CN", confirmed, due), (1, 1));
         assert!(!rt.data.models.iter().any(|m| m.id == "m-drop"));
         assert!(rt.data.models.iter().any(|m| m.id == "m-keep"));
         drop(rt);

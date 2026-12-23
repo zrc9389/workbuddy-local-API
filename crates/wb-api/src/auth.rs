@@ -219,9 +219,7 @@ impl AdminAuth {
             return;
         }
         let cutoff = now - Duration::seconds(STALE_IP_PRUNE_SECONDS);
-        lockouts.retain(|_, st| {
-            st.locked_until.is_some_and(|u| u > now) || st.last_seen > cutoff
-        });
+        lockouts.retain(|_, st| st.locked_until.is_some_and(|u| u > now) || st.last_seen > cutoff);
         while lockouts.len() >= MAX_TRACKED_IPS {
             // 优先淘汰未锁定且最早访问的 IP，绝不淘汰仍在锁定期内的活跃封禁记录
             let oldest_unlocked = lockouts
@@ -298,8 +296,8 @@ impl AdminAuth {
             } else {
                 st.burst_count += 1;
                 if st.burst_count > BURST_MAX_REQUESTS {
-                    let rem = (BURST_WINDOW_SECONDS - (now - st.burst_window_start).num_seconds())
-                        .max(1);
+                    let rem =
+                        (BURST_WINDOW_SECONDS - (now - st.burst_window_start).num_seconds()).max(1);
                     return Err(AuthError::new(
                         429,
                         format!("请求过于频繁，请 {rem} 秒后重试"),
@@ -332,9 +330,8 @@ impl AdminAuth {
         let initialized = {
             let _init = self.init_lock.lock();
             if !self.is_initialized() {
-                self.set_password(password, now).map_err(|msg| {
-                    AuthError::new(400, msg, None, 0, MAX_FAILED_ATTEMPTS)
-                })?;
+                self.set_password(password, now)
+                    .map_err(|msg| AuthError::new(400, msg, None, 0, MAX_FAILED_ATTEMPTS))?;
                 false
             } else {
                 true
@@ -434,10 +431,9 @@ impl AdminAuth {
         }
         let mut rand_suffix = [0u8; 6];
         rand::rng().fill_bytes(&mut rand_suffix);
-        let tmp = self.password_path.with_extension(format!(
-            "json.{}.tmp",
-            URL_SAFE_NO_PAD.encode(rand_suffix)
-        ));
+        let tmp = self
+            .password_path
+            .with_extension(format!("json.{}.tmp", URL_SAFE_NO_PAD.encode(rand_suffix)));
         let bytes = serde_json::to_vec_pretty(rec)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let mut opts = fs::OpenOptions::new();
@@ -538,7 +534,10 @@ mod tests {
         let ok = auth
             .login("127.0.0.1", "secret123", now + Duration::seconds(903))
             .unwrap();
-        assert!(auth.validate_session(&ok.token, now + Duration::seconds(903)).is_some());
+        assert!(
+            auth.validate_session(&ok.token, now + Duration::seconds(903))
+                .is_some()
+        );
         let after_reset = auth
             .login("127.0.0.1", "badpass", now + Duration::seconds(904))
             .unwrap_err();
@@ -548,10 +547,17 @@ mod tests {
 
         // Burst protection: >12 rapid requests within 10s from the same IP trigger 429.
         let dir2 = std::env::temp_dir().join(format!("wb-auth-burst-{}", uuid::Uuid::new_v4()));
-        let auth_uninit = AdminAuth::open_with_iterations(dir2.join("password.json"), 1000).unwrap();
+        let auth_uninit =
+            AdminAuth::open_with_iterations(dir2.join("password.json"), 1000).unwrap();
         let burst_ip = "203.0.113.7";
         for _ in 0..12 {
-            assert_eq!(auth_uninit.login(burst_ip, "short", now).unwrap_err().status, 400);
+            assert_eq!(
+                auth_uninit
+                    .login(burst_ip, "short", now)
+                    .unwrap_err()
+                    .status,
+                400
+            );
         }
         let burst_err = auth_uninit.login(burst_ip, "short", now).unwrap_err();
         assert_eq!(burst_err.status, 429);

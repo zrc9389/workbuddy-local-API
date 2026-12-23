@@ -276,9 +276,7 @@ async fn connect_proxy(proxy: &ProxyUrl) -> Result<TcpStream> {
         ));
     }
     let norm_host = proxy.host.trim_end_matches('.');
-    let local_explicit = norm_host
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    let local_explicit = norm_host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
         || norm_host.eq_ignore_ascii_case("localhost")
         || norm_host.to_ascii_lowercase().ends_with(".localhost");
     if local_explicit {

@@ -241,7 +241,10 @@ impl EgressGuard {
             return None;
         }
         state.last_release.map(|released| {
-            let remaining = inner.config.min_switch_gap.saturating_sub(released.elapsed());
+            let remaining = inner
+                .config
+                .min_switch_gap
+                .saturating_sub(released.elapsed());
             tokio::time::Instant::now() + remaining
         })
     }

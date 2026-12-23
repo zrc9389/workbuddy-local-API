@@ -1,6 +1,12 @@
 //! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.0-beta.3）。
 
-use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -31,6 +37,7 @@ use crate::{
     auth::{SESSION_COOKIE_NAME, SessionInfo, extract_session_cookie},
     gateway::{
         handle_anthropic_messages, handle_chat_completions, handle_list_models, handle_responses,
+        inference_origin_middleware,
     },
     state::{
         AppState, MODEL_REFRESH_COOLDOWN_SECS, ManagedAccount, ManagedNode, ManagedSubscription,
@@ -49,11 +56,12 @@ const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self
 pub fn build_main_router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         // Inference Gateway (OpenAI Chat / Responses / Anthropic Messages / Local Models Catalog)
-        .route("/v1/models", get(handle_list_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/responses", post(handle_responses))
         .route("/responses", post(handle_responses))
         .route("/v1/messages", post(handle_anthropic_messages))
+        .route_layer(axum::middleware::from_fn(inference_origin_middleware))
+        .route("/v1/models", get(handle_list_models))
         // Auth endpoints
         .route("/auth/session", get(auth_session))
         .route("/auth/login", post(auth_login))
@@ -68,9 +76,15 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/accounts/{uid}", delete(delete_account))
         .route("/panel/api/accounts/{uid}/export", get(export_account))
         .route("/panel/api/accounts/export-zip", post(export_accounts_zip))
-        .route("/panel/api/accounts/{uid}/refresh", post(refresh_account_credits))
+        .route(
+            "/panel/api/accounts/{uid}/refresh",
+            post(refresh_account_credits),
+        )
         .route("/panel/api/meta/accounts/{uid}", patch(update_account))
-        .route("/panel/api/meta/accounts/{uid}/force-enable", post(force_enable_account))
+        .route(
+            "/panel/api/meta/accounts/{uid}/force-enable",
+            post(force_enable_account),
+        )
         .route("/panel/api/meta/accounts/{uid}/bind", post(bind_account))
         .route("/panel/api/login/start", post(oauth_start))
         .route("/panel/api/login/poll", get(oauth_poll))
@@ -83,14 +97,20 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
             "/panel/api/egress/subscriptions/{id}",
             patch(update_subscription).delete(delete_subscription),
         )
-        .route("/panel/api/egress/subscriptions/{id}/refresh", post(refresh_subscription))
+        .route(
+            "/panel/api/egress/subscriptions/{id}/refresh",
+            post(refresh_subscription),
+        )
         // Maintenance & Daily Tasks
         .route("/panel/api/maintenance/status", get(get_maintenance))
         .route("/panel/api/maintenance/run", post(run_maintenance))
         // Models & Policy
         .route("/panel/api/models", get(get_models))
         .route("/panel/api/models/refresh", post(refresh_models))
-        .route("/panel/api/model_policy", get(get_model_policy).post(update_model_policy))
+        .route(
+            "/panel/api/model_policy",
+            get(get_model_policy).post(update_model_policy),
+        )
         // Credits & Logs
         .route("/panel/api/credits/history", get(get_credit_history))
         .route("/panel/api/logs", get(get_logs))
@@ -110,18 +130,39 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/pairing/devices/{id}", delete(revoke_device))
         // Plugins host, scoped internal callbacks & public plugin webhook bridge
         .route("/panel/api/plugins", get(crate::plugins::get_plugins))
-        .route("/panel/api/plugins/rescan", post(crate::plugins::rescan_plugins))
+        .route(
+            "/panel/api/plugins/rescan",
+            post(crate::plugins::rescan_plugins),
+        )
         .route(
             "/panel/api/plugins/{id}",
             axum::routing::patch(crate::plugins::update_plugin)
                 .delete(crate::plugins::delete_plugin_record),
         )
-        .route("/panel/api/plugins/{id}/trust", post(crate::plugins::trust_plugin))
-        .route("/panel/api/plugins/{id}/ui", get(crate::plugins::get_plugin_ui))
-        .route("/panel/api/plugins/{id}/action", post(crate::plugins::invoke_plugin_action))
-        .route("/plugins/{*path}", axum::routing::any(crate::plugins::proxy_public_plugin_route))
-        .route("/internal/plugin-host/v1/accounts", get(crate::plugins::host_list_accounts))
-        .route("/internal/plugin-host/v1/accounts/import", post(crate::plugins::host_import_accounts))
+        .route(
+            "/panel/api/plugins/{id}/trust",
+            post(crate::plugins::trust_plugin),
+        )
+        .route(
+            "/panel/api/plugins/{id}/ui",
+            get(crate::plugins::get_plugin_ui),
+        )
+        .route(
+            "/panel/api/plugins/{id}/action",
+            post(crate::plugins::invoke_plugin_action),
+        )
+        .route(
+            "/plugins/{*path}",
+            axum::routing::any(crate::plugins::proxy_public_plugin_route),
+        )
+        .route(
+            "/internal/plugin-host/v1/accounts",
+            get(crate::plugins::host_list_accounts),
+        )
+        .route(
+            "/internal/plugin-host/v1/accounts/import",
+            post(crate::plugins::host_import_accounts),
+        )
         .route(
             "/internal/plugin-host/v1/egress/temp-proxy",
             get(crate::plugins::host_list_temp_proxies)
@@ -131,11 +172,20 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
             "/internal/plugin-host/v1/egress/temp-proxy/{id}",
             axum::routing::delete(crate::plugins::host_revoke_temp_proxy),
         )
-        .route("/internal/plugin-host/v1/logs", post(crate::plugins::host_push_log))
-        .route("/internal/plugin-host/v1/telemetry/net", post(crate::plugins::host_report_net_bytes))
+        .route(
+            "/internal/plugin-host/v1/logs",
+            post(crate::plugins::host_push_log),
+        )
+        .route(
+            "/internal/plugin-host/v1/telemetry/net",
+            post(crate::plugins::host_report_net_bytes),
+        )
         // Version & Routing SSE & Health
         .route("/panel/api/version", get(get_version))
-        .route("/panel/api/version/check", get(check_version).post(check_version))
+        .route(
+            "/panel/api/version/check",
+            get(check_version).post(check_version),
+        )
         .route("/panel/api/version/update", post(apply_version_update))
         .route("/panel/api/routing/recent", get(get_routing_recent))
         .route("/panel/api/events/routing", get(routing_events_sse))
@@ -189,7 +239,8 @@ pub(crate) async fn meter_http_bytes_middleware(
     if !should_meter_gateway_path(req.uri().path()) {
         return next.run(req).await;
     }
-    let req_hdr_bytes: u64 = (req.method().as_str().len() + req.uri().to_string().len() + 12) as u64
+    let req_hdr_bytes: u64 = (req.method().as_str().len() + req.uri().to_string().len() + 12)
+        as u64
         + req
             .headers()
             .iter()
@@ -228,10 +279,8 @@ async fn security_headers_middleware(
     next: axum::middleware::Next,
 ) -> Response {
     let path = req.uri().path().to_owned();
-    let is_static_asset = path == "/"
-        || path.ends_with(".html")
-        || path.ends_with(".css")
-        || path.ends_with(".js");
+    let is_static_asset =
+        path == "/" || path.ends_with(".html") || path.ends_with(".css") || path.ends_with(".js");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -270,7 +319,10 @@ fn capabilities_json() -> Value {
     })
 }
 
-pub(crate) fn require_session(state: &AppState, headers: &HeaderMap) -> Result<SessionInfo, Response> {
+pub(crate) fn require_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<SessionInfo, Response> {
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let Some(token) = extract_session_cookie(cookie) else {
         return Err(json_err(StatusCode::UNAUTHORIZED, "未登录或会话已过期"));
@@ -290,7 +342,11 @@ pub(crate) fn require_csrf(state: &AppState, headers: &HeaderMap) -> Result<Sess
     Ok(sess)
 }
 
-pub(crate) fn check_revision(expected: Option<u64>, current: u64, latest: Value) -> Result<(), Response> {
+pub(crate) fn check_revision(
+    expected: Option<u64>,
+    current: u64,
+    latest: Value,
+) -> Result<(), Response> {
     if let Some(exp) = expected {
         if exp != current {
             return Err((
@@ -313,29 +369,107 @@ pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg, "message": msg }))).into_response()
 }
 
-fn client_ip(headers: &HeaderMap, peer: Option<&ConnectInfo<SocketAddr>>) -> String {
-    let is_loopback = peer.is_some_and(|p| p.0.ip().is_loopback());
-    if is_loopback {
-        if let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            return xff;
-        }
-        if let Some(xri) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            return xri;
-        }
+const COOKIE_SECURE_ENV: &str = "WB_COOKIE_SECURE";
+
+fn cookie_secure_suffix() -> &'static str {
+    let enabled = std::env::var(COOKIE_SECURE_ENV).ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if enabled { "; Secure" } else { "" }
+}
+
+const TRUSTED_PROXIES_ENV: &str = "WB_TRUSTED_PROXIES";
+const MAX_FORWARDED_HEADER_BYTES: usize = 4096;
+const MAX_FORWARDED_HOPS: usize = 32;
+
+fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
     }
-    peer.map(|p| p.0.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".into())
+    if let Some(inner) = raw.strip_prefix('[') {
+        let (addr, suffix) = inner.split_once(']')?;
+        if !suffix.is_empty()
+            && !suffix
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        return addr.parse::<IpAddr>().ok();
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let (addr, port) = raw.rsplit_once(':')?;
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    addr.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+}
+
+fn configured_trusted_proxies() -> Vec<IpAddr> {
+    std::env::var(TRUSTED_PROXIES_ENV)
+        .ok()
+        .into_iter()
+        .flat_map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter_map(|entry| entry.parse::<IpAddr>().ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Resolve the login rate-limit key. Forwarding headers are considered only
+/// when the direct TCP peer is explicitly configured as a trusted proxy. The
+/// chain is evaluated from the proxy side, never from its attacker-controlled
+/// left edge, and every selected value is canonicalized to an `IpAddr`.
+fn client_ip_with_trusted(
+    headers: &HeaderMap,
+    peer: Option<&ConnectInfo<SocketAddr>>,
+    trusted: &[IpAddr],
+) -> String {
+    let Some(peer) = peer else {
+        return "unknown".into();
+    };
+    let peer_ip = peer.0.ip();
+    if !trusted.contains(&peer_ip) {
+        return peer_ip.to_string();
+    }
+    if let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if raw.len() <= MAX_FORWARDED_HEADER_BYTES {
+            let hops: Vec<&str> = raw.split(',').collect();
+            if hops.len() <= MAX_FORWARDED_HOPS {
+                for hop in hops.iter().rev() {
+                    let Some(ip) = parse_forwarded_ip(hop) else {
+                        return peer_ip.to_string();
+                    };
+                    if !trusted.contains(&ip) {
+                        return ip.to_string();
+                    }
+                }
+            }
+        }
+        return peer_ip.to_string();
+    }
+    let Some(raw) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) else {
+        return peer_ip.to_string();
+    };
+    if raw.len() > MAX_FORWARDED_HEADER_BYTES {
+        return peer_ip.to_string();
+    }
+    parse_forwarded_ip(raw)
+        .filter(|ip| !trusted.contains(ip))
+        .unwrap_or(peer_ip)
+        .to_string()
+}
+
+fn client_ip(headers: &HeaderMap, peer: Option<&ConnectInfo<SocketAddr>>) -> String {
+    client_ip_with_trusted(headers, peer, &configured_trusted_proxies())
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -421,8 +555,9 @@ async fn auth_login(
             }))
             .into_response();
             let cookie = format!(
-                "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400",
-                sess.token
+                "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400{}",
+                sess.token,
+                cookie_secure_suffix()
             );
             if let Ok(hv) = HeaderValue::from_str(&cookie) {
                 resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -460,11 +595,17 @@ async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     if let Some(tok) =
         extract_session_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
     {
+        if state.auth.validate_session(&tok, Utc::now()).is_some() {
+            if let Err(resp) = require_csrf(&state, &headers) {
+                return resp;
+            }
+        }
         state.auth.logout(&tok);
     }
     let mut resp = Json(json!({ "authenticated": false })).into_response();
     if let Ok(hv) = HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+        cookie_secure_suffix()
     )) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }
@@ -487,7 +628,10 @@ async fn auth_change_password(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
-    let current = body.current_password.or(body.old_password).unwrap_or_default();
+    let current = body
+        .current_password
+        .or(body.old_password)
+        .unwrap_or_default();
     let next = body.new_password.or(body.password).unwrap_or_default();
     if next.trim().len() < 6 {
         return json_err(StatusCode::BAD_REQUEST, "密码长度不能少于 6 位");
@@ -523,7 +667,10 @@ fn current_web_rev(web_dir: Option<&std::path::Path>) -> Option<String> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<Option<(std::path::PathBuf, std::time::SystemTime, String)>>,
     > = std::sync::OnceLock::new();
-    let mut guard = CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock().ok()?;
+    let mut guard = CACHE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()?;
     if let Some((ref p, t, ref rev)) = *guard {
         if *p == index_path && t == mtime {
             return Some(rev.clone());
@@ -545,7 +692,9 @@ fn current_web_rev(web_dir: Option<&std::path::Path>) -> Option<String> {
 fn format_last_seen_rel(dt: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> String {
     let secs = (now - dt).num_seconds();
     if secs < 0 {
-        return crate::state::cst_now_dt(dt).format("%m-%d %H:%M").to_string();
+        return crate::state::cst_now_dt(dt)
+            .format("%m-%d %H:%M")
+            .to_string();
     }
     if secs < 60 {
         "刚刚".into()
@@ -554,7 +703,9 @@ fn format_last_seen_rel(dt: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -
     } else if secs < 86_400 {
         format!("{} 小时前", secs / 3600)
     } else {
-        crate::state::cst_now_dt(dt).format("%m-%d %H:%M").to_string()
+        crate::state::cst_now_dt(dt)
+            .format("%m-%d %H:%M")
+            .to_string()
     }
 }
 
@@ -617,7 +768,12 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
     let total_accounts = accounts.len();
     let now_cst = now + chrono::Duration::hours(8);
     let valid_24h_slots: std::collections::HashSet<String> = (0..24)
-        .map(|off| format!("h:{}", (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")))
+        .map(|off| {
+            format!(
+                "h:{}",
+                (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")
+            )
+        })
         .collect();
     let mut per_acc_hours: HashMap<&str, [(u64, u64); 24]> = HashMap::new();
     let mut latest_bucket_slot_by_uid: HashMap<&str, &str> = HashMap::new();
@@ -639,7 +795,9 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&h| h < 24)
         {
-            let entry = per_acc_hours.entry(b.uid.as_str()).or_insert([(0u64, 0u64); 24]);
+            let entry = per_acc_hours
+                .entry(b.uid.as_str())
+                .or_insert([(0u64, 0u64); 24]);
             let ok = b.requests.saturating_sub(b.errors);
             entry[h_idx].0 = entry[h_idx].0.saturating_add(ok);
             entry[h_idx].1 = entry[h_idx].1.saturating_add(b.errors);
@@ -912,17 +1070,82 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
+const ZIP_FILENAME_MAX_BYTES: usize = 180;
+const ZIP_EXTENSION_MAX_BYTES: usize = 16;
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    let mut end = value.len().min(max_bytes);
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn zip_stem_and_extension(name: &str) -> (&str, &str) {
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() && ext.len() <= ZIP_EXTENSION_MAX_BYTES {
+            return (stem, ext);
+        }
+    }
+    (name, "")
+}
+
+/// Converts an account-derived filename to a bounded, portable leaf name.
+/// The UTF-8 byte limit keeps ZIP headers well below their u16 length field and
+/// avoids extraction tools silently truncating distinct entries to one name.
+fn sanitize_zip_filename(raw: &str) -> String {
+    let base_name = raw.rsplit(['/', '\\']).next().unwrap_or("account.json");
+    let filtered: String = base_name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let trimmed = filtered.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return "account.json".into();
+    }
+    let (stem, ext) = zip_stem_and_extension(trimmed);
+    let suffix_len = if ext.is_empty() { 0 } else { ext.len() + 1 };
+    let stem = truncate_utf8_bytes(stem, ZIP_FILENAME_MAX_BYTES - suffix_len);
+    if stem.is_empty() {
+        return "account.json".into();
+    }
+    if ext.is_empty() {
+        stem.to_string()
+    } else {
+        format!("{stem}.{ext}")
+    }
+}
+
+fn numbered_zip_filename(name: &str, number: usize) -> String {
+    let (stem, ext) = zip_stem_and_extension(name);
+    let suffix = format!("-{number}");
+    let ext_len = if ext.is_empty() { 0 } else { ext.len() + 1 };
+    let stem_budget = ZIP_FILENAME_MAX_BYTES.saturating_sub(ext_len + suffix.len());
+    let stem = truncate_utf8_bytes(stem, stem_budget);
+    if ext.is_empty() {
+        format!("{stem}{suffix}")
+    } else {
+        format!("{stem}{suffix}.{ext}")
+    }
+}
+
 /// Pure-Rust standard ZIP archive writer (STORE method 0 + IEEE CRC-32, UTF-8 flag 0x0800).
 /// Zero extra crate dependencies; opens cleanly in Windows Explorer, macOS Archive Utility, 7-Zip, and unzip.
-fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, &'static str> {
+    if entries.len() > u16::MAX as usize {
+        return Err("too many ZIP entries");
+    }
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in entries {
         let name_bytes = name.as_bytes();
-        let name_len = name_bytes.len().min(u16::MAX as usize) as u16;
-        let data_len = data.len() as u32;
+        if name_bytes.is_empty() || name_bytes.len() > u16::MAX as usize {
+            return Err("invalid ZIP entry name length");
+        }
+        let name_len = name_bytes.len() as u16;
+        let data_len = u32::try_from(data.len()).map_err(|_| "ZIP entry is too large")?;
         let crc = crc32_ieee(data);
-        let local_offset = out.len() as u32;
+        let local_offset = u32::try_from(out.len()).map_err(|_| "ZIP archive is too large")?;
 
         // Local file header
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
@@ -936,7 +1159,7 @@ fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         out.extend_from_slice(&data_len.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        out.extend_from_slice(&name_bytes[..name_len as usize]);
+        out.extend_from_slice(name_bytes);
         out.extend_from_slice(data);
 
         // Central directory header
@@ -957,14 +1180,17 @@ fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         central.extend_from_slice(&0u16.to_le_bytes()); // internal attr
         central.extend_from_slice(&0u32.to_le_bytes()); // external attr
         central.extend_from_slice(&local_offset.to_le_bytes());
-        central.extend_from_slice(&name_bytes[..name_len as usize]);
+        central.extend_from_slice(name_bytes);
     }
-    let cd_offset = out.len() as u32;
-    let cd_size = central.len() as u32;
+    let cd_offset = u32::try_from(out.len()).map_err(|_| "ZIP archive is too large")?;
+    let cd_size = u32::try_from(central.len()).map_err(|_| "ZIP directory is too large")?;
+    if cd_offset.checked_add(cd_size).is_none() {
+        return Err("ZIP archive is too large");
+    }
     out.extend_from_slice(&central);
 
     // End of central directory record
-    let count = entries.len().min(u16::MAX as usize) as u16;
+    let count = entries.len() as u16;
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // disk no
     out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
@@ -973,7 +1199,7 @@ fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     out.extend_from_slice(&cd_size.to_le_bytes());
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-    out
+    Ok(out)
 }
 
 async fn export_accounts_zip(
@@ -995,7 +1221,6 @@ async fn export_accounts_zip(
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen_uids = std::collections::HashSet::new();
     let mut seen_fnames = std::collections::HashSet::new();
-    let mut total_bytes = 0usize;
     for raw_uid in &body.uids {
         let uid = raw_uid.trim();
         if uid.is_empty() || !seen_uids.insert(uid.to_string()) {
@@ -1010,27 +1235,13 @@ async fn export_accounts_zip(
                     .get("filename")
                     .and_then(Value::as_str)
                     .unwrap_or("account.json");
-                let base_name: String = raw_fname
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or("account.json")
-                    .chars()
-                    .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-                    .collect();
-                let mut clean_name = base_name.trim_matches('.').trim().to_string();
-                if clean_name.is_empty() {
-                    clean_name = "account.json".into();
-                }
+                let clean_name = sanitize_zip_filename(raw_fname);
                 let unique_name = if seen_fnames.insert(clean_name.to_ascii_lowercase()) {
                     clean_name
                 } else {
-                    let (stem, ext) = clean_name
-                        .rsplit_once('.')
-                        .map(|(s, e)| (s.to_string(), format!(".{e}")))
-                        .unwrap_or_else(|| (clean_name.clone(), String::new()));
                     let mut n = 2usize;
                     loop {
-                        let cand = format!("{stem}-{n}{ext}");
+                        let cand = numbered_zip_filename(&clean_name, n);
                         if seen_fnames.insert(cand.to_ascii_lowercase()) {
                             break cand;
                         }
@@ -1039,10 +1250,6 @@ async fn export_accounts_zip(
                 };
                 let content = f.get("content").cloned().unwrap_or(Value::Null);
                 let bytes = serde_json::to_vec_pretty(&content).unwrap_or_else(|_| b"{}".to_vec());
-                total_bytes = total_bytes.saturating_add(bytes.len());
-                if total_bytes > MAX_EXPORT_BYTES {
-                    return json_err(StatusCode::PAYLOAD_TOO_LARGE, "导出归档超出 32 MiB 上限，请分批导出");
-                }
                 entries.push((unique_name, bytes));
             }
         }
@@ -1050,12 +1257,30 @@ async fn export_accounts_zip(
     if entries.is_empty() {
         return json_err(StatusCode::NOT_FOUND, "未找到可导出的账号快照");
     }
-    let zip_bytes = build_zip_archive(&entries);
+    // Budget every per-entry header and both copies of the filename, plus EOCD.
+    let projected_size = entries.iter().try_fold(22usize, |total, (name, data)| {
+        total
+            .checked_add(30)?
+            .checked_add(name.len())?
+            .checked_add(data.len())?
+            .checked_add(46)?
+            .checked_add(name.len())
+    });
+    if !matches!(projected_size, Some(size) if size <= MAX_EXPORT_BYTES) {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "导出归档超出 32 MiB 上限，请分批导出",
+        );
+    }
+    let zip_bytes = match build_zip_archive(&entries) {
+        Ok(bytes) => bytes,
+        Err(_) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, "ZIP 构建失败"),
+    };
     let cst_date = (Utc::now() + chrono::Duration::hours(8))
         .format("%Y%m%d")
         .to_string();
     let filename = format!("isolated-accounts-{cst_date}.zip");
-    let mut resp = axum::response::Response::builder()
+    axum::response::Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/zip")
         .header(
@@ -1064,9 +1289,7 @@ async fn export_accounts_zip(
         )
         .header("Cache-Control", "no-store")
         .body(axum::body::Body::from(zip_bytes))
-        .unwrap_or_else(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "ZIP 构建失败"));
-    let _ = &mut resp;
-    resp
+        .unwrap_or_else(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "ZIP 构建失败"))
 }
 
 async fn refresh_account_credits(
@@ -1087,7 +1310,12 @@ async fn refresh_account_credits(
     };
     let cred = match state.creds.load(&uid) {
         Ok(Some(c)) if !c.access_token.is_empty() => c,
-        _ => return json_err(StatusCode::BAD_REQUEST, "该账号未配置访问令牌，无法拉取上游余额"),
+        _ => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "该账号未配置访问令牌，无法拉取上游余额",
+            );
+        }
     };
     let base = acc.upstream_base(override_ep.as_deref());
     state
@@ -1158,12 +1386,16 @@ async fn force_enable_account(
         }
         let acc = &rt.data.accounts[idx];
         if body.force_enabled {
-            if acc.disabled || matches!(acc.status.as_str(), "locked" | "banned" | "import_cooldown") {
-                return json_err(StatusCode::CONFLICT, "当前账号状态不允许强行启用，请先解除停用、补登或绑定出口节点");
+            if acc.disabled
+                || matches!(acc.status.as_str(), "locked" | "banned" | "import_cooldown")
+            {
+                return json_err(
+                    StatusCode::CONFLICT,
+                    "当前账号状态不允许强行启用，请先解除停用、补登或绑定出口节点",
+                );
             }
-            let low_balance = threshold > 0.0
-                && acc.credits_known
-                && acc.credits.is_some_and(|c| c < threshold);
+            let low_balance =
+                threshold > 0.0 && acc.credits_known && acc.credits.is_some_and(|c| c < threshold);
             if !low_balance {
                 return json_err(StatusCode::CONFLICT, "仅处于低额保护状态的账号需要强行启用");
             }
@@ -1187,10 +1419,17 @@ async fn force_enable_account(
                 } else {
                     format!("取消强行启用账号: {name}（恢复低额保护）")
                 },
-                if body.force_enabled { "告警" } else { "完成" },
+                if body.force_enabled {
+                    "告警"
+                } else {
+                    "完成"
+                },
                 if body.force_enabled { "s2" } else { "s0" },
                 "低额保护与强行启用状态互斥控制。",
-                vec![("账号".into(), uid.clone())],
+                vec![(
+                    "账号".into(),
+                    crate::gateway::observation_ref("acct_", Some(uid.as_str())),
+                )],
             );
             out
         } else {
@@ -1302,7 +1541,10 @@ async fn update_account(
                 "完成",
                 "s0",
                 "状态已落盘并同步路由池与任务排程。",
-                vec![("账号".into(), uid.clone())],
+                vec![(
+                    "账号".into(),
+                    crate::gateway::observation_ref("acct_", Some(uid.as_str())),
+                )],
             );
         }
         out
@@ -1394,7 +1636,12 @@ async fn bind_account(
             let node_uri = rt.data.nodes[node_idx].uri.clone();
             rt.data.nodes[node_idx].account_uid = Some(uid.clone());
             rt.data.nodes[node_idx].account_name = Some(acc_name.clone());
-            rt.data.nodes[node_idx].status = if node_lat.is_some() { "occupied" } else { "timeout" }.into();
+            rt.data.nodes[node_idx].status = if node_lat.is_some() {
+                "occupied"
+            } else {
+                "timeout"
+            }
+            .into();
             rt.data.nodes[node_idx].revision += 1;
 
             rt.data.accounts[acc_idx].node_id = Some(nid.clone());
@@ -1424,7 +1671,13 @@ async fn bind_account(
                 "完成",
                 "s0",
                 "1:1 独占绑定已同步至内存路由表与 SQLite WAL。",
-                vec![("账号".into(), uid.clone()), ("节点".into(), nid.clone())],
+                vec![
+                    (
+                        "账号".into(),
+                        crate::gateway::observation_ref("acct_", Some(uid.as_str())),
+                    ),
+                    ("节点".into(), nid.clone()),
+                ],
             );
             (rt.data.accounts[acc_idx].clone(), Some(nid.clone()))
         } else {
@@ -1451,7 +1704,10 @@ async fn bind_account(
                 "完成",
                 "s0",
                 "已释放独占节点占用并切回默认出口策略。",
-                vec![("账号".into(), uid.clone())],
+                vec![(
+                    "账号".into(),
+                    crate::gateway::observation_ref("acct_", Some(uid.as_str())),
+                )],
             );
             (rt.data.accounts[acc_idx].clone(), None)
         }
@@ -1478,7 +1734,13 @@ async fn delete_account(
     }
     let mut plan = DeletionPlan::new(&uid);
     // 先落盘两阶段删除日志，若进程中途崩溃重启后会自动继续清理并写入墓碑黑名单
-    state.record_pending_deletion_journal(&uid);
+    if let Err(error) = state.record_pending_deletion_journal(&uid) {
+        tracing::error!(%error, "failed to persist pending account deletion journal");
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "删除日志落盘失败，账号未注销",
+        );
+    }
     let mut stages_out = Vec::with_capacity(12);
     let mut stage_idx = 0usize;
     let route_key = format!("acct:{uid}");
@@ -1490,7 +1752,7 @@ async fn delete_account(
         .iter()
         .find(|a| a.uid == uid)
         .map(|a| a.name.clone())
-        .unwrap_or_else(|| uid.chars().take(8).collect());
+        .unwrap_or_else(|| crate::gateway::observation_ref("acct_", Some(uid.as_str())));
 
     while let Some(stage) = plan.next() {
         stage_idx += 1;
@@ -1552,10 +1814,25 @@ async fn delete_account(
             "完成",
             "s0",
             "所有活跃连接、凭证文件与出口绑定已清理，并写入墓碑黑名单。",
-            vec![("账号".into(), uid.clone()), ("阶段数".into(), "12".into())],
+            vec![
+                (
+                    "账号".into(),
+                    crate::gateway::observation_ref("acct_", Some(uid.as_str())),
+                ),
+                ("阶段数".into(), "12".into()),
+            ],
         );
     }
-    let rev = state.persist_runtime().unwrap_or(1);
+    let rev = match state.persist_runtime() {
+        Ok(rev) => rev,
+        Err(error) => {
+            tracing::error!(%error, "failed to persist deleted account state; journal retained");
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "账号状态落盘失败，已保留恢复日志",
+            );
+        }
+    };
     state.complete_pending_deletion_journal(&uid);
     Json(json!({
         "revision": rev,
@@ -1674,25 +1951,24 @@ pub(crate) async fn import_accounts_core(
             let rt = state.runtime.read();
             let tombstoned = rt.data.deleted_blacklist.contains(&item.uid)
                 && !item.restore_deleted.unwrap_or(false);
-            let existing_info = rt
-                .data
-                .accounts
-                .iter()
-                .position(|a| a.uid == item.uid)
-                .or_else(|| {
-                    if clean_name_trimmed.is_empty() {
-                        None
-                    } else {
-                        rt.data
-                            .accounts
-                            .iter()
-                            .position(|a| a.name.trim().eq_ignore_ascii_case(&clean_name_trimmed))
-                    }
-                })
-                .map(|idx| {
-                    let existing = &rt.data.accounts[idx];
-                    (existing.uid.clone(), existing.device_profile.clone())
-                });
+            let existing_info =
+                rt.data
+                    .accounts
+                    .iter()
+                    .position(|a| a.uid == item.uid)
+                    .or_else(|| {
+                        if clean_name_trimmed.is_empty() {
+                            None
+                        } else {
+                            rt.data.accounts.iter().position(|a| {
+                                a.name.trim().eq_ignore_ascii_case(&clean_name_trimmed)
+                            })
+                        }
+                    })
+                    .map(|idx| {
+                        let existing = &rt.data.accounts[idx];
+                        (existing.uid.clone(), existing.device_profile.clone())
+                    });
             let profiles: Vec<wb_domain::account::DeviceProfile> = rt
                 .data
                 .accounts
@@ -1763,9 +2039,9 @@ pub(crate) async fn import_accounts_core(
             .iter()
             .position(|a| a.uid == target_uid)
             .or_else(|| {
-                existing_info
-                    .as_ref()
-                    .and_then(|(old_uid, _)| rt.data.accounts.iter().position(|a| a.uid == *old_uid))
+                existing_info.as_ref().and_then(|(old_uid, _)| {
+                    rt.data.accounts.iter().position(|a| a.uid == *old_uid)
+                })
             });
         if let Some(idx) = existing_idx {
             let old_uid = rt.data.accounts[idx].uid.clone();
@@ -1836,7 +2112,9 @@ pub(crate) async fn import_accounts_core(
             acc.enterprise_id = item_ent;
             acc.device_profile = dp.clone();
             if let Some(ref p) = dp {
-                state.upstream.register_device_profile(&target_uid, p.clone());
+                state
+                    .upstream
+                    .register_device_profile(&target_uid, p.clone());
             }
             if let Some(c) = valid_credits {
                 acc.credits = Some(c);
@@ -1979,7 +2257,10 @@ async fn oauth_start(
         completed_uid: None,
         node_id: req_node_id,
         proxy_url: Some(proxy),
-        custom_name: body.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        custom_name: body
+            .name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
     };
     {
         let mut rt = state.runtime.write();
@@ -2108,7 +2389,9 @@ async fn oauth_poll(
             wb_domain::account::DeviceProfile::generate(&existing).ok()
         });
     if let Some(ref dp) = existing_dp {
-        state.upstream.register_device_profile(&acct.uid, dp.clone());
+        state
+            .upstream
+            .register_device_profile(&acct.uid, dp.clone());
     }
     let cred = Credential {
         uid: acct.uid.clone(),
@@ -2122,7 +2405,10 @@ async fn oauth_poll(
         device_profile: existing_dp.clone(),
     };
     if let Err(e) = state.creds.save(&cred) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("凭证落盘失败: {e}"));
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("凭证落盘失败: {e}"),
+        );
     }
     let display_name = crate::state::pick_preferred_account_name(
         &[
@@ -2151,7 +2437,8 @@ async fn oauth_poll(
             } else {
                 Some(tok.domain.clone())
             };
-            existing.realm = crate::state::reconcile_account_realm(existing.realm, existing.domain.as_deref());
+            existing.realm =
+                crate::state::reconcile_account_realm(existing.realm, existing.domain.as_deref());
             existing.proxy_url = Some(proxy.clone());
             // Never overwrite an existing unmasked name with a masked string containing '*'.
             let keep_existing_unmasked = !existing.name.is_empty()
@@ -2164,12 +2451,8 @@ async fn oauth_poll(
         } else {
             let eff_dom = (!tok.domain.is_empty()).then(|| tok.domain.clone());
             let eff_realm = crate::state::reconcile_account_realm(sess.realm, eff_dom.as_deref());
-            let mut acc = ManagedAccount::new(
-                acct.uid.clone(),
-                display_name.clone(),
-                eff_realm,
-                "healthy",
-            );
+            let mut acc =
+                ManagedAccount::new(acct.uid.clone(), display_name.clone(), eff_realm, "healthy");
             acc.domain = eff_dom;
             acc.enterprise_id = if acct.enterprise_id.is_empty() {
                 None
@@ -2232,14 +2515,25 @@ async fn oauth_poll(
             "完成",
             "s0",
             "新凭证已原子落盘并热加入账号池与任务排程。",
-            vec![("账号".into(), acct.uid.clone())],
+            vec![(
+                "账号".into(),
+                crate::gateway::observation_ref("acct_", Some(acct.uid.as_str())),
+            )],
         );
         bound_node
     };
     if let Some(nid) = bound_node {
         let _ = state.egress.bind_route(&format!("acct:{}", acct.uid), nid);
     }
-    if let Some(saved_acc) = state.runtime.read().data.accounts.iter().find(|a| a.uid == acct.uid).cloned() {
+    if let Some(saved_acc) = state
+        .runtime
+        .read()
+        .data
+        .accounts
+        .iter()
+        .find(|a| a.uid == acct.uid)
+        .cloned()
+    {
         state.save_account_initial_if_absent(&saved_acc);
     }
     let _ = state.persist_runtime();
@@ -2316,7 +2610,10 @@ async fn add_subscription(
         return e;
     }
     let sub_id = format!("sub-{}", Uuid::new_v4().simple());
-    let name = body.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "自定义订阅".into());
+    let name = body
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "自定义订阅".into());
     let url = body.url.unwrap_or_default().trim().to_string();
     let content_str = if let Some(raw) = body.content.filter(|s| !s.trim().is_empty()) {
         raw
@@ -2343,7 +2640,10 @@ async fn add_subscription(
         Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("订阅内容解析失败: {e}")),
     };
     if !parsed_nodes.is_empty() {
-        let _ = state.egress.upsert_nodes_force(parsed_nodes.clone(), true).await;
+        let _ = state
+            .egress
+            .upsert_nodes_force(parsed_nodes.clone(), true)
+            .await;
     }
 
     let sub = ManagedSubscription {
@@ -2473,7 +2773,9 @@ async fn delete_subscription(
         rt.data.subscriptions.retain(|s| s.id != id);
         rt.push_log(
             "节点订阅",
-            format!("已删除订阅 {name}（移除 {removed_idle} 个空闲节点，保留 {detached} 个已绑定节点）"),
+            format!(
+                "已删除订阅 {name}（移除 {removed_idle} 个空闲节点，保留 {detached} 个已绑定节点）"
+            ),
             "完成",
             "s0",
             "已绑定账号的节点已解除订阅归属以保障账号出口不断流。",
@@ -2519,16 +2821,26 @@ async fn refresh_subscription(
             );
         }
         match state.upstream.fetch_subscription_body(&sub_url).await {
-        Ok(txt) => match parse_subscription(&id, &txt) {
-            Ok(parsed) => {
-                if !state.runtime.read().data.subscriptions.iter().any(|s| s.id == id) {
-                    return json_err(StatusCode::NOT_FOUND, "订阅已被删除");
+            Ok(txt) => match parse_subscription(&id, &txt) {
+                Ok(parsed) => {
+                    if !state
+                        .runtime
+                        .read()
+                        .data
+                        .subscriptions
+                        .iter()
+                        .any(|s| s.id == id)
+                    {
+                        return json_err(StatusCode::NOT_FOUND, "订阅已被删除");
+                    }
+                    let _ = state
+                        .egress
+                        .upsert_nodes_force(parsed.nodes.clone(), true)
+                        .await;
+                    fetched_nodes = Some(parsed.nodes);
                 }
-                let _ = state.egress.upsert_nodes_force(parsed.nodes.clone(), true).await;
-                fetched_nodes = Some(parsed.nodes);
-            }
-            Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("订阅解析失败: {e}")),
-        },
+                Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("订阅解析失败: {e}")),
+            },
             Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("拉取订阅失败: {e}")),
         }
     }
@@ -2752,7 +3064,8 @@ async fn test_all_nodes(
     }
     let mut results = Vec::with_capacity(handles.len());
     let mut retry_list = Vec::new();
-    let mut fail_reasons: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut fail_reasons: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for h in handles {
         if let Ok((id, uri, res)) = h.await {
             match res {
@@ -2840,7 +3153,9 @@ async fn test_all_nodes(
         rt.sync_account_pool();
         if ok_cnt + timeout_cnt > 0 {
             let msg = if skipped_readonly > 0 {
-                format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt} · 保留脱敏快照 {skipped_readonly} 个")
+                format!(
+                    "节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt} · 保留脱敏快照 {skipped_readonly} 个"
+                )
             } else {
                 format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt}（共 {tested}）")
             };
@@ -2896,9 +3211,27 @@ async fn get_maintenance(State(state): State<Arc<AppState>>, headers: HeaderMap)
         .iter()
         .flat_map(|t| t.schedule_slots.iter().cloned())
         .collect();
-    let completed: usize = rt.data.tasks.iter().filter(|t| t.key != "token").map(|t| t.processed).sum();
-    let skipped: usize = rt.data.tasks.iter().filter(|t| t.key != "token").map(|t| t.skip).sum();
-    let failed: usize = rt.data.tasks.iter().filter(|t| t.key != "token").map(|t| t.fail).sum();
+    let completed: usize = rt
+        .data
+        .tasks
+        .iter()
+        .filter(|t| t.key != "token")
+        .map(|t| t.processed)
+        .sum();
+    let skipped: usize = rt
+        .data
+        .tasks
+        .iter()
+        .filter(|t| t.key != "token")
+        .map(|t| t.skip)
+        .sum();
+    let failed: usize = rt
+        .data
+        .tasks
+        .iter()
+        .filter(|t| t.key != "token")
+        .map(|t| t.fail)
+        .sum();
     let pending_refreshes = rt
         .data
         .accounts
@@ -3061,7 +3394,8 @@ pub(crate) async fn run_maintenance_impl(
     let mut live_outcomes: HashMap<(String, String), TaskExecutionOutcome> = HashMap::new();
     let mut skip_reasons: HashMap<(String, String), String> = HashMap::new();
     let mut slot_reasons: HashMap<(String, String), String> = HashMap::new();
-    let mut auto_isolated_uids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut auto_isolated_uids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut live_executed = 0usize;
     let mut task_elapsed_ms: HashMap<String, u128> = HashMap::new();
     let run_started = std::time::Instant::now();
@@ -3078,10 +3412,13 @@ pub(crate) async fn run_maintenance_impl(
                 }
             }
         }
-        let mut live_jobs: Vec<(String, TaskKind, ManagedAccount, String, Option<String>)> = Vec::new();
+        let mut live_jobs: Vec<(String, TaskKind, ManagedAccount, String, Option<String>)> =
+            Vec::new();
         let mut acquired_slots: Vec<(String, String)> = Vec::new();
         for key in &target_keys {
-            let Some(kind) = parse_task_kind(key) else { continue };
+            let Some(kind) = parse_task_kind(key) else {
+                continue;
+            };
             if kind == TaskKind::Token {
                 continue;
             }
@@ -3090,7 +3427,10 @@ pub(crate) async fn run_maintenance_impl(
                     continue;
                 }
                 if !kind.eligible(acc.realm) || acc.enterprise_id.is_some() {
-                    skip_reasons.insert((key.clone(), acc.uid.clone()), "当前账号类型不支持该任务".into());
+                    skip_reasons.insert(
+                        (key.clone(), acc.uid.clone()),
+                        "当前账号类型不支持该任务".into(),
+                    );
                     continue;
                 }
                 let slot_key = (key.clone(), acc.uid.clone());
@@ -3213,13 +3553,13 @@ pub(crate) async fn run_maintenance_impl(
                         );
                     }
                     let travel = if kind == TaskKind::Travel {
-                        Some(if r.verified {
+                        r.travel_outcome.or(Some(if r.verified {
                             wb_domain::task::TravelOutcome::Claimed
                         } else if r.succeeded {
                             wb_domain::task::TravelOutcome::Departed
                         } else {
                             wb_domain::task::TravelOutcome::None
-                        })
+                        }))
                     } else {
                         None
                     };
@@ -3228,18 +3568,20 @@ pub(crate) async fn run_maintenance_impl(
                         verified: r.verified,
                         credits_delta: r.credits_delta,
                         travel,
+                        arrive_at: r.arrive_at,
                         ..TaskExecutionOutcome::default()
                     }
                 }
                 Err(e) => {
-                    let is_auth_dead = matches!(e, wb_upstream::LiveClientError::Status { status: 401, .. });
+                    let is_auth_dead =
+                        matches!(e, wb_upstream::LiveClientError::Status { status: 401, .. });
                     let concise = if is_auth_dead {
                         auto_isolated_uids.insert(acc.uid.clone());
                         "鉴权失效 (401)，已自动隔离".into()
                     } else {
                         summarize_task_error(&e)
                     };
-                    tracing::warn!(task = %key, uid = %acc.uid, reason = %concise, auto_isolated = is_auth_dead, "manual task execution failed");
+                    tracing::warn!(task = %key, account_ref = %crate::gateway::observation_ref("acct_", Some(acc.uid.as_str())), reason = %concise, auto_isolated = is_auth_dead, "manual task execution failed");
                     slot_reasons.insert((key.clone(), acc.uid.clone()), concise);
                     TaskExecutionOutcome {
                         succeeded: false,
@@ -3272,6 +3614,7 @@ pub(crate) async fn run_maintenance_impl(
         for key in &target_keys {
             let mut outcome_map: HashMap<String, &'static str> = HashMap::new();
             let mut delta_map: HashMap<String, i64> = HashMap::new();
+            let mut arrive_at_map: HashMap<String, chrono::DateTime<chrono::Utc>> = HashMap::new();
             let mut executed_ok = 0usize;
             let mut failed_cnt = 0usize;
             let mut skipped_cnt = 0usize;
@@ -3322,8 +3665,11 @@ pub(crate) async fn run_maintenance_impl(
                             }
                         }
                         "failed"
-                    } else if kind == TaskKind::Travel && !outcome.verified {
-                        // 猫猫旅行首段派出后尚未领奖，保持蓝色“待回收”状态
+                    } else if kind == TaskKind::Travel
+                        && crate::state::travel_outcome_waits_for_claim(outcome.travel)
+                    {
+                        // 只有已真实派出或仍在旅行中才等待下一段回收；
+                        // 仅提交领养、已领奖或已达每日上限均结束本日流程。
                         "waiting_claim"
                     } else {
                         executed_ok += 1;
@@ -3331,6 +3677,11 @@ pub(crate) async fn run_maintenance_impl(
                         "done"
                     };
                     outcome_map.insert(acc.uid.clone(), next_slot_state);
+                    if kind == TaskKind::Travel
+                        && let Some(arrive_at) = outcome.arrive_at
+                    {
+                        arrive_at_map.insert(acc.uid.clone(), arrive_at);
+                    }
                     let intent = rt.record_task_outcome(kind, &acc.uid, acc.realm, outcome, now);
                     if intent != RefreshIntent::None {
                         enqueued += 1;
@@ -3347,7 +3698,10 @@ pub(crate) async fn run_maintenance_impl(
                 }
                 task.total = accounts_snapshot.len();
                 for slot in &mut task.schedule_slots {
-                    if slot.state == "disabled" || slot.state == "isolated" || slot.state == "banned" {
+                    if slot.state == "disabled"
+                        || slot.state == "isolated"
+                        || slot.state == "banned"
+                    {
                         continue;
                     }
                     if let Some(&st) = outcome_map.get(&slot.uid) {
@@ -3359,12 +3713,26 @@ pub(crate) async fn run_maintenance_impl(
                         } else {
                             slot.credits_delta = None;
                         }
-                        if st == "waiting_claim" && task.key == "travel" && slot.second_at.is_none() {
-                            slot.second_at = Some(crate::state::compute_travel_second_at(now, now));
+                        if st == "waiting_claim" && task.key == "travel" {
+                            match arrive_at_map.get(&slot.uid).copied() {
+                                Some(arrive_at) => {
+                                    slot.second_at =
+                                        Some(crate::state::compute_travel_second_at_from_arrival(
+                                            arrive_at, now,
+                                        ));
+                                }
+                                None if slot.second_at.is_none() => {
+                                    slot.second_at =
+                                        Some(crate::state::compute_travel_second_at(now, now));
+                                }
+                                None => {}
+                            }
                         }
                         if let Some(reason) = skip_reasons.get(&(key.clone(), slot.uid.clone())) {
                             slot.reason = reason.clone();
-                        } else if let Some(reason) = slot_reasons.get(&(key.clone(), slot.uid.clone())) {
+                        } else if let Some(reason) =
+                            slot_reasons.get(&(key.clone(), slot.uid.clone()))
+                        {
                             slot.reason = reason.clone();
                         } else if st == "done" {
                             slot.reason.clear();
@@ -3394,9 +3762,7 @@ pub(crate) async fn run_maintenance_impl(
         };
         rt.push_log(
             "任务",
-            format!(
-                "手动执行完成（成 {total_done} / 败 {total_failed}），后置刷新 +{enqueued}"
-            ),
+            format!("手动执行完成（成 {total_done} / 败 {total_failed}），后置刷新 +{enqueued}"),
             log_status,
             log_tone,
             detail,
@@ -3425,36 +3791,26 @@ pub(crate) async fn run_maintenance_impl(
 
 fn summarize_task_error(err: &wb_upstream::LiveClientError) -> String {
     match err {
-        wb_upstream::LiveClientError::Status { status, body } => match *status {
+        wb_upstream::LiveClientError::Status { status, .. } => match *status {
             401 => "鉴权失效 (401)".into(),
             403 => "上游拒绝 (403)".into(),
             404 => "接口不存在 (404)".into(),
             429 => "频率受限 (429)".into(),
-            _ => {
-                let clean: String = body
-                    .replace(['\r', '\n'], " ")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let short: String = clean.chars().take(60).collect();
-                if short.is_empty() || short.starts_with('<') {
-                    format!("HTTP {status}")
-                } else {
-                    format!("HTTP {status}: {short}")
-                }
-            }
+            _ => format!("HTTP {status}"),
         },
-        wb_upstream::LiveClientError::Transport(m) => {
-            let low = m.to_ascii_lowercase();
+        wb_upstream::LiveClientError::Transport(message) => {
+            let low = message.to_ascii_lowercase();
             if low.contains("timeout") {
                 "代理连接超时".into()
             } else if low.contains("proxy") {
                 "代理节点不可达".into()
             } else {
-                format!("网络错误: {}", m.chars().take(48).collect::<String>())
+                "代理网络错误".into()
             }
         }
-        other => other.to_string().chars().take(60).collect(),
+        wb_upstream::LiveClientError::Url(_) => "上游地址配置错误".into(),
+        wb_upstream::LiveClientError::Protocol(_) => "上游协议错误".into(),
+        wb_upstream::LiveClientError::Json(_) => "上游响应格式错误".into(),
     }
 }
 
@@ -3576,6 +3932,7 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     let mut pruned_expired = 0usize;
     let mut attempted_live = false;
     let mut any_fetch_ok = false;
+    let mut partial = false;
     if !state
         .no_auto_upstream
         .load(std::sync::atomic::Ordering::Relaxed)
@@ -3599,10 +3956,7 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 .accounts
                 .iter()
                 .filter(|a| {
-                    !a.disabled
-                        && a.status != "locked"
-                        && a.status != "banned"
-                        && !is_global_acc(a)
+                    !a.disabled && a.status != "locked" && a.status != "banned" && !is_global_acc(a)
                 })
                 .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
                 .collect();
@@ -3611,10 +3965,7 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 .accounts
                 .iter()
                 .filter(|a| {
-                    !a.disabled
-                        && a.status != "locked"
-                        && a.status != "banned"
-                        && is_global_acc(a)
+                    !a.disabled && a.status != "locked" && a.status != "banned" && is_global_acc(a)
                 })
                 .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
                 .collect();
@@ -3636,7 +3987,7 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     let base = acc.upstream_base(ep.as_deref());
                     match st
                         .upstream
-                        .fetch_models_for_realm(
+                        .fetch_model_snapshot(
                             &base,
                             &cred.access_token,
                             &acc.uid,
@@ -3645,12 +3996,12 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                         )
                         .await
                     {
-                        Ok(up_models) if !up_models.is_empty() => {
-                            return (is_global_realm, tried, true, up_models);
+                        Ok((up_models, complete)) if !up_models.is_empty() => {
+                            return (is_global_realm, tried, complete, up_models);
                         }
                         Ok(_) => continue,
                         Err(e) => {
-                            tracing::warn!(uid = %acc.uid, global = is_global_realm, error = %e, "refresh_models attempt failed, trying next account");
+                            tracing::warn!(account_ref = %crate::gateway::observation_ref("acct_", Some(acc.uid.as_str())), global = is_global_realm, error = %summarize_task_error(&e), "refresh_models attempt failed, trying next account");
                         }
                     }
                 }
@@ -3665,15 +4016,14 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             if tried {
                 attempted_live = true;
             }
-            if ok {
-                any_fetch_ok = true;
-            }
+            partial |= tried && !ok;
+            any_fetch_ok |= !up_models.is_empty();
             if up_models.is_empty() {
                 continue;
             }
             let realm_lbl = if is_global_realm { "GLOBAL" } else { "CN" };
             let mut rt = state.runtime.write();
-            let (n, p) = rt.apply_realm_model_sync(realm_lbl, up_models, now);
+            let (n, p) = rt.merge_realm_model_snapshot(realm_lbl, up_models, now, ok);
             fetched_live += n;
             pruned_expired += p;
         }
@@ -3685,7 +4035,6 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 
     let (avail, missing_grace) = {
         let mut rt = state.runtime.write();
-        pruned_expired += rt.prune_expired_missing_models(now);
         let next = if !attempted_live || any_fetch_ok || fetched_live > 0 {
             if attempted_live {
                 now + chrono::Duration::seconds(MODEL_REFRESH_COOLDOWN_SECS)
@@ -3708,15 +4057,23 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             .filter(|m| m.missing_since.is_some())
             .count();
         if attempted_live {
-            let tone = if any_fetch_ok || fetched_live > 0 { "s0" } else { "s2" };
-            let status_txt = if any_fetch_ok || fetched_live > 0 { "完成" } else { "告警" };
+            let (tone, status_txt) = if any_fetch_ok && !partial {
+                ("s0", "完成")
+            } else {
+                ("s2", "告警")
+            };
+            let notice = if partial {
+                "部分来源不可用，相关域保留未返回的模型。"
+            } else {
+                ""
+            };
             let total_models = rt.data.models.len();
             rt.push_log(
                 "模型",
                 format!("模型目录同步 · 共 {total_models} 个（拉取 {fetched_live}）"),
                 status_txt,
                 tone,
-                format!("拉取 {fetched_live} 个，宽限保留 {grace} 个，满 24h 清理 {pruned_expired} 个。"),
+                format!("拉取 {fetched_live} 个，宽限保留 {grace} 个，满 24h 复核清理 {pruned_expired} 个。{notice}"),
                 vec![
                     ("模型总数".into(), total_models.to_string()),
                     ("本次拉取".into(), fetched_live.to_string()),
@@ -3766,7 +4123,11 @@ async fn get_credit_history(
             return (*v, false);
         }
         // Fallback to closest prior recorded snapshot, else earliest known balance.
-        if let Some((_, v)) = entries.iter().rev().find(|(k, _)| k.as_str() <= key.as_str()) {
+        if let Some((_, v)) = entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k.as_str() <= key.as_str())
+        {
             return (**v, true);
         }
         (earliest_val, true)
@@ -3849,10 +4210,20 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     let now_h = (now_cst.hour() as usize) % 24;
     let today_prefix = format!("h:{}", now_cst.format("%Y-%m-%d"));
     let valid_24h_slots: std::collections::HashSet<String> = (0..24)
-        .map(|off| format!("h:{}", (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")))
+        .map(|off| {
+            format!(
+                "h:{}",
+                (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")
+            )
+        })
         .collect();
     let valid_6h_slots: std::collections::HashSet<String> = (0..6)
-        .map(|off| format!("h:{}", (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")))
+        .map(|off| {
+            format!(
+                "h:{}",
+                (now_cst - chrono::Duration::hours(off)).format("%Y-%m-%dT%H")
+            )
+        })
         .collect();
     let is_6h = range == "6H";
     let mut today_tokens_only = 0u64;
@@ -3938,7 +4309,17 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
     };
     let fail = total_req.saturating_sub(total_ok);
 
-    let (labels, hour_labels, trend, token_trend, rate_trend, buckets, range_req, range_ok, range_fail): (
+    let (
+        labels,
+        hour_labels,
+        trend,
+        token_trend,
+        rate_trend,
+        buckets,
+        range_req,
+        range_ok,
+        range_fail,
+    ): (
         Vec<String>,
         Vec<String>,
         Vec<u64>,
@@ -3981,12 +4362,24 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 er
             ]));
         }
-        (lbls, h_lbls, tr, tok_tr, r_tr, bks, r_ok.saturating_add(r_fail), r_ok, r_fail)
+        (
+            lbls,
+            h_lbls,
+            tr,
+            tok_tr,
+            r_tr,
+            bks,
+            r_ok.saturating_add(r_fail),
+            r_ok,
+            r_fail,
+        )
     } else {
         // 滚动 24 小时时间序：最右点永远对应当前小时 now_h
         let ordered_h: Vec<usize> = (0..24).rev().map(|off| (now_h + 24 - off) % 24).collect();
         let h_lbls: Vec<String> = ordered_h.iter().map(|h| format!("{h:02}:00")).collect();
-        let lbls: Vec<String> = (0..6).map(|g| format!("{:02}:00", ordered_h[g * 4])).collect();
+        let lbls: Vec<String> = (0..6)
+            .map(|g| format!("{:02}:00", ordered_h[g * 4]))
+            .collect();
         let tr: Vec<u64> = ordered_h
             .iter()
             .map(|&h| hours_ok[h].saturating_add(hours_fail[h]))
@@ -4014,8 +4407,14 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         let mut bks = Vec::with_capacity(6);
         for g in 0..6 {
             let slice = &ordered_h[g * 4..(g + 1) * 4];
-            let ok: u64 = slice.iter().map(|&h| hours_ok[h]).fold(0u64, u64::saturating_add);
-            let er: u64 = slice.iter().map(|&h| hours_fail[h]).fold(0u64, u64::saturating_add);
+            let ok: u64 = slice
+                .iter()
+                .map(|&h| hours_ok[h])
+                .fold(0u64, u64::saturating_add);
+            let er: u64 = slice
+                .iter()
+                .map(|&h| hours_fail[h])
+                .fold(0u64, u64::saturating_add);
             let start_h = slice[0];
             let end_h = (slice[3] + 1) % 24;
             bks.push(json!([
@@ -4025,7 +4424,9 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 er
             ]));
         }
-        (lbls, h_lbls, tr, tok_tr, r_tr, bks, total_req, total_ok, fail)
+        (
+            lbls, h_lbls, tr, tok_tr, r_tr, bks, total_req, total_ok, fail,
+        )
     };
 
     let build_model_hours = |mid: &str| -> (Vec<u64>, Vec<u64>) {
@@ -4041,7 +4442,9 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         (h24, h6)
     };
 
-    let palette = ["#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa"];
+    let palette = [
+        "#f59e0b", "#3fb97a", "#6b9bd2", "#b4b4bc", "#fb923c", "#60a5fa",
+    ];
     let mut model_rows: Vec<(u64, u64, Value)> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     for (idx, m) in data.models.iter().enumerate() {
@@ -4050,8 +4453,10 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         if !seen_ids.insert(canon_id.clone()) {
             continue;
         }
-        let (req, err, toks, lat_s, lat_n, pts) =
-            per_model.get(&canon_id).copied().unwrap_or((0, 0, 0, 0, 0, 0.0));
+        let (req, err, toks, lat_s, lat_n, pts) = per_model
+            .get(&canon_id)
+            .copied()
+            .unwrap_or((0, 0, 0, 0, 0, 0.0));
         if req == 0 {
             continue;
         }
@@ -4065,7 +4470,10 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         let norm_mname = crate::state::format_model_display_name(&base_id, &m.name);
         let display_name = if norm_mname.is_empty() {
             format!("{realm_upper} · {base_id}")
-        } else if norm_mname.to_ascii_uppercase().starts_with(&format!("{realm_upper} ")) {
+        } else if norm_mname
+            .to_ascii_uppercase()
+            .starts_with(&format!("{realm_upper} "))
+        {
             norm_mname
         } else {
             format!("{realm_upper} · {norm_mname}")
@@ -4077,7 +4485,12 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
                 valid_24h_slots.contains(&b.slot)
             };
             in_range
-                && crate::state::resolve_bucket_model_id(&b.model, &b.uid, &data.accounts, &data.models) == canon_id
+                && crate::state::resolve_bucket_model_id(
+                    &b.model,
+                    &b.uid,
+                    &data.accounts,
+                    &data.models,
+                ) == canon_id
                 && (b.credits_estimated || (b.credits_cost <= 0.0 && b.total_tokens > 0))
         });
         model_rows.push((
@@ -4267,7 +4680,10 @@ async fn update_settings(
             let s = &mut rt.data.settings;
             if let Some(v) = body.threshold {
                 if !v.is_finite() || v < 0.0 || v > 1_000_000_000.0 {
-                    return json_err(StatusCode::BAD_REQUEST, "低额阈值需为 0 ~ 1e9 之间的有限数值");
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        "低额阈值需为 0 ~ 1e9 之间的有限数值",
+                    );
                 }
                 let nv = v.clamp(0.0, 1_000_000_000.0);
                 if (s.threshold - nv).abs() > f64::EPSILON {
@@ -4288,7 +4704,14 @@ async fn update_settings(
                 if s.max_body_mb != nv {
                     s.max_body_mb = nv;
                     s.app.max_body_bytes = nv.saturating_mul(1024 * 1024);
-                    changed_labels.push(format!("请求体上限 {}", if nv == 0 { "不限".into() } else { format!("{nv}MB") }));
+                    changed_labels.push(format!(
+                        "请求体上限 {}",
+                        if nv == 0 {
+                            "不限".into()
+                        } else {
+                            format!("{nv}MB")
+                        }
+                    ));
                 }
             }
             if let Some(v) = body.max_concurrent {
@@ -4297,7 +4720,14 @@ async fn update_settings(
                     s.max_concurrent = nv;
                     s.app.max_concurrent = nv;
                     hot_max_conc = Some(nv);
-                    changed_labels.push(format!("最大并发 {}", if nv == 0 { "不限".into() } else { nv.to_string() }));
+                    changed_labels.push(format!(
+                        "最大并发 {}",
+                        if nv == 0 {
+                            "不限".into()
+                        } else {
+                            nv.to_string()
+                        }
+                    ));
                 }
             }
             if let Some(v) = body.min_disk_free_gb {
@@ -4316,7 +4746,14 @@ async fn update_settings(
                 if s.queue_timeout_sec != nv {
                     s.queue_timeout_sec = nv;
                     s.app.queue_timeout_ms = nv.saturating_mul(1000);
-                    changed_labels.push(format!("排队超时 {}", if nv == 0 { "不限".into() } else { format!("{nv}s") }));
+                    changed_labels.push(format!(
+                        "排队超时 {}",
+                        if nv == 0 {
+                            "不限".into()
+                        } else {
+                            format!("{nv}s")
+                        }
+                    ));
                 }
             }
             if let Some(v) = body.sticky_session_hours {
@@ -4324,7 +4761,14 @@ async fn update_settings(
                 if s.sticky_session_hours != nv {
                     s.sticky_session_hours = nv;
                     s.app.sticky_session_hours = nv;
-                    changed_labels.push(format!("粘性会话 {}", if nv == 0 { "关闭".into() } else { format!("{nv}h") }));
+                    changed_labels.push(format!(
+                        "粘性会话 {}",
+                        if nv == 0 {
+                            "关闭".into()
+                        } else {
+                            format!("{nv}h")
+                        }
+                    ));
                 }
             }
             if let Some(v) = body.auto_failover_retries {
@@ -4545,7 +4989,9 @@ fn build_pairing_json_with_cfg(state: &AppState, cfg: &crate::state::PairingConf
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty());
     let auto_endpoint = if cfg.auto_endpoint.contains("127.0.0.1") {
-        env_public.clone().unwrap_or_else(|| cfg.auto_endpoint.clone())
+        env_public
+            .clone()
+            .unwrap_or_else(|| cfg.auto_endpoint.clone())
     } else {
         cfg.auto_endpoint.clone()
     };
@@ -4620,7 +5066,10 @@ async fn update_pairing(
                 && !trimmed.starts_with("https://")
                 && !trimmed.starts_with("http://")
             {
-                return json_err(StatusCode::BAD_REQUEST, "接入地址必须以 https:// 或 http:// 开头");
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "接入地址必须以 https:// 或 http:// 开头",
+                );
             }
             Some(trimmed)
         }
@@ -4715,6 +5164,9 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
             "badge": "开发中",
             "tone": "s5",
             "items": [
+                ["安全", "r18 加固插件与认证边界：tone/badge_tone 白名单防 DOM 注入、公开插件路由防 CRLF/路径穿越、本地插件严格 HTTP 分帧与 16 MiB 上限、整包指纹（跳过顶层 data/）、登录限流可信代理解析（WB_TRUSTED_PROXIES）、logout CSRF、日志与上游错误脱敏、公网订阅总截止时间。"],
+                ["BUG 修复", "r18 修复 Responses 流式序列/工具 ID 稳定性/断流判定/长回复截断/usage 丢失/显式 0 积分、热缓存 4 MiB 配额、切号与出口锁并发一致性、模型目录部分失败误删、可恢复任务 retry_wait、旅行状态机与 403/空响应分类、旧会话流式 BLOB 读取与背压队列。"],
+                ["优化", "r18 清理 wb-egress 遗留 matrix/mihomo/空 feature 与废弃存储接口，新增推理请求脱敏来源日志。"],
                 ["BUG 修复", "修复账号最近活跃（last_seen）永久显示“刚刚”及余额刷新误覆盖问题：改为记录真实时间戳 last_seen_at 并按相对时间展示，未调用账号显示“未调用”。"],
                 ["BUG 修复", "修复账号 24 小时热力图（hourly_24h）跨天累加不滚动的问题：overview 接口严格改为从近 24 小时 usage_buckets 派生。"],
                 ["BUG 修复", "修复临时单节点代理未走内置多协议拨号器（wb_proxy_core::dial_proxy）导致 VLESS/Hysteria2/Trojan 节点报连接失败的问题（r16）。"],
@@ -4939,7 +5391,10 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         .and_then(|p| std::fs::read(p).ok())
         .map(|bytes| {
             let digest = Sha256::digest(&bytes);
-            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         })
         .unwrap_or_default();
     let sha_match = !state.binary_sha256.is_empty() && disk_sha == state.binary_sha256;
@@ -5012,7 +5467,8 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
                             update_available = true;
                             verified_artifact = Some(art);
                         } else {
-                            remote_error = Some("发现新版本但缺少已校验的当前平台二进制资产".into());
+                            remote_error =
+                                Some("发现新版本但缺少已校验的当前平台二进制资产".into());
                         }
                     }
                 }
@@ -5036,7 +5492,14 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
             "s2",
             "已重算可执行文件 SHA-256 并校验 SQLite WAL 存储版本。",
             vec![
-                ("SHA-256匹配".into(), if sha_match { "一致".into() } else { "不一致".into() }),
+                (
+                    "SHA-256匹配".into(),
+                    if sha_match {
+                        "一致".into()
+                    } else {
+                        "不一致".into()
+                    },
+                ),
                 ("存储版本".into(), db_rev.to_string()),
             ],
         );
@@ -5098,10 +5561,7 @@ async fn apply_version_update(State(state): State<Arc<AppState>>, headers: Heade
         let allow_local = std::env::var("WB_ALLOW_LOCAL_UPDATE")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         if !allow_local {
-            return json_err(
-                StatusCode::FORBIDDEN,
-                "已拒绝未经授权的本地 file:// 更新源",
-            );
+            return json_err(StatusCode::FORBIDDEN, "已拒绝未经授权的本地 file:// 更新源");
         }
         let src = std::path::Path::new(local_path);
         let meta = match std::fs::symlink_metadata(src) {
@@ -5109,11 +5569,19 @@ async fn apply_version_update(State(state): State<Arc<AppState>>, headers: Heade
             Err(_) => return json_err(StatusCode::BAD_REQUEST, "未找到待更新本地二进制包"),
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return json_err(StatusCode::BAD_REQUEST, "本地更新包必须是普通文件（拒绝符号链接）");
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "本地更新包必须是普通文件（拒绝符号链接）",
+            );
         }
         let bytes = match std::fs::read(src) {
             Ok(b) => b,
-            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("读取更新包失败: {e}")),
+            Err(e) => {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("读取更新包失败: {e}"),
+                );
+            }
         };
         if !art.sha256.trim().is_empty() {
             use sha2::Digest;
@@ -5127,11 +5595,17 @@ async fn apply_version_update(State(state): State<Arc<AppState>>, headers: Heade
         }
         let tmp = cur.with_extension(format!("wb-update-{}", uuid::Uuid::new_v4().simple()));
         if let Err(e) = std::fs::write(&tmp, &bytes) {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("写入更新包失败: {e}"));
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("写入更新包失败: {e}"),
+            );
         }
         if let Err(e) = crate::updater::atomic_replace_with_backup(&tmp, &cur) {
             let _ = std::fs::remove_file(&tmp);
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("替换二进制失败: {e}"));
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("替换二进制失败: {e}"),
+            );
         }
     } else {
         let test_origin = std::env::var("WB_UPDATE_API_BASE")
@@ -5249,11 +5723,13 @@ async fn routing_events_sse(
             }
         }
     });
-    Ok(Sse::new(futures::StreamExt::chain(init, updates)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("ping"),
-    ))
+    Ok(
+        Sse::new(futures::StreamExt::chain(init, updates)).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -5266,7 +5742,7 @@ mod zip_tests {
             ("acc-initial.json".to_string(), b"{\"a\":1}".to_vec()),
             ("acc-current.json".to_string(), b"{\"a\":2}".to_vec()),
         ];
-        let z = build_zip_archive(&entries);
+        let z = build_zip_archive(&entries).unwrap();
         assert_eq!(&z[0..4], b"PK\x03\x04");
         assert!(z.windows(4).any(|w| w == b"PK\x01\x02"));
         assert!(z.windows(4).any(|w| w == b"PK\x05\x06"));
@@ -5295,7 +5771,10 @@ mod zip_tests {
         );
         let now_cst = Utc::now() + chrono::Duration::hours(8);
         let recent_slot = format!("h:{}", now_cst.format("%Y-%m-%dT%H"));
-        let stale_slot = format!("h:{}", (now_cst - chrono::Duration::hours(30)).format("%Y-%m-%dT%H"));
+        let stale_slot = format!(
+            "h:{}",
+            (now_cst - chrono::Duration::hours(30)).format("%Y-%m-%dT%H")
+        );
         data.usage_buckets.push(crate::state::UsageBucketRecord {
             slot: recent_slot,
             model: "cn:deepseek-v4.1-flash".into(),
@@ -5338,7 +5817,10 @@ mod zip_tests {
         }));
         let hl = view["hour_labels"].as_array().unwrap();
         assert_eq!(hl.len(), 24);
-        assert_eq!(hl[23].as_str().unwrap(), format!("{:02}:00", now_cst.hour()));
+        assert_eq!(
+            hl[23].as_str().unwrap(),
+            format!("{:02}:00", now_cst.hour())
+        );
     }
 
     #[test]
@@ -5352,23 +5834,41 @@ mod zip_tests {
         let now_cst = now + chrono::Duration::hours(8);
         let cur_h = (now_cst.hour() as usize) % 24;
         let cur_slot = format!("h:{}", now_cst.format("%Y-%m-%dT%H"));
-        let stale_slot = format!("h:{}", (now_cst - chrono::Duration::hours(30)).format("%Y-%m-%dT%H"));
+        let stale_slot = format!(
+            "h:{}",
+            (now_cst - chrono::Duration::hours(30)).format("%Y-%m-%dT%H")
+        );
         let fresh_ts = now - chrono::Duration::minutes(12);
 
         {
             let mut rt = state.runtime.write();
-            let mut a_fresh = crate::state::ManagedAccount::new("u-fresh".into(), "fresh".into(), AccountRealm::CnPersonal, "healthy");
+            let mut a_fresh = crate::state::ManagedAccount::new(
+                "u-fresh".into(),
+                "fresh".into(),
+                AccountRealm::CnPersonal,
+                "healthy",
+            );
             a_fresh.ok = 5;
             a_fresh.last_seen = "刚刚".into();
             a_fresh.last_seen_at = Some(fresh_ts);
             a_fresh.hourly_24h[cur_h].ok = 99;
             a_fresh.hourly_24h[(cur_h + 1) % 24].ok = 77;
 
-            let mut a_unused = crate::state::ManagedAccount::new("u-unused".into(), "unused".into(), AccountRealm::CnPersonal, "healthy");
+            let mut a_unused = crate::state::ManagedAccount::new(
+                "u-unused".into(),
+                "unused".into(),
+                AccountRealm::CnPersonal,
+                "healthy",
+            );
             a_unused.last_seen = "刚刚".into();
             a_unused.hourly_24h[cur_h].ok = 12;
 
-            let mut a_bucket = crate::state::ManagedAccount::new("u-bucket".into(), "bucket".into(), AccountRealm::CnPersonal, "healthy");
+            let mut a_bucket = crate::state::ManagedAccount::new(
+                "u-bucket".into(),
+                "bucket".into(),
+                AccountRealm::CnPersonal,
+                "healthy",
+            );
             a_bucket.ok = 3;
             a_bucket.last_seen = "刚刚".into();
 
@@ -5431,11 +5931,167 @@ mod zip_tests {
         assert_eq!(unused["hourly_24h"][cur_h]["ok"], 0);
 
         let bucket = accs.iter().find(|a| a["uid"] == "u-bucket").unwrap();
-        assert_eq!(bucket["last_seen"], format_bucket_slot_short(&stale_slot).unwrap());
+        assert_eq!(
+            bucket["last_seen"],
+            format_bucket_slot_short(&stale_slot).unwrap()
+        );
         assert_eq!(bucket["hourly_24h"][cur_h]["ok"], 0);
 
-        assert_eq!(format_last_seen_rel(now - chrono::Duration::seconds(20), now), "刚刚");
-        assert_eq!(format_last_seen_rel(now - chrono::Duration::hours(3), now), "3 小时前");
+        assert_eq!(
+            format_last_seen_rel(now - chrono::Duration::seconds(20), now),
+            "刚刚"
+        );
+        assert_eq!(
+            format_last_seen_rel(now - chrono::Duration::hours(3), now),
+            "3 小时前"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod security_boundary_tests {
+    use super::*;
+    use axum::extract::ConnectInfo;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    fn peer(addr: &str) -> ConnectInfo<SocketAddr> {
+        ConnectInfo(addr.parse().unwrap())
+    }
+
+    #[test]
+    fn untrusted_forwarding_headers_cannot_split_rate_limit_buckets() {
+        let direct = peer("203.0.113.9:4567");
+        let mut first = HeaderMap::new();
+        first.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+        let mut second = HeaderMap::new();
+        second.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.2"));
+        assert_eq!(
+            client_ip_with_trusted(&first, Some(&direct), &[]),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            client_ip_with_trusted(&second, Some(&direct), &[]),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_uses_rightmost_untrusted_and_validates_addresses() {
+        let proxy = peer("127.0.0.1:40000");
+        let trusted = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+
+        let mut chain = HeaderMap::new();
+        chain.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("garbage, 198.51.100.77, 203.0.113.7, 127.0.0.1"),
+        );
+        assert_eq!(
+            client_ip_with_trusted(&chain, Some(&proxy), &trusted),
+            "203.0.113.7"
+        );
+
+        let mut real_ip = HeaderMap::new();
+        real_ip.insert("x-real-ip", HeaderValue::from_static("[2001:db8::7]:443"));
+        assert_eq!(
+            client_ip_with_trusted(&real_ip, Some(&proxy), &trusted),
+            "2001:db8::7"
+        );
+
+        let mut malformed = HeaderMap::new();
+        malformed.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(
+            client_ip_with_trusted(&malformed, Some(&proxy), &trusted),
+            "127.0.0.1"
+        );
+
+        let mut oversized = HeaderMap::new();
+        let long = "1".repeat(MAX_FORWARDED_HEADER_BYTES + 1);
+        oversized.insert("x-forwarded-for", HeaderValue::from_str(&long).unwrap());
+        assert_eq!(
+            client_ip_with_trusted(&oversized, Some(&proxy), &trusted),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn missing_peer_uses_one_fail_closed_bucket() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+        assert_eq!(client_ip_with_trusted(&headers, None, &[]), "unknown");
+    }
+
+    #[test]
+    fn zip_names_are_bounded_portable_and_unique_after_numbering() {
+        let long = format!("{}.json", "\u{6d4b}".repeat(200));
+        let clean = sanitize_zip_filename(&long);
+        assert!(clean.len() <= ZIP_FILENAME_MAX_BYTES);
+        assert!(clean.ends_with(".json"));
+        let second = numbered_zip_filename(&clean, 2);
+        let third = numbered_zip_filename(&clean, 3);
+        assert!(second.len() <= ZIP_FILENAME_MAX_BYTES);
+        assert!(third.len() <= ZIP_FILENAME_MAX_BYTES);
+        assert_ne!(clean, second);
+        assert_ne!(second, third);
+
+        let hostile = "../../bad:name?\u{0000}.json";
+        let portable = sanitize_zip_filename(&hostile);
+        assert!(!portable.contains(['/', '\\', ':', '?', '\u{0000}']));
+
+        let oversized = vec![("x".repeat(u16::MAX as usize + 1), Vec::new())];
+        assert!(build_zip_archive(&oversized).is_err());
+    }
+
+    #[tokio::test]
+    async fn logout_requires_csrf_for_active_session_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("wb-logout-test-{}", Uuid::new_v4()));
+        let state = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        let session = state
+            .auth
+            .login("127.0.0.1", "admin-password-123", Utc::now())
+            .unwrap();
+
+        let mut cookie_only = HeaderMap::new();
+        cookie_only.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={}", session.token)).unwrap(),
+        );
+        let rejected = auth_logout(State(state.clone()), cookie_only).await;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        assert!(
+            state
+                .auth
+                .validate_session(&session.token, Utc::now())
+                .is_some()
+        );
+
+        let mut with_csrf = HeaderMap::new();
+        with_csrf.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={}", session.token)).unwrap(),
+        );
+        with_csrf.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let logged_out = auth_logout(State(state.clone()), with_csrf).await;
+        assert_eq!(logged_out.status(), StatusCode::OK);
+        assert!(
+            state
+                .auth
+                .validate_session(&session.token, Utc::now())
+                .is_none()
+        );
+
+        let idempotent = auth_logout(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(idempotent.status(), StatusCode::OK);
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

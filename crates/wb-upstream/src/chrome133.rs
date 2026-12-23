@@ -28,7 +28,7 @@ use tokio::{
 };
 use tokio_boring::SslStream;
 
-use crate::{CanonicalEvent, FinishReason, LiveClientError, RawHeader, SseDecoder};
+use crate::{CanonicalEvent, LiveClientError, RawHeader};
 
 /// 每账号隔离 TLS Session Ticket LRU 容量（对齐 Go `chrome133SessionCacheSize`）。
 pub const CHROME133_SESSION_CACHE_SIZE: usize = 32;
@@ -186,19 +186,29 @@ impl Chrome133TlsEngine {
                 let _ = cfg.set_session(&sess);
             }
         }
-        let tls_stream = match timeout(handshake_timeout, tokio_boring::connect(cfg, bare_host, stream)).await {
+        let tls_stream = match timeout(
+            handshake_timeout,
+            tokio_boring::connect(cfg, bare_host, stream),
+        )
+        .await
+        {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 self.node_sessions.evict(account_uid, bare_host);
-                return Err(LiveClientError::Transport(format!("NodeOfficial TLS handshake: {e}")));
+                return Err(LiveClientError::Transport(format!(
+                    "NodeOfficial TLS handshake: {e}"
+                )));
             }
             Err(_) => {
-                return Err(LiveClientError::Transport("NodeOfficial TLS handshake timeout".into()));
+                return Err(LiveClientError::Transport(
+                    "NodeOfficial TLS handshake timeout".into(),
+                ));
             }
         };
         if !account_uid.is_empty() {
             if let Some(sess) = tls_stream.ssl().session() {
-                self.node_sessions.put(account_uid, bare_host, sess.to_owned());
+                self.node_sessions
+                    .put(account_uid, bare_host, sess.to_owned());
             }
         }
         Ok(tls_stream)
@@ -237,14 +247,23 @@ impl Chrome133TlsEngine {
                 let _ = cfg.set_session(&sess);
             }
         }
-        let tls_stream = match timeout(handshake_timeout, tokio_boring::connect(cfg, bare_host, stream)).await {
+        let tls_stream = match timeout(
+            handshake_timeout,
+            tokio_boring::connect(cfg, bare_host, stream),
+        )
+        .await
+        {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 self.sessions.evict(account_uid, &cache_key);
-                return Err(LiveClientError::Transport(format!("Chrome133 TLS handshake: {e}")));
+                return Err(LiveClientError::Transport(format!(
+                    "Chrome133 TLS handshake: {e}"
+                )));
             }
             Err(_) => {
-                return Err(LiveClientError::Transport("Chrome133 TLS handshake timeout".into()));
+                return Err(LiveClientError::Transport(
+                    "Chrome133 TLS handshake timeout".into(),
+                ));
             }
         };
 
@@ -259,8 +278,8 @@ impl Chrome133TlsEngine {
 }
 
 fn build_chrome133_connector(offer_h2: bool) -> Result<SslConnector, String> {
-    let mut b = SslConnector::builder(SslMethod::tls())
-        .map_err(|e| format!("boring builder: {e}"))?;
+    let mut b =
+        SslConnector::builder(SslMethod::tls()).map_err(|e| format!("boring builder: {e}"))?;
     b.set_verify(SslVerifyMode::PEER);
     let _ = b.set_default_verify_paths();
     let mut ca_loaded = false;
@@ -290,7 +309,9 @@ fn build_chrome133_connector(offer_h2: bool) -> Result<SslConnector, String> {
         .map_err(|e| format!("ciphers: {e}"))?;
     b.set_sigalgs_list(CHROME133_SIGALGS)
         .map_err(|e| format!("sigalgs: {e}"))?;
-    if b.set_curves_list("X25519MLKEM768:X25519:P-256:P-384").is_err() {
+    if b.set_curves_list("X25519MLKEM768:X25519:P-256:P-384")
+        .is_err()
+    {
         b.set_curves_list("X25519:P-256:P-384")
             .map_err(|e| format!("curves: {e}"))?;
     }
@@ -301,8 +322,7 @@ fn build_chrome133_connector(offer_h2: bool) -> Result<SslConnector, String> {
     } else {
         b"\x08http/1.1"
     };
-    b.set_alpn_protos(alpn)
-        .map_err(|e| format!("alpn: {e}"))?;
+    b.set_alpn_protos(alpn).map_err(|e| format!("alpn: {e}"))?;
     Ok(b.build())
 }
 
@@ -340,8 +360,8 @@ const NODE_OFFICIAL_SIGALGS: &str = concat!(
 
 /// 对齐 Go v3.2.2 `internal/upstream/node_official.go`：Electron 37.10.3 / Node v22.21.1 BoringSSL 指纹。
 fn build_node_official_connector() -> Result<SslConnector, String> {
-    let mut b = SslConnector::builder(SslMethod::tls())
-        .map_err(|e| format!("node boring builder: {e}"))?;
+    let mut b =
+        SslConnector::builder(SslMethod::tls()).map_err(|e| format!("node boring builder: {e}"))?;
     b.set_verify(SslVerifyMode::PEER);
     let _ = b.set_default_verify_paths();
     let mut ca_loaded = false;
@@ -410,13 +430,20 @@ fn build_h2_request(
         // HTTP/2 禁止连接级头与 Host 重复头（由 :authority 承载）
         if matches!(
             lower.as_str(),
-            "host" | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "transfer-encoding"
+                | "upgrade"
         ) || conn_tokens.iter().any(|tok| tok == &lower)
         {
             continue;
         }
         if lower == "te" {
-            if !std::str::from_utf8(&h.value).is_ok_and(|v| v.trim().eq_ignore_ascii_case("trailers")) {
+            if !std::str::from_utf8(&h.value)
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("trailers"))
+            {
                 continue;
             }
         }
@@ -458,10 +485,11 @@ where
 {
     let deadline = tokio::time::Instant::now() + req_timeout;
     let req = build_h2_request(method, scheme, authority, target, headers)?;
-    let (mut send_req, conn) = tokio::time::timeout_at(deadline, chrome133_h2_builder().handshake(io))
-        .await
-        .map_err(|_| LiveClientError::Transport("h2 handshake timeout".into()))?
-        .map_err(|e| LiveClientError::Transport(format!("h2 handshake: {e}")))?;
+    let (mut send_req, conn) =
+        tokio::time::timeout_at(deadline, chrome133_h2_builder().handshake(io))
+            .await
+            .map_err(|_| LiveClientError::Transport("h2 handshake timeout".into()))?
+            .map_err(|e| LiveClientError::Transport(format!("h2 handshake: {e}")))?;
 
     tokio::spawn(async move {
         let _ = conn.await;
@@ -489,7 +517,9 @@ where
     {
         let chunk = chunk_res.map_err(|e| LiveClientError::Transport(format!("h2 body: {e}")))?;
         if out.len().saturating_add(chunk.len()) > MAX_H2_BODY_BYTES {
-            return Err(LiveClientError::Transport("h2 response body exceeds 16 MiB limit".into()));
+            return Err(LiveClientError::Transport(
+                "h2 response body exceeds 16 MiB limit".into(),
+            ));
         }
         let _ = recv_body.flow_control().release_capacity(chunk.len());
         out.extend_from_slice(&chunk);
@@ -547,21 +577,24 @@ where
         .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
     let mut recv_body = resp.into_body();
 
-    if status >= 400 || !is_sse {
+    if !(200..300).contains(&status) || !is_sse {
         let deadline = tokio::time::Instant::now() + req_timeout;
         let mut out = Vec::new();
         while let Some(chunk_res) = tokio::time::timeout_at(deadline, recv_body.data())
             .await
             .map_err(|_| LiveClientError::Transport("h2 response body timeout".into()))?
         {
-            let chunk = chunk_res.map_err(|e| LiveClientError::Transport(format!("h2 body: {e}")))?;
+            let chunk =
+                chunk_res.map_err(|e| LiveClientError::Transport(format!("h2 body: {e}")))?;
             if out.len().saturating_add(chunk.len()) > MAX_H2_BODY_BYTES {
-                return Err(LiveClientError::Transport("h2 response body exceeds 16 MiB limit".into()));
+                return Err(LiveClientError::Transport(
+                    "h2 response body exceeds 16 MiB limit".into(),
+                ));
             }
             let _ = recv_body.flow_control().release_capacity(chunk.len());
             out.extend_from_slice(&chunk);
         }
-        if status >= 400 {
+        if !(200..300).contains(&status) {
             return Err(LiveClientError::Status {
                 status,
                 body: String::from_utf8_lossy(&out).into_owned(),
@@ -576,104 +609,151 @@ where
         return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
     }
 
-    // 真实零缓冲增量读取 HTTP/2 DATA 帧并实时解码 SSE
-    let sse_stream = stream::unfold(
-        (
-            recv_body,
-            SseDecoder::new(),
-            VecDeque::<Result<CanonicalEvent, LiveClientError>>::new(),
-            false,
-            false,
-            req_timeout,
-            parse_payload_fn,
-        ),
-        |(mut body, mut decoder, mut pending, mut finished, mut sent_finish, io_timeout, parse_fn)| async move {
+    Ok(h2_canonical_stream(
+        recv_body,
+        req_timeout,
+        parse_payload_fn,
+    ))
+}
+
+fn h2_canonical_stream(
+    body: h2::RecvStream,
+    io_timeout: Duration,
+    parse: fn(&str) -> Vec<CanonicalEvent>,
+) -> Pin<Box<dyn Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>> {
+    let state = (
+        body,
+        Some(crate::live_client::ChatSse::default()),
+        VecDeque::<Result<CanonicalEvent, LiveClientError>>::new(),
+    );
+    Box::pin(stream::unfold(
+        state,
+        move |(mut body, mut decoder, mut pending)| async move {
             loop {
                 if let Some(item) = pending.pop_front() {
-                    return Some((item, (body, decoder, pending, finished, sent_finish, io_timeout, parse_fn)));
+                    return Some((item, (body, decoder, pending)));
                 }
-                if finished {
-                    return None;
-                }
-                match timeout(io_timeout, body.data()).await {
+                let mut current = decoder.take()?;
+                let batch = match timeout(io_timeout, body.data()).await {
                     Ok(Some(Ok(chunk))) => {
                         let _ = body.flow_control().release_capacity(chunk.len());
-                        match decoder.feed(&chunk) {
-                            Ok(frames) => {
-                                for frame in frames {
-                                    let data = frame.data.trim();
-                                    if data == "[DONE]" {
-                                        finished = true;
-                                        if !sent_finish {
-                                            sent_finish = true;
-                                            pending.push_back(Ok(CanonicalEvent::Finish {
-                                                reason: FinishReason::Stop,
-                                            }));
-                                        }
-                                        break;
-                                    }
-                                    if let Some(err) =
-                                        crate::live_client::extract_sse_business_error(data)
-                                    {
-                                        finished = true;
-                                        pending.push_back(Err(err));
-                                        break;
-                                    }
-                                    for ev in parse_fn(data) {
-                                        if matches!(ev, CanonicalEvent::Finish { .. }) {
-                                            sent_finish = true;
-                                        }
-                                        pending.push_back(Ok(ev));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                finished = true;
-                                pending.push_back(Err(LiveClientError::Transport(format!("h2 sse decode: {e}"))));
-                            }
+                        let events = current.feed(&chunk, Some(parse));
+                        if events.is_ok() {
+                            decoder = Some(current);
                         }
+                        events
                     }
+                    Ok(None) => current.finish(),
                     Ok(Some(Err(e))) => {
-                        finished = true;
-                        pending.push_back(Err(LiveClientError::Transport(format!("h2 sse recv: {e}"))));
+                        Err(LiveClientError::Transport(format!("h2 SSE recv: {e}")))
                     }
-                    Ok(None) => {
-                        finished = true;
-                        if let Ok(tail_frames) = decoder.finish() {
-                            for frame in tail_frames {
-                                let data = frame.data.trim();
-                                if data != "[DONE]" && !data.is_empty() {
-                                    if let Some(err) =
-                                        crate::live_client::extract_sse_business_error(data)
-                                    {
-                                        pending.push_back(Err(err));
-                                        break;
-                                    }
-                                    for ev in parse_fn(data) {
-                                        if matches!(ev, CanonicalEvent::Finish { .. }) {
-                                            sent_finish = true;
-                                        }
-                                        pending.push_back(Ok(ev));
-                                    }
-                                }
-                            }
-                        }
-                        if !sent_finish {
-                            sent_finish = true;
-                            pending.push_back(Ok(CanonicalEvent::Finish {
-                                reason: FinishReason::Stop,
-                            }));
-                        }
-                    }
-                    Err(_) => {
-                        finished = true;
-                        pending.push_back(Err(LiveClientError::Transport("h2 sse idle timeout".into())));
-                    }
+                    Err(_) => Err(LiveClientError::Transport("h2 SSE idle timeout".into())),
+                };
+                match batch {
+                    Ok(events) => pending.extend(events.into_iter().map(Ok)),
+                    Err(e) => pending.push_back(Err(e)),
                 }
             }
         },
-    );
-    Ok(Box::pin(sse_stream))
+    ))
+}
+
+#[cfg(test)]
+mod h2_regressions {
+    use super::*;
+    use bytes::Bytes;
+    use futures::StreamExt;
+
+    // In-memory HTTP/2 only. END_STREAM is a transport boundary, not a chat finish event.
+    async fn replay(payload: &str) -> Vec<Result<CanonicalEvent, LiveClientError>> {
+        let (client, server) = tokio::io::duplex(8192);
+        let bytes = Bytes::copy_from_slice(payload.as_bytes());
+        let service = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server).await.unwrap();
+            let (_, mut send) = conn.accept().await.unwrap().unwrap();
+            let mut stream = send.send_response(http::Response::new(()), false).unwrap();
+            stream.send_data(bytes, true).unwrap();
+            let _ = conn.accept().await;
+        });
+        let (mut send, conn) = h2::client::handshake(client).await.unwrap();
+        let driver = tokio::spawn(conn);
+        let request = http::Request::get("https://localhost/").body(()).unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let body = response.await.unwrap().into_body();
+        let result = h2_canonical_stream(
+            body,
+            Duration::from_secs(2),
+            crate::live_client::parse_sse_frame_data,
+        )
+        .collect()
+        .await;
+        driver.abort();
+        service.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn h2_non_success_status_is_rejected_even_with_sse_content_type() {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let service = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (_, mut send) = conn.accept().await.unwrap().unwrap();
+            let response = http::Response::builder()
+                .status(302)
+                .header("content-type", "text/event-stream")
+                .body(())
+                .unwrap();
+            let mut stream = send.send_response(response, false).unwrap();
+            stream
+                .send_data(Bytes::from_static(b"data: {\"choices\":[]}\n\n"), true)
+                .unwrap();
+            let _ = conn.accept().await;
+        });
+        let result = send_h2_sse_stream(
+            client_io,
+            "https",
+            "localhost",
+            "/v2/chat/completions",
+            &[],
+            Vec::new(),
+            Duration::from_secs(2),
+            crate::live_client::parse_sse_frame_data,
+            crate::live_client::parse_sse_or_json_events,
+        )
+        .await;
+        service.abort();
+        assert!(matches!(
+            result,
+            Err(LiveClientError::Status { status: 302, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn h2_end_stream_requires_chat_termination() {
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"h2\"}}]}\n\n";
+        let errors = replay(text).await;
+        assert!(matches!(
+            errors.as_slice(),
+            [
+                Ok(CanonicalEvent::TextDelta { .. }),
+                Err(LiveClientError::Transport(_))
+            ]
+        ));
+        let ok = replay(&format!("{text}data: {{\"choices\":[{{\"finish_reason\":\"length\"}}]}}\n\ndata: {{\"usage\":{{\"total_tokens\":3}}}}\n\ndata: [DONE]\n\n")).await;
+        assert!(matches!(
+            ok.as_slice(),
+            [
+                Ok(CanonicalEvent::TextDelta { .. }),
+                Ok(CanonicalEvent::Usage {
+                    total_tokens: 3,
+                    ..
+                }),
+                Ok(CanonicalEvent::Finish {
+                    reason: crate::FinishReason::Length
+                })
+            ]
+        ));
+    }
 }
 
 #[cfg(test)]

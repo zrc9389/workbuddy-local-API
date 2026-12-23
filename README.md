@@ -108,6 +108,10 @@ location /panel/api/events/routing {
 }
 ```
 
+- **登录限流与可信反代**：默认只使用 TCP 对端地址作为登录限流键，不信任任意客户端提交的 `X-Forwarded-For` / `X-Real-IP`。经本机 Nginx 反代时，在 systemd 服务中显式配置精确代理地址，例如 `Environment=WB_TRUSTED_PROXIES=127.0.0.1,::1`；不要填写 CIDR。Nginx 必须覆盖或可信追加转发头，例如 `proxy_set_header X-Real-IP $remote_addr;` 与 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`。未配置可信代理时，所有代理请求共享同一限流桶，可避免伪造头绕过，但共享桶可能被恶意者触发锁定。
+- **HTTPS Cookie**：经 HTTPS 反代时应同时设置 `Environment=WB_COOKIE_SECURE=1`，让登录与登出 Cookie 带 `Secure` 属性；本地纯 HTTP 调试保持默认关闭即可。
+- **首次初始化**：首次启动须先在本机回环地址完成管理员密码设置，再开放公网反代，避免匿名远端抢先设置初始密码。
+
 ## 主要 API 接口概览
 
 - **健康检查**：`GET /healthz`

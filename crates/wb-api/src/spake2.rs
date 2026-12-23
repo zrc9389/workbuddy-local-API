@@ -578,13 +578,23 @@ impl PairingManager {
         }
 
         // Look up by session_id (Rust clients) or pairing_id (Go v3.2.2 / Android APK parity).
-        let lookup_key = if let Some(sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let lookup_key = if let Some(sid) = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             inner
                 .pending
                 .get(sid)
                 .filter(|s| s.client_ip == client_ip)
                 .map(|_| sid.to_string())
-        } else if let Some(pid) = req.pairing_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        } else if let Some(pid) = req
+            .pairing_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             inner
                 .pending
                 .iter()

@@ -102,7 +102,10 @@ pub fn parse_semver(raw: &str) -> Result<SemVer, &'static str> {
     }
     let mut core = [0u128; 3];
     for (i, p) in parts.iter().enumerate() {
-        if p.is_empty() || (p.len() > 1 && p.starts_with('0')) || !p.bytes().all(|b| b.is_ascii_digit()) {
+        if p.is_empty()
+            || (p.len() > 1 && p.starts_with('0'))
+            || !p.bytes().all(|b| b.is_ascii_digit())
+        {
             return Err("invalid version");
         }
         core[i] = p.parse::<u128>().map_err(|_| "invalid version")?;
@@ -110,11 +113,7 @@ pub fn parse_semver(raw: &str) -> Result<SemVer, &'static str> {
     let mut pre = Vec::new();
     if let Some(ps) = pre_str {
         for seg in ps.split('.') {
-            if seg.is_empty()
-                || !seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 return Err("invalid prerelease");
             }
             if seg.bytes().all(|b| b.is_ascii_digit()) && seg.len() > 1 && seg.starts_with('0') {
@@ -145,7 +144,10 @@ pub fn compare_semver(a: &SemVer, b: &SemVer) -> Ordering {
         let xn = x.bytes().all(|b| b.is_ascii_digit());
         let yn = y.bytes().all(|b| b.is_ascii_digit());
         return match (xn, yn) {
-            (true, true) => x.parse::<u128>().unwrap_or(0).cmp(&y.parse::<u128>().unwrap_or(0)),
+            (true, true) => x
+                .parse::<u128>()
+                .unwrap_or(0)
+                .cmp(&y.parse::<u128>().unwrap_or(0)),
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
             (false, false) => x.cmp(y),
@@ -380,11 +382,12 @@ pub async fn check_github_release(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "https://api.github.com".to_string());
-    let allowed_test_origin = if base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost") {
-        Some(base.as_str())
-    } else {
-        None
-    };
+    let allowed_test_origin =
+        if base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost") {
+            Some(base.as_str())
+        } else {
+            None
+        };
 
     let release_url = format!("{base}/repos/{owner}/{repo}/releases/latest");
     let (status, body) = http_get_bytes(
@@ -412,8 +415,9 @@ pub async fn check_github_release(
             "prerelease or preview releases are rejected; only stable releases accepted",
         ));
     }
-    let latest = parse_semver(&rel.tag_name)
-        .map_err(|_| UpdateError::new("invalid_version", "release tag is not a semantic version"))?;
+    let latest = parse_semver(&rel.tag_name).map_err(|_| {
+        UpdateError::new("invalid_version", "release tag is not a semantic version")
+    })?;
     if !latest.pre.is_empty() {
         return Err(UpdateError::new(
             "invalid_version",
@@ -508,9 +512,9 @@ pub async fn download_and_install_artifact(
             ));
         }
     }
-    let dir = executable
-        .parent()
-        .ok_or_else(|| UpdateError::new("executable_unavailable", "executable has no parent dir"))?;
+    let dir = executable.parent().ok_or_else(|| {
+        UpdateError::new("executable_unavailable", "executable has no parent dir")
+    })?;
     let tmp_path = dir.join(format!(
         ".workbuddy-update-{}",
         uuid::Uuid::new_v4().simple()
@@ -548,7 +552,10 @@ pub async fn download_and_install_artifact(
 /// 原子替换运行二进制：拒绝符号链接/目录备份、轮转 `.bak` -> `.bak.prev`、替换失败自动回滚。
 pub fn atomic_replace_with_backup(staged_tmp: &Path, executable: &Path) -> Result<(), UpdateError> {
     let st = fs::symlink_metadata(executable).map_err(|_| {
-        UpdateError::new("executable_unavailable", "current executable is unavailable")
+        UpdateError::new(
+            "executable_unavailable",
+            "current executable is unavailable",
+        )
     })?;
     if st.file_type().is_symlink() || st.is_dir() || !st.is_file() {
         return Err(UpdateError::new(
@@ -592,7 +599,10 @@ pub fn atomic_replace_with_backup(staged_tmp: &Path, executable: &Path) -> Resul
             })?;
         }
         fs::rename(&backup, &old_backup).map_err(|_| {
-            UpdateError::new("backup_in_use", "could not rotate previous executable backup")
+            UpdateError::new(
+                "backup_in_use",
+                "could not rotate previous executable backup",
+            )
         })?;
         staged_old_backup = true;
     }
@@ -937,7 +947,10 @@ async fn read_update_line<R: AsyncRead + Unpin>(
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if out.len().saturating_add(take) > max_len {
-                return Err(UpdateError::new("network_error", "HTTP header line too long"));
+                return Err(UpdateError::new(
+                    "network_error",
+                    "HTTP header line too long",
+                ));
             }
             out.extend_from_slice(&avail[..take]);
             reader.consume(take);
@@ -945,7 +958,10 @@ async fn read_update_line<R: AsyncRead + Unpin>(
         }
         let take = avail.len();
         if out.len().saturating_add(take) > max_len {
-            return Err(UpdateError::new("network_error", "HTTP header line too long"));
+            return Err(UpdateError::new(
+                "network_error",
+                "HTTP header line too long",
+            ));
         }
         out.extend_from_slice(avail);
         reader.consume(take);
@@ -1112,14 +1128,20 @@ mod tests {
 
         atomic_replace_with_backup(&staged, &exe).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new-binary-v401");
-        assert_eq!(fs::read(dir.join("wb-app.bak")).unwrap(), b"old-binary-v400");
+        assert_eq!(
+            fs::read(dir.join("wb-app.bak")).unwrap(),
+            b"old-binary-v400"
+        );
 
         // Second upgrade rotates previous .bak cleanly
         let staged2 = dir.join(".workbuddy-update-tmp2");
         fs::write(&staged2, b"new-binary-v402").unwrap();
         atomic_replace_with_backup(&staged2, &exe).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new-binary-v402");
-        assert_eq!(fs::read(dir.join("wb-app.bak")).unwrap(), b"new-binary-v401");
+        assert_eq!(
+            fs::read(dir.join("wb-app.bak")).unwrap(),
+            b"new-binary-v401"
+        );
         assert!(!dir.join("wb-app.bak.prev").exists());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1138,7 +1160,11 @@ mod tests {
             "wb-app-{}-{}{}",
             canonical_os(),
             canonical_arch(),
-            if canonical_os() == "windows" { ".exe" } else { "" }
+            if canonical_os() == "windows" {
+                ".exe"
+            } else {
+                ""
+            }
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

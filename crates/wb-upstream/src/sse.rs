@@ -54,7 +54,6 @@ pub struct SseDecoder {
     last_event_id: Option<String>,
     retry_ms: Option<u64>,
     first_line: bool,
-    line_start: usize,
     saw_cr: bool,
     failed: bool,
 }
@@ -71,8 +70,9 @@ impl SseDecoder {
         const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
         self.pending.extend_from_slice(chunk);
         let mut events = Vec::new();
-        let mut start = self.line_start;
-        let mut index = start;
+        let mut start = 0;
+        // Already checked bytes from an unfinished line need not be rescanned.
+        let mut index = self.pending.len() - chunk.len();
         while index < self.pending.len() {
             if self.saw_cr {
                 self.saw_cr = false;
@@ -120,8 +120,13 @@ impl SseDecoder {
             self.failed = true;
             return Err(SseError::StreamLimitExceeded);
         }
-        self.line_start = 0;
         Ok(events)
+    }
+
+    /// A caller requiring a complete application-level stream must inspect
+    /// pending data before finish() discards the final unterminated event.
+    pub(crate) fn has_unfinished_data(&self) -> bool {
+        !self.pending.is_empty() || !self.data.is_empty()
     }
 
     /// Incomplete final lines are ignored at connection close.
@@ -130,7 +135,6 @@ impl SseDecoder {
             return Err(SseError::Poisoned);
         }
         self.pending.clear();
-        self.line_start = 0;
         self.saw_cr = false;
         self.data.clear();
         self.data_bytes = 0;
@@ -217,7 +221,6 @@ impl Default for SseDecoder {
             last_event_id: None,
             retry_ms: None,
             first_line: true,
-            line_start: 0,
             saw_cr: false,
             failed: false,
         }
@@ -452,6 +455,19 @@ mod tests {
         assert_eq!(events[0].data, "first\nsecond");
         assert_eq!(events[0].id.as_deref(), Some("4"));
     }
+    #[test]
+    fn fragmented_multibyte_crlf_preserves_payload_at_every_split() {
+        let data = "data: 你好\r\ndata: 🦀\r\n\r\n".as_bytes();
+        for split in 0..=data.len() {
+            let mut decoder = SseDecoder::new();
+            let mut events = decoder.feed(&data[..split]).unwrap();
+            events.extend(decoder.feed(&data[split..]).unwrap());
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data, "你好\n🦀");
+            assert!(!decoder.has_unfinished_data());
+        }
+    }
+
     #[test]
     fn does_not_dispatch_unterminated_event_at_eof() {
         let mut decoder = SseDecoder::new();

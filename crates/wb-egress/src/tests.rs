@@ -7,22 +7,6 @@ fn target_roundtrip_and_fake_ip() {
     assert!(is_fake_ip("198.18.0.1".parse().expect("valid ip")));
 }
 
-#[test]
-fn matrix_groups_public_routes() {
-    let matrix = EgressMatrix::default();
-    assert!(
-        matrix
-            .record("a", "n1", "n1", "8.8.8.1".parse().expect("ip"))
-            .expect("record")
-    );
-    assert!(
-        matrix
-            .record("b", "n2", "n2", "8.8.8.2".parse().expect("ip"))
-            .expect("record")
-    );
-    assert_eq!(matrix.report().same_subnet.len(), 1);
-}
-
 #[tokio::test]
 async fn egress_guard_isolates_distinct_keys_and_serializes_same_key() {
     let guard = EgressGuard::new(GuardConfig {

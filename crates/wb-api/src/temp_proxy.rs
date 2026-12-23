@@ -4,12 +4,7 @@
 //! VLESS/REALITY、Hysteria2、Trojan、SS、VMess、SOCKS5、HTTP）透传至账号绑定的
 //! 原始出口节点；节点缺失、协议不支持或不可达时直接拒绝连接，绝不回退 VPS 直连 IP。
 
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
@@ -142,11 +137,15 @@ impl TempProxyManager {
                 }
             });
             if map.len() >= MAX_ACTIVE_TEMP_PROXIES {
-                return Err(format!("同时开启的临时代理已达上限（{MAX_ACTIVE_TEMP_PROXIES}）"));
+                return Err(format!(
+                    "同时开启的临时代理已达上限（{MAX_ACTIVE_TEMP_PROXIES}）"
+                ));
             }
         }
 
-        let ttl = ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(MIN_TTL_SECS, MAX_TTL_SECS);
+        let ttl = ttl_secs
+            .unwrap_or(DEFAULT_TTL_SECS)
+            .clamp(MIN_TTL_SECS, MAX_TTL_SECS);
         let listener = bind_ephemeral_listener().await?;
         let port = listener
             .local_addr()
@@ -240,7 +239,9 @@ async fn bind_ephemeral_listener() -> Result<TcpListener, String> {
             if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<u16>(), hi_s.trim().parse::<u16>()) {
                 if lo > 0 && hi >= lo {
                     for port in lo..=hi {
-                        if let Ok(l) = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await {
+                        if let Ok(l) =
+                            TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await
+                        {
                             return Ok(l);
                         }
                     }
@@ -265,7 +266,11 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-async fn dial_bound_node(node_uri: &str, host: &str, port: u16) -> Result<BoxedProxyStream, String> {
+async fn dial_bound_node(
+    node_uri: &str,
+    host: &str,
+    port: u16,
+) -> Result<BoxedProxyStream, String> {
     let trimmed = node_uri.trim();
     if trimmed.is_empty() {
         return Err("account has no bound node URI".into());
@@ -337,11 +342,20 @@ async fn handle_socks5(
     }
     let ulen = auth_hdr[1] as usize;
     let mut ubuf = vec![0u8; ulen];
-    client.read_exact(&mut ubuf).await.map_err(|e| e.to_string())?;
+    client
+        .read_exact(&mut ubuf)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut plen = [0u8; 1];
-    client.read_exact(&mut plen).await.map_err(|e| e.to_string())?;
+    client
+        .read_exact(&mut plen)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut pbuf = vec![0u8; plen[0] as usize];
-    client.read_exact(&mut pbuf).await.map_err(|e| e.to_string())?;
+    client
+        .read_exact(&mut pbuf)
+        .await
+        .map_err(|e| e.to_string())?;
     if !(ct_eq(&ubuf, &user) && ct_eq(&pbuf, &pass)) {
         let _ = client.write_all(&[0x01, 0x01]).await;
         return Err("socks5 auth rejected".into());
@@ -352,7 +366,10 @@ async fn handle_socks5(
         .map_err(|e| e.to_string())?;
 
     let mut req = [0u8; 4];
-    client.read_exact(&mut req).await.map_err(|e| e.to_string())?;
+    client
+        .read_exact(&mut req)
+        .await
+        .map_err(|e| e.to_string())?;
     if req[0] != 0x05 || req[1] != 0x01 {
         let _ = client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -362,19 +379,31 @@ async fn handle_socks5(
     let host = match req[3] {
         0x01 => {
             let mut ip = [0u8; 4];
-            client.read_exact(&mut ip).await.map_err(|e| e.to_string())?;
+            client
+                .read_exact(&mut ip)
+                .await
+                .map_err(|e| e.to_string())?;
             std::net::Ipv4Addr::from(ip).to_string()
         }
         0x03 => {
             let mut dl = [0u8; 1];
-            client.read_exact(&mut dl).await.map_err(|e| e.to_string())?;
+            client
+                .read_exact(&mut dl)
+                .await
+                .map_err(|e| e.to_string())?;
             let mut db = vec![0u8; dl[0] as usize];
-            client.read_exact(&mut db).await.map_err(|e| e.to_string())?;
+            client
+                .read_exact(&mut db)
+                .await
+                .map_err(|e| e.to_string())?;
             String::from_utf8(db).map_err(|_| "invalid domain")?
         }
         0x04 => {
             let mut ip = [0u8; 16];
-            client.read_exact(&mut ip).await.map_err(|e| e.to_string())?;
+            client
+                .read_exact(&mut ip)
+                .await
+                .map_err(|e| e.to_string())?;
             std::net::Ipv6Addr::from(ip).to_string()
         }
         _ => {
@@ -385,7 +414,10 @@ async fn handle_socks5(
         }
     };
     let mut pb = [0u8; 2];
-    client.read_exact(&mut pb).await.map_err(|e| e.to_string())?;
+    client
+        .read_exact(&mut pb)
+        .await
+        .map_err(|e| e.to_string())?;
     let port = u16::from_be_bytes(pb);
     // Strictly dial through the account's bound proxy node via embedded pure-Rust kernel (Fail-Closed).
     let upstream = match dial_bound_node(&node_uri, &host, port).await {
@@ -486,8 +518,13 @@ async fn handle_http(
         if let Some((k, v)) = ln.split_once(':') {
             if k.trim().eq_ignore_ascii_case("proxy-authorization") {
                 let val = v.trim();
-                if let Some(b64) = val.strip_prefix("Basic ").or_else(|| val.strip_prefix("basic ")) {
-                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                if let Some(b64) = val
+                    .strip_prefix("Basic ")
+                    .or_else(|| val.strip_prefix("basic "))
+                {
+                    if let Ok(decoded) =
+                        base64::engine::general_purpose::STANDARD.decode(b64.trim())
+                    {
                         if let Some(pos) = decoded.iter().position(|b| *b == b':') {
                             let gu = &decoded[..pos];
                             let gp = &decoded[pos + 1..];
@@ -536,7 +573,9 @@ async fn handle_http(
     let parsed = url::Url::parse(target_str).map_err(|_| "invalid proxy request URL")?;
     if parsed.scheme() != "http" {
         let _ = client
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
         return Err("only http URL or CONNECT supported".into());
     }
@@ -550,7 +589,9 @@ async fn handle_http(
         Ok(s) => s,
         Err(e) => {
             let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Err(e);
         }
@@ -607,9 +648,18 @@ mod tests {
 
     #[test]
     fn split_host_port_handles_ipv4_domain_and_ipv6() {
-        assert_eq!(split_host_port("example.com:443", 80).unwrap(), ("example.com".into(), 443));
-        assert_eq!(split_host_port("[::1]:8443", 443).unwrap(), ("::1".into(), 8443));
-        assert_eq!(split_host_port("example.com", 443).unwrap(), ("example.com".into(), 443));
+        assert_eq!(
+            split_host_port("example.com:443", 80).unwrap(),
+            ("example.com".into(), 443)
+        );
+        assert_eq!(
+            split_host_port("[::1]:8443", 443).unwrap(),
+            ("::1".into(), 8443)
+        );
+        assert_eq!(
+            split_host_port("example.com", 443).unwrap(),
+            ("example.com".into(), 443)
+        );
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 use crate::account::AccountRealm;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +83,8 @@ pub struct TaskExecutionOutcome {
     pub skip: Option<SkipReason>,
     #[serde(default)]
     pub failure: Option<FailureKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrive_at: Option<DateTime<Utc>>,
 }
 impl Default for TaskExecutionOutcome {
     fn default() -> Self {
@@ -92,6 +95,7 @@ impl Default for TaskExecutionOutcome {
             travel: None,
             skip: None,
             failure: None,
+            arrive_at: None,
         }
     }
 }
@@ -125,7 +129,9 @@ impl RefreshIntent {
                     | TravelOutcome::ClaimedAndDeparted
                     | TravelOutcome::AlreadyDoneInPeriod,
                 ) => Self::OncePerDay(task),
-                None | Some(TravelOutcome::None) if outcome.succeeded || outcome.credits_delta > 0 => {
+                None | Some(TravelOutcome::None)
+                    if outcome.succeeded || outcome.credits_delta > 0 =>
+                {
                     if outcome.verified {
                         Self::OncePerDay(task)
                     } else {

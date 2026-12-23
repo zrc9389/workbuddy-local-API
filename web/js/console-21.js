@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.3-r17';
+  const CLIENT_WEB_REV = '4.0.0-beta.3-r18';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -64,13 +64,14 @@
     `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${PATHS[name] || PATHS.box}"/></svg>`;
   const $ = id => document.getElementById(id);
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const safeTone = raw => /^s[0-5]$/.test(String(raw ?? '')) ? String(raw) : 's4';
   const fmt = n => Number(n).toLocaleString('en-US');
   const fmtPts = n => {
     const v = Number(n || 0);
     if (!Number.isFinite(v)) return '0';
     return Number.isInteger(v) ? fmt(v) : v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
   };
-  const pill = (text, tone = 's4', tip = '') => `<span class="pill ${tone}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(text)}</span>`;
+  const pill = (text, tone = 's4', tip = '') => `<span class="pill ${safeTone(tone)}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(text)}</span>`;
   const reducedMotion = () => !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
   /* ========================================================================
@@ -146,7 +147,7 @@
     pluginsRevision: 1,
     pluginUiCache: {},
     pluginUiLoading: {},
-    pluginProtocol: { version: 'v1', transport: 'UDS JSON-RPC', dir: 'data/plugins/' },
+    pluginProtocol: { version: 'v1', transport: 'loopback HTTP/1.1 + Bearer', dir: 'data/plugins/' },
     pluginUploadFile: null,
     pluginUploadMeta: null,
     pluginUploadBusy: false,
@@ -2162,7 +2163,7 @@
 
   function makeStreamRowHtml(r, idx = 0) {
     return `
-      <div class="stream-row" data-tone="${esc(r.tone || 's0')}" style="transform:translate3d(0,${idx * RT_FEED_PITCH}px,0)">
+      <div class="stream-row" data-tone="${safeTone(r.tone)}" style="transform:translate3d(0,${idx * RT_FEED_PITCH}px,0)">
         <time>${esc(r.time)}</time>
         <span class="stream-proto">${esc(r.proto)}</span>
         <span style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.model)}</span>
@@ -3248,7 +3249,7 @@
       const unit = document.querySelector(`.task-row-unit[data-task-unit="${i}"]`);
       if (!unit) return;
       const pillHost = unit.querySelector('.task-title-line .pill');
-      const nextPillCls = `pill ${t.tone}`;
+      const nextPillCls = `pill ${safeTone(t.tone)}`;
       if (pillHost && (pillHost.className !== nextPillCls || pillHost.textContent !== t.state)) {
         pillHost.className = nextPillCls;
         pillHost.textContent = t.state;
@@ -4089,7 +4090,7 @@
           bonusPos ? `<span class="lp-chip is-ok">${esc(bonusTxt)} 分</span>` : ''
         ].filter(Boolean).join('');
         return `
-          <button type="button" class="log-row ${e.tone} is-pinned" data-log-idx="${idx}">
+          <button type="button" class="log-row ${safeTone(e.tone)} is-pinned" data-log-idx="${idx}">
             <time class="mono muted">${esc(e.time)}</time>
             <span class="log-pin-tag">置顶</span>
             <span class="log-pin-body">
@@ -4101,7 +4102,7 @@
         `;
       }
       return `
-        <button type="button" class="log-row ${e.tone}" data-log-idx="${idx}">
+        <button type="button" class="log-row ${safeTone(e.tone)}" data-log-idx="${idx}">
           <time class="mono muted">${esc(e.time)}</time>
           <span class="log-type">${esc(e.type)}</span>
           <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.msg)}</span>
@@ -4491,7 +4492,7 @@
     version: '0.1.0',
     description: '独立仓库开发的按需扩展插件',
     entry: './main.py',
-    mode: 'on_demand',
+    mode: 'daemon',
     order: 10,
     has_control_page: true,
     capabilities: ['diagnostics:read', 'logs:write'],
@@ -4567,8 +4568,8 @@
     if (!entry || entry.includes('..') || /^([a-zA-Z]:|\/|\\)/.test(entry)) {
       errors.push('entry 必须是包目录内的相对路径，禁止绝对路径或 .. 越界');
     }
-    const mode = obj.mode == null ? 'on_demand' : String(obj.mode);
-    if (mode !== 'on_demand' && mode !== 'daemon') errors.push(`不支持的 mode：${mode}`);
+    const mode = obj.mode == null ? 'daemon' : String(obj.mode);
+    if (mode !== 'daemon') errors.push(`不支持的 mode：${mode}`);
     const knownSet = new Set(PLUGIN_CAP_CATALOG.map(c => c.id));
     const caps = Array.isArray(obj.capabilities) ? obj.capabilities.map(x => String(x || '').trim()).filter(Boolean) : [];
     const unknownCaps = caps.filter(c => !knownSet.has(c));
@@ -5313,7 +5314,7 @@
         <div class="kv-row"><span>插件 ID</span><b class="mono">${esc(p.id)}</b></div>
         <div class="kv-row"><span>版本</span><b class="mono">${esc(p.version || '—')}</b></div>
         <div class="kv-row"><span>菜单排序</span><b class="mono">${esc(p.order ?? 0)}</b></div>
-        <div class="kv-row"><span>运行模式</span><b class="mono">${esc(p.mode || 'on_demand')}</b></div>
+        <div class="kv-row"><span>运行模式</span><b class="mono">${esc(p.mode || 'daemon')}</b></div>
         <div class="kv-row"><span>校验指纹</span><b class="mono">${esc(p.sha256_short || '未校验')}</b></div>
         <div class="kv-row"><span>声明能力</span><div class="plugin-cap-list-inline">${caps.length ? caps.map(c => `<span>${esc(c)}</span>`).join('') : '<span class="muted">无</span>'}</div></div>
       </div>
@@ -6602,7 +6603,7 @@
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>事件内容</span></div>
-        <div class="log-msg-hero ${esc(e.tone || 's0')}">${esc(e.msg || '—')}</div>
+        <div class="log-msg-hero ${safeTone(e.tone)}">${esc(e.msg || '—')}</div>
         ${showDetail ? `<div class="d-notice" style="margin:0 0 ${extraRows ? '10px' : '0'}"><pre class="log-detail-pre">${esc(rawDetail)}</pre></div>` : ''}
         ${extraRows ? `<div class="log-kv-list">${extraRows}</div>` : ''}
       </div>

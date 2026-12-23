@@ -6,8 +6,6 @@
 
 mod engine;
 mod guard;
-mod matrix;
-mod mihomo;
 mod outbound;
 mod stats;
 mod subscription;
@@ -18,16 +16,11 @@ mod sidecar;
 
 pub use engine::{InProcessEgress, OutboundFactory, ProxyAdapter};
 pub use guard::{EgressGuard, EgressGuardPermit, GuardConfig, GuardedStream};
-pub use matrix::{EgressMatrix, MatrixReport, RouteAddress};
-pub use mihomo::{
-    MihomoBridgeConfig, MihomoBridgeProcess, build_mihomo_bridge_config, find_mihomo_binary,
-    node_uri_to_mihomo_proxy_yaml, spawn_mihomo_bridge,
-};
 pub use outbound::{DirectLoopbackFactory, HttpConnectFactory, Socks5Factory};
 pub use stats::{ConnectionCounter, StatsTracker};
 pub use subscription::{
-    ImportReport, MAX_SUBSCRIPTION_BYTES, ParsedSubscription, SubscriptionLoadConfig,
-    SubscriptionStore, is_fake_ip, is_public_address, parse_subscription, stable_node_id,
+    MAX_SUBSCRIPTION_BYTES, ParsedSubscription, is_fake_ip, is_public_address, parse_subscription,
+    stable_node_id,
 };
 pub use types::{
     BoxedAsyncStream, EgressDialer, EgressError, EgressStatsSnapshot, EgressTrafficStats, NodeId,

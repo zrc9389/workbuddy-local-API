@@ -51,7 +51,7 @@
      * **同出口 + 不同 UID**：严格 FIFO 互斥串行，须等待前序账号 `active_count == 0` 且经过 `MinSwitchGap = 500ms` 静默间隔才放行。
      * **超时 Fail-Closed**：等待超过 `AcquireTimeout = 15s` 或请求取消直接返回 `ErrEgressGuardTimeout`，上层识别后**不罚号、不记连败**，记入本次请求的 `blocked_egress` 集合直接换不同出口账号。
    * **租约生命周期**：`EgressGuardPermit` 必须绑定到 SSE 输出流 `GuardedStream` 的 `Drop`，直到整个流彻底结束才释放。
-3. **出口 IP 碰撞矩阵（`wb-egress::matrix`）**：
+3. **出口 IP 碰撞矩阵（`wb-api` 的出口探测实现，原 `wb-egress::matrix` 旧模块已清理）**：
    * 绝无后台自动探测，仅手工触发（并发上限 4，最大 8，请求 `https://api.ipify.org?format=json` 限 4KB、拒私网、期间若节点变动直接丢弃结果）。
    * 零网络消耗纯内存聚合，输出 `same_ip`（多号共 IP）与 `same_subnet`（IPv4 `/24`、IPv6 `/64` 同网段）风险预警。
 

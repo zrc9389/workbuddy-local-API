@@ -57,17 +57,22 @@ pub fn is_supported_proxy_uri(uri: &str) -> bool {
     let Ok(u) = Url::parse(trimmed) else {
         return false;
     };
-    let valid_scheme = matches!(
-        u.scheme(),
-        "http" | "https" | "socks5" | "socks5h" | "vless" | "trojan" | "ss" | "hysteria2" | "hy2"
-    );
+    let valid_scheme = supported_scheme(u.scheme());
     let port_ok = match u.scheme() {
-        "hysteria2" | "hy2" => u.port().map_or(true, |p| p > 0),
+        "hysteria2" | "hy2" => u.port().is_none_or(|p| p > 0),
         _ => u.port_or_known_default().is_some_and(|p| p > 0),
     };
     valid_scheme
-        && u.host_str().is_some_and(|h| !strip_ipv6_brackets(h).is_empty())
+        && u.host_str()
+            .is_some_and(|h| !strip_ipv6_brackets(h).is_empty())
         && port_ok
+}
+
+fn supported_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "http" | "https" | "socks5" | "socks5h" | "vless" | "trojan" | "ss" | "hysteria2" | "hy2"
+    )
 }
 
 /// 通过指定代理节点 URI 建立到达 `(target_host, target_port)` 的加密出站流。
@@ -98,9 +103,7 @@ pub async fn dial_proxy(
     let target_host = target_host.trim();
     if target_host.is_empty()
         || target_port == 0
-        || target_host
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f)
+        || target_host.bytes().any(|b| b <= 0x20 || b == 0x7f)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -189,7 +192,8 @@ pub(crate) async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> io::Res
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "proxy tcp connect failed")))
+    Err(last_err
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "proxy tcp connect failed")))
 }
 
 async fn dial_proxy_inner(
@@ -204,9 +208,19 @@ async fn dial_proxy_inner(
         return vmess::dial_vmess(&cfg, Box::new(tcp), target_host, target_port).await;
     }
 
-    let url = Url::parse(trimmed)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid proxy url: {e}")))?;
+    let url = Url::parse(trimmed).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid proxy url: {e}"),
+        )
+    })?;
 
+    if !supported_scheme(url.scheme()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported proxy scheme (direct egress is disabled)",
+        ));
+    }
     if matches!(url.scheme(), "hysteria2" | "hy2") {
         return hysteria2::dial_hysteria2(&url, target_host, target_port).await;
     }
@@ -220,14 +234,19 @@ async fn dial_proxy_inner(
         .port_or_known_default()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proxy missing port"))?;
     if port == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "proxy port is 0"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "proxy port is 0",
+        ));
     }
 
     let tcp = connect_tcp_happy_eyeballs(host, port).await?;
     let tcp_box: Box<dyn AsyncStream> = Box::new(tcp);
 
     match url.scheme() {
-        "http" | "https" => classic::dial_http_connect(&url, tcp_box, target_host, target_port).await,
+        "http" | "https" => {
+            classic::dial_http_connect(&url, tcp_box, target_host, target_port).await
+        }
         "socks5" | "socks5h" => classic::dial_socks5(&url, tcp_box, target_host, target_port).await,
         "trojan" => trojan::dial_trojan(&url, tcp_box, target_host, target_port).await,
         "vless" => vless::dial_vless(&url, tcp_box, target_host, target_port).await,
@@ -247,11 +266,19 @@ mod tests {
 
     #[test]
     fn recognizes_all_supported_protocols_and_rejects_direct_or_redacted() {
-        assert!(is_supported_proxy_uri("vless://11111111-1111-1111-1111-111111111111@hk.example.com:443?security=reality&sni=www.bing.com&pbk=abc#HK"));
-        assert!(is_supported_proxy_uri("hysteria2://pass@us.example.com:8443?sni=us.example.com"));
+        assert!(is_supported_proxy_uri(
+            "vless://11111111-1111-1111-1111-111111111111@hk.example.com:443?security=reality&sni=www.bing.com&pbk=abc#HK"
+        ));
+        assert!(is_supported_proxy_uri(
+            "hysteria2://pass@us.example.com:8443?sni=us.example.com"
+        ));
         assert!(is_supported_proxy_uri("hy2://pass@us.example.com:8443"));
-        assert!(is_supported_proxy_uri("trojan://secret@jp.example.com:443?sni=jp.example.com"));
-        assert!(is_supported_proxy_uri("ss://YWVzLTI1Ni1nY206cGFzcw@sg.example.com:8388"));
+        assert!(is_supported_proxy_uri(
+            "trojan://secret@jp.example.com:443?sni=jp.example.com"
+        ));
+        assert!(is_supported_proxy_uri(
+            "ss://YWVzLTI1Ni1nY206cGFzcw@sg.example.com:8388"
+        ));
         assert!(is_supported_proxy_uri("socks5h://u:p@127.0.0.1:1080"));
         assert!(is_supported_proxy_uri("http://127.0.0.1:8080"));
 
@@ -269,11 +296,16 @@ mod tests {
             .unwrap();
         assert_eq!(e1.kind(), io::ErrorKind::PermissionDenied);
 
-        let e2 = dial_proxy("direct://127.0.0.1:1", "www.workbuddy.cn", 443, Duration::from_secs(2))
-            .await
-            .err()
-            .unwrap();
-        assert!(e2.to_string().contains("direct") || e2.kind() == io::ErrorKind::ConnectionRefused);
+        let e2 = dial_proxy(
+            "direct://127.0.0.1:1",
+            "www.workbuddy.cn",
+            443,
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(e2.kind(), io::ErrorKind::Unsupported);
     }
 
     #[tokio::test]
@@ -323,13 +355,20 @@ mod tests {
             let mut rest = vec![0u8; dlen + 2];
             s.read_exact(&mut rest).await.unwrap();
             assert_eq!(&rest[..dlen], REMOTE_ONLY_DOMAIN.as_bytes());
-            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await.unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
             s.write_all(b"PONG_S5").await.unwrap();
         });
 
-        let mut st2 = dial_proxy(&format!("socks5://{addr2}"), REMOTE_ONLY_DOMAIN, 443, Duration::from_secs(3))
-            .await
-            .unwrap();
+        let mut st2 = dial_proxy(
+            &format!("socks5://{addr2}"),
+            REMOTE_ONLY_DOMAIN,
+            443,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
         let mut out2 = [0u8; 7];
         st2.read_exact(&mut out2).await.unwrap();
         assert_eq!(&out2, b"PONG_S5");

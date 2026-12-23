@@ -112,7 +112,12 @@ impl EgressProbeService {
         }
     }
 
-    pub fn cached_for(&self, uid: &str, proxy_uri: &str, now: DateTime<Utc>) -> Option<EgressProbeResult> {
+    pub fn cached_for(
+        &self,
+        uid: &str,
+        proxy_uri: &str,
+        now: DateTime<Utc>,
+    ) -> Option<EgressProbeResult> {
         let hash: [u8; 32] = Sha256::digest(proxy_uri.as_bytes()).into();
         let guard = self.cache.lock();
         let entry = guard.get(uid)?;
@@ -172,7 +177,12 @@ impl EgressProbeService {
                 mode: "unbound".into(),
                 ip: None,
                 subnet: None,
-                status: if binding_missing { "binding_missing" } else { "unbound" }.into(),
+                status: if binding_missing {
+                    "binding_missing"
+                } else {
+                    "unbound"
+                }
+                .into(),
                 error: Some("账号未绑定有效代理节点，拒绝直连探测".into()),
                 checked_at: Some(now),
                 binding_name,
@@ -306,7 +316,12 @@ impl EgressProbeService {
                     mode: "unbound".into(),
                     ip: None,
                     subnet: None,
-                    status: if binding_missing { "binding_missing" } else { "unbound" }.into(),
+                    status: if binding_missing {
+                        "binding_missing"
+                    } else {
+                        "unbound"
+                    }
+                    .into(),
                     error: None,
                     checked_at: None,
                     binding_name,
@@ -410,7 +425,11 @@ pub async fn probe_node_via_tunnel_diag(uri: &str) -> Result<u64, String> {
         vec![(h, custom_port, custom_path)]
     } else {
         vec![
-            ("connectivitycheck.gstatic.com".into(), 80, "/generate_204".into()),
+            (
+                "connectivitycheck.gstatic.com".into(),
+                80,
+                "/generate_204".into(),
+            ),
             ("cp.cloudflare.com".into(), 80, "/generate_204".into()),
         ]
     };
@@ -464,7 +483,10 @@ pub async fn probe_node_via_tunnel_diag(uri: &str) -> Result<u64, String> {
 }
 
 /// 经由 `wb-proxy-core` 隧道 + TLS 1.2/1.3 请求 `api.ipify.org/?format=json` 获取出口公网 IP。
-pub async fn probe_public_ip_via_tunnel(uri: &str, total_timeout: Duration) -> Result<String, String> {
+pub async fn probe_public_ip_via_tunnel(
+    uri: &str,
+    total_timeout: Duration,
+) -> Result<String, String> {
     timeout(total_timeout, async move {
         let raw = wb_proxy_core::dial_proxy(uri, "api.ipify.org", 443, Duration::from_secs(4))
             .await
@@ -669,11 +691,26 @@ mod tests {
     fn egress_matrix_detects_same_ip_and_same_subnet_collisions() {
         let svc = EgressProbeService::new();
         let now = Utc::now();
-        let mut a1 = ManagedAccount::new("u1".into(), "A1".into(), AccountRealm::CnPersonal, "healthy");
+        let mut a1 = ManagedAccount::new(
+            "u1".into(),
+            "A1".into(),
+            AccountRealm::CnPersonal,
+            "healthy",
+        );
         a1.node_id = Some("n1".into());
-        let mut a2 = ManagedAccount::new("u2".into(), "A2".into(), AccountRealm::CnPersonal, "healthy");
+        let mut a2 = ManagedAccount::new(
+            "u2".into(),
+            "A2".into(),
+            AccountRealm::CnPersonal,
+            "healthy",
+        );
         a2.node_id = Some("n2".into());
-        let mut a3 = ManagedAccount::new("u3".into(), "A3".into(), AccountRealm::CnPersonal, "healthy");
+        let mut a3 = ManagedAccount::new(
+            "u3".into(),
+            "A3".into(),
+            AccountRealm::CnPersonal,
+            "healthy",
+        );
         a3.node_id = Some("n3".into());
 
         let nodes = vec![
@@ -773,7 +810,15 @@ mod tests {
         let m = svc.build_matrix(&[a1, a2, a3], &nodes, now);
         assert_eq!(m.groups.len(), 2);
         assert_eq!(m.subnet_groups.len(), 1);
-        assert!(m.warnings.iter().any(|w| w.kind == "same_ip" && w.count == 2));
-        assert!(m.warnings.iter().any(|w| w.kind == "same_subnet" && w.count == 3));
+        assert!(
+            m.warnings
+                .iter()
+                .any(|w| w.kind == "same_ip" && w.count == 2)
+        );
+        assert!(
+            m.warnings
+                .iter()
+                .any(|w| w.kind == "same_subnet" && w.count == 3)
+        );
     }
 }

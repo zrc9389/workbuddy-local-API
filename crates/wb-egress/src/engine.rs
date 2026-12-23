@@ -278,19 +278,20 @@ impl crate::EgressDialer for InProcessEgress {
         let cancel = Arc::new(CancelState::default());
         {
             let mut active = self.0.active.lock();
-            active
-                .by_route
-                .retain(|k, list| {
-                    list.retain(|w| w.strong_count() > 0);
-                    !list.is_empty() || k == route_key
-                });
+            active.by_route.retain(|k, list| {
+                list.retain(|w| w.strong_count() > 0);
+                !list.is_empty() || k == route_key
+            });
             active
                 .by_route
                 .entry(route_key.clone())
                 .or_default()
                 .push(Arc::downgrade(&cancel));
         }
-        let dial_future = timeout(Duration::from_secs(30), route.factory.dial(&route.node, &target));
+        let dial_future = timeout(
+            Duration::from_secs(30),
+            route.factory.dial(&route.node, &target),
+        );
         tokio::pin!(dial_future);
         let stream = tokio::select! {
             _ = cancel.cancelled() => return Err(EgressError::RouteRejected(route_key.clone())),

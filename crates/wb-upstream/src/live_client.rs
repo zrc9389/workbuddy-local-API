@@ -4,18 +4,12 @@
 //! exact raw header-order serialization (`WireRequest`), chunked transfer decoding, and
 //! incremental SSE (`SseDecoder` -> `CanonicalEvent`) streaming.
 
-use std::{
-    collections::HashMap,
-    fs::File,
-    io::BufReader,
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
 use parking_lot::RwLock;
+use std::{collections::HashMap, fs::File, io::BufReader, pin::Pin, sync::Arc, time::Duration};
 use wb_domain::account::DeviceProfile;
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt, stream};
 use rustls::{
     ClientConfig, RootCertStore,
@@ -26,7 +20,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader},
+    io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader as TokioBufReader,
+    },
     net::TcpStream,
     time::timeout,
 };
@@ -34,9 +31,7 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{
-    CanonicalEvent, FinishReason, RawHeader, SseDecoder, WireRequest,
-};
+use crate::{CanonicalEvent, FinishReason, RawHeader, SseDecoder, WireRequest};
 
 pub const DEFAULT_CN_BASE: &str = "https://www.workbuddy.cn";
 pub const DEFAULT_GLOBAL_BASE: &str = "https://www.workbuddy.ai";
@@ -49,6 +44,8 @@ pub enum LiveClientError {
     Transport(String),
     #[error("HTTP {status}: {body}")]
     Status { status: u16, body: String },
+    #[error("protocol: {0}")]
+    Protocol(String),
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -107,10 +104,8 @@ impl HarnessStepTracker {
                 let target = HARNESS_STEP_MAX_ENTRIES * 3 / 4;
                 let excess = entries.len().saturating_sub(target);
                 if excess > 0 {
-                    let mut oldest: Vec<(String, std::time::Instant)> = entries
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.at))
-                        .collect();
+                    let mut oldest: Vec<(String, std::time::Instant)> =
+                        entries.iter().map(|(k, v)| (k.clone(), v.at)).collect();
                     oldest.sort_by_key(|(_, at)| *at);
                     for (k, _) in oldest.into_iter().take(excess) {
                         entries.remove(&k);
@@ -146,7 +141,22 @@ fn seeded_uuid_v4_like(seed: &str) -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -256,6 +266,10 @@ pub struct LiveTaskResult {
     pub credits_delta: i64,
     pub message: String,
     pub raw_status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrive_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub travel_outcome: Option<wb_domain::task::TravelOutcome>,
 }
 
 trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -355,7 +369,9 @@ impl LiveUpstreamClient {
         if uid.is_empty() {
             return;
         }
-        self.device_profiles.write().insert(uid.to_string(), profile);
+        self.device_profiles
+            .write()
+            .insert(uid.to_string(), profile);
     }
 
     pub fn device_profile_for(&self, uid: &str) -> Option<DeviceProfile> {
@@ -371,21 +387,14 @@ impl LiveUpstreamClient {
         self
     }
 
-    async fn connect(
-        &self,
-        url: &Url,
-        proxy: Option<&str>,
-    ) -> Result<BoxedIo, LiveClientError> {
+    async fn connect(&self, url: &Url, proxy: Option<&str>) -> Result<BoxedIo, LiveClientError> {
         let (io, _) = self
             .connect_inner(url, proxy, "", false, false, false)
             .await?;
         Ok(io)
     }
 
-    async fn connect_public_subscription(
-        &self,
-        url: &Url,
-    ) -> Result<BoxedIo, LiveClientError> {
+    async fn connect_public_subscription(&self, url: &Url) -> Result<BoxedIo, LiveClientError> {
         let host = url
             .host_str()
             .ok_or_else(|| LiveClientError::Url("missing subscription host".into()))?;
@@ -399,20 +408,15 @@ impl LiveUpstreamClient {
         let validated_addrs: Vec<std::net::SocketAddr> =
             if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
                 if !is_public_ip(ip) {
-                    return Err(LiveClientError::Url(
-                        "subscription IP is non-public".into(),
-                    ));
+                    return Err(LiveClientError::Url("subscription IP is non-public".into()));
                 }
                 vec![std::net::SocketAddr::new(ip, port)]
             } else {
-                let addrs = timeout(
-                    self.connect_timeout,
-                    tokio::net::lookup_host((bare, port)),
-                )
-                .await
-                .map_err(|_| LiveClientError::Transport("subscription DNS timeout".into()))?
-                .map_err(|e| LiveClientError::Transport(format!("subscription DNS: {e}")))?
-                .collect::<Vec<_>>();
+                let addrs = timeout(self.connect_timeout, tokio::net::lookup_host((bare, port)))
+                    .await
+                    .map_err(|_| LiveClientError::Transport("subscription DNS timeout".into()))?
+                    .map_err(|e| LiveClientError::Transport(format!("subscription DNS: {e}")))?
+                    .collect::<Vec<_>>();
                 if addrs.is_empty() {
                     return Err(LiveClientError::Transport(
                         "subscription DNS returned no addresses".into(),
@@ -448,22 +452,20 @@ impl LiveUpstreamClient {
         if url.scheme() == "https" {
             if let Some(ref c133) = self.chrome133 {
                 let tls = c133
-                    .connect_node_official_over_stream(
-                        transport,
-                        bare,
-                        "",
-                        self.connect_timeout,
-                    )
+                    .connect_node_official_over_stream(transport, bare, "", self.connect_timeout)
                     .await?;
                 return Ok(Box::pin(tls));
             }
             let server_name = ServerName::try_from(bare.to_string())
                 .map_err(|_| LiveClientError::Url(format!("invalid TLS SNI host: {bare}")))?;
             let connector = TlsConnector::from(self.tls_config.clone());
-            let tls = timeout(self.connect_timeout, connector.connect(server_name, transport))
-                .await
-                .map_err(|_| LiveClientError::Transport("TLS handshake timeout".into()))?
-                .map_err(|e| LiveClientError::Transport(format!("TLS handshake: {e}")))?;
+            let tls = timeout(
+                self.connect_timeout,
+                connector.connect(server_name, transport),
+            )
+            .await
+            .map_err(|_| LiveClientError::Transport("TLS handshake timeout".into()))?
+            .map_err(|e| LiveClientError::Transport(format!("TLS handshake: {e}")))?;
             Ok(Box::pin(tls))
         } else {
             Ok(transport)
@@ -569,10 +571,13 @@ impl LiveUpstreamClient {
             let server_name = ServerName::try_from(host.to_string())
                 .map_err(|_| LiveClientError::Url(format!("invalid TLS SNI host: {host}")))?;
             let connector = TlsConnector::from(self.tls_config.clone());
-            let tls = timeout(self.connect_timeout, connector.connect(server_name, transport))
-                .await
-                .map_err(|_| LiveClientError::Transport("TLS handshake timeout".into()))?
-                .map_err(|e| LiveClientError::Transport(format!("TLS handshake: {e}")))?;
+            let tls = timeout(
+                self.connect_timeout,
+                connector.connect(server_name, transport),
+            )
+            .await
+            .map_err(|_| LiveClientError::Transport("TLS handshake timeout".into()))?
+            .map_err(|e| LiveClientError::Transport(format!("TLS handshake: {e}")))?;
             Ok((Box::pin(tls), false))
         } else {
             Ok((transport, false))
@@ -714,6 +719,11 @@ impl LiveUpstreamClient {
             enterprise_id,
             is_global,
             body_bytes.len(),
+            std::env::var("WB_DEVICE_TOKEN")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .as_deref(),
         );
         self.send_json_with_headers_for(method, base, path, uid, headers, Some(body_bytes), proxy)
             .await
@@ -900,7 +910,10 @@ impl LiveUpstreamClient {
         is_global: bool,
         proxy: Option<&str>,
     ) -> Result<TokenResponse, LiveClientError> {
-        let full = format!("{}/v2/plugin/auth/token/refresh", base.trim_end_matches('/'));
+        let full = format!(
+            "{}/v2/plugin/auth/token/refresh",
+            base.trim_end_matches('/')
+        );
         let url = validate_base(&full)?;
         let host_hdr = host_header_for_url(&url);
         let domain = url.host_str().unwrap_or("www.workbuddy.cn");
@@ -973,7 +986,10 @@ impl LiveUpstreamClient {
             }
             None => {
                 let paths: &[&str] = if is_global {
-                    &["/billing/meter/get-user-resource", "/v2/billing/meter/get-user-resource"]
+                    &[
+                        "/billing/meter/get-user-resource",
+                        "/v2/billing/meter/get-user-resource",
+                    ]
                 } else {
                     &["/v2/billing/meter/get-user-resource"]
                 };
@@ -1039,10 +1055,19 @@ impl LiveUpstreamClient {
                     .or_else(|| acct.get("SubProductName").and_then(Value::as_str))
                     .unwrap_or("积分包")
                     .to_string();
-                let cycle_size = acct.get("CycleCapacitySize").and_then(Value::as_f64).unwrap_or(0.0);
+                let cycle_size = acct
+                    .get("CycleCapacitySize")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
                 let (remaining, total, used) = if cycle_size > 0.0 {
-                    let cyc_rem = acct.get("CycleCapacityRemain").and_then(Value::as_f64).unwrap_or(0.0);
-                    let cyc_used = acct.get("CycleCapacityUsed").and_then(Value::as_f64).unwrap_or(0.0);
+                    let cyc_rem = acct
+                        .get("CycleCapacityRemain")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let cyc_used = acct
+                        .get("CycleCapacityUsed")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
                     let mut u = cycle_size - cyc_rem;
                     let mut r = cyc_rem;
                     if cyc_used > u {
@@ -1051,9 +1076,18 @@ impl LiveUpstreamClient {
                     }
                     (r.max(0.0), cycle_size, u.max(0.0))
                 } else {
-                    let cap_rem = acct.get("CapacityRemain").and_then(Value::as_f64).unwrap_or(0.0);
-                    let cap_size = acct.get("CapacitySize").and_then(Value::as_f64).unwrap_or(0.0);
-                    let cap_used = acct.get("CapacityUsed").and_then(Value::as_f64).unwrap_or(0.0);
+                    let cap_rem = acct
+                        .get("CapacityRemain")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let cap_size = acct
+                        .get("CapacitySize")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let cap_used = acct
+                        .get("CapacityUsed")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
                     let u = if cap_used == 0.0 && cap_size > cap_rem {
                         cap_size - cap_rem
                     } else {
@@ -1061,16 +1095,26 @@ impl LiveUpstreamClient {
                     };
                     (cap_rem.max(0.0), cap_size.max(0.0), u.max(0.0))
                 };
-                let ded_end_ms = acct.get("DeductionEndTime").and_then(Value::as_i64).unwrap_or(0);
+                let ded_end_ms = acct
+                    .get("DeductionEndTime")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 let end_str = if ded_end_ms > 0 {
-                    chrono::DateTime::from_timestamp_millis(ded_end_ms)
-                        .map(|dt| dt.to_rfc3339())
+                    chrono::DateTime::from_timestamp_millis(ded_end_ms).map(|dt| dt.to_rfc3339())
                 } else {
                     acct.get("ExpiredTime")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .or_else(|| acct.get("PackageEndTime").and_then(Value::as_str).filter(|s| !s.is_empty()))
-                        .or_else(|| acct.get("CycleEndTime").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                        .or_else(|| {
+                            acct.get("PackageEndTime")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            acct.get("CycleEndTime")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
                         .map(str::to_owned)
                 };
                 let days = end_str
@@ -1085,7 +1129,11 @@ impl LiveUpstreamClient {
                                     .map(|ndt| (ndt - chrono::Duration::hours(8)).and_utc())
                             })
                     })
-                    .map(|end_utc| (end_utc - (cst_now - chrono::Duration::hours(8))).num_days().max(0))
+                    .map(|end_utc| {
+                        (end_utc - (cst_now - chrono::Duration::hours(8)))
+                            .num_days()
+                            .max(0)
+                    })
                     .unwrap_or(0);
                 remain_sum += remaining;
                 total_sum += total;
@@ -1136,6 +1184,20 @@ impl LiveUpstreamClient {
         is_global: bool,
         proxy: Option<&str>,
     ) -> Result<Vec<UpstreamModel>, LiveClientError> {
+        self.fetch_model_snapshot(base, token, uid, is_global, proxy)
+            .await
+            .map(|(models, _)| models)
+    }
+
+    /// The boolean is true only when every contributing catalog returned a usable list.
+    pub async fn fetch_model_snapshot(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        is_global: bool,
+        proxy: Option<&str>,
+    ) -> Result<(Vec<UpstreamModel>, bool), LiveClientError> {
         const CODEBUDDY_IDE_UA: &str = "CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0";
         const CODEBUDDY_CLI_UA: &str = "CLI/2.63.2 CodeBuddy/2.63.2";
 
@@ -1201,12 +1263,11 @@ impl LiveUpstreamClient {
             let domain = domain.clone();
             let proxy = proxy.map(str::to_string);
             async move {
-                let mut last_err = LiveClientError::Transport("enterprise models unavailable".into());
+                let mut last_err =
+                    LiveClientError::Transport("enterprise models unavailable".into());
                 for path in paths {
-                    let mut extras: Vec<(&str, &str)> = vec![
-                        ("X-Domain", domain.as_str()),
-                        ("X-Product", "SaaS"),
-                    ];
+                    let mut extras: Vec<(&str, &str)> =
+                        vec![("X-Domain", domain.as_str()), ("X-Product", "SaaS")];
                     if !uid.is_empty() {
                         extras.push(("X-User-Id", uid.as_str()));
                     }
@@ -1224,8 +1285,11 @@ impl LiveUpstreamClient {
                         ),
                     )
                     .await
-                    .unwrap_or_else(|_| Err(LiveClientError::Transport("enterprise models timeout".into())))
-                    {
+                    .unwrap_or_else(|_| {
+                        Err(LiveClientError::Transport(
+                            "enterprise models timeout".into(),
+                        ))
+                    }) {
                         Ok((status, raw)) if (200..300).contains(&status) => {
                             let models = parse_v3_or_enterprise_models(&raw, filter_cli);
                             if !models.is_empty() {
@@ -1245,6 +1309,7 @@ impl LiveUpstreamClient {
             }
         };
 
+        let mut complete = true;
         let merged = if is_global {
             let desktop_ua = wb_client_ua(true);
             let (v3_desk, v3_ide, v3_cli, ent) = tokio::join!(
@@ -1252,14 +1317,20 @@ impl LiveUpstreamClient {
                 fetch_v3(CODEBUDDY_IDE_UA),
                 fetch_v3(CODEBUDDY_CLI_UA),
                 fetch_enterprise(
-                    &["/v2/enterprises/personal/models", "/console/enterprises/personal/models"],
+                    &[
+                        "/v2/enterprises/personal/models",
+                        "/console/enterprises/personal/models"
+                    ],
                     false
                 ),
             );
             let mut out = Vec::new();
             for res in [v3_desk, v3_ide, v3_cli, ent] {
                 if let Ok(list) = res {
+                    complete &= !list.is_empty();
                     merge_upstream_models(&mut out, list);
+                } else {
+                    complete = false;
                 }
             }
             out
@@ -1271,21 +1342,22 @@ impl LiveUpstreamClient {
             let mut out = Vec::new();
             for res in [v3_ide, ent] {
                 if let Ok(list) = res {
+                    complete &= !list.is_empty();
                     merge_upstream_models(&mut out, list);
+                } else {
+                    complete = false;
                 }
             }
             out
         };
 
         if !merged.is_empty() {
-            return Ok(merged);
+            return Ok((merged, complete));
         }
 
         // 兼容回落旧 /v2/models
-        let mut fb_extras: Vec<(&str, &str)> = vec![
-            ("X-Domain", domain.as_str()),
-            ("X-Product", "SaaS"),
-        ];
+        let mut fb_extras: Vec<(&str, &str)> =
+            vec![("X-Domain", domain.as_str()), ("X-Product", "SaaS")];
         if !uid.is_empty() {
             fb_extras.push(("X-User-Id", uid));
         }
@@ -1310,7 +1382,7 @@ impl LiveUpstreamClient {
                 body: String::from_utf8_lossy(&raw).chars().take(512).collect(),
             });
         }
-        Ok(parse_v3_or_enterprise_models(&raw, false))
+        Ok((parse_v3_or_enterprise_models(&raw, false), false))
     }
 
     pub async fn run_daily_checkin(
@@ -1319,7 +1391,8 @@ impl LiveUpstreamClient {
         token: &str,
         proxy: Option<&str>,
     ) -> Result<LiveTaskResult, LiveClientError> {
-        self.run_daily_checkin_for(base, token, "", false, proxy).await
+        self.run_daily_checkin_for(base, token, "", false, proxy)
+            .await
     }
 
     /// 每日签到（对齐 Go `DailyCheckin` + `BillingHeaders`，支持国际版 404 回退）。
@@ -1332,7 +1405,10 @@ impl LiveUpstreamClient {
         proxy: Option<&str>,
     ) -> Result<LiveTaskResult, LiveClientError> {
         let paths: &[&str] = if is_global {
-            &["/billing/meter/daily-checkin", "/v2/billing/meter/daily-checkin"]
+            &[
+                "/billing/meter/daily-checkin",
+                "/v2/billing/meter/daily-checkin",
+            ]
         } else {
             &["/v2/billing/meter/daily-checkin"]
         };
@@ -1364,8 +1440,15 @@ impl LiveUpstreamClient {
         token: &str,
         proxy: Option<&str>,
     ) -> Result<LiveTaskResult, LiveClientError> {
-        self.run_activity_report_for(base, token, "", "deepseek-v4-flash", "DeepSeek V4 Flash", proxy)
-            .await
+        self.run_activity_report_for(
+            base,
+            token,
+            "",
+            "deepseek-v4-flash",
+            "DeepSeek V4 Flash",
+            proxy,
+        )
+        .await
     }
 
     /// 对话活跃上报（1:1 对齐 Go `report.go` 的完整 `chat_request_send` 事件形状，必须带 `userId`）。
@@ -1469,18 +1552,13 @@ impl LiveUpstreamClient {
         self.run_travel_full(base, token, "", proxy).await
     }
 
-    /// 猫猫旅行完整状态机（1:1 对齐 Go `travel.go`）：
-    /// 1) GET `/activity/growth/buddy/travel/status`
-    /// 2) `arrived` 且 `record_id > 0` → POST `/activity/growth/buddy/travel/claim` 领奖
-    /// 3) `idle` 且未达每日上限 → POST `/activity/growth/buddy/travel/depart` 派出（location_id 1..4）
-    /// 4) `traveling` → 返回 `verified = false` 进入 `waiting_claim` 等待 8h 后回收
-    pub async fn run_travel_full(
+    async fn fetch_travel_snapshot(
         &self,
         base: &str,
         token: &str,
         uid: &str,
         proxy: Option<&str>,
-    ) -> Result<LiveTaskResult, LiveClientError> {
+    ) -> Result<(LiveTaskResult, TravelSnapshot), LiveClientError> {
         let (status, raw) = self
             .send_billing_json(
                 "GET",
@@ -1494,86 +1572,262 @@ impl LiveUpstreamClient {
                 proxy,
             )
             .await?;
-        let mut res = parse_task_response(status, &raw)?;
-        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
-            return Ok(res);
-        };
-        let data = v.get("data").unwrap_or(&v);
-        let st = data
-            .get("state")
-            .or_else(|| data.get("status"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let record_id = data.get("record_id").and_then(Value::as_i64).unwrap_or(0);
-        let daily_limit = data
-            .get("daily_limit_reached")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let result = parse_task_response(status, &raw)?;
+        let value: Value = serde_json::from_slice(&raw).map_err(|error| {
+            LiveClientError::Protocol(format!("invalid travel status JSON: {error}"))
+        })?;
+        Ok((result, parse_travel_snapshot(&value)))
+    }
 
-        if st == "arrived" && record_id > 0 {
-            let claim_body = serde_json::to_vec(&serde_json::json!({ "record_id": record_id }))?;
-            let (cs, craw) = self
+    async fn depart_travel(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        proxy: Option<&str>,
+    ) -> Result<LiveTaskResult, LiveClientError> {
+        let body = serde_json::to_vec(&serde_json::json!({ "location_id": 4 }))?;
+        let (status, raw) = self
+            .send_billing_json(
+                "POST",
+                base,
+                "/activity/growth/buddy/travel/depart",
+                token,
+                uid,
+                None,
+                false,
+                Some(body),
+                proxy,
+            )
+            .await?;
+        let mut result = parse_task_response(status, &raw)?;
+        result.succeeded = true;
+        result.verified = false;
+        result.already_done = false;
+        result.skipped = false;
+        result.credits_delta = 0;
+        result.message = "已派出旅行".into();
+        result.arrive_at = None;
+        result.travel_outcome = Some(wb_domain::task::TravelOutcome::Departed);
+        if let Ok((_, snapshot)) = self.fetch_travel_snapshot(base, token, uid, proxy).await {
+            result.arrive_at = snapshot.arrive_at;
+        }
+        Ok(result)
+    }
+
+    /// 对齐 Go maintenance 的旅行执行链：先确认猫档案，无猫时上报并领养，
+    /// 再按 `idle / arrived / traveling` 分派。复合发车与二段排程由上层任务状态机处理。
+    pub async fn run_travel_full(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        proxy: Option<&str>,
+    ) -> Result<LiveTaskResult, LiveClientError> {
+        let (info_status, info_raw) = self
+            .send_billing_json(
+                "GET",
+                base,
+                "/activity/growth/buddy/info",
+                token,
+                uid,
+                None,
+                false,
+                None,
+                proxy,
+            )
+            .await?;
+        parse_task_response(info_status, &info_raw)?;
+        let info_value: Value = serde_json::from_slice(&info_raw).map_err(|error| {
+            LiveClientError::Protocol(format!("invalid buddy info JSON: {error}"))
+        })?;
+        if !travel_buddy_present(&info_value) {
+            let _ = self
+                .run_activity_report_for(
+                    base,
+                    token,
+                    uid,
+                    "deepseek-v4-flash",
+                    "DeepSeek V4 Flash",
+                    proxy,
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+            let agreement_body = serde_json::to_vec(&serde_json::json!({ "agree": true }))?;
+            let (agreement_status, agreement_raw) = self
                 .send_billing_json(
                     "POST",
                     base,
-                    "/activity/growth/buddy/travel/claim",
+                    "/activity/growth/buddy/agreement",
                     token,
                     uid,
                     None,
                     false,
-                    Some(claim_body),
+                    Some(agreement_body),
                     proxy,
                 )
                 .await?;
-            let mut claim_res = parse_task_response(cs, &craw)?;
-            if let Ok(cv) = serde_json::from_slice::<Value>(&craw) {
-                let rc = cv
-                    .pointer("/data/reward_credit")
-                    .or_else(|| cv.get("reward_credit"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                if rc > 0 {
-                    claim_res.credits_delta = rc;
+            parse_task_response(agreement_status, &agreement_raw)?;
+            let first_body = serde_json::to_vec(&serde_json::json!({}))?;
+            let (first_status, first_raw) = self
+                .send_billing_json(
+                    "POST",
+                    base,
+                    "/activity/growth/buddy/first",
+                    token,
+                    uid,
+                    None,
+                    false,
+                    Some(first_body),
+                    proxy,
+                )
+                .await?;
+            match parse_task_response(first_status, &first_raw) {
+                Ok(_) => {}
+                Err(LiveClientError::Status { status: 400, body })
+                    if body
+                        .to_ascii_lowercase()
+                        .contains("first_buddy task not completed yet") =>
+                {
+                    return Ok(LiveTaskResult {
+                        succeeded: true,
+                        verified: false,
+                        already_done: false,
+                        skipped: true,
+                        credits_delta: 0,
+                        message: "领养门槛未达，待后续重试".into(),
+                        raw_status: first_status,
+                        arrive_at: None,
+                        travel_outcome: None,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+            let adopted = LiveTaskResult {
+                succeeded: true,
+                verified: false,
+                already_done: false,
+                skipped: false,
+                credits_delta: 0,
+                message: "已提交领养".into(),
+                raw_status: first_status,
+                arrive_at: None,
+                travel_outcome: Some(wb_domain::task::TravelOutcome::AdoptSubmitted),
+            };
+            let Ok((_, snapshot)) = self.fetch_travel_snapshot(base, token, uid, proxy).await
+            else {
+                return Ok(adopted);
+            };
+            if snapshot.state == "idle" && !snapshot.daily_limit_reached {
+                if let Ok(mut departed) = self.depart_travel(base, token, uid, proxy).await {
+                    departed.message = "已领养并已派出旅行".into();
+                    return Ok(departed);
                 }
             }
-            claim_res.verified = claim_res.succeeded;
-            return Ok(claim_res);
+            return Ok(adopted);
         }
 
-        if st == "idle" && !daily_limit {
-            let loc_id = (uid.bytes().fold(0u8, u8::wrapping_add) % 4) + 1;
-            let depart_body = serde_json::to_vec(&serde_json::json!({ "location_id": loc_id }))?;
-            let (ds, draw) = self
-                .send_billing_json(
-                    "POST",
-                    base,
-                    "/activity/growth/buddy/travel/depart",
-                    token,
-                    uid,
-                    None,
-                    false,
-                    Some(depart_body),
-                    proxy,
-                )
-                .await?;
-            let mut depart_res = parse_task_response(ds, &draw)?;
-            depart_res.verified = false;
-            return Ok(depart_res);
+        let (mut res, snapshot) = self.fetch_travel_snapshot(base, token, uid, proxy).await?;
+        match snapshot.state.as_str() {
+            "arrived" if snapshot.record_id > 0 => {
+                let claim_body =
+                    serde_json::to_vec(&serde_json::json!({ "record_id": snapshot.record_id }))?;
+                let (cs, craw) = self
+                    .send_billing_json(
+                        "POST",
+                        base,
+                        "/activity/growth/buddy/travel/claim",
+                        token,
+                        uid,
+                        None,
+                        false,
+                        Some(claim_body),
+                        proxy,
+                    )
+                    .await?;
+                let mut claim_res = parse_task_response(cs, &craw)?;
+                let reward = serde_json::from_slice::<Value>(&craw)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .pointer("/data/reward_credit")
+                            .or_else(|| value.get("reward_credit"))
+                            .and_then(Value::as_i64)
+                    })
+                    .unwrap_or(0);
+                claim_res.succeeded = true;
+                claim_res.verified = true;
+                claim_res.skipped = false;
+                claim_res.already_done = false;
+                claim_res.travel_outcome = Some(wb_domain::task::TravelOutcome::Claimed);
+                if reward > 0 {
+                    claim_res.credits_delta = reward;
+                    claim_res.message = format!("已领取旅行奖励 (+{reward})");
+                } else {
+                    claim_res.message = "已领取旅行奖励".into();
+                }
+                // The pre-claim snapshot can be stale. Go always refreshes after a
+                // successful claim and must not depart when the refreshed daily cap is set.
+                let Ok((_, fresh)) = self.fetch_travel_snapshot(base, token, uid, proxy).await
+                else {
+                    return Ok(claim_res);
+                };
+                if fresh.daily_limit_reached {
+                    claim_res.travel_outcome = Some(wb_domain::task::TravelOutcome::DailyExhausted);
+                    return Ok(claim_res);
+                }
+                if let Ok(mut departed) = self.depart_travel(base, token, uid, proxy).await {
+                    departed.verified = true;
+                    departed.travel_outcome =
+                        Some(wb_domain::task::TravelOutcome::ClaimedAndDeparted);
+                    departed.credits_delta = claim_res.credits_delta;
+                    departed.message = if reward > 0 {
+                        format!("已领奖 (+{reward}) 并已派出旅行")
+                    } else {
+                        "已领奖并已派出旅行".into()
+                    };
+                    return Ok(departed);
+                }
+                Ok(claim_res)
+            }
+            "arrived" => Ok(LiveTaskResult {
+                succeeded: true,
+                verified: false,
+                already_done: false,
+                skipped: true,
+                credits_delta: 0,
+                message: "到达但缺少 record_id".into(),
+                raw_status: res.raw_status,
+                arrive_at: None,
+                travel_outcome: None,
+            }),
+            "idle" if snapshot.daily_limit_reached => Ok(LiveTaskResult {
+                succeeded: true,
+                verified: false,
+                already_done: false,
+                skipped: true,
+                credits_delta: 0,
+                message: "今日旅行次数已用完".into(),
+                raw_status: res.raw_status,
+                arrive_at: None,
+                travel_outcome: Some(wb_domain::task::TravelOutcome::DailyExhausted),
+            }),
+            "idle" => self.depart_travel(base, token, uid, proxy).await,
+            "traveling" | "in_progress" | "ongoing" | "waiting_claim" => {
+                res.succeeded = true;
+                res.verified = false;
+                res.already_done = false;
+                res.skipped = false;
+                res.credits_delta = 0;
+                res.message = format!("旅行中 (record={})", snapshot.record_id);
+                res.arrive_at = snapshot.arrive_at;
+                res.travel_outcome = Some(wb_domain::task::TravelOutcome::Waiting);
+                Ok(res)
+            }
+            other => Err(LiveClientError::Protocol(format!(
+                "unknown travel state {other:?}"
+            ))),
         }
-
-        if matches!(st.as_str(), "traveling" | "in_progress" | "ongoing" | "waiting_claim") {
-            res.succeeded = true;
-            res.verified = false;
-            return Ok(res);
-        }
-
-        if daily_limit {
-            res.succeeded = true;
-            res.verified = true;
-            res.already_done = true;
-        }
-        Ok(res)
     }
 
     pub async fn run_growth_check(
@@ -1679,7 +1933,10 @@ impl LiveUpstreamClient {
                     action_fail += 1;
                     last_err_msg = format!(
                         "accept HTTP {st}: {}",
-                        String::from_utf8_lossy(&raw).chars().take(120).collect::<String>()
+                        String::from_utf8_lossy(&raw)
+                            .chars()
+                            .take(120)
+                            .collect::<String>()
                     );
                 }
                 Err(e) => {
@@ -1731,7 +1988,10 @@ impl LiveUpstreamClient {
                     action_fail += 1;
                     last_err_msg = format!(
                         "claim {code} HTTP {cs}: {}",
-                        String::from_utf8_lossy(&craw).chars().take(120).collect::<String>()
+                        String::from_utf8_lossy(&craw)
+                            .chars()
+                            .take(120)
+                            .collect::<String>()
                     );
                 }
                 Err(e) => {
@@ -1801,6 +2061,8 @@ impl LiveUpstreamClient {
                     credits_delta: 0,
                     message: "当前无夜猫子任务，已跳过".into(),
                     raw_status: status,
+                    arrive_at: None,
+                    travel_outcome: None,
                 });
             }
             BlackcatNeed::Locked => {
@@ -1812,6 +2074,8 @@ impl LiveUpstreamClient {
                     credits_delta: 0,
                     message: "夜猫子任务未解锁，已跳过".into(),
                     raw_status: status,
+                    arrive_at: None,
+                    travel_outcome: None,
                 });
             }
             BlackcatNeed::AlreadyDone => {
@@ -1823,6 +2087,8 @@ impl LiveUpstreamClient {
                     credits_delta: 0,
                     message: "夜间对话已达标，已跳过".into(),
                     raw_status: status,
+                    arrive_at: None,
+                    travel_outcome: None,
                 });
             }
             BlackcatNeed::Need(n) => n,
@@ -1872,6 +2138,8 @@ impl LiveUpstreamClient {
             credits_delta: 0,
             message: format!("完成 {ok_cnt} 次 glm-5.2 夜间对话与活跃上报"),
             raw_status: 200,
+            arrive_at: None,
+            travel_outcome: None,
         })
     }
 
@@ -1914,7 +2182,10 @@ impl LiveUpstreamClient {
         }
         let body_bytes = body.unwrap_or_default();
         if !body_bytes.is_empty() {
-            headers.push(RawHeader::new("Content-Length", body_bytes.len().to_string()));
+            headers.push(RawHeader::new(
+                "Content-Length",
+                body_bytes.len().to_string(),
+            ));
         }
         headers.push(RawHeader::new("Connection", "close"));
         let wire = WireRequest {
@@ -1933,11 +2204,15 @@ impl LiveUpstreamClient {
         let mut reader = TokioBufReader::new(io);
         let (status, chunked, content_len, _is_sse) =
             read_http_head(&mut reader, self.request_timeout).await?;
-        let payload = read_http_body(&mut reader, chunked, content_len, self.request_timeout).await?;
+        let payload =
+            read_http_body(&mut reader, chunked, content_len, self.request_timeout).await?;
         if status >= 300 {
             return Err(LiveClientError::Status {
                 status,
-                body: String::from_utf8_lossy(&payload).chars().take(512).collect(),
+                body: String::from_utf8_lossy(&payload)
+                    .chars()
+                    .take(512)
+                    .collect(),
             });
         }
         let v: Value = serde_json::from_slice(&payload)?;
@@ -1956,14 +2231,27 @@ impl LiveUpstreamClient {
             .await?;
         let code = env.get("code").and_then(Value::as_i64).unwrap_or(-1);
         if code != 0 {
-            let msg = env.get("msg").and_then(Value::as_str).unwrap_or("oauth_start failed");
+            let msg = env
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("oauth_start failed");
             return Err(LiveClientError::Transport(format!("code={code} msg={msg}")));
         }
         let data = env.get("data").unwrap_or(&Value::Null);
-        let state = data.get("state").and_then(Value::as_str).unwrap_or("").to_string();
-        let auth_url = data.get("authUrl").and_then(Value::as_str).unwrap_or("").to_string();
+        let state = data
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let auth_url = data
+            .get("authUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if state.is_empty() || auth_url.is_empty() {
-            return Err(LiveClientError::Transport("auth state: missing state or authUrl".into()));
+            return Err(LiveClientError::Transport(
+                "auth state: missing state or authUrl".into(),
+            ));
         }
         Ok(OAuthStartResult { state, auth_url })
     }
@@ -1985,15 +2273,27 @@ impl LiveUpstreamClient {
             return Ok(None);
         }
         let data = env.get("data").unwrap_or(&Value::Null);
-        let access_token = data.get("accessToken").and_then(Value::as_str).unwrap_or("").to_string();
+        let access_token = data
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if access_token.is_empty() {
             return Ok(None);
         }
         Ok(Some(OAuthTokenResult {
             access_token,
-            refresh_token: data.get("refreshToken").and_then(Value::as_str).unwrap_or("").to_string(),
+            refresh_token: data
+                .get("refreshToken")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             expires_in: data.get("expiresIn").and_then(Value::as_i64).unwrap_or(0),
-            domain: data.get("domain").and_then(Value::as_str).unwrap_or("").to_string(),
+            domain: data
+                .get("domain")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         }))
     }
 
@@ -2012,14 +2312,29 @@ impl LiveUpstreamClient {
             .await?;
         let code = env.get("code").and_then(Value::as_i64).unwrap_or(-1);
         if code != 0 {
-            let msg = env.get("msg").and_then(Value::as_str).unwrap_or("oauth_account failed");
+            let msg = env
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("oauth_account failed");
             return Err(LiveClientError::Transport(format!("code={code} msg={msg}")));
         }
         let data = env.get("data").unwrap_or(&Value::Null);
         Ok(OAuthAccountResult {
-            uid: data.get("uid").and_then(Value::as_str).unwrap_or("").to_string(),
-            enterprise_id: data.get("enterpriseId").and_then(Value::as_str).unwrap_or("").to_string(),
-            nickname: data.get("nickname").and_then(Value::as_str).unwrap_or("").to_string(),
+            uid: data
+                .get("uid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            enterprise_id: data
+                .get("enterpriseId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            nickname: data
+                .get("nickname")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             email: data
                 .get("email")
                 .or_else(|| data.get("username"))
@@ -2039,9 +2354,12 @@ impl LiveUpstreamClient {
         const MAX_SUB_BYTES: usize = 4 * 1024 * 1024;
         let mut current = validate_public_subscription_url(raw_url)?;
         for redirect in 0..=3 {
-            let mut io = timeout(Duration::from_secs(20), self.connect_public_subscription(&current))
-                .await
-                .map_err(|_| LiveClientError::Transport("subscription connect timeout".into()))??;
+            let mut io = timeout(
+                Duration::from_secs(20),
+                self.connect_public_subscription(&current),
+            )
+            .await
+            .map_err(|_| LiveClientError::Transport("subscription connect timeout".into()))??;
             let target = match current.query() {
                 Some(q) => format!("{}?{}", current.path(), q),
                 None => current.path().to_string(),
@@ -2058,49 +2376,24 @@ impl LiveUpstreamClient {
                 .map_err(|_| LiveClientError::Transport("subscription write timeout".into()))?
                 .map_err(|e| LiveClientError::Transport(format!("subscription write: {e}")))?;
             let mut reader = TokioBufReader::new(io);
-            let mut status_line = String::new();
-            let n = timeout(Duration::from_secs(10), reader.read_line(&mut status_line))
-                .await
-                .map_err(|_| LiveClientError::Transport("subscription head timeout".into()))?
-                .map_err(|e| LiveClientError::Transport(format!("subscription status: {e}")))?;
-            if n == 0 {
-                return Err(LiveClientError::Transport("empty subscription response".into()));
-            }
-            let status = status_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or_else(|| LiveClientError::Transport("bad subscription HTTP status".into()))?;
-            let mut chunked = false;
-            let mut content_len = None;
-            let mut location = None;
-            loop {
-                let mut line = String::new();
-                let r = timeout(Duration::from_secs(10), reader.read_line(&mut line))
-                    .await
-                    .map_err(|_| LiveClientError::Transport("subscription header timeout".into()))?
-                    .map_err(|e| LiveClientError::Transport(format!("subscription header: {e}")))?;
-                if r == 0 || line == "\r\n" || line == "\n" {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':') {
-                    let kl = k.trim().to_ascii_lowercase();
-                    let vl = v.trim();
-                    if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
-                        chunked = true;
-                    } else if kl == "content-length" {
-                        content_len = vl.parse::<usize>().ok();
-                    } else if kl == "location" {
-                        location = Some(vl.to_string());
-                    }
-                }
-            }
+            let (status, chunked, content_len, location) = timeout(
+                Duration::from_secs(10),
+                read_subscription_head(&mut reader, Duration::from_secs(10)),
+            )
+            .await
+            .map_err(|_| LiveClientError::Transport("subscription head timeout".into()))??;
             if (300..400).contains(&status) {
                 if redirect == 3 {
-                    return Err(LiveClientError::Transport("subscription redirect limit".into()));
+                    return Err(LiveClientError::Transport(
+                        "subscription redirect limit".into(),
+                    ));
                 }
-                let loc = location.ok_or_else(|| LiveClientError::Transport("redirect missing Location".into()))?;
-                let next_url = current.join(&loc).map_err(|_| LiveClientError::Url("invalid redirect".into()))?;
+                let loc = location.ok_or_else(|| {
+                    LiveClientError::Transport("redirect missing Location".into())
+                })?;
+                let next_url = current
+                    .join(&loc)
+                    .map_err(|_| LiveClientError::Url("invalid redirect".into()))?;
                 current = validate_public_subscription_url(next_url.as_str())?;
                 continue;
             }
@@ -2111,23 +2404,33 @@ impl LiveUpstreamClient {
                 });
             }
             if content_len.is_some_and(|l| l > MAX_SUB_BYTES) {
-                return Err(LiveClientError::Transport("subscription exceeds 4 MiB".into()));
+                return Err(LiveClientError::Transport(
+                    "subscription exceeds 4 MiB".into(),
+                ));
             }
-            let payload = read_http_body_bounded(
-                &mut reader,
-                chunked,
-                content_len,
+            let payload = timeout(
                 Duration::from_secs(20),
-                MAX_SUB_BYTES,
+                read_http_body_bounded(
+                    &mut reader,
+                    chunked,
+                    content_len,
+                    Duration::from_secs(20),
+                    MAX_SUB_BYTES,
+                ),
             )
-            .await?;
+            .await
+            .map_err(|_| LiveClientError::Transport("subscription body timeout".into()))??;
             if payload.is_empty() || payload.len() > MAX_SUB_BYTES {
-                return Err(LiveClientError::Transport("subscription empty or exceeds 4 MiB".into()));
+                return Err(LiveClientError::Transport(
+                    "subscription empty or exceeds 4 MiB".into(),
+                ));
             }
             return String::from_utf8(payload)
                 .map_err(|_| LiveClientError::Transport("subscription body is not UTF-8".into()));
         }
-        Err(LiveClientError::Transport("subscription redirect limit".into()))
+        Err(LiveClientError::Transport(
+            "subscription redirect limit".into(),
+        ))
     }
 }
 
@@ -2201,12 +2504,21 @@ fn is_obfuscated_ipv4(host: &str) -> bool {
 }
 
 fn validate_public_subscription_url(raw: &str) -> Result<Url, LiveClientError> {
-    let u = Url::parse(raw.trim()).map_err(|_| LiveClientError::Url("invalid subscription URL".into()))?;
-    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() {
-        return Err(LiveClientError::Url("subscription requires public HTTP/HTTPS URL".into()));
+    let u = Url::parse(raw.trim())
+        .map_err(|_| LiveClientError::Url("invalid subscription URL".into()))?;
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
+    {
+        return Err(LiveClientError::Url(
+            "subscription requires public HTTP/HTTPS URL".into(),
+        ));
     }
-    let host = u.host_str().ok_or_else(|| LiveClientError::Url("missing host".into()))?;
-    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    let host = u
+        .host_str()
+        .ok_or_else(|| LiveClientError::Url("missing host".into()))?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
     let hl = bare.trim_end_matches('.').to_ascii_lowercase();
     if hl.is_empty()
         || hl == "localhost"
@@ -2215,11 +2527,15 @@ fn validate_public_subscription_url(raw: &str) -> Result<Url, LiveClientError> {
         || hl.contains('\\')
         || is_obfuscated_ipv4(bare)
     {
-        return Err(LiveClientError::Url("private subscription host rejected".into()));
+        return Err(LiveClientError::Url(
+            "private subscription host rejected".into(),
+        ));
     }
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         if !is_public_ip(ip) {
-            return Err(LiveClientError::Url("private subscription IP rejected".into()));
+            return Err(LiveClientError::Url(
+                "private subscription IP rejected".into(),
+            ));
         }
     }
     Ok(u)
@@ -2265,7 +2581,9 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if out.len().saturating_add(take) > max_len {
-                return Err(LiveClientError::Transport("HTTP header line exceeds limit".into()));
+                return Err(LiveClientError::Transport(
+                    "HTTP header line exceeds limit".into(),
+                ));
             }
             out.extend_from_slice(&avail[..take]);
             reader.consume(take);
@@ -2273,12 +2591,148 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
         }
         let take = avail.len();
         if out.len().saturating_add(take) > max_len {
-            return Err(LiveClientError::Transport("HTTP header line exceeds limit".into()));
+            return Err(LiveClientError::Transport(
+                "HTTP header line exceeds limit".into(),
+            ));
         }
         out.extend_from_slice(avail);
         reader.consume(take);
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn read_subscription_head<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    dur: Duration,
+) -> Result<(u16, bool, Option<usize>, Option<String>), LiveClientError> {
+    const MAX_LINE_BYTES: usize = 8 * 1024;
+    const MAX_HEAD_BYTES: usize = 64 * 1024;
+    const MAX_HEADERS: usize = 128;
+
+    let status_line = read_bounded_line(reader, dur, MAX_LINE_BYTES).await?;
+    if status_line.is_empty() {
+        return Err(LiveClientError::Transport(
+            "empty subscription response".into(),
+        ));
+    }
+    if !status_line.ends_with('\n') {
+        return Err(LiveClientError::Transport(
+            "unterminated subscription HTTP status".into(),
+        ));
+    }
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&status| (100..=599).contains(&status))
+        .ok_or_else(|| LiveClientError::Transport("bad subscription HTTP status".into()))?;
+
+    let mut chunked = false;
+    let mut content_len = None;
+    let mut location = None;
+    let mut total_bytes = status_line.len();
+    let mut count = 0usize;
+    loop {
+        let line = read_bounded_line(reader, dur, MAX_LINE_BYTES).await?;
+        if line.is_empty() {
+            return Err(LiveClientError::Transport(
+                "unexpected EOF in subscription HTTP headers".into(),
+            ));
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        count += 1;
+        total_bytes = total_bytes.saturating_add(line.len());
+        if count > MAX_HEADERS || total_bytes > MAX_HEAD_BYTES {
+            return Err(LiveClientError::Transport(
+                "subscription response headers exceed limit".into(),
+            ));
+        }
+        let (key, value) = line
+            .split_once(':')
+            .ok_or_else(|| LiveClientError::Transport("malformed subscription header".into()))?;
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match key.as_str() {
+            "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => {
+                chunked = true;
+            }
+            "content-length" => {
+                let parsed = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|_| value.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| {
+                        LiveClientError::Transport("invalid subscription Content-Length".into())
+                    })?;
+                if content_len.is_some_and(|previous| previous != parsed) {
+                    return Err(LiveClientError::Transport(
+                        "conflicting subscription Content-Length".into(),
+                    ));
+                }
+                content_len = Some(parsed);
+            }
+            "location" => {
+                if location
+                    .as_deref()
+                    .is_some_and(|previous| previous != value)
+                {
+                    return Err(LiveClientError::Transport(
+                        "conflicting subscription Location".into(),
+                    ));
+                }
+                location = Some(value.to_string());
+            }
+            _ => {}
+        }
+    }
+    if chunked && content_len.is_some() {
+        return Err(LiveClientError::Transport(
+            "ambiguous subscription body framing".into(),
+        ));
+    }
+    Ok((status, chunked, content_len, location))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn subscription_headers_are_bounded_and_unambiguous() {
+    let raw =
+        b"HTTP/1.1 302 Found\r\nLocation: https://example.com/sub\r\nContent-Length: 5\r\n\r\n";
+    let mut reader = TokioBufReader::new(raw.as_slice());
+    let (status, chunked, content_len, location) =
+        read_subscription_head(&mut reader, Duration::from_secs(1))
+            .await
+            .unwrap();
+    assert_eq!(status, 302);
+    assert!(!chunked);
+    assert_eq!(content_len, Some(5));
+    assert_eq!(location.as_deref(), Some("https://example.com/sub"));
+
+    let ambiguous = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n";
+    let mut reader = TokioBufReader::new(ambiguous.as_slice());
+    assert!(
+        read_subscription_head(&mut reader, Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+
+    let conflicting = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n";
+    let mut reader = TokioBufReader::new(conflicting.as_slice());
+    assert!(
+        read_subscription_head(&mut reader, Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+
+    let oversized = format!("HTTP/1.1 200 OK\r\nX-Test: {}\r\n\r\n", "a".repeat(9000));
+    let mut reader = TokioBufReader::new(oversized.as_bytes());
+    assert!(
+        read_subscription_head(&mut reader, Duration::from_secs(1))
+            .await
+            .is_err()
+    );
 }
 
 async fn read_http_head<R: AsyncBufReadExt + Unpin>(
@@ -2292,7 +2746,9 @@ async fn read_http_head<R: AsyncBufReadExt + Unpin>(
     for _ in 0..4 {
         let status_line = read_bounded_line(reader, dur, MAX_LINE_BYTES).await?;
         if status_line.is_empty() {
-            return Err(LiveClientError::Transport("empty response from upstream".into()));
+            return Err(LiveClientError::Transport(
+                "empty response from upstream".into(),
+            ));
         }
         let status = status_line
             .split_whitespace()
@@ -2308,13 +2764,20 @@ async fn read_http_head<R: AsyncBufReadExt + Unpin>(
         let mut count = 0usize;
         loop {
             let line = read_bounded_line(reader, dur, MAX_LINE_BYTES).await?;
-            if line.is_empty() || line == "\r\n" || line == "\n" {
+            if line.is_empty() {
+                return Err(LiveClientError::Transport(
+                    "unexpected EOF in HTTP headers".into(),
+                ));
+            }
+            if line == "\r\n" || line == "\n" {
                 break;
             }
             count += 1;
             total_bytes = total_bytes.saturating_add(line.len());
             if count > MAX_HEADERS || total_bytes > MAX_HEAD_BYTES {
-                return Err(LiveClientError::Transport("HTTP response headers exceed limit".into()));
+                return Err(LiveClientError::Transport(
+                    "HTTP response headers exceed limit".into(),
+                ));
             }
             if let Some((k, v)) = line.split_once(':') {
                 let kl = k.trim().to_ascii_lowercase();
@@ -2322,8 +2785,22 @@ async fn read_http_head<R: AsyncBufReadExt + Unpin>(
                 if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
                     chunked = true;
                 } else if kl == "content-length" {
-                    content_len = vl.parse::<usize>().ok();
-                } else if kl == "content-type" && vl.to_ascii_lowercase().contains("text/event-stream") {
+                    let len = vl
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|_| vl.bytes().all(|b| b.is_ascii_digit()))
+                        .ok_or_else(|| {
+                            LiveClientError::Transport("invalid Content-Length".into())
+                        })?;
+                    if content_len.is_some_and(|previous| previous != len) {
+                        return Err(LiveClientError::Transport(
+                            "conflicting Content-Length".into(),
+                        ));
+                    }
+                    content_len = Some(len);
+                } else if kl == "content-type"
+                    && vl.to_ascii_lowercase().contains("text/event-stream")
+                {
                     is_sse = true;
                 }
             }
@@ -2333,10 +2810,377 @@ async fn read_http_head<R: AsyncBufReadExt + Unpin>(
         }
         return Ok((status, chunked, content_len, is_sse));
     }
-    Err(LiveClientError::Transport("too many 1xx interim responses".into()))
+    Err(LiveClientError::Transport(
+        "too many 1xx interim responses".into(),
+    ))
 }
 
-/// 逐块增量读取 HTTP/1.1 响应流并实时解码 SSE 事件（绝不等待整段响应读完再推送）。
+/// A zero-size chunk is only complete after the (possibly empty) trailer section.
+async fn read_chunk_size<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    dur: Duration,
+) -> Result<usize, LiveClientError> {
+    let line = read_bounded_line(reader, dur, 128).await?;
+    let line = line.strip_suffix("\r\n").ok_or_else(|| {
+        LiveClientError::Transport("unexpected EOF or missing CRLF in chunk header".into())
+    })?;
+    let hex = line.split(';').next().unwrap_or_default().trim();
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LiveClientError::Transport("invalid chunk length".into()));
+    }
+    let size = usize::from_str_radix(hex, 16)
+        .map_err(|_| LiveClientError::Transport("invalid chunk length".into()))?;
+    if size == 0 {
+        let mut bytes = 0;
+        loop {
+            let trailer = read_bounded_line(reader, dur, 8192).await?;
+            if trailer == "\r\n" {
+                break;
+            }
+            bytes += trailer.len();
+            if !trailer.ends_with("\r\n") || bytes > 65536 || !trailer.contains(':') {
+                return Err(LiveClientError::Transport(
+                    "incomplete or invalid chunk trailers".into(),
+                ));
+            }
+        }
+    }
+    Ok(size)
+}
+
+async fn read_chunk_crlf<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    dur: Duration,
+) -> Result<(), LiveClientError> {
+    let mut crlf = [0u8; 2];
+    timeout(dur, reader.read_exact(&mut crlf))
+        .await
+        .map_err(|_| LiveClientError::Transport("chunk CRLF timeout".into()))?
+        .map_err(|e| LiveClientError::Transport(format!("chunk CRLF: {e}")))?;
+    if &crlf != b"\r\n" {
+        return Err(LiveClientError::Transport(
+            "invalid chunk CRLF terminator".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Token counts are cumulative. Only fields actually present in a later usage
+/// frame override their previous values (in particular, credit: 0 is explicit).
+#[derive(Default)]
+struct ChatUsage {
+    prompt: Option<u64>,
+    completion: Option<u64>,
+    total: Option<u64>,
+    cached: Option<u64>,
+    miss: Option<u64>,
+    credit: Option<f64>,
+}
+
+impl ChatUsage {
+    fn update(&mut self, u: &Value) {
+        let count = |key: &str| u.get(key).and_then(Value::as_u64);
+        self.prompt = count("prompt_tokens")
+            .or_else(|| count("input_tokens"))
+            .or(self.prompt);
+        self.completion = count("completion_tokens")
+            .or_else(|| count("output_tokens"))
+            .or(self.completion);
+        self.total = count("total_tokens").or(self.total);
+        self.cached = extract_usage_cache_read(u).or(self.cached);
+        self.miss = count("prompt_cache_miss_tokens").or(self.miss);
+        self.credit = extract_usage_credit(u).or(self.credit);
+    }
+
+    fn event(self) -> Option<CanonicalEvent> {
+        if self.prompt.is_none()
+            && self.completion.is_none()
+            && self.total.is_none()
+            && self.cached.is_none()
+            && self.miss.is_none()
+            && self.credit.is_none()
+        {
+            return None;
+        }
+        let prompt = self.prompt.unwrap_or_default();
+        let completion = self.completion.unwrap_or_default();
+        let cached = self.cached.unwrap_or_default();
+        Some(CanonicalEvent::Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: self
+                .total
+                .unwrap_or_default()
+                .max(prompt.saturating_add(completion)),
+            cache_read: cached,
+            cache_miss: self.miss.unwrap_or_else(|| prompt.saturating_sub(cached)),
+            credit: self.credit,
+        })
+    }
+}
+
+/// HTTP/1, HTTP/2 and buffered SSE share one completion rule. Forward deltas
+/// immediately, but do not publish a terminal event until framing is verified.
+#[derive(Default)]
+struct ToolStreamState {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+#[derive(Default)]
+pub(crate) struct ChatSse {
+    decoder: SseDecoder,
+    done: bool,
+    text: String,
+    reasoning: String,
+    tools: HashMap<usize, ToolStreamState>,
+    reason: Option<FinishReason>,
+    usage: ChatUsage,
+}
+
+fn unseen_suffix<'a>(seen: &str, full: &'a str) -> Option<&'a str> {
+    if full.starts_with(seen) {
+        Some(&full[seen.len()..])
+    } else if seen.starts_with(full) {
+        Some("")
+    } else {
+        None
+    }
+}
+
+impl ChatSse {
+    pub(crate) fn feed(
+        &mut self,
+        bytes: &[u8],
+        parser: Option<fn(&str) -> Vec<CanonicalEvent>>,
+    ) -> Result<Vec<CanonicalEvent>, LiveClientError> {
+        let mut out = Vec::new();
+        if self.done {
+            return Ok(out);
+        }
+        for frame in self
+            .decoder
+            .feed(bytes)
+            .map_err(|e| LiveClientError::Transport(e.to_string()))?
+        {
+            let data = frame.data.trim();
+            if data == "[DONE]" {
+                self.done = true;
+                break;
+            }
+            if data.is_empty() || matches!(frame.event.as_str(), "ping" | "keepalive") {
+                continue;
+            }
+            let v = serde_json::from_str::<Value>(data)
+                .map_err(|_| LiveClientError::Transport("invalid JSON in SSE event".into()))?;
+            if let Some(err) = extract_business_error_from_value(&v) {
+                return Err(err);
+            }
+            if frame.event == "error" {
+                return Err(LiveClientError::Transport(
+                    "upstream SSE error event".into(),
+                ));
+            }
+            if let Some(u) = v.get("usage") {
+                self.usage.update(u);
+            }
+            let decoded = match parser {
+                Some(parse) => parse(data),
+                None => decode_sse_json_value(&v),
+            };
+            for ev in decoded {
+                match ev {
+                    CanonicalEvent::Finish { reason } => {
+                        if self.reason.is_none() || reason != FinishReason::Stop {
+                            self.reason = Some(reason);
+                        }
+                    }
+                    CanonicalEvent::Usage { .. } => {}
+                    other => {
+                        let other = self.normalize_tool_index(other);
+                        self.record_delta(&other);
+                        out.push(other);
+                    }
+                }
+            }
+            // Some providers repeat the complete message in a final SSE frame.
+            // Reconcile it against deltas already sent: append only an unseen
+            // tail, never a duplicate prefix and never a rewritten alternative.
+            if let Some(msg) = v.pointer("/choices/0/message") {
+                let mut whole = Vec::new();
+                decode_chat_content(msg, true, &mut whole);
+                for event in whole {
+                    let event = self.normalize_tool_index(event);
+                    self.reconcile_whole_message(event, &mut out);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn normalize_tool_index(&self, mut event: CanonicalEvent) -> CanonicalEvent {
+        let CanonicalEvent::ToolCallDelta {
+            index,
+            id: Some(id),
+            ..
+        } = &mut event
+        else {
+            return event;
+        };
+        if id.is_empty() {
+            return event;
+        }
+        let Some(current) = self.tools.get(index) else {
+            if let Some((&existing, _)) = self
+                .tools
+                .iter()
+                .find(|(_, state)| state.id.as_deref() == Some(id.as_str()))
+            {
+                *index = existing;
+            }
+            return event;
+        };
+        if current.id.as_deref().is_none() || current.id.as_deref() == Some(id.as_str()) {
+            return event;
+        }
+        if let Some((&existing, _)) = self
+            .tools
+            .iter()
+            .find(|(_, state)| state.id.as_deref() == Some(id.as_str()))
+        {
+            *index = existing;
+        } else {
+            *index = self.tools.keys().max().copied().unwrap_or(0) + 1;
+        }
+        event
+    }
+
+    fn record_delta(&mut self, event: &CanonicalEvent) {
+        match event {
+            CanonicalEvent::TextDelta { text } => self.text.push_str(text),
+            CanonicalEvent::ReasoningDelta { text } => self.reasoning.push_str(text),
+            CanonicalEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments_delta,
+            } => {
+                let state = self.tools.entry(*index).or_default();
+                if let Some(id) = id.as_deref().filter(|s| !s.is_empty()) {
+                    state.id = Some(id.to_string());
+                }
+                if let Some(name) = name.as_deref().filter(|s| !s.is_empty()) {
+                    state.name = Some(name.to_string());
+                }
+                state.arguments.push_str(arguments_delta);
+            }
+            _ => {}
+        }
+    }
+
+    fn reconcile_whole_message(&mut self, event: CanonicalEvent, out: &mut Vec<CanonicalEvent>) {
+        match event {
+            CanonicalEvent::TextDelta { text } => {
+                let Some(suffix) = unseen_suffix(&self.text, &text) else {
+                    return;
+                };
+                if !suffix.is_empty() {
+                    out.push(CanonicalEvent::TextDelta {
+                        text: suffix.to_string(),
+                    });
+                    self.text.push_str(suffix);
+                }
+            }
+            CanonicalEvent::ReasoningDelta { text } => {
+                let Some(suffix) = unseen_suffix(&self.reasoning, &text) else {
+                    return;
+                };
+                if !suffix.is_empty() {
+                    out.push(CanonicalEvent::ReasoningDelta {
+                        text: suffix.to_string(),
+                    });
+                    self.reasoning.push_str(suffix);
+                }
+            }
+            CanonicalEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments_delta,
+            } => {
+                let is_new = !self.tools.contains_key(&index);
+                let state = self.tools.entry(index).or_default();
+                let mut metadata_changed = false;
+                if let Some(value) = id.as_deref().filter(|s| !s.is_empty()) {
+                    if state.id.as_deref() != Some(value) {
+                        state.id = Some(value.to_string());
+                        metadata_changed = true;
+                    }
+                }
+                if let Some(value) = name.as_deref().filter(|s| !s.is_empty()) {
+                    if state.name.as_deref() != Some(value) {
+                        state.name = Some(value.to_string());
+                        metadata_changed = true;
+                    }
+                }
+                let suffix = if is_new {
+                    Some(arguments_delta.as_str())
+                } else {
+                    unseen_suffix(&state.arguments, &arguments_delta)
+                };
+                match suffix {
+                    Some(suffix) => {
+                        if is_new || metadata_changed || !suffix.is_empty() {
+                            out.push(CanonicalEvent::ToolCallDelta {
+                                index,
+                                id,
+                                name,
+                                arguments_delta: suffix.to_string(),
+                            });
+                        }
+                        state.arguments.push_str(suffix);
+                    }
+                    None => {
+                        // The provider rewrote already streamed arguments. Sending the
+                        // replacement would corrupt client history, so retain emitted text.
+                        if metadata_changed {
+                            out.push(CanonicalEvent::ToolCallDelta {
+                                index,
+                                id,
+                                name,
+                                arguments_delta: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<Vec<CanonicalEvent>, LiveClientError> {
+        if !self.done && (self.reason.is_none() || self.decoder.has_unfinished_data()) {
+            return Err(LiveClientError::Transport(
+                "unexpected EOF in SSE stream".into(),
+            ));
+        }
+        if self.text.is_empty()
+            && self.reasoning.is_empty()
+            && self.tools.is_empty()
+            && self.reason.is_none()
+        {
+            return Err(LiveClientError::Transport("empty SSE stream".into()));
+        }
+        let mut out = Vec::with_capacity(2);
+        out.extend(self.usage.event());
+        out.push(CanonicalEvent::Finish {
+            reason: self.reason.unwrap_or(FinishReason::Stop),
+        });
+        Ok(out)
+    }
+}
+
 async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     mut reader: R,
     chunked: bool,
@@ -2344,172 +3188,59 @@ async fn stream_sse_from_socket<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     dur: Duration,
     tx: tokio::sync::mpsc::Sender<Result<CanonicalEvent, LiveClientError>>,
 ) {
-    let mut decoder = SseDecoder::new();
-    let mut sent_finish = false;
-
-    async fn emit_decoded(
-        events: Vec<crate::sse::SseEvent>,
-        sent_finish: &mut bool,
-        tx: &tokio::sync::mpsc::Sender<Result<CanonicalEvent, LiveClientError>>,
-    ) -> (bool, bool) {
-        for ev in events {
-            let data = ev.data.trim();
-            if data == "[DONE]" {
-                if !*sent_finish {
-                    *sent_finish = true;
-                    let _ = tx
-                        .send(Ok(CanonicalEvent::Finish {
-                            reason: FinishReason::Stop,
-                        }))
-                        .await;
-                }
-                return (false, true);
-            }
-            if data.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if let Some(err) = extract_business_error_from_value(&v) {
-                let _ = tx.send(Err(err)).await;
-                return (false, false);
-            }
-            for ce in decode_sse_json_value(&v) {
-                if matches!(ce, CanonicalEvent::Finish { .. }) {
-                    *sent_finish = true;
-                }
-                if tx.send(Ok(ce)).await.is_err() {
-                    return (false, false);
-                }
-            }
-        }
-        (true, false)
-    }
-
-    if chunked {
-        loop {
-            let size_line = match read_bounded_line(&mut reader, dur, 128).await {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-            };
-            if size_line.is_empty() {
-                break;
-            }
-            let hex = size_line.split(';').next().unwrap_or("").trim();
-            if hex.is_empty() {
-                continue;
-            }
-            let Ok(mut remaining) = usize::from_str_radix(hex, 16) else {
-                let _ = tx
-                    .send(Err(LiveClientError::Transport(format!("invalid chunk len: {hex}"))))
-                    .await;
-                return;
-            };
-            if remaining == 0 {
-                break;
-            }
-            let mut buf = [0u8; 4096];
-            while remaining > 0 {
-                let want = remaining.min(buf.len());
-                let r = match timeout(dur, reader.read(&mut buf[..want])).await {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        let _ = tx.send(Err(LiveClientError::Transport(format!("chunk read: {e}")))).await;
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = tx.send(Err(LiveClientError::Transport("chunk read timeout".into()))).await;
-                        return;
-                    }
-                };
-                if r == 0 {
-                    let _ = tx
-                        .send(Err(LiveClientError::Transport(
-                            "unexpected EOF in chunked SSE stream".into(),
-                        )))
-                        .await;
-                    return;
-                }
-                remaining -= r;
-                match decoder.feed(&buf[..r]) {
-                    Ok(evs) => {
-                        let (keep_going, _saw_done) = emit_decoded(evs, &mut sent_finish, &tx).await;
-                        if !keep_going {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(LiveClientError::Transport(e.to_string()))).await;
-                        return;
-                    }
-                }
-            }
-            let mut crlf = [0u8; 2];
-            match timeout(dur, reader.read_exact(&mut crlf)).await {
-                Ok(Ok(_)) if &crlf == b"\r\n" => {}
-                Ok(Ok(_)) => {
-                    let _ = tx
-                        .send(Err(LiveClientError::Transport("invalid chunk CRLF terminator".into())))
-                        .await;
-                    return;
-                }
-                _ => {
-                    let _ = tx
-                        .send(Err(LiveClientError::Transport("chunk CRLF timeout".into())))
-                        .await;
-                    return;
-                }
-            }
-        }
-    } else {
-        let mut remaining = content_len;
+    let result = async {
+        let mut stream = ChatSse::default();
         let mut buf = [0u8; 4096];
         loop {
-            let max_read = remaining.map(|r| r.min(buf.len())).unwrap_or(buf.len());
-            if max_read == 0 {
-                break;
-            }
-            let r = match timeout(dur, reader.read(&mut buf[..max_read])).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    let _ = tx.send(Err(LiveClientError::Transport(format!("sse read: {e}")))).await;
-                    return;
-                }
-                Err(_) => {
-                    let _ = tx.send(Err(LiveClientError::Transport("sse read timeout".into()))).await;
-                    return;
-                }
+            let mut remaining = if chunked {
+                Some(read_chunk_size(&mut reader, dur).await?)
+            } else {
+                content_len
             };
-            if r == 0 {
+            if remaining == Some(0) {
                 break;
             }
-            if let Some(rem) = remaining.as_mut() {
-                *rem = rem.saturating_sub(r);
-            }
-            match decoder.feed(&buf[..r]) {
-                Ok(evs) => {
-                    let (keep_going, _saw_done) = emit_decoded(evs, &mut sent_finish, &tx).await;
-                    if !keep_going {
-                        return;
+            while remaining != Some(0) {
+                let want = remaining.unwrap_or(buf.len()).min(buf.len());
+                let n = timeout(dur, reader.read(&mut buf[..want]))
+                    .await
+                    .map_err(|_| LiveClientError::Transport("SSE read timeout".into()))?
+                    .map_err(|e| LiveClientError::Transport(format!("SSE read: {e}")))?;
+                if n == 0 {
+                    if remaining.is_some() {
+                        return Err(LiveClientError::Transport(
+                            "unexpected EOF in HTTP SSE body".into(),
+                        ));
+                    }
+                    break;
+                }
+                if let Some(left) = &mut remaining {
+                    *left -= n;
+                }
+                for event in stream.feed(&buf[..n], None)? {
+                    if tx.send(Ok(event)).await.is_err() {
+                        return Ok(());
                     }
                 }
-                Err(e) => {
-                    let _ = tx.send(Err(LiveClientError::Transport(e.to_string()))).await;
-                    return;
+                if stream.done && remaining.is_none() {
+                    break;
                 }
             }
+            if !chunked {
+                break;
+            }
+            read_chunk_crlf(&mut reader, dur).await?;
         }
-    }
-
-    if let Ok(tail) = decoder.finish() {
-        let _ = emit_decoded(tail, &mut sent_finish, &tx).await;
-    }
-    if !sent_finish {
-        let _ = tx.send(Ok(CanonicalEvent::Finish { reason: FinishReason::Stop })).await;
+        for event in stream.finish()? {
+            if tx.send(Ok(event)).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    };
+    tokio::select! {
+        _ = tx.closed() => {},
+        outcome = result => if let Err(error) = outcome { let _ = tx.send(Err(error)).await; },
     }
 }
 
@@ -2531,7 +3262,7 @@ fn extract_usage_credit(u: &Value) -> Option<f64> {
 }
 
 /// 对齐 Go v3.2.2 `internal/upstream/usage.go`：按优先级聚合缓存命中 token。
-fn extract_usage_cache_read(u: &Value) -> u64 {
+fn extract_usage_cache_read(u: &Value) -> Option<u64> {
     let candidates = [
         u.pointer("/prompt_tokens_details/cached_tokens"),
         u.get("prompt_cache_hit_tokens"),
@@ -2539,12 +3270,14 @@ fn extract_usage_cache_read(u: &Value) -> u64 {
         u.get("cached_tokens"),
         u.pointer("/input_tokens_details/cached_tokens"),
     ];
-    for c in candidates.into_iter().flatten() {
-        if let Some(n) = c.as_u64().filter(|&n| n > 0) {
-            return n;
+    let mut read = None;
+    for count in candidates.into_iter().flatten().filter_map(Value::as_u64) {
+        read = Some(count);
+        if count > 0 {
+            break;
         }
     }
-    0
+    read
 }
 
 /// 对齐 Go v3.2.2 `header_order.go:isBrowserWebRequest`。
@@ -2568,66 +3301,74 @@ fn is_browser_web_headers(headers: &[RawHeader]) -> bool {
     false
 }
 
-fn parse_sse_frame_data(data: &str) -> Vec<CanonicalEvent> {
+pub(crate) fn parse_sse_frame_data(data: &str) -> Vec<CanonicalEvent> {
     serde_json::from_str::<Value>(data)
         .map(|v| decode_sse_json_value(&v))
         .unwrap_or_default()
 }
 
-fn decode_sse_json_value(v: &Value) -> Vec<CanonicalEvent> {
-    let mut out = Vec::new();
-    if let Some(r) = v.pointer("/choices/0/delta/reasoning_content").and_then(Value::as_str) {
-        if !r.is_empty() {
-            out.push(CanonicalEvent::ReasoningDelta { text: r.into() });
-        }
+fn decode_chat_content(message: &Value, whole: bool, out: &mut Vec<CanonicalEvent>) {
+    if let Some(text) = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(CanonicalEvent::ReasoningDelta { text: text.into() });
     }
-    if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
-        if !t.is_empty() {
-            out.push(CanonicalEvent::TextDelta { text: t.into() });
-        }
+    if let Some(text) = message
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(CanonicalEvent::TextDelta { text: text.into() });
     }
-    if let Some(tcs) = v.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
-        for tc in tcs {
+    if let Some(tcs) = message.get("tool_calls").and_then(Value::as_array) {
+        for (position, tc) in tcs.iter().enumerate() {
             out.push(CanonicalEvent::ToolCallDelta {
-                index: tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+                index: tc
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|i| usize::try_from(i).ok())
+                    .unwrap_or(position),
                 id: tc.get("id").and_then(Value::as_str).map(str::to_owned),
-                name: tc.pointer("/function/name").and_then(Value::as_str).map(str::to_owned),
+                name: tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 arguments_delta: tc
                     .pointer("/function/arguments")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
+                    .unwrap_or(if whole { "{}" } else { "" })
+                    .to_owned(),
             });
         }
     }
-    if let Some(u) = v.get("usage") {
-        out.push(CanonicalEvent::Usage {
-            prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
-            completion_tokens: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
-            total_tokens: u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
-            cache_read: extract_usage_cache_read(u),
-            cache_miss: 0,
-            credit: extract_usage_credit(u),
-        });
+}
+
+fn decode_sse_json_value(v: &Value) -> Vec<CanonicalEvent> {
+    let mut out = Vec::new();
+    if let Some(delta) = v.pointer("/choices/0/delta") {
+        decode_chat_content(delta, false, &mut out);
     }
-    if let Some(fr) = v
-        .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let reason = match fr {
-            "tool_calls" => Some(FinishReason::ToolCalls),
-            "length" => Some(FinishReason::Length),
-            "content_filter" => Some(FinishReason::ContentFilter),
-            "stop" => Some(FinishReason::Stop),
-            _ => None,
-        };
-        if let Some(reason) = reason {
-            out.push(CanonicalEvent::Finish { reason });
-        }
+    if let Some(u) = v.get("usage") {
+        let mut usage = ChatUsage::default();
+        usage.update(u);
+        out.extend(usage.event());
+    }
+    if let Some(reason) = finish_reason(v) {
+        out.push(CanonicalEvent::Finish { reason });
     }
     out
+}
+
+fn finish_reason(v: &Value) -> Option<FinishReason> {
+    match v.pointer("/choices/0/finish_reason")?.as_str()?.trim() {
+        "tool_calls" | "function_call" => Some(FinishReason::ToolCalls),
+        "length" | "max_tokens" | "max_output_tokens" => Some(FinishReason::Length),
+        "content_filter" => Some(FinishReason::ContentFilter),
+        "stop" | "end_turn" => Some(FinishReason::Stop),
+        _ => None,
+    }
 }
 
 pub(crate) fn semantic_status_for_business_code(code: Option<i64>, msg: &str) -> u16 {
@@ -2656,12 +3397,6 @@ pub(crate) fn semantic_status_for_business_code(code: Option<i64>, msg: &str) ->
 }
 
 pub(crate) fn extract_business_error_from_value(v: &Value) -> Option<LiveClientError> {
-    if v.get("choices")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return None;
-    }
     if let Some(err_val) = v.get("error") {
         let non_empty = match err_val {
             Value::Null => false,
@@ -2672,13 +3407,20 @@ pub(crate) fn extract_business_error_from_value(v: &Value) -> Option<LiveClientE
             _ => true,
         };
         if non_empty {
-            let code = err_val
-                .get("code")
-                .and_then(|c| c.as_i64().or_else(|| c.as_str().and_then(|s| s.parse().ok())));
+            let code = err_val.get("code").and_then(|c| {
+                c.as_i64()
+                    .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
+            });
             let body: String = v.to_string().chars().take(512).collect();
             let status = semantic_status_for_business_code(code, &body);
             return Some(LiveClientError::Status { status, body });
         }
+    }
+    if v.get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return None;
     }
     if let Some(code) = v.get("code").and_then(Value::as_i64) {
         if code != 0 {
@@ -2690,7 +3432,8 @@ pub(crate) fn extract_business_error_from_value(v: &Value) -> Option<LiveClientE
     None
 }
 
-pub(crate) fn extract_sse_business_error(data: &str) -> Option<LiveClientError> {
+#[cfg(test)]
+fn extract_sse_business_error(data: &str) -> Option<LiveClientError> {
     let v = serde_json::from_str::<Value>(data).ok()?;
     extract_business_error_from_value(&v)
 }
@@ -2714,16 +3457,7 @@ async fn read_http_body_bounded<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     if chunked {
         let mut out = Vec::new();
         loop {
-            let size_line = read_bounded_line(reader, dur, 128).await?;
-            if size_line.is_empty() {
-                break;
-            }
-            let hex = size_line.split(';').next().unwrap_or("").trim();
-            if hex.is_empty() {
-                continue;
-            }
-            let chunk_len = usize::from_str_radix(hex, 16)
-                .map_err(|_| LiveClientError::Transport(format!("invalid chunk len: {hex}")))?;
+            let chunk_len = read_chunk_size(reader, dur).await?;
             if chunk_len == 0 {
                 break;
             }
@@ -2741,14 +3475,7 @@ async fn read_http_body_bounded<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
                 .await
                 .map_err(|_| LiveClientError::Transport("chunk body timeout".into()))?
                 .map_err(|e| LiveClientError::Transport(format!("chunk body: {e}")))?;
-            let mut crlf = [0u8; 2];
-            timeout(dur, reader.read_exact(&mut crlf))
-                .await
-                .map_err(|_| LiveClientError::Transport("chunk CRLF timeout".into()))?
-                .map_err(|e| LiveClientError::Transport(format!("chunk CRLF: {e}")))?;
-            if &crlf != b"\r\n" {
-                return Err(LiveClientError::Transport("invalid chunk CRLF terminator".into()));
-            }
+            read_chunk_crlf(reader, dur).await?;
         }
         Ok(out)
     } else if let Some(len) = content_len {
@@ -2780,126 +3507,52 @@ async fn read_http_body_bounded<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
 }
 
 pub fn parse_sse_or_json_events(bytes: &[u8]) -> Result<Vec<CanonicalEvent>, LiveClientError> {
-    let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &bytes[i..]).unwrap_or(&[]);
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &bytes[i..])
+        .unwrap_or(&[]);
     if trimmed.starts_with(b"{") {
         let v: Value = serde_json::from_slice(trimmed)?;
         if let Some(err) = extract_business_error_from_value(&v) {
             return Err(err);
         }
         let mut out = Vec::new();
-        let id = v.get("id").and_then(Value::as_str).unwrap_or("wb_chat").to_string();
-        let model = v.get("model").and_then(Value::as_str).unwrap_or("workbuddy").to_string();
+        let id = v
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("wb_chat")
+            .to_string();
+        let model = v
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("workbuddy")
+            .to_string();
         out.push(CanonicalEvent::Created { id, model });
-        if let Some(reasoning) = v.pointer("/choices/0/message/reasoning_content").and_then(Value::as_str) {
-            if !reasoning.is_empty() {
-                out.push(CanonicalEvent::ReasoningDelta { text: reasoning.into() });
-            }
-        }
-        if let Some(content) = v.pointer("/choices/0/message/content").and_then(Value::as_str) {
-            if !content.is_empty() {
-                out.push(CanonicalEvent::TextDelta { text: content.into() });
-            }
-        }
-        if let Some(tcs) = v.pointer("/choices/0/message/tool_calls").and_then(Value::as_array) {
-            for (idx, tc) in tcs.iter().enumerate() {
-                out.push(CanonicalEvent::ToolCallDelta {
-                    index: idx,
-                    id: tc.get("id").and_then(Value::as_str).map(str::to_owned),
-                    name: tc.pointer("/function/name").and_then(Value::as_str).map(str::to_owned),
-                    arguments_delta: tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("{}").to_string(),
-                });
-            }
+        if let Some(msg) = v
+            .pointer("/choices/0/message")
+            .filter(|msg| msg.is_object())
+        {
+            decode_chat_content(msg, true, &mut out);
+        } else if finish_reason(&v).is_none() {
+            return Err(LiveClientError::Transport(
+                "missing chat completion in JSON body".into(),
+            ));
         }
         if let Some(u) = v.get("usage") {
-            out.push(CanonicalEvent::Usage {
-                prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
-                completion_tokens: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
-                total_tokens: u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
-                cache_read: extract_usage_cache_read(u),
-                cache_miss: 0,
-                credit: extract_usage_credit(u),
-            });
+            let mut usage = ChatUsage::default();
+            usage.update(u);
+            out.extend(usage.event());
         }
-        let reason = match v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
-            Some("tool_calls") => FinishReason::ToolCalls,
-            Some("length") => FinishReason::Length,
-            Some("content_filter") => FinishReason::ContentFilter,
-            _ => FinishReason::Stop,
-        };
-        out.push(CanonicalEvent::Finish { reason });
+        out.push(CanonicalEvent::Finish {
+            reason: finish_reason(&v).unwrap_or(FinishReason::Stop),
+        });
         return Ok(out);
     }
 
-    let mut decoder = SseDecoder::new();
-    let mut events = decoder
-        .feed(bytes)
-        .map_err(|e| LiveClientError::Transport(e.to_string()))?;
-    if let Ok(mut tail) = decoder.finish() {
-        events.append(&mut tail);
-    }
-    let mut out = Vec::new();
-    for ev in events {
-        let data = ev.data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        if let Some(err) = extract_business_error_from_value(&v) {
-            return Err(err);
-        }
-        if let Some(r) = v.pointer("/choices/0/delta/reasoning_content").and_then(Value::as_str) {
-            if !r.is_empty() {
-                out.push(CanonicalEvent::ReasoningDelta { text: r.into() });
-            }
-        }
-        if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
-            if !t.is_empty() {
-                out.push(CanonicalEvent::TextDelta { text: t.into() });
-            }
-        }
-        if let Some(tcs) = v.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
-            for tc in tcs {
-                out.push(CanonicalEvent::ToolCallDelta {
-                    index: tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
-                    id: tc.get("id").and_then(Value::as_str).map(str::to_owned),
-                    name: tc.pointer("/function/name").and_then(Value::as_str).map(str::to_owned),
-                    arguments_delta: tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("").to_string(),
-                });
-            }
-        }
-        if let Some(u) = v.get("usage") {
-            out.push(CanonicalEvent::Usage {
-                prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
-                completion_tokens: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
-                total_tokens: u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
-                cache_read: extract_usage_cache_read(u),
-                cache_miss: 0,
-                credit: extract_usage_credit(u),
-            });
-        }
-        if let Some(fr) = v
-            .pointer("/choices/0/finish_reason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let reason = match fr {
-                "tool_calls" => Some(FinishReason::ToolCalls),
-                "length" => Some(FinishReason::Length),
-                "content_filter" => Some(FinishReason::ContentFilter),
-                "stop" => Some(FinishReason::Stop),
-                _ => None,
-            };
-            if let Some(reason) = reason {
-                out.push(CanonicalEvent::Finish { reason });
-            }
-        }
-    }
-    if !out.iter().any(|e| matches!(e, CanonicalEvent::Finish { .. })) {
-        out.push(CanonicalEvent::Finish { reason: FinishReason::Stop });
-    }
+    let mut stream = ChatSse::default();
+    let mut out = stream.feed(bytes, None)?;
+    out.extend(stream.finish()?);
     Ok(out)
 }
 
@@ -2907,14 +3560,7 @@ fn is_already_done_marker(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let has_safe_already = lower.contains("already")
         && ![
-            "expired",
-            "banned",
-            "deleted",
-            "locked",
-            "disabled",
-            "revoked",
-            "failed",
-            "invalid",
+            "expired", "banned", "deleted", "locked", "disabled", "revoked", "failed", "invalid",
         ]
         .iter()
         .any(|bad| lower.contains(bad));
@@ -2924,6 +3570,75 @@ fn is_already_done_marker(text: &str) -> bool {
         || text.contains("已领取")
         || text.contains("今日已")
         || has_safe_already
+}
+
+fn has_business_envelope(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .is_some_and(|object| {
+            object.contains_key("code")
+                || object.contains_key("msg")
+                || object
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .is_some_and(|error| {
+                        error.contains_key("code")
+                            || error.contains_key("msg")
+                            || error.contains_key("message")
+                    })
+        })
+}
+
+#[derive(Debug, Default)]
+struct TravelSnapshot {
+    state: String,
+    daily_limit_reached: bool,
+    record_id: i64,
+    arrive_at: Option<DateTime<Utc>>,
+}
+
+fn parse_travel_snapshot(value: &Value) -> TravelSnapshot {
+    let data = value
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(value);
+    TravelSnapshot {
+        state: data
+            .get("state")
+            .or_else(|| data.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase(),
+        daily_limit_reached: data
+            .get("daily_limit_reached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        record_id: data.get("record_id").and_then(Value::as_i64).unwrap_or(0),
+        arrive_at: data
+            .get("arrive_at")
+            .and_then(Value::as_i64)
+            .filter(|&timestamp| timestamp > 0)
+            .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
+    }
+}
+
+fn travel_buddy_present(value: &Value) -> bool {
+    let Some(buddy) = value
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(value)
+        .get("buddy")
+    else {
+        return false;
+    };
+    match buddy {
+        Value::Null => false,
+        Value::Object(object) => !object.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::String(name) => !name.trim().is_empty(),
+        _ => true,
+    }
 }
 
 fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveClientError> {
@@ -2941,16 +3656,35 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
         .to_string();
 
     if !(200..300).contains(&status) {
+        // Go classifies 403 without a business envelope as a WAF block. Keep it
+        // retryable instead of treating every 403 as a permanent task failure.
+        if status == 403 && !has_business_envelope(&text) {
+            let detail = text.trim().chars().take(160).collect::<String>();
+            return Err(LiveClientError::Transport(if detail.is_empty() {
+                "upstream WAF block (HTTP 403)".into()
+            } else {
+                format!("upstream WAF block (HTTP 403): {detail}")
+            }));
+        }
         // 对齐 Go v3.2.2 IsAlreadyCheckin：重复签到等幂等拒绝视为今日已完成而非报错
-        if status != 401 && status != 403 && (is_already_done_marker(&msg) || is_already_done_marker(&text)) {
+        if status != 401
+            && status != 403
+            && (is_already_done_marker(&msg) || is_already_done_marker(&text))
+        {
             return Ok(LiveTaskResult {
                 succeeded: true,
                 verified: true,
                 already_done: true,
                 skipped: false,
                 credits_delta: 0,
-                message: if msg.is_empty() { "今日已完成".into() } else { msg },
+                message: if msg.is_empty() {
+                    "今日已完成".into()
+                } else {
+                    msg
+                },
                 raw_status: status,
+                arrive_at: None,
+                travel_outcome: None,
             });
         }
         let body = if !msg.is_empty() {
@@ -2961,7 +3695,18 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
         return Err(LiveClientError::Status { status, body });
     }
 
-    let v = v_opt.unwrap_or_else(|| serde_json::json!({}));
+    if text.trim().is_empty() {
+        return Err(LiveClientError::Transport(
+            "empty response body from upstream".into(),
+        ));
+    }
+    let v =
+        v_opt.ok_or_else(|| LiveClientError::Protocol("invalid JSON in task response".into()))?;
+    if !v.is_object() {
+        return Err(LiveClientError::Protocol(
+            "non-object JSON in task response".into(),
+        ));
+    }
     let biz_code = v.get("code").and_then(Value::as_i64);
     let already_done = is_already_done_marker(&msg);
     if let Some(code) = biz_code {
@@ -2973,8 +3718,14 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
                     already_done: true,
                     skipped: false,
                     credits_delta: 0,
-                    message: if msg.is_empty() { "今日已完成".into() } else { msg },
+                    message: if msg.is_empty() {
+                        "今日已完成".into()
+                    } else {
+                        msg
+                    },
                     raw_status: status,
+                    arrive_at: None,
+                    travel_outcome: None,
                 });
             }
             let detail = if msg.is_empty() {
@@ -2983,10 +3734,13 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
                 format!("code={code}: {msg}")
             };
             return Err(LiveClientError::Status {
-                status,
+                status: semantic_status_for_business_code(Some(code), &detail),
                 body: detail,
             });
         }
+    }
+    if let Some(error) = extract_business_error_from_value(&v) {
+        return Err(error);
     }
     let credits_delta = v
         .pointer("/data/credits_delta")
@@ -3004,6 +3758,8 @@ fn parse_task_response(status: u16, raw: &[u8]) -> Result<LiveTaskResult, LiveCl
         credits_delta,
         message: if msg.is_empty() { "ok".into() } else { msg },
         raw_status: status,
+        arrive_at: None,
+        travel_outcome: None,
     })
 }
 
@@ -3064,7 +3820,10 @@ fn hex_sha256_prefix(seed: &str, bytes_len: usize) -> String {
     let mut h = Sha256::new();
     h.update(seed.as_bytes());
     let dig = h.finalize();
-    dig.iter().take(bytes_len).map(|b| format!("{b:02x}")).collect()
+    dig.iter()
+        .take(bytes_len)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// 1:1 对齐 Go v3.2.2 `nodeChatHeaderOrder` + `officialHeaderSpelling` 构建推理请求头。
@@ -3211,7 +3970,10 @@ fn build_chat_headers_with_meta(
     }
     headers.push(RawHeader::new("X-Client-Version", "5.12.3"));
     headers.push(RawHeader::new("X-Client-Platform", "windows"));
-    headers.push(RawHeader::new("X-Client-Product", wb_client_product(is_global)));
+    headers.push(RawHeader::new(
+        "X-Client-Product",
+        wb_client_product(is_global),
+    ));
     if !token.is_empty() && (token.starts_with("ck_") || token.starts_with("pt_")) {
         headers.push(RawHeader::new("X-API-Key", token.to_string()));
     }
@@ -3235,7 +3997,8 @@ fn build_chat_headers_with_meta(
     headers
 }
 
-/// 1:1 对齐 Go v3.2.2 `BillingHeaders`（billing/growth/checkin/travel/report 通道，UA 为 `axios/1.16.1`）。
+/// 对齐 Go v3.2.2 `BillingHeaders` 与 `nodeGeneralHeaderOrder`（billing/growth/checkin/travel/report）。
+#[allow(clippy::too_many_arguments)]
 fn build_billing_headers(
     host_hdr: &str,
     domain: &str,
@@ -3244,16 +4007,23 @@ fn build_billing_headers(
     enterprise_id: Option<&str>,
     is_global: bool,
     body_len: usize,
+    device_token: Option<&str>,
 ) -> Vec<RawHeader> {
     let mut headers = vec![
         RawHeader::new("Accept", "application/json"),
-        RawHeader::new("Accept-Encoding", "identity"),
-        RawHeader::new("X-Request-ID", Uuid::new_v4().simple().to_string()),
-        RawHeader::new("User-Agent", "axios/1.16.1"),
+        RawHeader::new("Accept-Encoding", "gzip, compress, deflate, br"),
+        RawHeader::new("Content-Type", "application/json"),
     ];
     if !token.is_empty() {
         headers.push(RawHeader::new("Authorization", format!("Bearer {token}")));
     }
+    headers.extend([
+        RawHeader::new("User-Agent", "axios/1.16.1"),
+        RawHeader::new("X-Client-Version", "5.12.3"),
+        RawHeader::new("X-Client-Platform", "windows"),
+        RawHeader::new("X-Client-Product", wb_client_product(is_global)),
+        RawHeader::new("X-Request-ID", Uuid::new_v4().simple().to_string()),
+    ]);
     if !uid.is_empty() {
         headers.push(RawHeader::new("X-User-Id", uid.to_string()));
     }
@@ -3262,15 +4032,14 @@ fn build_billing_headers(
         headers.push(RawHeader::new("X-Tenant-Id", eid.to_string()));
     }
     headers.push(RawHeader::new("X-Domain", domain.to_string()));
-    headers.push(RawHeader::new("X-Client-Version", "5.12.3"));
-    headers.push(RawHeader::new("X-Client-Platform", "windows"));
-    headers.push(RawHeader::new("X-Client-Product", wb_client_product(is_global)));
+    if let Some(device_token) = device_token.filter(|value| !value.is_empty()) {
+        headers.push(RawHeader::new("X-Device-Token", device_token.to_string()));
+    }
     if body_len > 0 {
-        headers.push(RawHeader::new("Content-Type", "application/json"));
         headers.push(RawHeader::new("Content-Length", body_len.to_string()));
     }
     headers.push(RawHeader::new("Host", host_hdr.to_string()));
-    headers.push(RawHeader::new("Connection", "close"));
+    headers.push(RawHeader::new("Connection", "keep-alive"));
     headers
 }
 
@@ -3325,7 +4094,15 @@ fn build_upstream_headers(
     extra_headers: &[(&str, &str)],
     body_len: usize,
 ) -> Vec<RawHeader> {
-    build_upstream_headers_for(host_hdr, origin, default_accept, token, false, extra_headers, body_len)
+    build_upstream_headers_for(
+        host_hdr,
+        origin,
+        default_accept,
+        token,
+        false,
+        extra_headers,
+        body_len,
+    )
 }
 
 fn build_upstream_headers_for(
@@ -3368,13 +4145,19 @@ fn build_upstream_headers_for(
         if key.eq_ignore_ascii_case("content-type") {
             has_content_type = true;
         }
-        if let Some(existing) = headers.iter_mut().find(|h| h.name.eq_ignore_ascii_case(key)) {
+        if let Some(existing) = headers
+            .iter_mut()
+            .find(|h| h.name.eq_ignore_ascii_case(key))
+        {
             existing.value = Bytes::from((*v).to_string());
         } else {
             headers.push(RawHeader::new(key, (*v).to_string()));
         }
     }
-    if !headers.iter().any(|h| h.name.eq_ignore_ascii_case("accept-encoding")) {
+    if !headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("accept-encoding"))
+    {
         headers.push(RawHeader::new("Accept-Encoding", "identity"));
     }
     if body_len > 0 {
@@ -3391,7 +4174,59 @@ fn build_upstream_headers_for(
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_test_request(sock: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let count = sock.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "client closed before request headers");
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&bytes[..header_end]);
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let count = sock.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "client closed before request body");
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    async fn serve_travel_mock(
+        listener: TcpListener,
+        responses: Vec<(&'static str, u16, &'static str)>,
+    ) -> Vec<String> {
+        let mut seen = Vec::new();
+        for (expected, status, body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let request = read_test_request(&mut sock).await;
+            assert!(
+                request.starts_with(expected),
+                "expected {expected}, got {request}"
+            );
+            let reason = if status == 200 { "OK" } else { "Bad Request" };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            seen.push(request);
+        }
+        seen
+    }
 
     #[tokio::test]
     async fn live_client_handles_chunked_json_and_streaming_sse() {
@@ -3444,9 +4279,22 @@ mod tests {
         while let Some(item) = stream.next().await {
             events.push(item.unwrap());
         }
-        assert!(events.iter().any(|e| matches!(e, CanonicalEvent::ReasoningDelta { text } if text == "think")));
-        assert!(events.iter().any(|e| matches!(e, CanonicalEvent::TextDelta { text } if text == "hello")));
-        assert!(events.iter().any(|e| matches!(e, CanonicalEvent::Finish { reason: FinishReason::Stop })));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CanonicalEvent::ReasoningDelta { text } if text == "think"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CanonicalEvent::TextDelta { text } if text == "hello"))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CanonicalEvent::Finish {
+                reason: FinishReason::Stop
+            }
+        )));
         server.await.unwrap();
     }
 
@@ -3468,19 +4316,351 @@ mod tests {
             2,
         );
         // Host 唯一且未被覆盖
-        let hosts: Vec<_> = hdrs.iter().filter(|h| h.name.eq_ignore_ascii_case("host")).collect();
+        let hosts: Vec<_> = hdrs
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("host"))
+            .collect();
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].value.as_ref(), b"api.example.test");
         // Accept 原位覆盖且不重复
-        let accepts: Vec<_> = hdrs.iter().filter(|h| h.name.eq_ignore_ascii_case("accept")).collect();
+        let accepts: Vec<_> = hdrs
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("accept"))
+            .collect();
         assert_eq!(accepts.len(), 1);
         assert_eq!(accepts[0].value.as_ref(), b"text/event-stream");
         // 禁止注入 Transfer-Encoding，Content-Length 严格等于真实 body_len
-        assert!(!hdrs.iter().any(|h| h.name.eq_ignore_ascii_case("transfer-encoding")));
-        let cls: Vec<_> = hdrs.iter().filter(|h| h.name.eq_ignore_ascii_case("content-length")).collect();
+        assert!(
+            !hdrs
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
+        );
+        let cls: Vec<_> = hdrs
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
+            .collect();
         assert_eq!(cls.len(), 1);
         assert_eq!(cls[0].value.as_ref(), b"2");
-        assert!(hdrs.iter().any(|h| h.name == "X-Custom" && h.value.as_ref() == b"ok"));
+        assert!(
+            hdrs.iter()
+                .any(|h| h.name == "X-Custom" && h.value.as_ref() == b"ok")
+        );
+    }
+
+    #[test]
+    fn billing_headers_match_go_general_wire_profile() {
+        let headers = build_billing_headers(
+            "www.workbuddy.cn",
+            "www.workbuddy.cn",
+            "tok",
+            "uid",
+            Some("ent"),
+            false,
+            0,
+            Some("device-token"),
+        );
+        let wire = WireRequest {
+            method: "GET".into(),
+            target: "/activity/growth/buddy/info".into(),
+            headers,
+            body: Bytes::new(),
+        }
+        .serialize_http1()
+        .unwrap();
+        let text = std::str::from_utf8(&wire).unwrap();
+        let order = [
+            "Accept",
+            "Accept-Encoding",
+            "Content-Type",
+            "Authorization",
+            "User-Agent",
+            "X-Client-Version",
+            "X-Client-Platform",
+            "X-Client-Product",
+            "X-Request-ID",
+            "X-User-Id",
+            "X-Enterprise-Id",
+            "X-Tenant-Id",
+            "X-Domain",
+            "X-Device-Token",
+            "Host",
+            "Connection",
+        ];
+        let mut cursor = 0;
+        for name in order {
+            let marker = format!("\r\n{name}:");
+            let position = text[cursor..]
+                .find(&marker)
+                .map(|offset| cursor + offset)
+                .unwrap_or_else(|| panic!("missing or out-of-order header {name}: {text}"));
+            cursor = position + marker.len();
+        }
+        assert!(text.contains("\r\nAccept-Encoding: gzip, compress, deflate, br\r\n"));
+        assert!(text.contains("\r\nContent-Type: application/json\r\n"));
+        assert!(text.contains("\r\nUser-Agent: axios/1.16.1\r\n"));
+        assert!(text.contains("\r\nX-Client-Product: WorkBuddy\r\n"));
+        assert!(text.contains("\r\nX-Device-Token: device-token\r\n"));
+        assert!(text.contains("\r\nConnection: keep-alive\r\n"));
+        assert!(!text.contains("\r\nContent-Length:"));
+    }
+
+    #[test]
+    fn task_response_rejects_waf_empty_and_malformed_successes() {
+        for body in [
+            b"".as_slice(),
+            b"<html>Forbidden</html>",
+            br#"<html><script>var x={"code":403}</script></html>"#,
+            b"Forbidden",
+            br#"{"message":"blocked"}"#,
+        ] {
+            let error = parse_task_response(403, body).unwrap_err();
+            assert!(
+                matches!(error, LiveClientError::Transport(ref message) if message.contains("WAF") && message.contains("403")),
+                "unexpected WAF classification: {error:?}"
+            );
+        }
+        let business =
+            parse_task_response(403, br#"{"code":11140,"msg":"request illegal"}"#).unwrap_err();
+        assert!(matches!(
+            business,
+            LiveClientError::Status { status: 403, .. }
+        ));
+        for (body, status) in [
+            (br#"{"code":6004,"msg":"rate limited"}"#.as_slice(), 429),
+            (br#"{"code":14003,"msg":"model busy"}"#.as_slice(), 503),
+            (br#"{"code":12153,"msg":"unauthorized"}"#.as_slice(), 401),
+            (br#"{"code":9999,"msg":"bad request"}"#.as_slice(), 400),
+        ] {
+            let error = parse_task_response(200, body).unwrap_err();
+            assert!(matches!(error, LiveClientError::Status { status: got, .. } if got == status));
+        }
+        let envelope =
+            parse_task_response(200, br#"{"error":{"code":14003,"message":"model busy"}}"#)
+                .unwrap_err();
+        assert!(matches!(
+            envelope,
+            LiveClientError::Status { status: 503, .. }
+        ));
+
+        let empty = parse_task_response(200, b"").unwrap_err();
+        assert!(
+            matches!(empty, LiveClientError::Transport(ref message) if message.contains("empty response body"))
+        );
+        for malformed in [b"<html>ok</html>".as_slice(), b"[]"] {
+            let error = parse_task_response(200, malformed).unwrap_err();
+            assert!(matches!(error, LiveClientError::Protocol(_)));
+        }
+        assert!(parse_task_response(200, b"{}").unwrap().succeeded);
+    }
+
+    #[tokio::test]
+    async fn travel_adopts_and_departs_through_go_equivalent_sequence() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_travel_mock(
+            listener,
+            vec![
+                (
+                    "GET /activity/growth/buddy/info ",
+                    200,
+                    r#"{"code":0,"data":{"buddy":null}}"#,
+                ),
+                ("POST /v2/report ", 200, r#"{"code":0,"data":{}}"#),
+                (
+                    "POST /activity/growth/buddy/agreement ",
+                    200,
+                    r#"{"code":0}"#,
+                ),
+                (
+                    "POST /activity/growth/buddy/first ",
+                    200,
+                    r#"{"code":0,"data":{}}"#,
+                ),
+                (
+                    "GET /activity/growth/buddy/travel/status ",
+                    200,
+                    r#"{"code":0,"data":{"state":"idle","daily_limit_reached":false,"record_id":0}}"#,
+                ),
+                (
+                    "POST /activity/growth/buddy/travel/depart ",
+                    200,
+                    r#"{"code":0}"#,
+                ),
+                (
+                    "GET /activity/growth/buddy/travel/status ",
+                    200,
+                    r#"{"code":0,"data":{"state":"traveling","arrive_at":1900000000}}"#,
+                ),
+            ],
+        ));
+        let client = LiveUpstreamClient::new();
+        let result = client
+            .run_travel_full(&format!("http://{addr}"), "tok", "uid", None)
+            .await
+            .unwrap();
+        assert!(result.succeeded);
+        assert!(!result.verified);
+        assert!(!result.skipped);
+        assert_eq!(result.message, "已领养并已派出旅行");
+        assert_eq!(
+            result.travel_outcome,
+            Some(wb_domain::task::TravelOutcome::Departed)
+        );
+        assert_eq!(result.arrive_at.unwrap().timestamp(), 1_900_000_000);
+        let seen = server.await.unwrap();
+        assert!(seen[2].ends_with("{\"agree\":true}"));
+        assert!(seen[3].ends_with("{}"));
+        let depart_body = seen[5].split("\r\n\r\n").nth(1).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(depart_body).unwrap(),
+            serde_json::json!({"location_id": 4})
+        );
+    }
+
+    #[tokio::test]
+    async fn travel_adoption_gate_returns_skipped_instead_of_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_travel_mock(
+            listener,
+            vec![
+                (
+                    "GET /activity/growth/buddy/info ",
+                    200,
+                    r#"{"code":0,"data":{"buddy":{}}}"#,
+                ),
+                ("POST /v2/report ", 200, r#"{"code":0}"#),
+                (
+                    "POST /activity/growth/buddy/agreement ",
+                    200,
+                    r#"{"code":0}"#,
+                ),
+                (
+                    "POST /activity/growth/buddy/first ",
+                    400,
+                    r#"{"code":400,"msg":"first_buddy task not completed yet"}"#,
+                ),
+            ],
+        ));
+        let client = LiveUpstreamClient::new();
+        let result = client
+            .run_travel_full(&format!("http://{addr}"), "tok", "uid", None)
+            .await
+            .unwrap();
+        assert!(result.succeeded);
+        assert!(result.skipped);
+        assert!(result.message.contains("领养门槛未达"));
+        assert_eq!(server.await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn travel_arrived_claims_and_redeparts_using_status_record_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_travel_mock(
+            listener,
+            vec![
+                (
+                    "GET /activity/growth/buddy/info ",
+                    200,
+                    r#"{"code":0,"data":{"buddy":{"id":7,"name":"cat"}}}"#,
+                ),
+                (
+                    "GET /activity/growth/buddy/travel/status ",
+                    200,
+                    r#"{"code":0,"data":{"state":"arrived","record_id":42,"daily_limit_reached":false}}"#,
+                ),
+                (
+                    "POST /activity/growth/buddy/travel/claim ",
+                    200,
+                    r#"{"code":0,"data":{"reward_credit":12}}"#,
+                ),
+                (
+                    "GET /activity/growth/buddy/travel/status ",
+                    200,
+                    r#"{"code":0,"data":{"state":"idle","daily_limit_reached":false,"record_id":0}}"#,
+                ),
+                (
+                    "POST /activity/growth/buddy/travel/depart ",
+                    200,
+                    r#"{"code":0}"#,
+                ),
+                (
+                    "GET /activity/growth/buddy/travel/status ",
+                    200,
+                    r#"{"code":0,"data":{"state":"traveling","arrive_at":1900000000}}"#,
+                ),
+            ],
+        ));
+        let client = LiveUpstreamClient::new();
+        let result = client
+            .run_travel_full(&format!("http://{addr}"), "tok", "uid", None)
+            .await
+            .unwrap();
+        assert!(result.succeeded);
+        assert!(result.verified);
+        assert_eq!(result.credits_delta, 12);
+        assert_eq!(
+            result.travel_outcome,
+            Some(wb_domain::task::TravelOutcome::ClaimedAndDeparted)
+        );
+        assert_eq!(result.message, "已领奖 (+12) 并已派出旅行");
+        assert_eq!(result.arrive_at.unwrap().timestamp(), 1_900_000_000);
+        let seen = server.await.unwrap();
+        let claim_body = seen[2].split("\r\n\r\n").nth(1).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(claim_body).unwrap(),
+            serde_json::json!({"record_id": 42})
+        );
+    }
+
+    #[tokio::test]
+    async fn travel_post_claim_daily_limit_is_refreshed_before_depart() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_travel_mock(
+            listener,
+            vec![
+                (
+                    "GET /activity/growth/buddy/info ",
+                    200,
+                    r#"{"code":0,"data":{"buddy":{"id":7,"name":"cat"}}}"#,
+                ),
+                (
+                    "GET /activity/growth/buddy/travel/status ",
+                    200,
+                    r#"{"code":0,"data":{"state":"arrived","record_id":42,"daily_limit_reached":false}}"#,
+                ),
+                (
+                    "POST /activity/growth/buddy/travel/claim ",
+                    200,
+                    r#"{"code":0,"data":{"reward_credit":6}}"#,
+                ),
+                (
+                    "GET /activity/growth/buddy/travel/status ",
+                    200,
+                    r#"{"code":0,"data":{"state":"idle","daily_limit_reached":true,"record_id":0}}"#,
+                ),
+            ],
+        ));
+        let client = LiveUpstreamClient::new();
+        let result = client
+            .run_travel_full(&format!("http://{addr}"), "tok", "uid", None)
+            .await
+            .unwrap();
+        assert!(result.succeeded && result.verified);
+        assert_eq!(result.credits_delta, 6);
+        assert_eq!(
+            result.travel_outcome,
+            Some(wb_domain::task::TravelOutcome::DailyExhausted)
+        );
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with("POST /activity/growth/buddy/travel/depart "))
+        );
     }
 
     #[tokio::test]
@@ -3541,7 +4721,12 @@ mod tests {
         let second = st.next().await.unwrap().unwrap();
         assert!(matches!(second, CanonicalEvent::TextDelta { ref text } if text == "second"));
         let fin = st.next().await.unwrap().unwrap();
-        assert!(matches!(fin, CanonicalEvent::Finish { reason: FinishReason::Stop }));
+        assert!(matches!(
+            fin,
+            CanonicalEvent::Finish {
+                reason: FinishReason::Stop
+            }
+        ));
         server.await.unwrap();
     }
 
@@ -3609,7 +4794,8 @@ mod tests {
         });
 
         let client = LiveUpstreamClient::new();
-        let proxy_uri = format!("vless://11111111-1111-1111-1111-111111111111@{addr}?security=none");
+        let proxy_uri =
+            format!("vless://11111111-1111-1111-1111-111111111111@{addr}?security=none");
         let res = client
             .fetch_user_resource_for(
                 "http://remote-only.workbuddy.invalid",
@@ -3657,7 +4843,9 @@ mod tests {
         let evs_done = parse_sse_frame_data(done_chunk);
         assert!(matches!(
             evs_done.as_slice(),
-            [CanonicalEvent::Finish { reason: FinishReason::Stop }]
+            [CanonicalEvent::Finish {
+                reason: FinishReason::Stop
+            }]
         ));
     }
 
@@ -3686,13 +4874,40 @@ mod tests {
             previous_message_id: p1,
             step_index: s1,
         };
-        let h1 = build_chat_headers_with_meta("www.workbuddy.cn", "www.workbuddy.cn", "ck_test", "u1", Some("ent99"), false, 10, None, Some(&meta1));
-        let h2 = build_chat_headers_with_meta("www.workbuddy.cn", "www.workbuddy.cn", "ck_test", "u1", Some("ent99"), false, 10, None, Some(&meta2));
-        let get = |hs: &[RawHeader], k: &str| hs.iter().find(|h| h.name == k).map(|h| std::str::from_utf8(&h.value).unwrap().to_string());
+        let h1 = build_chat_headers_with_meta(
+            "www.workbuddy.cn",
+            "www.workbuddy.cn",
+            "ck_test",
+            "u1",
+            Some("ent99"),
+            false,
+            10,
+            None,
+            Some(&meta1),
+        );
+        let h2 = build_chat_headers_with_meta(
+            "www.workbuddy.cn",
+            "www.workbuddy.cn",
+            "ck_test",
+            "u1",
+            Some("ent99"),
+            false,
+            10,
+            None,
+            Some(&meta2),
+        );
+        let get = |hs: &[RawHeader], k: &str| {
+            hs.iter()
+                .find(|h| h.name == k)
+                .map(|h| std::str::from_utf8(&h.value).unwrap().to_string())
+        };
         assert_eq!(get(&h1, "X-Conversation-ID"), get(&h2, "X-Conversation-ID"));
         assert_eq!(get(&h1, "X-Trace-ID"), get(&h2, "X-Trace-ID"));
         assert_eq!(get(&h1, "X-Request-ID").as_deref(), Some(m0.as_str()));
-        assert_eq!(get(&h2, "X-Conversation-Message-ID").as_deref(), Some(m1.as_str()));
+        assert_eq!(
+            get(&h2, "X-Conversation-Message-ID").as_deref(),
+            Some(m1.as_str())
+        );
         assert_eq!(get(&h1, "X-API-Key").as_deref(), Some("ck_test"));
         assert!(get(&h1, "X-Userinfo").is_some());
 
@@ -3703,11 +4918,25 @@ mod tests {
             previous_message_id: None,
             step_index: 0,
         };
-        let hs = build_chat_headers_with_meta("www.workbuddy.cn", "www.workbuddy.cn", "tok", "u1", None, false, 10, None, Some(&meta_sup));
+        let hs = build_chat_headers_with_meta(
+            "www.workbuddy.cn",
+            "www.workbuddy.cn",
+            "tok",
+            "u1",
+            None,
+            false,
+            10,
+            None,
+            Some(&meta_sup),
+        );
         assert!(get(&hs, "X-Conversation-ID").is_none());
         assert!(get(&hs, "X-Machine-ID").is_none());
         assert!(get(&hs, "X-Session-ID").is_none());
-        assert!(get(&hs, "baggage").unwrap().contains("codebuddy.session_id=,"));
+        assert!(
+            get(&hs, "baggage")
+                .unwrap()
+                .contains("codebuddy.session_id=,")
+        );
 
         // 验证头序：X-Client-Product 在 X-API-Key 与 X-Userinfo 之前，且均在 X-Domain 之前
         let pos = |k: &str| h1.iter().position(|h| h.name == k).unwrap();
@@ -3732,35 +4961,56 @@ mod tests {
                 ..
             }] if (*c - 1.35).abs() < 1e-9
         ));
-        assert!(is_browser_web_headers(&[RawHeader::new("x-client-platform", "web")]));
-        assert!(!is_browser_web_headers(&[RawHeader::new("X-Client-Platform", "windows")]));
+        assert!(is_browser_web_headers(&[RawHeader::new(
+            "x-client-platform",
+            "web"
+        )]));
+        assert!(!is_browser_web_headers(&[RawHeader::new(
+            "X-Client-Platform",
+            "windows"
+        )]));
     }
 
     #[test]
     fn blackcat_need_detects_missing_done_locked_and_remaining() {
-        assert_eq!(parse_blackcat_need(&serde_json::json!({"data":{"tasks":[]}})), BlackcatNeed::Missing);
         assert_eq!(
-            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","claimed":true,"progress":{"current":3,"target":3}}]}})),
+            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[]}})),
+            BlackcatNeed::Missing
+        );
+        assert_eq!(
+            parse_blackcat_need(
+                &serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","claimed":true,"progress":{"current":3,"target":3}}]}})
+            ),
             BlackcatNeed::AlreadyDone
         );
         assert_eq!(
-            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","accept_status":"claimed","progress":{"current":0,"target":3}}]}})),
+            parse_blackcat_need(
+                &serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","accept_status":"claimed","progress":{"current":0,"target":3}}]}})
+            ),
             BlackcatNeed::AlreadyDone
         );
         assert_eq!(
-            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","progress":{"current":3,"target":3}}]}})),
+            parse_blackcat_need(
+                &serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","progress":{"current":3,"target":3}}]}})
+            ),
             BlackcatNeed::AlreadyDone
         );
         assert_eq!(
-            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","locked":true,"progress":{"current":0,"target":3}}]}})),
+            parse_blackcat_need(
+                &serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","locked":true,"progress":{"current":0,"target":3}}]}})
+            ),
             BlackcatNeed::Locked
         );
         assert_eq!(
-            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","progress":{"current":1,"target":3}}]}})),
+            parse_blackcat_need(
+                &serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","progress":{"current":1,"target":3}}]}})
+            ),
             BlackcatNeed::Need(2)
         );
         assert_eq!(
-            parse_blackcat_need(&serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","progress":{"current":0,"target":9}}]}})),
+            parse_blackcat_need(
+                &serde_json::json!({"data":{"tasks":[{"task_code":"black_cat","progress":{"current":0,"target":9}}]}})
+            ),
             BlackcatNeed::Need(5)
         );
     }
@@ -3837,14 +5087,28 @@ mod tests {
 
     #[test]
     fn r24_extract_sse_business_error_maps_semantic_status() {
-        let err_6004 = extract_sse_business_error(r#"{"code":6004,"msg":"model_rate_limit"}"#).unwrap();
-        assert!(matches!(err_6004, LiveClientError::Status { status: 429, ref body } if body.contains("6004")));
+        let err_6004 =
+            extract_sse_business_error(r#"{"code":6004,"msg":"model_rate_limit"}"#).unwrap();
+        assert!(
+            matches!(err_6004, LiveClientError::Status { status: 429, ref body } if body.contains("6004"))
+        );
 
-        let err_12153 = extract_sse_business_error(r#"{"error":{"code":12153,"message":"unauthorized"}}"#).unwrap();
-        assert!(matches!(err_12153, LiveClientError::Status { status: 401, .. }));
+        let err_12153 =
+            extract_sse_business_error(r#"{"error":{"code":12153,"message":"unauthorized"}}"#)
+                .unwrap();
+        assert!(matches!(
+            err_12153,
+            LiveClientError::Status { status: 401, .. }
+        ));
 
-        assert!(extract_sse_business_error(r#"{"code":0,"choices":[{"delta":{"content":"ok"}}]}"#).is_none());
-        assert!(extract_sse_business_error(r#"{"choices":[{"index":0,"delta":{"content":"hi"}}]}"#).is_none());
+        assert!(
+            extract_sse_business_error(r#"{"code":0,"choices":[{"delta":{"content":"ok"}}]}"#)
+                .is_none()
+        );
+        assert!(
+            extract_sse_business_error(r#"{"choices":[{"index":0,"delta":{"content":"hi"}}]}"#)
+                .is_none()
+        );
     }
 
     #[test]
@@ -3859,6 +5123,243 @@ mod tests {
         let parsed = parse_v3_or_enterprise_models(with_dup, true);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, "DeepSeek-V4.1-Flash");
+    }
+}
+
+#[cfg(test)]
+mod transport_regressions {
+    use super::*;
+    const TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+    const DONE: &str = "data: [DONE]\n\n";
+    const LENGTH: &str = "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n";
+
+    async fn receive(
+        data: &[u8],
+        chunked: bool,
+        content_len: Option<usize>,
+    ) -> Vec<Result<CanonicalEvent, LiveClientError>> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        stream_sse_from_socket(data, chunked, content_len, Duration::from_secs(1), tx).await;
+        let mut out = Vec::new();
+        while let Some(event) = rx.recv().await {
+            out.push(event);
+        }
+        out
+    }
+
+    fn check_failed(events: &[Result<CanonicalEvent, LiveClientError>]) {
+        assert!(
+            matches!(events.last(), Some(Err(LiveClientError::Transport(_)))),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, Ok(CanonicalEvent::Finish { .. })))
+        );
+    }
+
+    #[tokio::test]
+    async fn declared_length_requires_all_bytes_even_after_done() {
+        for body in [TEXT.to_owned(), format!("{TEXT}{LENGTH}{DONE}")] {
+            let events = receive(body.as_bytes(), false, Some(body.len() + 100)).await;
+            assert!(matches!(
+                events.first(),
+                Some(Ok(CanonicalEvent::TextDelta { .. }))
+            ));
+            check_failed(&events);
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_chunk_framing_never_emits_finish() {
+        let frame = format!("{TEXT}{DONE}");
+        let chunk = format!("{:x};k=v\r\n{frame}", frame.len());
+        for suffix in ["", "\r\n", "\r\n0\r\n", "\r\n0", "xx"] {
+            check_failed(&receive(format!("{chunk}{suffix}").as_bytes(), true, None).await);
+        }
+        let ok = format!("{chunk}\r\n0\r\nX-Trailer: ok\r\n\r\n");
+        let events = receive(ok.as_bytes(), true, None).await;
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Ok(CanonicalEvent::TextDelta { .. }),
+                Ok(CanonicalEvent::Finish {
+                    reason: FinishReason::Stop
+                })
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_json_requires_zero_chunk_and_complete_trailers() {
+        for suffix in ["", "0", "0\r\n", "0\r\nX: Y\r\n"] {
+            let body = format!("2\r\n{{}}\r\n{suffix}");
+            assert!(
+                read_http_body(&mut body.as_bytes(), true, None, Duration::from_secs(1))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_headers_and_invalid_lengths_are_rejected() {
+        for head in [
+            "HTTP/1.1 200 OK\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+        ] {
+            assert!(
+                read_http_head(&mut head.as_bytes(), Duration::from_secs(1))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_malformed_and_unterminated_sse_are_not_successes() {
+        for body in [
+            String::new(),
+            DONE.into(),
+            TEXT.into(),
+            format!("{TEXT}data: broken\n\n{DONE}"),
+            format!("{TEXT}{LENGTH}data: {{\"usage\":"),
+            format!("{TEXT}data: [DONE]\n"),
+        ] {
+            check_failed(&receive(body.as_bytes(), false, None).await);
+            assert!(
+                parse_sse_or_json_events(body.as_bytes()).is_err(),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn error_envelope_with_choices_never_becomes_a_completion() {
+        let body = r#"{"error":{"code":6004},"choices":[{"finish_reason":"stop"}]}"#;
+        let stream = format!("data: {body}\n\n{DONE}");
+        let events = receive(stream.as_bytes(), false, None).await;
+        assert!(matches!(
+            events.as_slice(),
+            [Err(LiveClientError::Status { .. })]
+        ));
+        assert!(parse_sse_or_json_events(body.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn valid_finish_or_done_is_accepted_on_clean_eof() {
+        for (tail, expected) in [(LENGTH, FinishReason::Length), (DONE, FinishReason::Stop)] {
+            let frame = format!(": ping\n\n{TEXT}{tail}");
+            let events = receive(frame.as_bytes(), false, None).await;
+            assert!(
+                matches!(events.as_slice(), [Ok(CanonicalEvent::TextDelta { .. }), Ok(CanonicalEvent::Finish { reason })] if *reason == expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_after_length_is_merged_once_before_finish() {
+        let frame = format!(
+            "{TEXT}{LENGTH}data: {{\"usage\":{{\"prompt_tokens\":10,\"credit\":0,\"prompt_cache_hit_tokens\":4}}}}\n\ndata: {{\"usage\":{{\"completion_tokens\":5}}}}\n\ndata: {{\"usage\":null}}\n\n{DONE}"
+        );
+        let events = receive(frame.as_bytes(), false, Some(frame.len())).await;
+        let buffered = parse_sse_or_json_events(frame.as_bytes()).unwrap();
+        assert_eq!(
+            events.into_iter().collect::<Result<Vec<_>, _>>().unwrap(),
+            buffered
+        );
+        assert!(
+            matches!(
+                buffered.as_slice(),
+                [
+                    CanonicalEvent::TextDelta { .. },
+                    CanonicalEvent::Usage {
+                        prompt_tokens: 10,
+                        completion_tokens: 5,
+                        total_tokens: 15,
+                        credit: Some(0.0),
+                        cache_read: 4,
+                        ..
+                    },
+                    CanonicalEvent::Finish {
+                        reason: FinishReason::Length
+                    }
+                ]
+            ),
+            "{buffered:?}"
+        );
+    }
+
+    #[test]
+    fn sse_full_message_fills_missing_fields_without_repeating_deltas() {
+        let frame = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"thought\"}}]}\n\n",
+            "data: {\"choices\":[{\"message\":{\"content\":\"hello\",\"reasoning_content\":\"thought\"}}]}\n\n",
+            "data: {\"choices\":[{\"message\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(
+            matches!(parse_sse_or_json_events(frame.as_bytes()).unwrap().as_slice(), [
+            CanonicalEvent::ReasoningDelta { text: thought },
+            CanonicalEvent::TextDelta { text },
+            CanonicalEvent::Finish { reason: FinishReason::Stop }
+        ] if text == "hello" && thought == "thought")
+        );
+    }
+
+    #[test]
+    fn parallel_tools_missing_indices_use_each_calls_position() {
+        let frame = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"a\"},{\"id\":\"b\"}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(
+            matches!(parse_sse_or_json_events(frame.as_bytes()).unwrap().as_slice(), [
+            CanonicalEvent::ToolCallDelta { index: 0, .. },
+            CanonicalEvent::ToolCallDelta { index: 1, .. },
+            CanonicalEvent::ToolCallDelta { index: 1, arguments_delta, .. },
+            CanonicalEvent::Finish { reason: FinishReason::ToolCalls }
+        ] if arguments_delta == "{}")
+        );
+    }
+
+    #[test]
+    fn complete_json_and_sse_usage_aliases_preserve_zero_and_cache() {
+        let usage = r#"{"input_tokens":5,"output_tokens":7,"credits":"0","input_tokens_details":{"cached_tokens":2}}"#;
+        for raw in [
+            format!(
+                r#"{{"choices":[{{"message":{{"content":"x"}},"finish_reason":"max_tokens"}}],"usage":{usage}}}"#
+            ),
+            format!(
+                "{TEXT}data: {{\"usage\":{usage},\"choices\":[{{\"finish_reason\":\"max_tokens\"}}]}}\n\n{DONE}"
+            ),
+        ] {
+            let evs = parse_sse_or_json_events(raw.as_bytes()).unwrap();
+            assert!(
+                matches!(
+                    evs.as_slice(),
+                    [
+                        ..,
+                        CanonicalEvent::Usage {
+                            prompt_tokens: 5,
+                            completion_tokens: 7,
+                            total_tokens: 12,
+                            credit: Some(0.0),
+                            cache_read: 2,
+                            ..
+                        },
+                        CanonicalEvent::Finish {
+                            reason: FinishReason::Length
+                        }
+                    ]
+                ),
+                "{evs:?}"
+            );
+        }
+        assert!(parse_sse_or_json_events(b"{}").is_err());
     }
 }
 
@@ -3886,10 +5387,7 @@ fn merge_upstream_models(target: &mut Vec<UpstreamModel>, incoming: Vec<Upstream
         if m.id.is_empty() {
             continue;
         }
-        if let Some(existing) = target
-            .iter_mut()
-            .find(|x| x.id.eq_ignore_ascii_case(&m.id))
-        {
+        if let Some(existing) = target.iter_mut().find(|x| x.id.eq_ignore_ascii_case(&m.id)) {
             if existing.name.is_empty() && !m.name.is_empty() {
                 existing.name = m.name;
             }
@@ -4172,4 +5670,127 @@ fn parse_blackcat_need(v: &Value) -> BlackcatNeed {
         return BlackcatNeed::AlreadyDone;
     }
     BlackcatNeed::Need((target - current).clamp(1, 5) as usize)
+}
+
+#[cfg(test)]
+mod stream_reconciliation_regressions {
+    use super::*;
+
+    #[test]
+    fn final_full_message_appends_only_the_unseen_text_tail() {
+        let mut stream = ChatSse::default();
+        let first = stream
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                None,
+            )
+            .unwrap();
+        assert!(matches!(first.as_slice(), [CanonicalEvent::TextDelta { text }] if text == "Hel"));
+        let second = stream
+            .feed(
+                b"data: {\"choices\":[{\"message\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                None,
+            )
+            .unwrap();
+        assert!(matches!(second.first(), Some(CanonicalEvent::TextDelta { text }) if text == "lo"));
+        let tail = stream.finish().unwrap();
+        assert!(matches!(
+            tail.as_slice(),
+            [CanonicalEvent::Finish {
+                reason: FinishReason::Stop
+            }]
+        ));
+    }
+
+    #[test]
+    fn final_full_tool_message_appends_only_the_unseen_argument_tail() {
+        let mut stream = ChatSse::default();
+        let first = stream
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n",
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(first.as_slice(), [CanonicalEvent::ToolCallDelta { arguments_delta, .. }] if arguments_delta == "{\"q\":")
+        );
+        let second = stream
+            .feed(
+                b"data: {\"choices\":[{\"message\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"rust\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(second.first(), Some(CanonicalEvent::ToolCallDelta { index: 0, arguments_delta, .. }) if arguments_delta == "\"rust\"}")
+        );
+        let tail = stream.finish().unwrap();
+        assert!(matches!(
+            tail.as_slice(),
+            [CanonicalEvent::Finish {
+                reason: FinishReason::ToolCalls
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_rewritten_final_message_never_duplicates_streamed_content() {
+        let mut stream = ChatSse::default();
+        stream
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"streamed\"}}]}\n\n",
+                None,
+            )
+            .unwrap();
+        let second = stream
+            .feed(
+                b"data: {\"choices\":[{\"message\":{\"content\":\"rewritten\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                None,
+            )
+            .unwrap();
+        assert!(
+            !second
+                .iter()
+                .any(|event| matches!(event, CanonicalEvent::TextDelta { .. }))
+        );
+    }
+}
+
+#[cfg(test)]
+mod missing_tool_index_regressions {
+    use super::*;
+
+    #[test]
+    fn distinct_tool_call_ids_without_indices_are_not_merged() {
+        let mut stream = ChatSse::default();
+        let first = stream
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"a\\\":1}\"}}]}}]}\n\n",
+                None,
+            )
+            .unwrap();
+        let second = stream
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"name\":\"b\",\"arguments\":\"{\\\"b\\\":2}\"}}]}}]}\n\n",
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            first.as_slice(),
+            [CanonicalEvent::ToolCallDelta { index: 0, .. }]
+        ));
+        assert!(matches!(
+            second.as_slice(),
+            [CanonicalEvent::ToolCallDelta { index: 1, .. }]
+        ));
+        let continuation = stream
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"arguments\":\"\"}}]}}]}\n\n",
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            continuation.as_slice(),
+            [CanonicalEvent::ToolCallDelta { index: 1, .. }]
+        ));
+    }
 }

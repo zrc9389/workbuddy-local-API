@@ -29,19 +29,29 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
 
 use crate::{
-    control::{ImportAccountItem, check_revision, import_accounts_core, json_err, require_csrf, require_session},
+    control::{
+        ImportAccountItem, check_revision, import_accounts_core, json_err, require_csrf,
+        require_session,
+    },
     state::AppState,
 };
 
 pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
 const MAX_ENTRY_HASH_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PACKAGE_HASH_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PACKAGE_FILES: usize = 4096;
 const MAX_PROXY_BODY_BYTES: usize = 1024 * 1024;
+const MAX_LOCAL_PLUGIN_TARGET_BYTES: usize = 16 * 1024;
+const MAX_LOCAL_PLUGIN_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LOCAL_PLUGIN_HEAD_BYTES: usize = 64 * 1024;
+const MAX_LOCAL_PLUGIN_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_LOCAL_PLUGIN_HEADERS: usize = 128;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CapabilitySpec {
@@ -286,7 +296,9 @@ impl PluginSupervisor {
             let tb = p.host_token.as_bytes();
             if gb.len() == tb.len() && bool::from(gb.ct_eq(tb)) {
                 if required_caps.is_empty()
-                    || required_caps.iter().any(|c| p.granted_capabilities.contains(*c))
+                    || required_caps
+                        .iter()
+                        .any(|c| p.granted_capabilities.contains(*c))
                 {
                     return Some(id.clone());
                 }
@@ -364,14 +376,148 @@ fn sha256_hex(manifest_bytes: &[u8], entry_bytes: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(unix)]
+fn is_hardlinked(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn is_hardlinked(_meta: &fs::Metadata) -> bool {
+    // Windows link-count inspection is still unstable in std.
+    false
+}
+
+fn collect_package_files(
+    current: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(current).map_err(|e| format!("读取插件目录失败: {e}"))? {
+        let entry = entry.map_err(|e| format!("读取插件目录项失败: {e}"))?;
+        entries.push((entry.file_name(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in entries {
+        let name = name
+            .to_str()
+            .ok_or_else(|| "插件包文件名不是 UTF-8".to_string())?;
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            return Err("插件包包含非法文件名".into());
+        }
+        let relative = if prefix.is_empty() {
+            if name == "data" {
+                continue;
+            }
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("读取插件文件元数据失败: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("插件包拒绝符号链接: {relative}"));
+        }
+        if meta.file_type().is_dir() {
+            collect_package_files(&path, &relative, out, total_bytes)?;
+        } else if meta.file_type().is_file() {
+            if out.len() >= MAX_PACKAGE_FILES {
+                return Err("插件包文件数量超过上限".into());
+            }
+            if is_hardlinked(&meta) {
+                return Err(format!("插件包拒绝硬链接文件: {relative}"));
+            }
+            if meta.len() > MAX_ENTRY_HASH_BYTES {
+                return Err(format!("插件包文件超过单文件上限: {relative}"));
+            }
+            *total_bytes = total_bytes
+                .checked_add(meta.len())
+                .ok_or_else(|| "插件包总大小溢出".to_string())?;
+            if *total_bytes > MAX_PACKAGE_HASH_BYTES {
+                return Err("插件包总大小超过 128 MiB 上限".into());
+            }
+            out.push((relative, path));
+        } else {
+            return Err(format!("插件包包含非普通文件: {relative}"));
+        }
+    }
+    Ok(())
+}
+
+/// Hashes every regular file in a plugin package. The original manifest+entry
+/// digest is retained only for packages with exactly those two files so an
+/// existing trust record remains valid; adding or changing any helper/resource
+/// switches to the path-bound v2 digest and invalidates trust.
+fn plugin_package_sha256(
+    pkg_dir: &Path,
+    manifest_bytes: &[u8],
+    entry_rel: &str,
+    entry_bytes: &[u8],
+) -> Result<String, String> {
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    collect_package_files(pkg_dir, "", &mut files, &mut total_bytes)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let normalized_entry = entry_rel
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    let is_legacy_two_file_package = files.len() == 2
+        && files.iter().any(|(rel, _)| rel == "plugin.json")
+        && files.iter().any(|(rel, _)| rel == &normalized_entry);
+    if is_legacy_two_file_package {
+        return Ok(sha256_hex(manifest_bytes, entry_bytes));
+    }
+    let mut h = Sha256::new();
+    h.update(b"workbuddy-plugin-package-v2\0");
+    let mut counted = 0u64;
+    for (relative, path) in files {
+        let owned;
+        let bytes: &[u8] = if relative == "plugin.json" {
+            manifest_bytes
+        } else if relative == normalized_entry {
+            entry_bytes
+        } else {
+            let remaining = MAX_PACKAGE_HASH_BYTES.saturating_sub(counted);
+            owned = read_bounded_bytes(&path, MAX_ENTRY_HASH_BYTES.min(remaining))
+                .map_err(|e| format!("辅助文件 {relative} 读取失败: {e}"))?;
+            &owned
+        };
+        counted = counted
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| "插件包总大小溢出".to_string())?;
+        if counted > MAX_PACKAGE_HASH_BYTES {
+            return Err("插件包总大小超过 128 MiB 上限".into());
+        }
+        h.update((relative.len() as u64).to_be_bytes());
+        h.update(relative.as_bytes());
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn short_sha(s: &str) -> String {
-    if s.len() >= 12 { s[..12].to_string() } else { s.to_string() }
+    if s.len() >= 12 {
+        s[..12].to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 fn random_hex_token(len: usize) -> String {
     const HEX: &[u8] = b"0123456789abcdef";
     let mut rng = rand::rng();
-    (0..len).map(|_| HEX[rng.random_range(0..HEX.len())] as char).collect()
+    (0..len)
+        .map(|_| HEX[rng.random_range(0..HEX.len())] as char)
+        .collect()
 }
 
 fn scan_one_package(dir_name: &str, pkg_dir: &Path) -> Option<ScannedPlugin> {
@@ -439,7 +585,10 @@ fn scan_one_package(dir_name: &str, pkg_dir: &Path) -> Option<ScannedPlugin> {
 
     let mut errors = Vec::new();
     if manifest.manifest_version != PLUGIN_PROTOCOL_VERSION {
-        errors.push(format!("不支持的 manifest_version={}", manifest.manifest_version));
+        errors.push(format!(
+            "不支持的 manifest_version={}",
+            manifest.manifest_version
+        ));
     }
     if manifest.id != dir_name {
         errors.push("清单 id 必须与目录名一致".into());
@@ -477,8 +626,13 @@ fn scan_one_package(dir_name: &str, pkg_dir: &Path) -> Option<ScannedPlugin> {
                 } else {
                     match read_bounded_bytes(&ep, MAX_ENTRY_HASH_BYTES) {
                         Ok(eb) => {
-                            computed_sha = Some(sha256_hex(&manifest_bytes, &eb));
-                            entry_abs = Some(ce);
+                            match plugin_package_sha256(pkg_dir, &manifest_bytes, entry_rel, &eb) {
+                                Ok(sha) => {
+                                    computed_sha = Some(sha);
+                                    entry_abs = Some(ce);
+                                }
+                                Err(re) => errors.push(format!("包指纹计算失败: {re}")),
+                            }
                         }
                         Err(re) => errors.push(format!("entry 读取失败: {re}")),
                     }
@@ -496,7 +650,8 @@ fn scan_one_package(dir_name: &str, pkg_dir: &Path) -> Option<ScannedPlugin> {
         author: manifest.author.trim().chars().take(64).collect(),
         entry: manifest.entry.trim().chars().take(128).collect(),
         args: manifest.args.into_iter().take(16).collect(),
-        mode: if manifest.mode == "on_demand" { "on_demand".into() } else { "daemon".into() },
+        // on_demand 尚未实现；统一对外报告实际运行语义，避免管理台展示虚假的按需模式。
+        mode: "daemon".into(),
         manifest_order: manifest.order,
         declared_capabilities: declared,
         unknown_capabilities: unknown,
@@ -504,7 +659,11 @@ fn scan_one_package(dir_name: &str, pkg_dir: &Path) -> Option<ScannedPlugin> {
         has_control_page: manifest.has_control_page,
         ui_schema: manifest.ui_schema,
         sha256: computed_sha,
-        error: if errors.is_empty() { None } else { Some(errors.join("；")) },
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("；"))
+        },
         package_dir: pkg_dir.to_path_buf(),
         entry_abs,
     })
@@ -527,6 +686,28 @@ fn scan_plugin_dir(data_dir: &Path) -> Vec<ScannedPlugin> {
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+async fn scan_plugin_dir_async(data_dir: &Path) -> Vec<ScannedPlugin> {
+    let root = data_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || scan_plugin_dir(&root))
+        .await
+        .unwrap_or_default()
+}
+
+async fn scan_one_plugin_async(data_dir: &Path, id: &str) -> Option<ScannedPlugin> {
+    if !is_valid_plugin_id(id) {
+        return None;
+    }
+    let id = id.to_string();
+    let root = data_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let pkg_dir = plugin_root_dir(&root).join(&id);
+        scan_one_package(&id, &pkg_dir)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn pick_loopback_port() -> Result<u16, String> {
@@ -559,14 +740,18 @@ fn resolve_public_host(state: &AppState) -> String {
 }
 
 pub async fn start_enabled_plugins(state: &Arc<AppState>) {
-    let scanned = scan_plugin_dir(&state.data_dir);
+    let scanned = scan_plugin_dir_async(&state.data_dir).await;
     let records = state.runtime.read().data.plugin_records.clone();
     for pkg in scanned {
-        let Some(rec) = records.get(&pkg.id) else { continue };
+        let Some(rec) = records.get(&pkg.id) else {
+            continue;
+        };
         if !rec.enabled || pkg.error.is_some() {
             continue;
         }
-        let Some(cur_sha) = pkg.sha256.as_deref() else { continue };
+        let Some(cur_sha) = pkg.sha256.as_deref() else {
+            continue;
+        };
         if rec.trusted_sha256.as_deref() != Some(cur_sha) {
             continue;
         }
@@ -607,11 +792,17 @@ async fn spawn_plugin_process(
         .current_dir(&pkg.package_dir)
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
+        .env(
+            "HOME",
+            std::env::var("HOME").unwrap_or_else(|_| "/root".into()),
+        )
         .env("WB_PLUGIN_ID", &pkg.id)
         .env("WB_PLUGIN_DATA_DIR", &plugin_data)
         .env("WB_PLUGIN_LISTEN", format!("127.0.0.1:{port}"))
-        .env("WB_HOST_API", format!("http://127.0.0.1:{host_port}/internal/plugin-host/v1"))
+        .env(
+            "WB_HOST_API",
+            format!("http://127.0.0.1:{host_port}/internal/plugin-host/v1"),
+        )
         .env("WB_HOST_TOKEN", &host_token)
         .env("WB_PUBLIC_HOST", resolve_public_host(state))
         .stdin(Stdio::null())
@@ -654,6 +845,381 @@ async fn spawn_plugin_process(
     Ok(())
 }
 
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_plugin_uri_part(raw: &str, query: bool) -> Result<Vec<u8>, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let raw_byte = bytes[i];
+        if !raw_byte.is_ascii_graphic()
+            || matches!(raw_byte, b'\\' | b'#')
+            || (!query && raw_byte == b'?')
+        {
+            return Err("invalid plugin target character");
+        }
+        let (byte, encoded) = if raw_byte == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid plugin target escape");
+            }
+            let Some(high) = hex_value(bytes[i + 1]) else {
+                return Err("invalid plugin target escape");
+            };
+            let Some(low) = hex_value(bytes[i + 2]) else {
+                return Err("invalid plugin target escape");
+            };
+            i += 3;
+            ((high << 4) | low, true)
+        } else {
+            i += 1;
+            (raw_byte, false)
+        };
+        if byte < 0x20
+            || byte == 0x7f
+            || matches!(byte, b'\\' | b'#')
+            || (!query && byte == b'?')
+            || (encoded && !query && byte == b'/')
+        {
+            return Err("forbidden decoded plugin target byte");
+        }
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Validates the exact bytes that will be formatted into the loopback HTTP request line.
+fn validate_local_plugin_target(target: &str) -> Result<(), &'static str> {
+    if target.is_empty()
+        || target.len() > MAX_LOCAL_PLUGIN_TARGET_BYTES
+        || !target.starts_with('/')
+        || target.starts_with("//")
+    {
+        return Err("invalid plugin target");
+    }
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    };
+    let decoded = decode_plugin_uri_part(raw_path, false)?;
+    if std::str::from_utf8(&decoded).is_err() {
+        return Err("plugin path is not valid UTF-8 after decoding");
+    }
+    if decoded.windows(2).any(|pair| pair == b"//") {
+        return Err("ambiguous plugin path separator");
+    }
+    for segment in decoded.split(|byte| *byte == b'/') {
+        if segment == b"." || segment == b".." {
+            return Err("plugin dot path segment rejected");
+        }
+    }
+    if let Some(query) = raw_query {
+        decode_plugin_uri_part(query, true)?;
+    }
+    Ok(())
+}
+
+fn validate_local_plugin_request(
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+) -> Result<(), &'static str> {
+    if !is_http_token(method) {
+        return Err("invalid plugin request method");
+    }
+    validate_local_plugin_target(target)?;
+    for (name, value) in headers {
+        if !is_http_token(name) || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err("invalid plugin forwarding header");
+        }
+    }
+    Ok(())
+}
+
+/// Extracts the plugin id and still-encoded tail from the original wire path. The decoded
+/// Axum wildcard must never be serialized back into an HTTP request line.
+fn public_plugin_path_parts(raw_path: &str) -> Option<(&str, &str)> {
+    let rest = raw_path.strip_prefix("/plugins/")?;
+    let (id, tail) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    Some((id, tail))
+}
+
+/// Bounded line reader for local plugin responses. Returns `None` only when
+/// EOF occurs before any byte of a new line.
+async fn read_local_http_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut out = Vec::with_capacity(128);
+    loop {
+        let (take, done) = {
+            let available = reader
+                .fill_buf()
+                .await
+                .map_err(|_| "读取插件响应失败".to_string())?;
+            if available.is_empty() {
+                if out.is_empty() {
+                    return Ok(None);
+                }
+                return Err("插件响应头或分块行不完整".into());
+            }
+            if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+                let take = pos + 1;
+                if out.len().saturating_add(take) > max_len {
+                    return Err("插件响应行超过上限".into());
+                }
+                out.extend_from_slice(&available[..take]);
+                (take, true)
+            } else {
+                let take = available.len();
+                if out.len().saturating_add(take) > max_len {
+                    return Err("插件响应行超过上限".into());
+                }
+                out.extend_from_slice(available);
+                (take, false)
+            }
+        };
+        reader.consume(take);
+        if done {
+            return Ok(Some(out));
+        }
+    }
+}
+
+async fn read_local_plugin_chunked_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let line = read_local_http_line(reader, 1024)
+            .await?
+            .ok_or_else(|| "插件分块长度缺失".to_string())?;
+        let line = line
+            .strip_suffix(b"\r\n")
+            .ok_or_else(|| "插件分块长度行缺少 CRLF".to_string())?;
+        let size_text = line.split(|b| *b == b';').next().unwrap_or_default();
+        let size_text = std::str::from_utf8(size_text)
+            .map(str::trim)
+            .map_err(|_| "插件分块长度非法".to_string())?;
+        if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("插件分块长度非法".into());
+        }
+        let size =
+            usize::from_str_radix(size_text, 16).map_err(|_| "插件分块长度非法".to_string())?;
+        if size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let line = read_local_http_line(reader, MAX_LOCAL_PLUGIN_HEADER_LINE_BYTES)
+                    .await?
+                    .ok_or_else(|| "插件分块 trailer 缺失".to_string())?;
+                if line == b"\r\n" {
+                    return Ok(out);
+                }
+                trailer_bytes = trailer_bytes.saturating_add(line.len());
+                if trailer_bytes > MAX_LOCAL_PLUGIN_HEAD_BYTES {
+                    return Err("插件分块 trailer 超过上限".into());
+                }
+                let Some(text) = line.strip_suffix(b"\r\n") else {
+                    return Err("插件分块 trailer 缺少 CRLF".into());
+                };
+                let Ok(text) = std::str::from_utf8(text) else {
+                    return Err("插件分块 trailer 非法".into());
+                };
+                let Some((name, value)) = text.split_once(':') else {
+                    return Err("插件分块 trailer 非法".into());
+                };
+                if !is_http_token(name) || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err("插件分块 trailer 非法".into());
+                }
+            }
+        }
+        let next_len = out
+            .len()
+            .checked_add(size)
+            .ok_or_else(|| "插件分块长度溢出".to_string())?;
+        if next_len > max_bytes {
+            return Err("插件响应超过 16 MiB 上限".into());
+        }
+        let start = out.len();
+        out.resize(next_len, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .await
+            .map_err(|_| "插件分块正文截断".to_string())?;
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .await
+            .map_err(|_| "插件分块结尾截断".to_string())?;
+        if crlf != *b"\r\n" {
+            return Err("插件分块结尾不是 CRLF".into());
+        }
+    }
+}
+
+async fn read_local_plugin_response<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    reader: &mut R,
+    request_method: &str,
+) -> Result<(u16, String, Vec<u8>), String> {
+    let status_line = read_local_http_line(reader, MAX_LOCAL_PLUGIN_HEADER_LINE_BYTES)
+        .await?
+        .ok_or_else(|| "插件返回空 HTTP 响应".to_string())?;
+    let status_line = status_line
+        .strip_suffix(b"\r\n")
+        .ok_or_else(|| "插件状态行缺少 CRLF".to_string())?;
+    let status_line =
+        std::str::from_utf8(status_line).map_err(|_| "插件状态行不是 UTF-8".to_string())?;
+    let mut fields = status_line.split_ascii_whitespace();
+    let version = fields.next().unwrap_or_default();
+    let code = fields.next().unwrap_or_default();
+    if (version != "HTTP/1.1" && version != "HTTP/1.0")
+        || code.len() != 3
+        || !code.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("插件返回非法 HTTP 状态行".into());
+    }
+    let status = code
+        .parse::<u16>()
+        .ok()
+        .filter(|status| (200..=599).contains(status))
+        .ok_or_else(|| "插件返回非最终 HTTP 状态".to_string())?;
+
+    let mut chunked = false;
+    let mut content_len = None;
+    let mut ctype = "application/json".to_string();
+    let mut total_bytes = status_line.len();
+    let mut header_count = 0usize;
+    loop {
+        let line = read_local_http_line(reader, MAX_LOCAL_PLUGIN_HEADER_LINE_BYTES)
+            .await?
+            .ok_or_else(|| "插件响应头不完整".to_string())?;
+        total_bytes = total_bytes.saturating_add(line.len());
+        if total_bytes > MAX_LOCAL_PLUGIN_HEAD_BYTES {
+            return Err("插件响应头超过上限".into());
+        }
+        if line == b"\r\n" {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_LOCAL_PLUGIN_HEADERS {
+            return Err("插件响应头数量超过上限".into());
+        }
+        let Some(line) = line.strip_suffix(b"\r\n") else {
+            return Err("插件响应头缺少 CRLF".into());
+        };
+        let Ok(line) = std::str::from_utf8(line) else {
+            return Err("插件响应头非法".into());
+        };
+        let Some((name, value)) = line.split_once(':') else {
+            return Err("插件响应头非法".into());
+        };
+        if !is_http_token(name) {
+            return Err("插件响应头名称非法".into());
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err("插件响应头值非法".into());
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "transfer-encoding" => {
+                if !value.eq_ignore_ascii_case("chunked") || chunked {
+                    return Err("插件使用了不支持的 Transfer-Encoding".into());
+                }
+                chunked = true;
+            }
+            "content-length" => {
+                let parsed = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|_| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| "插件 Content-Length 非法".to_string())?;
+                if content_len.is_some_and(|previous| previous != parsed) {
+                    return Err("插件 Content-Length 冲突".into());
+                }
+                content_len = Some(parsed);
+            }
+            "content-type"
+                if !value.is_empty()
+                    && value.len() <= 256
+                    && value
+                        .bytes()
+                        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)) =>
+            {
+                ctype = value.to_string();
+            }
+            _ => {}
+        }
+    }
+    if chunked && content_len.is_some() {
+        return Err("插件响应分帧冲突".into());
+    }
+
+    let max_bytes = MAX_LOCAL_PLUGIN_RESPONSE_BYTES as usize;
+    let no_body = request_method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 205 | 304);
+    let body = if no_body {
+        Vec::new()
+    } else if chunked {
+        read_local_plugin_chunked_body(reader, max_bytes).await?
+    } else if let Some(len) = content_len {
+        if len > max_bytes {
+            return Err("插件响应超过 16 MiB 上限".into());
+        }
+        let mut body = vec![0u8; len];
+        reader
+            .read_exact(&mut body)
+            .await
+            .map_err(|_| "插件响应正文截断".to_string())?;
+        body
+    } else {
+        let mut body = Vec::new();
+        reader
+            .take(MAX_LOCAL_PLUGIN_RESPONSE_BYTES.saturating_add(1))
+            .read_to_end(&mut body)
+            .await
+            .map_err(|_| "读取插件响应正文失败".to_string())?;
+        if body.len() as u64 > MAX_LOCAL_PLUGIN_RESPONSE_BYTES {
+            return Err("插件响应超过 16 MiB 上限".into());
+        }
+        body
+    };
+    Ok((status, ctype, body))
+}
+
 /// 轻量回环 HTTP/1.1 代理客户端（零额外依赖）。
 async fn call_local_plugin(
     port: u16,
@@ -663,6 +1229,7 @@ async fn call_local_plugin(
     body: &[u8],
     timeout_secs: u64,
 ) -> Result<(u16, String, Vec<u8>), String> {
+    validate_local_plugin_request(method, path_and_query, headers_in).map_err(str::to_string)?;
     tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         let mut s = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -675,35 +1242,42 @@ async fn call_local_plugin(
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
-        s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+        s.write_all(req.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
         if !body.is_empty() {
             s.write_all(body).await.map_err(|e| e.to_string())?;
         }
-        let mut resp = Vec::with_capacity(4096);
-        s.read_to_end(&mut resp).await.map_err(|e| e.to_string())?;
-        let pos = resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "插件返回非法 HTTP 响应".to_string())?;
-        let hdr = std::str::from_utf8(&resp[..pos]).map_err(|_| "响应头非 UTF-8")?;
-        let mut lines = hdr.split("\r\n");
-        let status = lines
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse::<u16>().ok())
-            .unwrap_or(502);
-        let mut ctype = "application/json".to_string();
-        for ln in lines {
-            if let Some((k, v)) = ln.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-type") {
-                    ctype = v.trim().to_string();
-                }
-            }
-        }
-        Ok((status, ctype, resp[pos + 4..].to_vec()))
+        let mut reader = BufReader::new(s);
+        read_local_plugin_response(&mut reader, method).await
     })
     .await
     .map_err(|_| "插件响应超时".to_string())?
+}
+
+fn normalize_plugin_ui_tones(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields.iter_mut() {
+                if matches!(key.as_str(), "tone" | "badge_tone")
+                    && let Some(raw) = field.as_str()
+                {
+                    let normalized = crate::state::normalize_log_tone(raw);
+                    if normalized != raw {
+                        *field = Value::String(normalized.to_string());
+                    }
+                } else {
+                    normalize_plugin_ui_tones(field);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_plugin_ui_tones(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn compose_plugin_views(
@@ -717,11 +1291,16 @@ fn compose_plugin_views(
         seen.insert(pkg.id.clone());
         let rec = records.get(&pkg.id);
         let cur_sha = pkg.sha256.clone().unwrap_or_default();
-        let trusted_sha = rec.and_then(|r| r.trusted_sha256.clone()).unwrap_or_default();
+        let trusted_sha = rec
+            .and_then(|r| r.trusted_sha256.clone())
+            .unwrap_or_default();
         let has_trust = !trusted_sha.is_empty();
         let fingerprint_changed = has_trust && !cur_sha.is_empty() && trusted_sha != cur_sha;
         let trusted = has_trust && !cur_sha.is_empty() && trusted_sha == cur_sha;
-        let enabled = pkg.error.is_none() && trusted && rec.is_some_and(|r| r.enabled) && !fingerprint_changed;
+        let enabled = pkg.error.is_none()
+            && trusted
+            && rec.is_some_and(|r| r.enabled)
+            && !fingerprint_changed;
         let running = enabled && state.plugins.is_running(&pkg.id);
         let granted: Vec<String> = rec
             .map(|r| {
@@ -773,12 +1352,16 @@ fn compose_plugin_views(
             error: pkg.error.clone(),
         });
     }
-    out.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)).then_with(|| a.id.cmp(&b.id)));
+    out.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     out
 }
 
-pub fn build_plugins_payload(state: &AppState) -> Value {
-    let scanned = scan_plugin_dir(&state.data_dir);
+fn build_plugins_payload_from_scan(state: &AppState, scanned: Vec<ScannedPlugin>) -> Value {
     let (rev, records) = {
         let rt = state.runtime.read();
         (rt.data.plugins_revision, rt.data.plugin_records.clone())
@@ -805,24 +1388,31 @@ pub fn build_plugins_payload(state: &AppState) -> Value {
     })
 }
 
+pub async fn build_plugins_payload(state: &AppState) -> Value {
+    let scanned = scan_plugin_dir_async(&state.data_dir).await;
+    build_plugins_payload_from_scan(state, scanned)
+}
+
 pub async fn get_plugins(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_session(&state, &headers) {
         return e;
     }
-    Json(build_plugins_payload(&state)).into_response()
+    Json(build_plugins_payload(&state).await).into_response()
 }
 
 pub async fn rescan_plugins(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
-    let scanned = scan_plugin_dir(&state.data_dir);
+    let scanned = scan_plugin_dir_async(&state.data_dir).await;
     let mut changed = false;
     let mut revoked = Vec::new();
     {
         let mut rt = state.runtime.write();
         for pkg in &scanned {
-            let Some(cur_sha) = pkg.sha256.as_deref() else { continue };
+            let Some(cur_sha) = pkg.sha256.as_deref() else {
+                continue;
+            };
             if let Some(rec) = rt.data.plugin_records.get_mut(&pkg.id) {
                 if let Some(old_sha) = rec.trusted_sha256.as_deref() {
                     if old_sha != cur_sha && rec.enabled {
@@ -852,7 +1442,7 @@ pub async fn rescan_plugins(State(state): State<Arc<AppState>>, headers: HeaderM
     if changed {
         let _ = state.persist_runtime();
     }
-    Json(build_plugins_payload(&state)).into_response()
+    Json(build_plugins_payload_from_scan(&state, scanned)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -877,10 +1467,11 @@ pub async fn trust_plugin(
     if !is_valid_plugin_id(&id) {
         return json_err(StatusCode::BAD_REQUEST, "插件 ID 非法");
     }
-    let Some(pkg) = scan_plugin_dir(&state.data_dir).into_iter().find(|p| p.id == id) else {
+    let scanned = scan_plugin_dir_async(&state.data_dir).await;
+    let Some(pkg) = scanned.iter().find(|p| p.id == id).cloned() else {
         return json_err(StatusCode::NOT_FOUND, "未找到该插件");
     };
-    if let Some(err) = pkg.error {
+    if let Some(err) = pkg.error.as_ref() {
         return json_err(StatusCode::BAD_REQUEST, format!("插件校验失败: {err}"));
     }
     let Some(cur_sha) = pkg.sha256.clone() else {
@@ -891,7 +1482,9 @@ pub async fn trust_plugin(
             let mut set = BTreeSet::new();
             for c in list {
                 let t = c.trim();
-                if t.is_empty() { continue; }
+                if t.is_empty() {
+                    continue;
+                }
                 if !is_known_capability(t) || !pkg.declared_capabilities.contains(&t.to_string()) {
                     return json_err(StatusCode::BAD_REQUEST, format!("非法或未声明的能力: {t}"));
                 }
@@ -902,13 +1495,18 @@ pub async fn trust_plugin(
         None => pkg.declared_capabilities.iter().cloned().collect(),
     };
     let enable = req.enable.unwrap_or(true);
-    let latest = build_plugins_payload(&state);
+    let latest = build_plugins_payload_from_scan(&state, scanned.clone());
     {
         let mut rt = state.runtime.write();
         if let Err(c) = check_revision(req.expected_revision, rt.data.plugins_revision, latest) {
             return c;
         }
-        let order = rt.data.plugin_records.get(&id).map(|r| r.order).unwrap_or(pkg.manifest_order);
+        let order = rt
+            .data
+            .plugin_records
+            .get(&id)
+            .map(|r| r.order)
+            .unwrap_or(pkg.manifest_order);
         rt.data.plugin_records.insert(
             id.clone(),
             PluginTrustRecord {
@@ -930,7 +1528,7 @@ pub async fn trust_plugin(
     } else {
         state.plugins.stop(&id);
     }
-    Json(build_plugins_payload(&state)).into_response()
+    Json(build_plugins_payload_from_scan(&state, scanned)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -955,8 +1553,9 @@ pub async fn update_plugin(
     if !is_valid_plugin_id(&id) {
         return json_err(StatusCode::BAD_REQUEST, "插件 ID 非法");
     }
-    let pkg_opt = scan_plugin_dir(&state.data_dir).into_iter().find(|p| p.id == id);
-    let latest = build_plugins_payload(&state);
+    let scanned = scan_plugin_dir_async(&state.data_dir).await;
+    let pkg_opt = scanned.iter().find(|p| p.id == id).cloned();
+    let latest = build_plugins_payload_from_scan(&state, scanned.clone());
     let (start_pkg, granted_opt) = {
         let mut rt = state.runtime.write();
         if let Err(c) = check_revision(req.expected_revision, rt.data.plugins_revision, latest) {
@@ -971,12 +1570,18 @@ pub async fn update_plugin(
             return json_err(StatusCode::FORBIDDEN, "插件尚未核准信任指纹");
         };
         if req.enabled == Some(true)
-            && (pkg.error.is_some() || cur_sha.is_empty() || rec.trusted_sha256.as_deref() != Some(cur_sha.as_str()))
+            && (pkg.error.is_some()
+                || cur_sha.is_empty()
+                || rec.trusted_sha256.as_deref() != Some(cur_sha.as_str()))
         {
             return json_err(StatusCode::FORBIDDEN, "插件尚未信任或指纹已变更");
         }
-        if let Some(en) = req.enabled { rec.enabled = en; }
-        if let Some(ord) = req.order { rec.order = ord.clamp(-999, 999); }
+        if let Some(en) = req.enabled {
+            rec.enabled = en;
+        }
+        if let Some(ord) = req.order {
+            rec.order = ord.clamp(-999, 999);
+        }
         rec.updated_at = Utc::now();
         let g: BTreeSet<String> = rec
             .granted_capabilities
@@ -996,7 +1601,7 @@ pub async fn update_plugin(
     } else if req.enabled == Some(false) {
         state.plugins.stop(&id);
     }
-    Json(build_plugins_payload(&state)).into_response()
+    Json(build_plugins_payload_from_scan(&state, scanned)).into_response()
 }
 
 pub async fn delete_plugin_record(
@@ -1011,13 +1616,15 @@ pub async fn delete_plugin_record(
     let removed = {
         let mut rt = state.runtime.write();
         let r = rt.data.plugin_records.remove(&id).is_some();
-        if r { rt.data.plugins_revision += 1; }
+        if r {
+            rt.data.plugins_revision += 1;
+        }
         r
     };
     if removed {
         let _ = state.persist_runtime();
     }
-    Json(build_plugins_payload(&state)).into_response()
+    Json(build_plugins_payload(&state).await).into_response()
 }
 
 pub async fn get_plugin_ui(
@@ -1028,17 +1635,20 @@ pub async fn get_plugin_ui(
     if let Err(e) = require_session(&state, &headers) {
         return e;
     }
-    let Some(pkg) = scan_plugin_dir(&state.data_dir).into_iter().find(|p| p.id == id) else {
+    let Some(pkg) = scan_one_plugin_async(&state.data_dir, &id).await else {
         return json_err(StatusCode::NOT_FOUND, "插件不存在");
     };
     if let Some(port) = state.plugins.endpoint_for(&id) {
         if let Ok((200, _, bytes)) = call_local_plugin(port, "GET", "/ui", &[], &[], 6).await {
-            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+            if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
+                normalize_plugin_ui_tones(&mut v);
                 return Json(json!({ "id": id, "running": true, "ui_schema": v })).into_response();
             }
         }
     }
-    Json(json!({ "id": id, "running": false, "ui_schema": pkg.ui_schema })).into_response()
+    let mut schema = pkg.ui_schema.unwrap_or(Value::Null);
+    normalize_plugin_ui_tones(&mut schema);
+    Json(json!({ "id": id, "running": false, "ui_schema": schema })).into_response()
 }
 
 pub async fn invoke_plugin_action(
@@ -1069,16 +1679,13 @@ pub async fn invoke_plugin_action(
 /// 公网受限接收口转发：`/plugins/{id}/{*tail}`（须启用且已授权 `public_route`）。
 pub async fn proxy_public_plugin_route(
     State(state): State<Arc<AppState>>,
-    AxumPath(path): AxumPath<String>,
     method: Method,
     uri: OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let trimmed = path.trim_start_matches('/');
-    let (id, tail) = match trimmed.split_once('/') {
-        Some((a, b)) => (a, format!("/{b}")),
-        None => (trimmed, "/".to_string()),
+    let Some((id, tail)) = public_plugin_path_parts(uri.path()) else {
+        return json_err(StatusCode::NOT_FOUND, "not found");
     };
     if !is_valid_plugin_id(id) {
         return json_err(StatusCode::NOT_FOUND, "not found");
@@ -1103,6 +1710,9 @@ pub async fn proxy_public_plugin_route(
         Some(q) => format!("/public{tail}?{q}"),
         None => format!("/public{tail}"),
     };
+    if validate_local_plugin_target(&pq).is_err() {
+        return json_err(StatusCode::BAD_REQUEST, "invalid plugin path");
+    }
     let mut fwd = Vec::new();
     for k in ["x-upload-token", "content-type", "x-signature"] {
         if let Some(v) = headers.get(k).and_then(|x| x.to_str().ok()) {
@@ -1124,16 +1734,18 @@ pub async fn proxy_public_plugin_route(
 // 受控宿主内部回调接口（仅限 127.0.0.1 + 每插件随机 Token + 能力白名单）
 // =========================================================================
 
+fn is_loopback_plugin_peer(peer: Option<&ConnectInfo<SocketAddr>>) -> bool {
+    peer.is_some_and(|p| p.0.ip().is_loopback())
+}
+
 fn require_plugin_host_auth(
     state: &AppState,
     headers: &HeaderMap,
     peer: Option<&ConnectInfo<SocketAddr>>,
     required_caps: &[&str],
 ) -> Result<String, Response> {
-    if let Some(p) = peer {
-        if !p.0.ip().is_loopback() {
-            return Err(json_err(StatusCode::FORBIDDEN, "loopback only"));
-        }
+    if !is_loopback_plugin_peer(peer) {
+        return Err(json_err(StatusCode::FORBIDDEN, "loopback only"));
     }
     if headers.contains_key("x-forwarded-for")
         || headers.contains_key("x-real-ip")
@@ -1147,7 +1759,10 @@ fn require_plugin_host_auth(
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
     if auth.is_empty() {
-        return Err(json_err(StatusCode::UNAUTHORIZED, "missing plugin host token"));
+        return Err(json_err(
+            StatusCode::UNAUTHORIZED,
+            "missing plugin host token",
+        ));
     }
     state
         .plugins
@@ -1248,16 +1863,31 @@ pub async fn host_create_temp_proxy(
             .filter(|s| !s.trim().is_empty());
         let uri = nid
             .as_deref()
-            .and_then(|id| rt.data.nodes.iter().find(|n| n.id == id).map(|n| n.uri.clone()))
+            .and_then(|id| {
+                rt.data
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.uri.clone())
+            })
             .filter(|u| !u.trim().is_empty())
-            .or_else(|| acc.and_then(|a| a.proxy_url.clone()).filter(|u| !u.trim().is_empty()));
+            .or_else(|| {
+                acc.and_then(|a| a.proxy_url.clone())
+                    .filter(|u| !u.trim().is_empty())
+            });
         (nid, uri)
     };
     let Some(nid) = node_id else {
-        return json_err(StatusCode::BAD_REQUEST, "该账号未绑定任何代理节点，拒绝回退直连 VPS");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "该账号未绑定任何代理节点，拒绝回退直连 VPS",
+        );
     };
     let Some(nuri) = node_uri.filter(|u| wb_proxy_core::is_supported_proxy_uri(u)) else {
-        return json_err(StatusCode::BAD_REQUEST, "该账号绑定节点缺少可用代理协议 URI，无法创建临时代理");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "该账号绑定节点缺少可用代理协议 URI，无法创建临时代理",
+        );
     };
     let host = resolve_public_host(&state);
     match state
@@ -1330,13 +1960,23 @@ pub async fn host_push_log(
         Ok(id) => id,
         Err(e) => return e,
     };
-    let tone = req.tone.as_deref().unwrap_or("s0");
-    let status = req.status.as_deref().unwrap_or("完成");
+    let tone = crate::state::normalize_log_tone(req.tone.as_deref().unwrap_or("s0"));
+    let status: String = req
+        .status
+        .as_deref()
+        .unwrap_or("完成")
+        .trim()
+        .chars()
+        .take(32)
+        .collect();
     let detail = req.detail.as_deref().unwrap_or("");
     state.runtime.write().push_log(
         "系统",
-        format!("[插件:{pid}] {}", req.msg.chars().take(160).collect::<String>()),
-        status,
+        format!(
+            "[插件:{pid}] {}",
+            req.msg.chars().take(160).collect::<String>()
+        ),
+        &status,
         tone,
         detail.chars().take(400).collect::<String>(),
         vec![("插件".into(), pid)],
@@ -1362,7 +2002,7 @@ pub(crate) async fn host_report_net_bytes(
         &state,
         &headers,
         peer.as_ref().map(|Extension(c)| c),
-        &[],
+        &["diagnostics:read"],
     ) {
         return e;
     }
@@ -1388,5 +2028,285 @@ mod tests {
         assert!(!is_valid_plugin_id("../x"));
         assert!(!is_valid_plugin_id("BadName"));
         assert!(!is_valid_plugin_id(""));
+    }
+
+    #[test]
+    fn public_plugin_target_rejects_request_line_and_path_injection() {
+        for hostile in [
+            "/public/\r\nX-Injected: yes",
+            "/public/%0d%0aX-Injected:%20yes",
+            "/public/%0aHTTP/1.1",
+            "/public/%00",
+            "/public/../action",
+            "/public/%2e%2e/action",
+            "/public/%2E%2E/action",
+            "/public/..%2faction",
+            "/public/x%2fy",
+            "/public/x%5cy",
+            "/public/x%c0%afy",
+            "/public/x\\y",
+            "/public/x y",
+            "/public//action",
+            "/public/x?q=bad\r\nHeader: yes",
+            "/public/x?q=%0d%0aHeader:yes",
+        ] {
+            assert!(validate_local_plugin_target(hostile).is_err(), "{hostile}");
+        }
+    }
+
+    #[test]
+    fn public_plugin_target_accepts_normal_encoded_paths_and_queries() {
+        for valid in [
+            "/public",
+            "/public/",
+            "/public/webhook",
+            "/public/files/a%20b.txt",
+            "/public/%E4%B8%AD%E6%96%87/file-name.json",
+            "/public/a%2Eb/file-name.json",
+            "/public/webhook?token=a%2Fb&q=hello%20world",
+        ] {
+            assert!(validate_local_plugin_target(valid).is_ok(), "{valid}");
+        }
+        assert_eq!(
+            public_plugin_path_parts("/plugins/demo/hook/x%20y"),
+            Some(("demo", "/hook/x%20y"))
+        );
+        assert_eq!(
+            public_plugin_path_parts("/plugins/demo"),
+            Some(("demo", "/"))
+        );
+    }
+
+    #[test]
+    fn local_plugin_request_validation_checks_method_and_headers() {
+        assert!(validate_local_plugin_request("POST", "/action", &[]).is_ok());
+        assert!(validate_local_plugin_request("BAD METHOD", "/action", &[]).is_err());
+        assert!(validate_local_plugin_request("GET", "action", &[]).is_err());
+        let injected = vec![("X-Test".to_string(), "ok\r\nX-Other: no".to_string())];
+        assert!(validate_local_plugin_request("GET", "/action", &injected).is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_public_target_is_rejected_before_local_connect() {
+        let error = call_local_plugin(1, "GET", "/public/%0d%0aX: y", &[], &[], 1)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("forbidden decoded plugin target byte"),
+            "{error}"
+        );
+    }
+
+    async fn inspect_original_uri(OriginalUri(uri): OriginalUri) -> String {
+        uri.path().to_string()
+    }
+
+    #[tokio::test]
+    async fn axum_original_uri_preserves_wire_encoding_for_public_plugin_paths() {
+        use tower::ServiceExt;
+        let app =
+            axum::Router::new().route("/plugins/{*path}", axum::routing::any(inspect_original_uri));
+        let request = axum::http::Request::builder()
+            .uri("/plugins/demo/x%0d%0aX-Injected:%20yes?q=a%20b")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"/plugins/demo/x%0d%0aX-Injected:%20yes");
+    }
+
+    #[test]
+    fn plugin_ui_schema_tones_are_whitelisted_recursively() {
+        let mut schema = json!({
+            "sections": [{
+                "tone": "s1\" onclick=\"alert(1)",
+                "badge_tone": "s2",
+                "items": [{"tone": "custom"}]
+            }]
+        });
+        normalize_plugin_ui_tones(&mut schema);
+        assert_eq!(schema["sections"][0]["tone"], "s4");
+        assert_eq!(schema["sections"][0]["badge_tone"], "s2");
+        assert_eq!(schema["sections"][0]["items"][0]["tone"], "s4");
+    }
+
+    #[test]
+    fn plugin_host_auth_requires_explicit_loopback_peer() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 23456));
+        let remote = SocketAddr::from(([192, 0, 2, 10], 23456));
+        let loopback = ConnectInfo(addr);
+        let remote = ConnectInfo(remote);
+        assert!(!is_loopback_plugin_peer(None));
+        assert!(is_loopback_plugin_peer(Some(&loopback)));
+        assert!(!is_loopback_plugin_peer(Some(&remote)));
+    }
+
+    async fn serve_local_plugin_response(
+        response: &'static [u8],
+        hold_for: Option<Duration>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(response).await;
+            if let Some(delay) = hold_for {
+                tokio::time::sleep(delay).await;
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn local_plugin_request_uses_http_crlf_framing() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0u8; 128];
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.ends_with(b"\r\n\r\nabc") {
+                    break;
+                }
+            }
+            let _ = tx.send(request);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let headers = vec![("X-Test".to_string(), "ok".to_string())];
+        let (status, _, body) =
+            call_local_plugin(port, "POST", "/action?q=x%20y", &headers, b"abc", 2)
+                .await
+                .unwrap();
+        assert_eq!((status, body.as_slice()), (200, b"".as_slice()));
+        let request = rx.await.unwrap();
+        let expected = format!(
+            "POST /action?q=x%20y HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 3\r\nX-Test: ok\r\n\r\nabc"
+        );
+        assert_eq!(String::from_utf8_lossy(&request), expected);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_plugin_http_framing_is_bounded_and_correct() {
+        let chunked = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let (port, server) = serve_local_plugin_response(chunked, None).await;
+        let (status, ctype, body) = call_local_plugin(port, "GET", "/ui", &[], &[], 2)
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(status, 200);
+        assert_eq!(ctype, "application/json");
+        assert_eq!(body, b"{\"a\":1}");
+
+        let content_length =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello";
+        let (port, server) =
+            serve_local_plugin_response(content_length, Some(Duration::from_secs(5))).await;
+        let response = tokio::time::timeout(
+            Duration::from_millis(500),
+            call_local_plugin(port, "GET", "/ui", &[], &[], 2),
+        )
+        .await
+        .expect("Content-Length response must not wait for connection close")
+        .unwrap();
+        server.abort();
+        assert_eq!(response.0, 200);
+        assert_eq!(response.1, "text/plain");
+        assert_eq!(response.2, b"hello");
+
+        let ambiguous =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n";
+        let (port, server) = serve_local_plugin_response(ambiguous, None).await;
+        let error = call_local_plugin(port, "GET", "/ui", &[], &[], 2)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(error.contains("分帧冲突"), "{error}");
+
+        let oversized = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1000001\r\n";
+        let (port, server) = serve_local_plugin_response(oversized, None).await;
+        let error = call_local_plugin(port, "GET", "/ui", &[], &[], 2)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(error.contains("16 MiB"), "{error}");
+    }
+
+    #[test]
+    fn package_fingerprint_covers_auxiliary_files_and_keeps_legacy_hash() {
+        let dir = std::env::temp_dir().join(format!("wb-plugin-package-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = br#"{"manifest_version":1,"id":"demo","name":"Demo","version":"1.0.0","entry":"main.py","capabilities":[]}"#;
+        let entry = b"print('plugin')\n";
+        fs::write(dir.join("plugin.json"), manifest).unwrap();
+        fs::write(dir.join("main.py"), entry).unwrap();
+
+        let legacy = scan_one_package("demo", &dir).unwrap();
+        assert!(legacy.error.is_none(), "{:?}", legacy.error);
+        assert_eq!(
+            legacy.sha256.as_deref(),
+            Some(sha256_hex(manifest, entry).as_str())
+        );
+
+        // Runtime plugin data directory must not affect package trust digest.
+        fs::create_dir_all(dir.join("data/vault")).unwrap();
+        fs::write(dir.join("data/config.json"), b"{\"v\":1}").unwrap();
+        fs::write(dir.join("data/vault/cred.json"), b"{\"k\":\"v\"}").unwrap();
+        let with_runtime_data = scan_one_package("demo", &dir).unwrap();
+        assert!(
+            with_runtime_data.error.is_none(),
+            "{:?}",
+            with_runtime_data.error
+        );
+        assert_eq!(
+            with_runtime_data.sha256.as_deref(),
+            Some(sha256_hex(manifest, entry).as_str())
+        );
+
+        fs::write(dir.join("helper.py"), b"VALUE = 1\n").unwrap();
+        let with_helper = scan_one_package("demo", &dir).unwrap();
+        assert!(with_helper.error.is_none(), "{:?}", with_helper.error);
+        let first_sha = with_helper.sha256.unwrap();
+        assert_ne!(first_sha, sha256_hex(manifest, entry));
+
+        fs::write(dir.join("helper.py"), b"VALUE = 2\n").unwrap();
+        let changed_helper = scan_one_package("demo", &dir).unwrap();
+        assert!(changed_helper.error.is_none(), "{:?}", changed_helper.error);
+        assert_ne!(changed_helper.sha256.as_deref(), Some(first_sha.as_str()));
+
+        #[cfg(unix)]
+        {
+            let outside =
+                std::env::temp_dir().join(format!("wb-plugin-outside-{}", uuid::Uuid::new_v4()));
+            fs::write(&outside, b"outside").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("linked-secret")).unwrap();
+            let rejected = scan_one_package("demo", &dir).unwrap();
+            assert!(rejected.sha256.is_none());
+            assert!(
+                rejected
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("符号链接"))
+            );
+            let _ = fs::remove_file(outside);
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
