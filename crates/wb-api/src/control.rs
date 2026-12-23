@@ -5144,12 +5144,12 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
         {
             "ver": "V4.0.0-beta.3",
             "date": current_date,
-            "badge": "开发中",
-            "tone": "s5",
+            "badge": "测试版",
+            "tone": "s4",
             "items": [
                 ["实时路由", "r19 择优移植 PR #1（感谢 @147896vbn）：新增请求级 sequence/epoch 与 active_routes 活动快照（长流中刷新/重连/SSE 积压可原子恢复）、首帧前取消 release 释放、取消 120s 强退并显示 8 槽溢出数量、可逆端口编码消除相近模型 DOM 冲突、槽位粒子防覆盖、最近调用点击展开完整尝试链详情，以及客户端请求与上游尝试分列统计（request_stats_24h）。"],
                 ["BUG 修复", "r19 修复 wb-domain 显式返回 0 积分仍误走历史单价估算的问题，以及 Responses 顶层 instructions 与首条相同 system/developer 重复注入的问题（保留不同指令两者共存）。"],
-                ["插件保护", "r19 在应用内自更新器（updater.rs）加固路径防护并补充回归测试：自更新仅原子替换单个 wb-app 二进制并轮转 .bak，严禁触碰或覆写 data/plugins/、config.json、rclone.conf 与 vault/ 凭证库。"],
+                ["插件保护", "r19 在应用内自更新器（updater.rs）加固路径防护并补充回归测试：自更新仅原子替换单个 wb-app 二进制并轮转 .bak，严禁触碰或覆写 data/plugins/、config.json 及运行数据目录。"],
                 ["安全", "r18 加固插件与认证边界：tone/badge_tone 白名单防 DOM 注入、公开插件路由防 CRLF/路径穿越、本地插件严格 HTTP 分帧与 16 MiB 上限、整包指纹（跳过顶层 data/）、登录限流可信代理解析（WB_TRUSTED_PROXIES）、logout CSRF、日志与上游错误脱敏、公网订阅总截止时间。"],
                 ["BUG 修复", "r18 修复 Responses 流式序列/工具 ID 稳定性/断流判定/长回复截断/usage 丢失/显式 0 积分、热缓存 4 MiB 配额、切号与出口锁并发一致性、模型目录部分失败误删、可恢复任务 retry_wait、旅行状态机与 403/空响应分类、旧会话流式 BLOB 读取与背压队列。"],
                 ["BUG 修复", "r17 修复账号最近活跃（last_seen）永久显示“刚刚”及余额刷新误覆盖问题（改为真实 last_seen_at 相对时间，未调用显示“未调用”），并将账号 24h 热力图严格改为从近 24 小时 usage_buckets 派生。"],
