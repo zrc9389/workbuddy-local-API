@@ -1,4 +1,4 @@
-//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.0-beta.4）。
+//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.0-beta.5）。
 
 use std::{
     collections::HashMap,
@@ -484,7 +484,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
     let snap = state.sysmon.sample(Utc::now().timestamp());
     Json(json!({
         "ok": true,
-        "version": "V4.0.0-beta.4",
+        "version": "V4.0.0-beta.5",
         "rss_bytes": snap.memory_rss_bytes,
         "disk_guard_ok": snap.disk_guard_ok,
         "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
@@ -5201,6 +5201,15 @@ async fn revoke_device(
 pub(crate) fn build_changelog_json(current_date: &str) -> Value {
     json!([
         {
+            "ver": "V4.0.0-beta.5",
+            "date": current_date,
+            "badge": "开发中",
+            "tone": "s5",
+            "items": [
+                ["规划", "启动 V4.0.0-beta.5 开发周期，基线承接 V4.0.0-beta.4 预发布版（v4.0.0-beta.04）。"]
+            ]
+        },
+        {
             "ver": "V4.0.0-beta.4",
             "date": "2026-12-24",
             "badge": "测试版",
@@ -5369,7 +5378,7 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let proxy_engine = format!("BuiltInRustProxyCore · {node_count} 节点");
     let build_date = state.started_at.format("%Y.%m.%d").to_string();
     Json(json!({
-        "version": "V4.0.0-beta.4",
+        "version": "V4.0.0-beta.5",
         "build": format!("Build {build_date}"),
         "build_date": build_date,
         "commit": if state.binary_sha256.len() >= 12 { &state.binary_sha256[..12] } else { "local" },
@@ -5419,7 +5428,7 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     }
     use sha2::{Digest, Sha256};
     use wb_storage::Repository;
-    const CURRENT_VER: &str = "V4.0.0-beta.4";
+    const CURRENT_VER: &str = "V4.0.0-beta.5";
 
     let disk_sha = std::env::current_exe()
         .ok()
@@ -5856,12 +5865,12 @@ mod zip_tests {
     fn changelog_contains_complete_github_history() {
         let cl = build_changelog_json("2026-12-20");
         let arr = cl.as_array().unwrap();
-        assert_eq!(arr.len(), 13);
-        assert_eq!(arr[0]["ver"], "V4.0.0-beta.4");
-        assert_eq!(arr[1]["ver"], "V4.0.0-beta.3");
-        assert_eq!(arr[2]["ver"], "V4.0.0-beta.2");
-        assert_eq!(arr[5]["ver"], "v3.2.1");
-        assert_eq!(arr[12]["ver"], "v3.0.1-preview");
+        assert_eq!(arr.len(), 14);
+        assert_eq!(arr[0]["ver"], "V4.0.0-beta.5");
+        assert_eq!(arr[1]["ver"], "V4.0.0-beta.4");
+        assert_eq!(arr[2]["ver"], "V4.0.0-beta.3");
+        assert_eq!(arr[6]["ver"], "v3.2.1");
+        assert_eq!(arr[13]["ver"], "v3.0.1-preview");
     }
 
     #[test]

@@ -1,8 +1,8 @@
-# WorkBuddy `V4.0.0-beta.4`
+# WorkBuddy `V4.0.0-beta.5`
 
-WorkBuddy `V4.0.0-beta.4` 是一套基于 **Rust 2024 / Tokio / Axum 0.8** 的单二进制推理网关与运维控制台，配合无构建依赖的原生 HTML / CSS / JavaScript 控制台界面，用于统一管理账号池、节点出口、每日定时任务、用量观测、移动配对与自检更新。
+WorkBuddy `V4.0.0-beta.5` 是一套基于 **Rust 2024 / Tokio / Axum 0.8** 的单二进制推理网关与运维控制台，配合无构建依赖的原生 HTML / CSS / JavaScript 控制台界面，用于统一管理账号池、节点出口、每日定时任务、用量观测、移动配对与自检更新。
 
-> 当前版本为 **`V4.0.0-beta.4`**（预发布测试版，Cargo SemVer 标识为 `4.0.0-beta.4`）。
+> 当前版本为 **`V4.0.0-beta.5`**（预发布测试版 · 开发中，Cargo SemVer 标识为 `4.0.0-beta.5`）。
 
 ## 核心特性
 
@@ -20,7 +20,7 @@ WorkBuddy `V4.0.0-beta.4` 是一套基于 **Rust 2024 / Tokio / Axum 0.8** 的�
 
 ```text
 workbuddy-rs/
-├── Cargo.toml                  # Workspace 清单（version = 4.0.0-beta.4）
+├── Cargo.toml                  # Workspace 清单（version = 4.0.0-beta.5）
 ├── crates/
 │   ├── wb-domain/              # 领域模型、时间工具、配置、任务与积分语义
 │   ├── wb-storage/             # SQLite WAL 持久化与凭证隔离存储
