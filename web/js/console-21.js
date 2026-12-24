@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.4-r3';
+  const CLIENT_WEB_REV = '4.0.0-beta.4-r4';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -5136,6 +5136,12 @@
     return `<div class="plugin-ticket-grid">${filtered.map(t => renderPluginTicketRow(pluginId, t)).join('')}</div>`;
   }
 
+  function tipLabelHtml(text, tip, cls = '') {
+    const label = esc(text ?? '');
+    if (!tip) return cls ? `<span class="${cls}">${label}</span>` : label;
+    return `<span class="tip-label${cls ? ' ' + cls : ''}" data-tip="${esc(tip)}">${label}</span>`;
+  }
+
   function renderPluginNoteBlock(noteText) {
     const raw = String(noteText || '').trim();
     if (!raw) return '';
@@ -5150,28 +5156,106 @@
     return `<p class="plugin-sheet-note">${esc(raw)}</p>`;
   }
 
+  function renderPluginBtn(pluginId, a, clsBase = 'btn btn-sm') {
+    const cls = a.primary ? 'btn-primary btn-sm' : (a.danger ? 'btn btn-sm btn-danger' : clsBase);
+    const tipAttr = a.tip ? ` data-tip="${esc(a.tip)}"` : '';
+    const confirmAttr = a.confirm ? ` data-confirm="${esc(a.confirm)}"` : '';
+    return `<button type="button" class="${cls}" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || a.id || '')}"${a.count != null ? ` data-count="${esc(a.count)}"` : ''}${tipAttr}${confirmAttr}>${esc(a.label || '')}</button>`;
+  }
+
+  function buildPluginTilesInner(sec, filterKey) {
+    const items = Array.isArray(sec.items) ? sec.items : [];
+    const filtered = (!filterKey || filterKey === 'all')
+      ? items
+      : items.filter(it => String(it.group || 'all') === filterKey);
+    if (!filtered.length) {
+      return `<p class="plugin-empty-line">${esc(sec.empty_text || '暂无匹配条目')}</p>`;
+    }
+    const minW = Math.max(220, Math.min(420, Number(sec.min_width) || 264));
+    const cards = filtered.map(it => {
+      const dTone = safeTone(it.dot_tone || it.badge_tone || 's4');
+      const dotCls = dTone === 's1' ? 'err' : (dTone === 's2' ? 'warn' : (dTone === 's5' ? 'sky' : (dTone === 's0' ? '' : 'off')));
+      const toneCls = `tone-${dTone}`;
+      const badge = it.badge ? pill(it.badge, it.badge_tone || dTone) : '';
+      const tags = Array.isArray(it.tags) && it.tags.length
+        ? `<div class="plugin-tile-tags">${it.tags.map(tg => `<span class="pill ${safeTone(tg.tone || 's4')}"${tg.tip ? ` data-tip="${esc(tg.tip)}"` : ''}>${esc(tg.text || '')}</span>`).join('')}</div>`
+        : '';
+      const desc = it.desc ? `<p class="plugin-tile-desc">${esc(it.desc)}</p>` : '';
+      const footLeft = it.meta_left ? `<span class="${it.meta_left_mono ? 'mono' : ''}">${esc(it.meta_left)}</span>` : '<span></span>';
+      const footRight = it.meta_right ? `<span class="mono">${esc(it.meta_right)}</span>` : '';
+      const foot = (it.meta_left || it.meta_right) ? `<div class="plugin-tile-foot">${footLeft}${footRight}</div>` : '';
+      const tipAttr = it.tip ? ` data-tip="${esc(it.tip)}"` : '';
+      return `<article class="plugin-tile ${toneCls}"${tipAttr}>
+        <div class="plugin-tile-head">
+          <div class="plugin-tile-title"><span class="plugin-ctrl-dot ${dotCls}"></span><b class="${it.mono ? 'mono' : ''}">${esc(it.title || '')}</b></div>
+          ${badge}
+        </div>
+        ${tags}
+        ${desc}
+        ${foot}
+      </article>`;
+    }).join('');
+    return `<div class="plugin-tile-grid" style="grid-template-columns:repeat(auto-fill,minmax(${minW}px,1fr))">${cards}</div>`;
+  }
+
   function renderPluginSingleSection(pluginId, sec, si) {
     const kind = sec.kind || 'notice';
-    const headBadge = sec.badge ? pill(sec.badge, sec.badge_tone || 's4') : '';
-    const head = sec.title ? `<div class="plugin-sheet-head"><h3>${esc(sec.title)}</h3>${headBadge}</div>` : '';
+    const headBadge = sec.badge ? pill(sec.badge, sec.badge_tone || 's4', sec.badge_tip || '') : '';
+    const headTitle = sec.title ? `<h3>${tipLabelHtml(sec.title, sec.tip)}</h3>` : '';
+    const head = (sec.title || sec.badge) ? `<div class="plugin-sheet-head">${headTitle}${headBadge}</div>` : '';
     if (kind === 'grid' && Array.isArray(sec.items)) {
       return renderPluginSchemaSections(pluginId, sec.items);
     }
     if (kind === 'kv' && Array.isArray(sec.items)) {
       const rows = sec.items.map(it => {
         const ops = Array.isArray(it.actions) && it.actions.length
-          ? `<span class="plugin-kv-ops">${it.actions.map(a => `<button type="button" class="btn btn-sm${a.danger ? ' btn-danger' : ''}" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}">${esc(a.label || '')}</button>`).join('')}</span>`
+          ? `<span class="plugin-kv-ops">${it.actions.map(a => renderPluginBtn(pluginId, a)).join('')}</span>`
           : '';
         const valHtml = it.tone
-          ? pill(it.value ?? '—', it.tone)
-          : `<b class="mono" title="${esc(it.value ?? '')}">${esc(it.value ?? '—')}</b>`;
-        return `<div class="kv-row"><span>${esc(it.label || '')}</span><div class="plugin-kv-val">${valHtml}${ops}</div></div>`;
+          ? pill(it.value ?? '—', it.tone, it.value_tip || '')
+          : `<b class="mono" title="${esc(it.value ?? '')}"${it.value_tip ? ` data-tip="${esc(it.value_tip)}"` : ''}>${esc(it.value ?? '—')}</b>`;
+        return `<div class="kv-row"><span>${tipLabelHtml(it.label || '', it.tip)}</span><div class="plugin-kv-val">${valHtml}${ops}</div></div>`;
       }).join('');
       const note = renderPluginNoteBlock(sec.note);
       const foot = Array.isArray(sec.actions) && sec.actions.length
-        ? `<div class="plugin-sheet-foot">${sec.actions.map(a => `<button type="button" class="${a.primary ? 'btn-primary' : (a.danger ? 'btn-danger' : 'btn')} btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}"${a.confirm ? ` data-confirm="${esc(a.confirm)}"` : ''}>${esc(a.label || '')}</button>`).join('')}</div>`
+        ? `<div class="plugin-sheet-foot">${sec.actions.map(a => renderPluginBtn(pluginId, a)).join('')}</div>`
         : '';
       return `<section class="plugin-sheet plugin-sheet-flex">${head}<div class="plugin-sheet-body">${rows}${note}</div>${foot}</section>`;
+    }
+    if (kind === 'stats' && Array.isArray(sec.items)) {
+      const cells = sec.items.map(it => {
+        const stTone = safeTone(it.tone || 's4');
+        const tipAttr = it.tip ? ` data-tip="${esc(it.tip)}"` : '';
+        return `<div class="plugin-stat-tile tone-${stTone}"${tipAttr}>
+          <span class="plugin-stat-label">${tipLabelHtml(it.label || '', it.tip)}</span>
+          <b class="plugin-stat-val mono">${esc(it.value ?? '—')}</b>
+          ${it.sub ? `<small class="plugin-stat-sub">${esc(it.sub)}</small>` : ''}
+        </div>`;
+      }).join('');
+      const sumHtml = sec.summary
+        ? `<div class="plugin-stats-summary">${sec.summary_label ? `<span>${esc(sec.summary_label)}</span>` : ''}<b class="mono">${esc(sec.summary)}</b></div>`
+        : '';
+      const note = renderPluginNoteBlock(sec.note);
+      const foot = Array.isArray(sec.actions) && sec.actions.length
+        ? `<div class="plugin-sheet-foot">${sec.actions.map(a => renderPluginBtn(pluginId, a)).join('')}</div>`
+        : '';
+      return `<section class="plugin-sheet plugin-sheet-flex">${head}<div class="plugin-sheet-body plugin-stats-body"><div class="plugin-stats-grid">${cells}</div>${sumHtml}${note}</div>${foot}</section>`;
+    }
+    if (kind === 'tiles') {
+      const items = Array.isArray(sec.items) ? sec.items : [];
+      const chips = Array.isArray(sec.filter_chips) ? sec.filter_chips : [];
+      state.pluginTileFilter = state.pluginTileFilter || {};
+      const fltKey = `${pluginId}:${sec.id || si}`;
+      let curFlt = state.pluginTileFilter[fltKey] || (chips[0]?.key || 'all');
+      if (chips.length && !chips.some(c => c.key === curFlt)) curFlt = chips[0].key;
+      const chipHtml = chips.length
+        ? `<div class="plugin-tile-filters">${chips.map(c => `<button type="button" class="s-chip${curFlt === c.key ? ' on' : ''}" data-plugin-tile-filter="${esc(fltKey)}" data-plugin-id="${esc(pluginId)}" data-sec-idx="${si}" data-sec-id="${esc(sec.id || '')}" data-val="${esc(c.key)}">${esc(c.label || c.key)}<b>${Number(c.count ?? 0)}</b></button>`).join('')}</div>`
+        : '';
+      const topBar = (sec.title || chipHtml || sec.badge)
+        ? `<div class="plugin-tile-bar"><div class="plugin-tile-bar-left">${headTitle}${sec.count_badge ? `<span class="count-chip">${esc(sec.count_badge)}</span>` : `<span class="count-chip">${items.length}</span>`}${headBadge}</div>${chipHtml}</div>`
+        : '';
+      const inner = buildPluginTilesInner(sec, curFlt);
+      return `<section class="plugin-tiles-block">${topBar}<div id="plugin-tiles-host-${esc(pluginId)}-${esc(sec.id || si)}">${inner}</div></section>`;
     }
     if (kind === 'balance' && Array.isArray(sec.items)) {
       const cells = sec.items.filter(it => it.label !== '查询状态').map(it =>
@@ -5277,25 +5361,45 @@
     }
     if (kind === 'form' && Array.isArray(sec.fields)) {
       const fid = `plugin-form-${pluginId}-${si}`;
-      const isSingleTextarea = sec.fields.length === 1 && sec.fields[0]?.type === 'textarea';
+      const isTileLayout = sec.layout === 'tiles';
+      const isSingleTextarea = !isTileLayout && sec.fields.length === 1 && sec.fields[0]?.type === 'textarea';
+      const topOps = Array.isArray(sec.top_actions) && sec.top_actions.length
+        ? `<div class="plugin-form-top-ops">${sec.top_actions.map(a => renderPluginBtn(pluginId, a)).join('')}</div>`
+        : '';
+      const formNote = sec.note ? `<div class="plugin-form-note">${renderPluginNoteBlock(sec.note)}</div>` : '';
       const fieldsHtml = sec.fields.map(fl => {
         if (fl.type === 'checkbox') {
           const checked = fl.default === true || fl.default === 'true' || fl.default === '1';
-          return `<div class="plugin-switch-row"><span>${esc(fl.label || fl.name || '')}</span><input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>`;
+          if (isTileLayout || fl.tile) {
+            return `<div class="plugin-field-tile plugin-field-tile-switch">
+              <div class="plugin-field-tile-top">${tipLabelHtml(fl.label || fl.name || '', fl.tip, 'plugin-field-tile-label')}<input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>
+              ${fl.sub ? `<small class="plugin-field-tile-sub">${esc(fl.sub)}</small>` : ''}
+            </div>`;
+          }
+          return `<div class="plugin-switch-row"><span>${tipLabelHtml(fl.label || fl.name || '', fl.tip)}</span><input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>`;
         }
         if (fl.type === 'select' && Array.isArray(fl.options)) {
           const curVal = String(fl.default ?? '');
           const opts = fl.options.map(o => `<option value="${esc(o.value ?? '')}"${String(o.value ?? '') === curVal ? ' selected' : ''}>${esc(o.label ?? o.value ?? '')}</option>`).join('');
-          return `<label class="field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><div class="input-wrap"><select class="plugin-select" name="${esc(fl.name || '')}">${opts}</select></div></label>`;
+          const isUnlim = !!fl.highlight_zero && curVal === '0';
+          if (isTileLayout) {
+            return `<label class="plugin-field-tile${isUnlim ? ' is-unlimited' : ''}">
+              <div class="plugin-field-tile-top">${tipLabelHtml(fl.label || fl.name || '', fl.tip, 'plugin-field-tile-label')}${isUnlim ? '<span class="pill s5 mono">∞</span>' : ''}</div>
+              <div class="input-wrap"><select class="plugin-select" name="${esc(fl.name || '')}"${fl.highlight_zero ? ' data-highlight-zero="1"' : ''}>${opts}</select></div>
+              ${fl.sub ? `<small class="plugin-field-tile-sub">${esc(fl.sub)}</small>` : ''}
+            </label>`;
+          }
+          return `<label class="field"><div class="field-label">${tipLabelHtml(fl.label || fl.name || '', fl.tip, '')}</div><div class="input-wrap"><select class="plugin-select" name="${esc(fl.name || '')}">${opts}</select></div></label>`;
         }
         if (fl.type === 'textarea') {
-          return `<label class="field plugin-textarea-field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><textarea class="d-textarea plugin-textarea" name="${esc(fl.name || '')}" rows="${Number(fl.rows || 4)}" autocomplete="off" spellcheck="false" placeholder="${esc(fl.placeholder || '')}">${esc(fl.default ?? '')}</textarea></label>`;
+          return `<label class="field plugin-textarea-field"><div class="field-label">${tipLabelHtml(fl.label || fl.name || '', fl.tip, '')}</div><textarea class="d-textarea plugin-textarea" name="${esc(fl.name || '')}" rows="${Number(fl.rows || 4)}" autocomplete="off" spellcheck="false" placeholder="${esc(fl.placeholder || '')}">${esc(fl.default ?? '')}</textarea></label>`;
         }
         const typ = fl.type === 'password' ? 'password' : (fl.type === 'number' ? 'number' : 'text');
         const extra = typ === 'number' ? ` min="${Number(fl.min ?? 1)}" max="${Number(fl.max ?? 999)}"` : '';
-        return `<label class="field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><div class="input-wrap"><input name="${esc(fl.name || '')}" type="${typ}"${extra} autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div></label>`;
+        return `<label class="field"><div class="field-label">${tipLabelHtml(fl.label || fl.name || '', fl.tip, '')}</div><div class="input-wrap"><input name="${esc(fl.name || '')}" type="${typ}"${extra} autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div></label>`;
       }).join('');
-      return `<section class="plugin-sheet plugin-sheet-flex">${head}<form class="plugin-form-fill" id="${esc(fid)}" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.action || 'save_config')}"><div class="plugin-sheet-body plugin-form-body"><div class="${isSingleTextarea ? 'plugin-form-single' : 'plugin-form-grid'}">${fieldsHtml}</div></div><div class="plugin-sheet-foot"><button type="submit" class="btn-primary btn-sm">${esc(sec.submit_label || '保存')}</button></div></form></section>`;
+      const bodyCls = isTileLayout ? 'plugin-form-tiles' : (isSingleTextarea ? 'plugin-form-single' : 'plugin-form-grid');
+      return `<section class="plugin-sheet plugin-sheet-flex">${head}<form class="plugin-form-fill" id="${esc(fid)}" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.action || 'save_config')}"><div class="plugin-sheet-body plugin-form-body">${topOps}${formNote}<div class="${bodyCls}">${fieldsHtml}</div></div><div class="plugin-sheet-foot"><button type="submit" class="btn-primary btn-sm"${sec.submit_tip ? ` data-tip="${esc(sec.submit_tip)}"` : ''}>${esc(sec.submit_label || '保存')}</button></div></form></section>`;
     }
     if (kind === 'actions' && Array.isArray(sec.items)) {
       return `<section class="plugin-sheet">${head}<div class="plugin-sheet-body" style="padding:14px 20px"><div class="plugin-actions-row">${sec.items.map(it => `<button type="button" class="btn btn-sm${it.primary ? ' btn-primary' : (it.danger ? ' btn-danger' : '')}" data-plugin-act="${esc(pluginId)}" data-act="${esc(it.action || it.id || '')}" data-count="${esc(it.count ?? '')}"${it.confirm ? ` data-confirm="${esc(it.confirm)}"` : ''}>${esc(it.label || '')}</button>`).join('')}</div></div></section>`;
@@ -5319,12 +5423,17 @@
       const a = sections[i];
       const b = sections[i + 1];
       const canPairCharts = a && b && a.kind === 'chart' && b.kind === 'chart';
+      const canPairForms = a && b && a.kind === 'form' && b.kind === 'form' && (a.pair === true || b.pair === true);
       const canPair = a && b && a.kind === 'kv' && (
         b.kind === 'balance' ||
+        b.kind === 'stats' ||
         (b.kind === 'form' && Array.isArray(b.fields) && b.fields.length === 1 && b.fields[0]?.type === 'textarea')
       );
       if (canPairCharts) {
         blocks.push(`<div class="plugin-chart-grid">${renderPluginSingleSection(pluginId, a, i)}${renderPluginSingleSection(pluginId, b, i + 1)}</div>`);
+        i++;
+      } else if (canPairForms) {
+        blocks.push(`<div class="plugin-pair-grid is-even">${renderPluginSingleSection(pluginId, a, i)}${renderPluginSingleSection(pluginId, b, i + 1)}</div>`);
         i++;
       } else if (canPair) {
         blocks.push(`<div class="plugin-pair-grid">${renderPluginSingleSection(pluginId, a, i)}${renderPluginSingleSection(pluginId, b, i + 1)}</div>`);
@@ -5418,6 +5527,7 @@
     const sameShell = root.dataset.ctrlPluginId === pluginId && !!$('plugin-ui-host');
     if (!sameShell) {
       root.dataset.ctrlPluginId = pluginId;
+      const hb = cached?.header_badge ? `<span id="plugin-ctrl-header-badge">${pill(cached.header_badge.text || '', cached.header_badge.tone || 's5', cached.header_badge.tip || '')}</span>` : `<span id="plugin-ctrl-header-badge"></span>`;
       root.innerHTML = `
         <div class="plugin-ctrl-shell">
           <div class="page-head" style="margin-bottom:0">
@@ -5426,6 +5536,7 @@
               <h1>${esc(p.name || p.id)}</h1>
               <span class="plugin-row-ver">${esc(p.version || '—')}</span>
               ${p.official ? pill('官方', 's5') : ''}
+              ${hb}
             </div>
             <div class="head-actions">
               <button type="button" class="btn" data-plugin-refresh-ui="${esc(p.id)}">${icon('reset', 13)}刷新</button>
@@ -5441,6 +5552,11 @@
         dot.className = `plugin-ctrl-dot ${dotCls}`;
         dot.title = meta.label;
       }
+      const hbEl = $('plugin-ctrl-header-badge');
+      if (hbEl) {
+        const nextHb = cached?.header_badge ? pill(cached.header_badge.text || '', cached.header_badge.tone || 's5', cached.header_badge.tip || '') : '';
+        if (hbEl.innerHTML !== nextHb) hbEl.innerHTML = nextHb;
+      }
       if (cached && opts.repaintCached) {
         patchPluginControlBody(root, pluginId, cached);
       }
@@ -5455,6 +5571,11 @@
         if (res && res.ui_schema) {
           state.pluginUiCache[pluginId] = res.ui_schema;
           if (state.page === 'plugin:' + pluginId && $('plugin-ui-host')) {
+            const hbEl = $('plugin-ctrl-header-badge');
+            if (hbEl) {
+              const nextHb = res.ui_schema.header_badge ? pill(res.ui_schema.header_badge.text || '', res.ui_schema.header_badge.tone || 's5', res.ui_schema.header_badge.tip || '') : '';
+              if (hbEl.innerHTML !== nextHb) hbEl.innerHTML = nextHb;
+            }
             patchPluginControlBody(root, pluginId, res.ui_schema);
           }
           if ($('drawer')?.open && state.pluginActiveTicket?.pluginId === pluginId) {
@@ -5485,6 +5606,18 @@
     if (!p) return;
     const meta = pluginStatusMeta(p);
     const caps = Array.isArray(p.declared_capabilities) ? p.declared_capabilities : [];
+    const schema = state.pluginUiCache[pluginId] || null;
+    const details = Array.isArray(schema?.details) ? schema.details : [];
+    const detailsHtml = details.length
+      ? details.map(d => {
+          const t = safeTone(d.tone || 's4');
+          const cls = t === 's2' ? ' is-warn' : (t === 's1' ? ' is-err' : (t === 's0' ? ' is-ok' : ''));
+          const bullets = Array.isArray(d.items) && d.items.length
+            ? `<ul class="plugin-drawer-list">${d.items.map(it => `<li>${esc(it)}</li>`).join('')}</ul>`
+            : '';
+          return `<div class="plugin-drawer-note${cls}"><b>${esc(d.title || '说明')}</b>${d.text ? `<p>${esc(d.text)}</p>` : ''}${bullets}</div>`;
+        }).join('')
+      : `${p.exclusive_note ? `<div class="plugin-drawer-note"><b>互斥提醒</b><p>${esc(p.exclusive_note)}</p></div>` : ''}${p.risk_summary ? `<div class="plugin-drawer-note is-warn"><b>风险说明</b><p>${esc(p.risk_summary)}</p></div>` : ''}`;
     openDrawer(p.name || p.id, `
       <div class="plugin-drawer-body">
         <div class="kv-row"><span>状态</span>${pill(meta.label, meta.tone)}</div>
@@ -5496,8 +5629,7 @@
         <div class="kv-row"><span>运行模式</span><b class="mono">${esc(p.mode || 'daemon')}</b></div>
         <div class="kv-row"><span>校验指纹</span><b class="mono">${esc(p.sha256_short || '未校验')}</b></div>
         <div class="kv-row"><span>声明能力</span><div class="plugin-cap-list-inline">${caps.length ? caps.map(c => `<span>${esc(c)}</span>`).join('') : '<span class="muted">无</span>'}</div></div>
-        ${p.exclusive_note ? `<div class="plugin-drawer-note"><b>互斥提醒</b><p>${esc(p.exclusive_note)}</p></div>` : ''}
-        ${p.risk_summary ? `<div class="plugin-drawer-note is-warn"><b>风险说明</b><p>${esc(p.risk_summary)}</p></div>` : ''}
+        ${detailsHtml}
       </div>
     `);
   }
@@ -7503,6 +7635,27 @@
       patchPluginControlBody($('view-plugin-item'), pid, schema, dir);
       return;
     }
+    const pTileFlt = e.target.closest('[data-plugin-tile-filter]');
+    if (pTileFlt) {
+      const fltKey = pTileFlt.dataset.pluginTileFilter;
+      const pid = pTileFlt.dataset.pluginId;
+      const secId = pTileFlt.dataset.secId;
+      const secIdx = Number(pTileFlt.dataset.secIdx);
+      const next = pTileFlt.dataset.val;
+      if (!next) return;
+      state.pluginTileFilter = state.pluginTileFilter || {};
+      if (state.pluginTileFilter[fltKey] === next) return;
+      state.pluginTileFilter[fltKey] = next;
+      pTileFlt.parentElement?.querySelectorAll('[data-plugin-tile-filter]').forEach(b => b.classList.toggle('on', b.dataset.val === next));
+      const schema = state.pluginUiCache[pid];
+      const tabs = Array.isArray(schema?.tabs) ? schema.tabs : [];
+      const curTab = tabs.find(t => t.id === (state.pluginCtrlTabs[pid] || tabs[0]?.id));
+      const list = Array.isArray(curTab?.sections) ? curTab.sections : (Array.isArray(schema?.sections) ? schema.sections : []);
+      const sec = secId ? list.find(s => s && s.id === secId) : list[secIdx];
+      const host = $(`plugin-tiles-host-${pid}-${secId || secIdx}`);
+      if (sec && host) host.innerHTML = buildPluginTilesInner(sec, next);
+      return;
+    }
     const pTFlt = e.target.closest('[data-plugin-tfilter]');
     if (pTFlt) {
       const pid = pTFlt.dataset.pluginTfilter;
@@ -8511,6 +8664,19 @@
     if (e.target.id === 'plugin-file-input' && e.target.files?.length) {
       handlePickedPluginFile(e.target.files[0]);
       e.target.value = '';
+      return;
+    }
+    if (e.target.matches('select[data-highlight-zero]')) {
+      const tile = e.target.closest('.plugin-field-tile');
+      if (!tile) return;
+      const isUnlim = e.target.value === '0';
+      tile.classList.toggle('is-unlimited', isUnlim);
+      const top = tile.querySelector('.plugin-field-tile-top');
+      if (top) {
+        const old = top.querySelector('.pill');
+        if (isUnlim && !old) top.insertAdjacentHTML('beforeend', '<span class="pill s5 mono">∞</span>');
+        if (!isUnlim && old) old.remove();
+      }
     }
   });
   document.addEventListener('submit', e => {
