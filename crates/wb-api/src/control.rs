@@ -2113,6 +2113,49 @@ pub(crate) async fn import_accounts_core(
                 acc.source = "已确认".into();
             }
             rt.data.deleted_blacklist.remove(&target_uid);
+            // 开启「自动分配节点」时，为新导入账号 1:1 绑定延迟最低的空闲健康节点；
+            // 严格跳过已占用、超时与不可用节点，节点不足时保持未绑定（import_cooldown）。
+            if rt.data.settings.auto_assign_node {
+                let claimed_ids: std::collections::HashSet<String> = rt
+                    .data
+                    .accounts
+                    .iter()
+                    .filter_map(|a| a.node_id.clone())
+                    .collect();
+                let best_node_idx = rt
+                    .data
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| {
+                        n.account_uid.is_none()
+                            && !claimed_ids.contains(&n.id)
+                            && n.status != "timeout"
+                            && n.latency_ms.is_some_and(|ms| ms > 0)
+                            && crate::state::ControlRuntime::is_usable_proxy_uri(&n.uri)
+                    })
+                    .min_by(|(_, a), (_, b)| {
+                        a.latency_ms
+                            .cmp(&b.latency_ms)
+                            .then_with(|| a.id.cmp(&b.id))
+                    })
+                    .map(|(i, _)| i);
+                if let Some(nidx) = best_node_idx {
+                    let nid = rt.data.nodes[nidx].id.clone();
+                    let nname = rt.data.nodes[nidx].name.clone();
+                    let nlat = rt.data.nodes[nidx].latency_ms;
+                    let nuri = rt.data.nodes[nidx].uri.clone();
+                    rt.data.nodes[nidx].account_uid = Some(target_uid.clone());
+                    rt.data.nodes[nidx].account_name = Some(acc.name.clone());
+                    rt.data.nodes[nidx].status = "occupied".into();
+                    rt.data.nodes[nidx].revision += 1;
+                    acc.node_id = Some(nid.clone());
+                    acc.node_name = nname;
+                    acc.latency_ms = nlat;
+                    acc.proxy_url = Some(nuri);
+                    rebinds.push((format!("acct:{target_uid}"), nid));
+                }
+            }
             let snapshot_acc = acc.clone();
             rt.data.accounts.push(acc);
             imported.push((target_uid, snapshot_acc));
@@ -4613,6 +4656,8 @@ struct UpdateSettingsReq {
     refresh_hours: Option<u32>,
     #[serde(rename = "dailyTasks")]
     daily_tasks: Option<bool>,
+    #[serde(rename = "autoAssignNode")]
+    auto_assign_node: Option<bool>,
     #[serde(rename = "maxBodyMb")]
     max_body_mb: Option<i64>,
     #[serde(rename = "maxConcurrent")]
@@ -4845,6 +4890,12 @@ async fn update_settings(
                 if s.daily_tasks != v {
                     s.daily_tasks = v;
                     changed_labels.push(format!("每日任务 {}", if v { "开启" } else { "暂停" }));
+                }
+            }
+            if let Some(v) = body.auto_assign_node {
+                if s.auto_assign_node != v {
+                    s.auto_assign_node = v;
+                    changed_labels.push(format!("自动分配节点 {}", if v { "开" } else { "关" }));
                 }
             }
             if !changed_labels.is_empty() || logging_changed {
@@ -6137,6 +6188,98 @@ mod security_boundary_tests {
 
         let idempotent = auth_logout(State(state.clone()), HeaderMap::new()).await;
         assert_eq!(idempotent.status(), StatusCode::OK);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn auto_assign_node_picks_fastest_free_healthy_and_skips_overflow() {
+        let dir = std::env::temp_dir().join(format!("wb-auto-assign-test-{}", Uuid::new_v4()));
+        let state = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        let mk_node = |id: &str, name: &str, status: &str, lat: Option<u64>, owner: Option<&str>| {
+            crate::state::ManagedNode {
+                id: id.into(),
+                name: name.into(),
+                uri: format!("http://127.0.0.1:{}", 18000 + lat.unwrap_or(999)),
+                protocol: "http".into(),
+                region: "US".into(),
+                status: status.into(),
+                latency_ms: lat,
+                account_uid: owner.map(str::to_string),
+                account_name: owner.map(|_| "existing".into()),
+                subscription_id: None,
+                revision: 1,
+                node_history: Vec::new(),
+                sampled_at: None,
+            }
+        };
+        {
+            let mut rt = state.runtime.write();
+            rt.data.nodes = vec![
+                mk_node("n_slow", "slow", "idle", Some(120), None),
+                mk_node("n_fast", "fast", "idle", Some(45), None),
+                mk_node("n_timeout", "timeout", "timeout", None, None),
+                mk_node("n_used", "used", "occupied", Some(20), Some("existing-uid")),
+            ];
+            rt.data.settings.auto_assign_node = false;
+        }
+        let mk_item = |uid: &str| ImportAccountItem {
+            uid: uid.into(),
+            name: Some(uid.into()),
+            nickname: None,
+            username: None,
+            phone: None,
+            mobile: None,
+            email: None,
+            realm: Some("cn".into()),
+            access_token: None,
+            refresh_token: None,
+            credits: None,
+            domain: None,
+            enterprise_id: None,
+            restore_deleted: None,
+        };
+        // 1. 默认关闭：导入账号保持未绑定（import_cooldown）
+        let _ = import_accounts_core(&state, vec![mk_item("acc_off_01")]).await;
+        {
+            let rt = state.runtime.read();
+            let a0 = rt.data.accounts.iter().find(|a| a.uid == "acc_off_01").unwrap();
+            assert!(a0.node_id.is_none());
+            assert_eq!(a0.status, "import_cooldown");
+        }
+        // 2. 开启开关：按延迟升序绑定空闲健康节点，跳过已占用与超时节点，超量保持未绑定冷却
+        state.runtime.write().data.settings.auto_assign_node = true;
+        let _ = import_accounts_core(
+            &state,
+            vec![mk_item("acc_01"), mk_item("acc_02"), mk_item("acc_03")],
+        )
+        .await;
+        {
+            let rt = state.runtime.read();
+            let a1 = rt.data.accounts.iter().find(|a| a.uid == "acc_01").unwrap();
+            let a2 = rt.data.accounts.iter().find(|a| a.uid == "acc_02").unwrap();
+            let a3 = rt.data.accounts.iter().find(|a| a.uid == "acc_03").unwrap();
+            assert_eq!(a1.node_id.as_deref(), Some("n_fast"));
+            assert_eq!(a1.status, "healthy");
+            assert_eq!(a2.node_id.as_deref(), Some("n_slow"));
+            assert_eq!(a2.status, "healthy");
+            assert!(a3.node_id.is_none());
+            assert_eq!(a3.status, "import_cooldown");
+            assert_eq!(
+                rt.data.nodes.iter().find(|n| n.id == "n_timeout").unwrap().account_uid,
+                None
+            );
+            assert_eq!(
+                rt.data.nodes.iter().find(|n| n.id == "n_used").unwrap().account_uid.as_deref(),
+                Some("existing-uid")
+            );
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1295,6 +1295,8 @@ pub struct SettingsRecord {
     pub refresh_hours: u32,
     #[serde(rename = "dailyTasks")]
     pub daily_tasks: bool,
+    #[serde(rename = "autoAssignNode", default)]
+    pub auto_assign_node: bool,
     #[serde(rename = "maxBodyMb")]
     pub max_body_mb: u64,
     #[serde(rename = "maxConcurrent")]
@@ -1341,6 +1343,7 @@ impl SettingsRecord {
             threshold: 100.0,
             refresh_hours: 12,
             daily_tasks: true,
+            auto_assign_node: false,
             max_body_mb: (app.max_body_bytes / (1024 * 1024)).max(1),
             max_concurrent: app.max_concurrent.max(1),
             min_disk_free_gb: 1.0,

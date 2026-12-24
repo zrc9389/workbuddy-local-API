@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.4-r4';
+  const CLIENT_WEB_REV = '4.0.0-beta.4-r5';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -190,7 +190,7 @@
     lockSearchInputs: false,
     verTimer: null,
     settings: {
-      threshold: 100, refreshHours: 12, dailyTasks: true,
+      threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
       maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
       autoFailoverRetries: 2, consecutiveFailThreshold: 5, logRetentionDays: 1, lockSearchInputs: false,
       soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
@@ -658,6 +658,7 @@
         state.settings.threshold = st.threshold;
         state.settings.refreshHours = st.refreshHours ?? state.settings.refreshHours;
         state.settings.dailyTasks = st.dailyTasks ?? state.settings.dailyTasks;
+        if (typeof st.autoAssignNode === 'boolean') state.settings.autoAssignNode = st.autoAssignNode;
         state.settings.maxBodyMb = st.maxBodyMb ?? state.settings.maxBodyMb;
         state.settings.maxConcurrent = st.maxConcurrent ?? state.settings.maxConcurrent;
         state.settings.minDiskFreeGb = st.minDiskFreeGb ?? state.settings.minDiskFreeGb;
@@ -871,9 +872,8 @@
     if (!viewEl || reducedMotion()) return;
     const targets = viewEl.querySelectorAll('#chart-sys, #chart-net, .model-card svg, #pts-hero-chart-box svg, #usage-trend-chart-box svg, .chart-scrub svg');
     targets.forEach((el, idx) => {
-      el.classList.remove('fx-svg-redraw');
+      if (el.classList.contains('fx-svg-redraw')) return;
       el.style.setProperty('--ri', `${Math.min(idx, 6) * 45}ms`);
-      void el.offsetWidth;
       el.classList.add('fx-svg-redraw');
       setTimeout(() => el.classList.remove('fx-svg-redraw'), 820 + Math.min(idx, 6) * 45);
     });
@@ -904,6 +904,7 @@
       threshold: thr,
       refreshHours: ref,
       dailyTasks: !!s.dailyTasks,
+      autoAssignNode: !!s.autoAssignNode,
       maxBodyMb,
       maxConcurrent,
       minDiskFreeGb,
@@ -936,6 +937,7 @@
       threshold: readNum('s-threshold', state.settings.threshold),
       refreshHours: readNum('s-refresh', state.settings.refreshHours),
       dailyTasks: state.settings.dailyTasks,
+      autoAssignNode: !!state.settings.autoAssignNode,
       maxBodyMb: readNum('s-body', state.settings.maxBodyMb),
       maxConcurrent: readNum('s-con', state.settings.maxConcurrent),
       minDiskFreeGb: readNum('s-disk', state.settings.minDiskFreeGb),
@@ -2809,7 +2811,11 @@
       if (cDot) { cDot.setAttribute('cx', last[0]); cDot.setAttribute('cy', last[1]); }
     });
     const tag = hostEl.querySelector('.svg-scale-tag');
-    if (tag && scaleLabel) tag.textContent = scaleLabel;
+    if (scaleLabel) {
+      if (tag) tag.textContent = scaleLabel;
+    } else if (tag) {
+      tag.remove();
+    }
     return true;
   }
 
@@ -3088,8 +3094,8 @@
       { values: state.host.up, color: '#3fb97a', max: netMax },
       { values: state.host.down, color: '#b4b4bc', max: netMax }
     ];
-    const sysLabel = `顶 ${memMax} MB`;
-    const netLabel = `顶 ${fmtRate(netMax)}`;
+    const sysLabel = '';
+    const netLabel = '';
     const sysEl = $('chart-sys');
     if (sysEl) {
       if (!silent || force || !morphHostSvg(sysEl, sysSeries, 520, 142, 100, sysLabel)) {
@@ -4005,7 +4011,17 @@
       window.WB_BRIDGE.getCreditHistory('30D').then(res => {
         if (Array.isArray(res?.points) && res.points.length >= 2) {
           state.creditHistory['30D'] = res.points;
-          if (state.page === 'pie' && state.ptsHeroRange === '30D') renderPoints(false);
+          if (state.page === 'pie' && state.ptsHeroRange === '30D') {
+            // 原位更新曲线，避免整页重绘再次触发 .entering/.stagger 第二轮动画
+            const h30 = getPtsHeroData('30D');
+            const box = $('pts-hero-chart-box'), dEl = $('pts-hero-delta'), ax = $('pts-hero-axis');
+            if (dEl) {
+              dEl.className = `trend-chip ${Number(h30.delta) >= 0 ? 'up' : 'down'}`;
+              dEl.textContent = `${Number(h30.delta) >= 0 ? '+' : ''}${h30.delta}%`;
+            }
+            if (box) morphInteractiveLineChart(box, { values: h30.values, labels: h30.labels, color: '#3fb97a', unit: ' 分', w: 620, h: 170 });
+            if (ax) ax.innerHTML = h30.labels.map(l => `<span>${esc(l)}</span>`).join('');
+          }
         }
       }).catch(() => {}).finally(() => { state._fetching30d = false; });
     }
@@ -4452,6 +4468,10 @@
               <div class="toggle-row">
                 <div><b style="font-size:14px">自动执行每日任务</b></div>
                 <button type="button" role="switch" aria-checked="${s.dailyTasks}" class="switch-ui" data-action="toggle-daily"><i></i></button>
+              </div>
+              <div class="toggle-row" style="margin-top:8px">
+                <div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div>
+                <button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button>
               </div>
               <div class="toggle-row" style="margin-top:8px">
                 <div><b class="tip-label" style="font-size:14px" data-tip="开启后隐藏并移除账号池、账号出口与插件页面的搜索栏（防止 Chrome 等浏览器误自动填充），并清空当前搜索词；关闭后恢复。">禁用搜索栏（防自动填充）</b></div>
@@ -5175,20 +5195,21 @@
     const cards = filtered.map(it => {
       const dTone = safeTone(it.dot_tone || it.badge_tone || 's4');
       const dotCls = dTone === 's1' ? 'err' : (dTone === 's2' ? 'warn' : (dTone === 's5' ? 'sky' : (dTone === 's0' ? '' : 'off')));
-      const toneCls = `tone-${dTone}`;
-      const badge = it.badge ? pill(it.badge, it.badge_tone || dTone) : '';
+      const statusTxt = it.status_text
+        ? `<span class="plugin-tile-status tone-${safeTone(it.status_tone || dTone)}">${esc(it.status_text)}</span>`
+        : (it.badge ? pill(it.badge, it.badge_tone || dTone) : '');
       const tags = Array.isArray(it.tags) && it.tags.length
         ? `<div class="plugin-tile-tags">${it.tags.map(tg => `<span class="pill ${safeTone(tg.tone || 's4')}"${tg.tip ? ` data-tip="${esc(tg.tip)}"` : ''}>${esc(tg.text || '')}</span>`).join('')}</div>`
         : '';
-      const desc = it.desc ? `<p class="plugin-tile-desc">${esc(it.desc)}</p>` : '';
+      const desc = it.desc ? `<p class="plugin-tile-desc${it.desc_tone ? ` tone-${safeTone(it.desc_tone)}` : ''}">${esc(it.desc)}</p>` : '';
       const footLeft = it.meta_left ? `<span class="${it.meta_left_mono ? 'mono' : ''}">${esc(it.meta_left)}</span>` : '<span></span>';
       const footRight = it.meta_right ? `<span class="mono">${esc(it.meta_right)}</span>` : '';
       const foot = (it.meta_left || it.meta_right) ? `<div class="plugin-tile-foot">${footLeft}${footRight}</div>` : '';
       const tipAttr = it.tip ? ` data-tip="${esc(it.tip)}"` : '';
-      return `<article class="plugin-tile ${toneCls}"${tipAttr}>
+      return `<article class="plugin-tile${it.quiet ? ' is-quiet' : ''}${dTone === 's1' || dTone === 's2' ? ` tone-${dTone}` : ''}"${tipAttr}>
         <div class="plugin-tile-head">
           <div class="plugin-tile-title"><span class="plugin-ctrl-dot ${dotCls}"></span><b class="${it.mono ? 'mono' : ''}">${esc(it.title || '')}</b></div>
-          ${badge}
+          ${statusTxt}
         </div>
         ${tags}
         ${desc}
@@ -5203,6 +5224,25 @@
     const headBadge = sec.badge ? pill(sec.badge, sec.badge_tone || 's4', sec.badge_tip || '') : '';
     const headTitle = sec.title ? `<h3>${tipLabelHtml(sec.title, sec.tip)}</h3>` : '';
     const head = (sec.title || sec.badge) ? `<div class="plugin-sheet-head">${headTitle}${headBadge}</div>` : '';
+    if (kind === 'overview' && Array.isArray(sec.items)) {
+      const cells = sec.items.map(it => {
+        const stTone = safeTone(it.tone || 's4');
+        const tipAttr = it.tip ? ` data-tip="${esc(it.tip)}"` : '';
+        return `<div class="plugin-ov-cell tone-${stTone}"${tipAttr}>
+          <span class="plugin-ov-label">${tipLabelHtml(it.label || '', it.tip)}</span>
+          <b class="plugin-ov-val mono">${esc(it.value ?? '—')}</b>
+        </div>`;
+      }).join('');
+      const metaHtml = Array.isArray(sec.meta) && sec.meta.length
+        ? `<div class="plugin-ov-meta">${sec.meta.map(m => `<span${m.tip ? ` class="tip-label" data-tip="${esc(m.tip)}"` : ''}>${esc(m.label || '')}${m.value ? ` <b class="mono">${esc(m.value)}</b>` : ''}</span>`).join('')}</div>`
+        : '';
+      const opsHtml = Array.isArray(sec.actions) && sec.actions.length
+        ? `<div class="plugin-ov-ops">${sec.actions.map(a => renderPluginBtn(pluginId, a)).join('')}</div>`
+        : '';
+      const note = sec.note ? renderPluginNoteBlock(sec.note) : '';
+      const bar = (metaHtml || opsHtml) ? `<div class="plugin-ov-bar">${metaHtml}${opsHtml}</div>` : '';
+      return `<section class="plugin-ov-panel"><div class="plugin-ov-grid" style="grid-template-columns:repeat(${Math.max(1, Math.min(4, sec.items.length))},minmax(0,1fr))">${cells}</div>${note}${bar}</section>`;
+    }
     if (kind === 'grid' && Array.isArray(sec.items)) {
       return renderPluginSchemaSections(pluginId, sec.items);
     }
@@ -5399,7 +5439,8 @@
         return `<label class="field"><div class="field-label">${tipLabelHtml(fl.label || fl.name || '', fl.tip, '')}</div><div class="input-wrap"><input name="${esc(fl.name || '')}" type="${typ}"${extra} autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div></label>`;
       }).join('');
       const bodyCls = isTileLayout ? 'plugin-form-tiles' : (isSingleTextarea ? 'plugin-form-single' : 'plugin-form-grid');
-      return `<section class="plugin-sheet plugin-sheet-flex">${head}<form class="plugin-form-fill" id="${esc(fid)}" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.action || 'save_config')}"><div class="plugin-sheet-body plugin-form-body">${topOps}${formNote}<div class="${bodyCls}">${fieldsHtml}</div></div><div class="plugin-sheet-foot"><button type="submit" class="btn-primary btn-sm"${sec.submit_tip ? ` data-tip="${esc(sec.submit_tip)}"` : ''}>${esc(sec.submit_label || '保存')}</button></div></form></section>`;
+      const wrapCls = isTileLayout ? 'plugin-sheet-body plugin-form-body is-flush' : 'plugin-sheet-body plugin-form-body';
+      return `<section class="plugin-sheet plugin-sheet-flex">${head}<form class="plugin-form-fill" id="${esc(fid)}" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.action || 'save_config')}"><div class="${wrapCls}">${topOps}${formNote}<div class="${bodyCls}">${fieldsHtml}</div></div><div class="plugin-sheet-foot"><button type="submit" class="btn-primary btn-sm"${sec.submit_tip ? ` data-tip="${esc(sec.submit_tip)}"` : ''}>${esc(sec.submit_label || '保存')}</button></div></form></section>`;
     }
     if (kind === 'actions' && Array.isArray(sec.items)) {
       return `<section class="plugin-sheet">${head}<div class="plugin-sheet-body" style="padding:14px 20px"><div class="plugin-actions-row">${sec.items.map(it => `<button type="button" class="btn btn-sm${it.primary ? ' btn-primary' : (it.danger ? ' btn-danger' : '')}" data-plugin-act="${esc(pluginId)}" data-act="${esc(it.action || it.id || '')}" data-count="${esc(it.count ?? '')}"${it.confirm ? ` data-confirm="${esc(it.confirm)}"` : ''}>${esc(it.label || '')}</button>`).join('')}</div></div></section>`;
@@ -7379,7 +7420,10 @@
     if (uModel) { openUsageModelDrawer(uModel.dataset.usageModel); return; }
     const uMRng = e.target.closest('[data-usage-mrange]');
     if (uMRng) {
-      const [rng, mid] = uMRng.dataset.usageMrange.split(':');
+      const rawMr = String(uMRng.dataset.usageMrange || '');
+      const sepMr = rawMr.indexOf(':');
+      const rng = sepMr >= 0 ? rawMr.slice(0, sepMr) : rawMr;
+      const mid = sepMr >= 0 ? rawMr.slice(sepMr + 1) : '';
       const box = $('usage-m-chart-box'), seg = $('usage-m-seg');
       if (!box || !seg) { openUsageModelDrawer(mid, rng); return; }
       seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.usageMrange === uMRng.dataset.usageMrange));
@@ -7401,7 +7445,7 @@
       if ($('usage-m-win')) $('usage-m-win').textContent = is6 ? '6 小时' : '24 小时';
       if ($('usage-m-calls')) $('usage-m-calls').textContent = `${fmt(totalCalls)} 次`;
       if ($('usage-m-tok')) $('usage-m-tok').textContent = fmtTok(m.tokens_raw || 0);
-      if ($('usage-m-pts')) $('usage-m-pts').textContent = fmtPts(m.points || 0);
+      if ($('usage-m-pts')) $('usage-m-pts').textContent = `${m.points_estimated ? '≈' : ''}${fmtPts(m.points || 0)}`;
       if ($('usage-m-axis')) $('usage-m-axis').innerHTML = axisLabels.map(l => `<span>${esc(l)}</span>`).join('');
       const hPill = $('drawer')?.querySelector('.drawer-head .pill');
       if (hPill) hPill.textContent = is6 ? '6H 调用' : '24H 调用';
@@ -7724,7 +7768,8 @@
     if (swToggle) {
       const k = swToggle.dataset.toggleSetting;
       if (k === 'soft_cooldown' || k === 'autoRepairContext') return;
-      state.settings[k] = !(state.settings[k] !== false);
+      if (state.settings[k] === undefined) state.settings[k] = false;
+      state.settings[k] = !state.settings[k];
       swToggle.setAttribute('aria-checked', String(state.settings[k]));
       syncSettingsDirtyUi();
       return;
@@ -8949,7 +8994,7 @@
         }).catch(err => failHold(err.message || '模型目录刷新受限'));
       } else if (act === 'reset-basic') {
         const defaults = {
-          threshold: 100, refreshHours: 12, dailyTasks: true,
+          threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
           maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
           autoFailoverRetries: 2, consecutiveFailThreshold: 5, logRetentionDays: 1, lockSearchInputs: false,
           soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
@@ -9443,6 +9488,7 @@
         state.settings.threshold = st.threshold;
         state.settings.refreshHours = st.refreshHours ?? state.settings.refreshHours;
         state.settings.dailyTasks = st.dailyTasks ?? state.settings.dailyTasks;
+        if (typeof st.autoAssignNode === 'boolean') state.settings.autoAssignNode = st.autoAssignNode;
         state.settings.maxBodyMb = st.maxBodyMb ?? state.settings.maxBodyMb;
         state.settings.maxConcurrent = st.maxConcurrent ?? state.settings.maxConcurrent;
         state.settings.minDiskFreeGb = st.minDiskFreeGb ?? state.settings.minDiskFreeGb;
