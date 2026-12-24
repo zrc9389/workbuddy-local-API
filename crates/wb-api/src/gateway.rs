@@ -1005,50 +1005,102 @@ async fn handle_inference(
             if thinking_strip_retry_used {
                 attempt_caps.force_strip_thinking = true;
             }
-            // 大请求（>=256KB）仅在解析+转换短暂 CPU 窗口内串行化，防止多路 1-2MB DOM 同时叠加把堆顶高；
-            // 网络发包与 SSE 流式转发完全不受此信号量限制，保持全并发。
-            let prep_permit = if ingested.total_bytes >= INLINE_BODY_LIMIT as u64 {
-                state.large_prep_sem.acquire().await.ok()
+            // OpenAI `/v1/chat/completions` 大请求（>256KB）走零整包 DOM 流式快路径：
+            // 仅解析骨架 + 原始字节区间透传临时文件 + 32KB 流式上传，绕过 `large_prep_sem(1)`；
+            // 若快路径返回 None/Err（如罕见 11128 改写重试、截断超长工具参数、低磁盘或脏串 >4MB），
+            // 自动回落至原有完整 DOM + `large_prep_sem(1)` 路径。
+            let fast_prepared = if protocol == GatewayProtocol::Chat
+                && !fallback_11128_used
+                && ingested.spilled_to_disk
+                && responses_base_msgs.is_none()
+                && first_parsed.is_none()
+                && state.sysmon.sample(Utc::now().timestamp()).disk_guard_ok
+            {
+                if let Some(src_path) = ingested_spool_path(&ingested) {
+                    let input = crate::openai_fast::OpenAiFastInput {
+                        src_path,
+                        tmp_dir: state.data_dir.join("tmp"),
+                        sanitize: sanitize_fp,
+                        uid: active_acc.uid.clone(),
+                        conv_seed: conv_seed.to_string(),
+                        step_index,
+                        previous_message_id: prev_msg_id.clone(),
+                        catalog_max_out,
+                        realm: realm_key.to_string(),
+                        thinking_caps: attempt_caps.clone(),
+                        starved_rescue_disable_thinking: false,
+                        auto_repair_context: auto_repair_ctx,
+                    };
+                    match tokio::task::spawn_blocking(move || {
+                        crate::openai_fast::try_prepare_openai_file_body(input)
+                    })
+                    .await
+                    {
+                        Ok(Ok(opt)) => opt,
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "openai fast path fell back to DOM");
+                            None
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "openai fast path join error; falling back to DOM");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            let mut v = match first_parsed.take() {
-                Some(v) => v,
-                None => match load_ingested_json(&ingested).await {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return error_resp(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "spool_read_failed",
-                            "读取请求失败",
-                        );
-                    }
-                },
+            let (dom_body, shape_summary) = if let Some(ref prepared) = fast_prepared {
+                (None, prepared.summary.clone())
+            } else {
+                // 大请求（>=256KB）仅在解析+转换短暂 CPU 窗口内串行化，防止多路 1-2MB DOM 同时叠加把堆顶高；
+                // 网络发包与 SSE 流式转发完全不受此信号量限制，保持全并发。
+                let prep_permit = if ingested.total_bytes >= INLINE_BODY_LIMIT as u64 {
+                    state.large_prep_sem.acquire().await.ok()
+                } else {
+                    None
+                };
+                let mut v = match first_parsed.take() {
+                    Some(v) => v,
+                    None => match load_ingested_json(&ingested).await {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return error_resp(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "spool_read_failed",
+                                "读取请求失败",
+                            );
+                        }
+                    },
+                };
+                if let Some(base) = responses_base_msgs.as_ref() {
+                    v["messages"] = Value::Array(base.clone());
+                }
+                let (upstream_body, shape_summary) = prepare_upstream_body_from_value(
+                    protocol,
+                    &mut v,
+                    sanitize_fp,
+                    fallback_11128_used,
+                    &active_acc.uid,
+                    conv_seed,
+                    step_index,
+                    prev_msg_id.as_deref(),
+                    catalog_max_out,
+                    realm_key,
+                    &attempt_caps,
+                    false,
+                    auto_repair_ctx,
+                    ingested.total_bytes as usize,
+                );
+                drop(v);
+                drop(prep_permit);
+                if ingested.total_bytes >= 32 * 1024 {
+                    crate::state::trigger_heap_trim();
+                }
+                (Some(upstream_body), shape_summary)
             };
-            if let Some(base) = responses_base_msgs.as_ref() {
-                v["messages"] = Value::Array(base.clone());
-            }
-            let (upstream_body, shape_summary) = prepare_upstream_body_from_value(
-                protocol,
-                &mut v,
-                sanitize_fp,
-                fallback_11128_used,
-                &active_acc.uid,
-                conv_seed,
-                step_index,
-                prev_msg_id.as_deref(),
-                catalog_max_out,
-                realm_key,
-                &attempt_caps,
-                false,
-                auto_repair_ctx,
-                ingested.total_bytes as usize,
-            );
-            drop(v);
-            drop(prep_permit);
-            if ingested.total_bytes >= 32 * 1024 {
-                crate::state::trigger_heap_trim();
-            }
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = guard.resolved_proxy.clone();
             emit_routing_dispatch(
@@ -1060,20 +1112,39 @@ async fn handle_inference(
             );
             // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
             ingested.spool_guard.begin_dispatch();
-            match state
-                .upstream
-                .chat_completions_stream_with_session(
-                    &base,
-                    &cred.access_token,
-                    &active_acc.uid,
-                    active_acc.enterprise_id.as_deref(),
-                    active_acc.realm == wb_domain::account::AccountRealm::Global,
-                    upstream_body,
-                    eff_proxy.as_deref(),
-                    Some(&session_meta),
-                )
-                .await
-            {
+            let send_res = if let Some(prepared) = fast_prepared {
+                let res = state
+                    .upstream
+                    .chat_completions_stream_file_with_session(
+                        &base,
+                        &cred.access_token,
+                        &active_acc.uid,
+                        active_acc.enterprise_id.as_deref(),
+                        active_acc.realm == wb_domain::account::AccountRealm::Global,
+                        &prepared.path,
+                        prepared.len,
+                        eff_proxy.as_deref(),
+                        Some(&session_meta),
+                    )
+                    .await;
+                drop(prepared);
+                res
+            } else {
+                state
+                    .upstream
+                    .chat_completions_stream_with_session(
+                        &base,
+                        &cred.access_token,
+                        &active_acc.uid,
+                        active_acc.enterprise_id.as_deref(),
+                        active_acc.realm == wb_domain::account::AccountRealm::Global,
+                        dom_body.unwrap_or_default(),
+                        eff_proxy.as_deref(),
+                        Some(&session_meta),
+                    )
+                    .await
+            };
+            match send_res {
                 Ok(mut upstream_stream) => {
                     // 首帧预检：仅等待第一个事件到达即确定 TTFT 并允许故障切换；不阻塞后续流
                     match upstream_stream.next().await {
@@ -1903,48 +1974,96 @@ async fn handle_inference(
             if thinking_strip_retry_used {
                 attempt_caps.force_strip_thinking = true;
             }
-            let prep_permit = if ingested.total_bytes >= INLINE_BODY_LIMIT as u64 {
-                state.large_prep_sem.acquire().await.ok()
+            let fast_prepared = if protocol == GatewayProtocol::Chat
+                && !fallback_11128_used
+                && ingested.spilled_to_disk
+                && responses_base_msgs.is_none()
+                && first_parsed.is_none()
+                && state.sysmon.sample(Utc::now().timestamp()).disk_guard_ok
+            {
+                if let Some(src_path) = ingested_spool_path(&ingested) {
+                    let input = crate::openai_fast::OpenAiFastInput {
+                        src_path,
+                        tmp_dir: state.data_dir.join("tmp"),
+                        sanitize: sanitize_fp,
+                        uid: active_acc.uid.clone(),
+                        conv_seed: conv_seed.to_string(),
+                        step_index,
+                        previous_message_id: prev_msg_id.clone(),
+                        catalog_max_out,
+                        realm: realm_key.to_string(),
+                        thinking_caps: attempt_caps.clone(),
+                        starved_rescue_disable_thinking: starved_rescue_used,
+                        auto_repair_context: auto_repair_ctx,
+                    };
+                    match tokio::task::spawn_blocking(move || {
+                        crate::openai_fast::try_prepare_openai_file_body(input)
+                    })
+                    .await
+                    {
+                        Ok(Ok(opt)) => opt,
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "openai fast path fell back to DOM");
+                            None
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "openai fast path join error; falling back to DOM");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            let mut v = match first_parsed.take() {
-                Some(v) => v,
-                None => match load_ingested_json(&ingested).await {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return error_resp(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "spool_read_failed",
-                            "读取请求失败",
-                        );
-                    }
-                },
+            let (dom_body, shape_summary) = if let Some(ref prepared) = fast_prepared {
+                (None, prepared.summary.clone())
+            } else {
+                let prep_permit = if ingested.total_bytes >= INLINE_BODY_LIMIT as u64 {
+                    state.large_prep_sem.acquire().await.ok()
+                } else {
+                    None
+                };
+                let mut v = match first_parsed.take() {
+                    Some(v) => v,
+                    None => match load_ingested_json(&ingested).await {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return error_resp(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "spool_read_failed",
+                                "读取请求失败",
+                            );
+                        }
+                    },
+                };
+                if let Some(base) = responses_base_msgs.as_ref() {
+                    v["messages"] = Value::Array(base.clone());
+                }
+                let (upstream_body, shape_summary) = prepare_upstream_body_from_value(
+                    protocol,
+                    &mut v,
+                    sanitize_fp,
+                    fallback_11128_used,
+                    &active_acc.uid,
+                    conv_seed,
+                    step_index,
+                    prev_msg_id.as_deref(),
+                    catalog_max_out,
+                    realm_key,
+                    &attempt_caps,
+                    starved_rescue_used,
+                    auto_repair_ctx,
+                    ingested.total_bytes as usize,
+                );
+                drop(v);
+                drop(prep_permit);
+                if ingested.total_bytes >= 32 * 1024 {
+                    crate::state::trigger_heap_trim();
+                }
+                (Some(upstream_body), shape_summary)
             };
-            if let Some(base) = responses_base_msgs.as_ref() {
-                v["messages"] = Value::Array(base.clone());
-            }
-            let (upstream_body, shape_summary) = prepare_upstream_body_from_value(
-                protocol,
-                &mut v,
-                sanitize_fp,
-                fallback_11128_used,
-                &active_acc.uid,
-                conv_seed,
-                step_index,
-                prev_msg_id.as_deref(),
-                catalog_max_out,
-                realm_key,
-                &attempt_caps,
-                starved_rescue_used,
-                auto_repair_ctx,
-                ingested.total_bytes as usize,
-            );
-            drop(v);
-            drop(prep_permit);
-            if ingested.total_bytes >= 32 * 1024 {
-                crate::state::trigger_heap_trim();
-            }
             let base = active_acc.upstream_base(override_ep.as_deref());
             let eff_proxy = guard.resolved_proxy.clone();
             emit_routing_dispatch(
@@ -1956,20 +2075,39 @@ async fn handle_inference(
             );
             // Write-ahead DispatchIntent receipt before touching upstream network (never replayed on crash).
             ingested.spool_guard.begin_dispatch();
-            match state
-                .upstream
-                .chat_completions_stream_with_session(
-                    &base,
-                    &cred.access_token,
-                    &active_acc.uid,
-                    active_acc.enterprise_id.as_deref(),
-                    active_acc.realm == wb_domain::account::AccountRealm::Global,
-                    upstream_body,
-                    eff_proxy.as_deref(),
-                    Some(&session_meta),
-                )
-                .await
-            {
+            let send_res = if let Some(prepared) = fast_prepared {
+                let res = state
+                    .upstream
+                    .chat_completions_stream_file_with_session(
+                        &base,
+                        &cred.access_token,
+                        &active_acc.uid,
+                        active_acc.enterprise_id.as_deref(),
+                        active_acc.realm == wb_domain::account::AccountRealm::Global,
+                        &prepared.path,
+                        prepared.len,
+                        eff_proxy.as_deref(),
+                        Some(&session_meta),
+                    )
+                    .await;
+                drop(prepared);
+                res
+            } else {
+                state
+                    .upstream
+                    .chat_completions_stream_with_session(
+                        &base,
+                        &cred.access_token,
+                        &active_acc.uid,
+                        active_acc.enterprise_id.as_deref(),
+                        active_acc.realm == wb_domain::account::AccountRealm::Global,
+                        dom_body.unwrap_or_default(),
+                        eff_proxy.as_deref(),
+                        Some(&session_meta),
+                    )
+                    .await
+            };
+            match send_res {
                 Ok(mut upstream_stream) => {
                     let mut collected = Vec::new();
                     let mut attempt_first_output_ms = None;
@@ -2784,6 +2922,17 @@ async fn ingest_streaming_body(
             path: temp_final_guard.0.take(),
         },
     })
+}
+
+fn ingested_spool_path(ingested: &IngestedRequest) -> Option<PathBuf> {
+    if let (Some(id), Some(sp)) = (
+        ingested.spool_guard.spool_id,
+        ingested.spool_guard.spool.as_ref(),
+    ) {
+        sp.payload_path(id).ok()
+    } else {
+        ingested.spool_guard.path.clone()
+    }
 }
 
 async fn load_ingested_json(ingested: &IngestedRequest) -> Result<Value, String> {
@@ -4375,7 +4524,7 @@ fn cache_thinking_strip(state: &AppState, canon_model_key: &str, now: chrono::Da
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_upstream_body_from_value(
+pub(crate) fn mutate_upstream_body_value(
     protocol: GatewayProtocol,
     v: &mut Value,
     sanitize: bool,
@@ -4389,8 +4538,7 @@ fn prepare_upstream_body_from_value(
     thinking_caps: &ModelThinkingCaps,
     starved_rescue_disable_thinking: bool,
     auto_repair_context: bool,
-    size_hint: usize,
-) -> (Vec<u8>, String) {
+) -> String {
     // 剥离显式分池前缀（cn: / global:），仅透传裸模型名给上游
     if let Some(m) = v.get("model").and_then(Value::as_str).map(str::to_owned) {
         let (_, bare) = wb_upstream::split_realm_prefix(&m);
@@ -4464,7 +4612,41 @@ fn prepare_upstream_body_from_value(
     sanitize_metadata_and_inject_cache_key(v, uid, conv_seed);
     // 补齐官方 CLI 2.181.0 出站字段（cache_retention / reasoning_summary / extra_vars）
     apply_official_chat_fields(v, DEFAULT_CLI_VERSION_CN, step_index, previous_message_id);
-    let summary = summarize_request_value(v);
+    summarize_request_value(v)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_upstream_body_from_value(
+    protocol: GatewayProtocol,
+    v: &mut Value,
+    sanitize: bool,
+    relocate_system_fallback: bool,
+    uid: &str,
+    conv_seed: &str,
+    step_index: usize,
+    previous_message_id: Option<&str>,
+    catalog_max_out: Option<i64>,
+    realm: &str,
+    thinking_caps: &ModelThinkingCaps,
+    starved_rescue_disable_thinking: bool,
+    auto_repair_context: bool,
+    size_hint: usize,
+) -> (Vec<u8>, String) {
+    let summary = mutate_upstream_body_value(
+        protocol,
+        v,
+        sanitize,
+        relocate_system_fallback,
+        uid,
+        conv_seed,
+        step_index,
+        previous_message_id,
+        catalog_max_out,
+        realm,
+        thinking_caps,
+        starved_rescue_disable_thinking,
+        auto_repair_context,
+    );
     // 预留序列化容量，消除 serde_json::to_vec 从 128B 反复翻倍扩容引起的双倍缓冲与堆碎片
     let cap = size_hint
         .saturating_add((size_hint / 16).min(64 * 1024))

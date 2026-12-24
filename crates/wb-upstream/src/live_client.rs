@@ -50,6 +50,11 @@ pub enum LiveClientError {
     Json(#[from] serde_json::Error),
 }
 
+enum OutboundBody {
+    Bytes(Vec<u8>),
+    File { path: std::path::PathBuf, len: u64 },
+}
+
 /// 单次出站 Chat 请求的会话关联元数据（对齐 Go v3.2.2 `ChatMeta`）。
 #[derive(Debug, Clone, Default)]
 pub struct ChatSessionMeta {
@@ -789,6 +794,73 @@ impl LiveUpstreamClient {
         Pin<Box<dyn Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
         LiveClientError,
     > {
+        self.chat_completions_stream_inner(
+            base,
+            token,
+            uid,
+            enterprise_id,
+            is_global,
+            OutboundBody::Bytes(body),
+            proxy,
+            session_meta,
+        )
+        .await
+    }
+
+    /// 文件流式推理上传（HTTP/1.1）：按 32 KiB 块直接从临时文件写入 TLS 连接，
+    /// 避免在堆上分配完整出站请求体缓冲。H2 通道回退为读入内存发送。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_completions_stream_file_with_session(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        is_global: bool,
+        body_path: &std::path::Path,
+        body_len: u64,
+        proxy: Option<&str>,
+        session_meta: Option<&ChatSessionMeta>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
+        LiveClientError,
+    > {
+        self.chat_completions_stream_inner(
+            base,
+            token,
+            uid,
+            enterprise_id,
+            is_global,
+            OutboundBody::File {
+                path: body_path.to_path_buf(),
+                len: body_len,
+            },
+            proxy,
+            session_meta,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn chat_completions_stream_inner(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        is_global: bool,
+        body: OutboundBody,
+        proxy: Option<&str>,
+        session_meta: Option<&ChatSessionMeta>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<CanonicalEvent, LiveClientError>> + Send>>,
+        LiveClientError,
+    > {
+        let body_len = match &body {
+            OutboundBody::Bytes(bytes) => bytes.len(),
+            OutboundBody::File { len, .. } => usize::try_from(*len)
+                .map_err(|_| LiveClientError::Transport("outbound body too large".into()))?,
+        };
         let full = format!("{}/v2/chat/completions", base.trim_end_matches('/'));
         let url = validate_base(&full)?;
         require_proxy_if_remote(&url, proxy)?;
@@ -805,19 +877,34 @@ impl LiveUpstreamClient {
             uid,
             enterprise_id,
             is_global,
-            body.len(),
+            body_len,
             dp.as_ref(),
             session_meta,
         );
 
         if is_h2 {
+            let body_bytes = match body {
+                OutboundBody::Bytes(bytes) => bytes,
+                OutboundBody::File { path, len } => {
+                    let bytes = tokio::fs::read(&path)
+                        .await
+                        .map_err(|e| LiveClientError::Transport(format!("read body file: {e}")))?;
+                    if bytes.len() as u64 != len {
+                        return Err(LiveClientError::Transport(format!(
+                            "body file size changed: expected {len}, got {}",
+                            bytes.len()
+                        )));
+                    }
+                    bytes
+                }
+            };
             return crate::chrome133::send_h2_sse_stream(
                 io,
                 url.scheme(),
                 &host_hdr,
                 "/v2/chat/completions",
                 &headers,
-                body,
+                body_bytes,
                 self.request_timeout,
                 parse_sse_frame_data,
                 parse_sse_or_json_events,
@@ -829,23 +916,60 @@ impl LiveUpstreamClient {
             method: "POST".into(),
             target: "/v2/chat/completions".into(),
             headers,
-            body: Bytes::from(body),
+            body: Bytes::new(),
         };
         let head = wire
-            .serialize_headers_http1()
+            .serialize_headers_http1_for_len(body_len)
             .map_err(|e| LiveClientError::Transport(format!("serialize h1 head: {e}")))?;
         timeout(self.request_timeout, io.write_all(&head))
             .await
             .map_err(|_| LiveClientError::Transport("chat head write timeout".into()))?
             .map_err(|e| LiveClientError::Transport(format!("chat head write: {e}")))?;
-        if !wire.body.is_empty() {
-            timeout(self.request_timeout, io.write_all(&wire.body))
-                .await
-                .map_err(|_| LiveClientError::Transport("chat body write timeout".into()))?
-                .map_err(|e| LiveClientError::Transport(format!("chat body write: {e}")))?;
-        }
         drop(head);
         drop(wire);
+
+        match body {
+            OutboundBody::Bytes(bytes) => {
+                if !bytes.is_empty() {
+                    timeout(self.request_timeout, io.write_all(&bytes))
+                        .await
+                        .map_err(|_| LiveClientError::Transport("chat body write timeout".into()))?
+                        .map_err(|e| LiveClientError::Transport(format!("chat body write: {e}")))?;
+                }
+            }
+            OutboundBody::File { path, len } => {
+                let mut file = tokio::fs::File::open(&path)
+                    .await
+                    .map_err(|e| LiveClientError::Transport(format!("open body file: {e}")))?;
+                let mut buf = vec![0u8; 32 * 1024];
+                let mut written = 0u64;
+                loop {
+                    let n = file
+                        .read(&mut buf)
+                        .await
+                        .map_err(|e| LiveClientError::Transport(format!("read body file: {e}")))?;
+                    if n == 0 {
+                        break;
+                    }
+                    timeout(self.request_timeout, io.write_all(&buf[..n]))
+                        .await
+                        .map_err(|_| LiveClientError::Transport("chat body write timeout".into()))?
+                        .map_err(|e| LiveClientError::Transport(format!("chat body write: {e}")))?;
+                    written = written.saturating_add(n as u64);
+                }
+                drop(file);
+                drop(buf);
+                if written != len {
+                    return Err(LiveClientError::Transport(format!(
+                        "body file length mismatch: expected {len}, wrote {written}"
+                    )));
+                }
+            }
+        }
+        timeout(self.request_timeout, io.flush())
+            .await
+            .map_err(|_| LiveClientError::Transport("chat body flush timeout".into()))?
+            .map_err(|e| LiveClientError::Transport(format!("chat body flush: {e}")))?;
 
         let mut reader = TokioBufReader::new(io);
         let (status, chunked, content_len, is_sse) =
@@ -5792,5 +5916,81 @@ mod missing_tool_index_regressions {
             continuation.as_slice(),
             [CanonicalEvent::ToolCallDelta { index: 1, .. }]
         ));
+    }
+
+    #[tokio::test]
+    async fn chat_completions_stream_file_uploads_exact_bytes_and_content_length() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut payload = Vec::with_capacity(160 * 1024 + 137);
+        payload.extend_from_slice(b"{\"model\":\"cn:demo\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"");
+        for i in 0..(160 * 1024) {
+            payload.push(b'a' + (i % 26) as u8);
+        }
+        payload.extend_from_slice(b"\"}]}");
+        let expected_len = payload.len();
+        let expected_body = payload.clone();
+
+        let path = std::env::temp_dir().join(format!("wb-stream-file-{}.json", Uuid::new_v4()));
+        std::fs::write(&path, &payload).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = TokioBufReader::new(&mut sock);
+            let mut line = String::new();
+            let mut content_length = None;
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                assert!(n > 0);
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse::<usize>().ok();
+                    }
+                }
+            }
+            let cl = content_length.expect("Content-Length header present");
+            let mut received = vec![0u8; cl];
+            reader.read_exact(&mut received).await.unwrap();
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            (cl, received)
+        });
+
+        let client = LiveUpstreamClient::new();
+        let base = format!("http://{addr}");
+        let mut stream = client
+            .chat_completions_stream_file_with_session(
+                &base,
+                "tok-test",
+                "uid-test",
+                None,
+                false,
+                &path,
+                expected_len as u64,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(item) = stream.next().await {
+            if let Ok(CanonicalEvent::TextDelta { text: delta }) = item {
+                text.push_str(&delta);
+            }
+        }
+        let (cl, received) = server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cl, expected_len);
+        assert_eq!(received, expected_body);
+        assert_eq!(text, "ok");
     }
 }

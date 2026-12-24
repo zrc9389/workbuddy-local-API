@@ -154,7 +154,16 @@ impl WireRequest {
     /// Write HTTP/1.1 incrementally, retaining the exact header spelling and order without
     /// allocating a second body-sized buffer.
     /// Validate and write only the HTTP/1.1 request line + headers + blank line (no body copy).
-    pub fn write_headers_http1<W: Write>(&self, mut writer: W) -> Result<(), FingerprintError> {
+    pub fn write_headers_http1<W: Write>(&self, writer: W) -> Result<(), FingerprintError> {
+        self.write_headers_http1_for_len(writer, self.body.len())
+    }
+
+    /// Validate `Content-Length` against an explicit streamed body length and write HTTP/1.1 head bytes.
+    pub fn write_headers_http1_for_len<W: Write>(
+        &self,
+        mut writer: W,
+        body_len: usize,
+    ) -> Result<(), FingerprintError> {
         validate_method(&self.method)?;
         validate_target(&self.target)?;
         validate_headers(&self.headers)?;
@@ -191,9 +200,9 @@ impl WireRequest {
         if content_lengths.len() > 1 {
             return Err(FingerprintError::ContentLengthMismatch);
         }
-        if (!self.body.is_empty()
-            && (content_lengths.len() != 1 || content_lengths[0] != self.body.len() as u64))
-            || (self.body.is_empty() && content_lengths.iter().any(|length| *length != 0))
+        if (body_len > 0
+            && (content_lengths.len() != 1 || content_lengths[0] != body_len as u64))
+            || (body_len == 0 && content_lengths.iter().any(|length| *length != 0))
         {
             return Err(FingerprintError::ContentLengthMismatch);
         }
@@ -240,8 +249,13 @@ impl WireRequest {
 
     /// Serialize only HTTP/1.1 head bytes (~500B) so callers can stream `&self.body` without doubling it.
     pub fn serialize_headers_http1(&self) -> Result<Bytes, FingerprintError> {
+        self.serialize_headers_http1_for_len(self.body.len())
+    }
+
+    /// Serialize HTTP/1.1 head bytes while validating `Content-Length` against an external streamed length.
+    pub fn serialize_headers_http1_for_len(&self, body_len: usize) -> Result<Bytes, FingerprintError> {
         let mut out = Vec::with_capacity(1024);
-        self.write_headers_http1(&mut out)?;
+        self.write_headers_http1_for_len(&mut out, body_len)?;
         Ok(Bytes::from(out))
     }
 

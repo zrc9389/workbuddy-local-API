@@ -7,6 +7,7 @@ pub mod egress_probe;
 pub mod gateway;
 pub mod import_vps;
 pub mod mobile;
+pub mod openai_fast;
 pub mod plugins;
 pub mod spake2;
 pub mod state;
