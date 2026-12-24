@@ -1496,6 +1496,11 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .plugin-row-ver { font: 400 13px var(--mono); color: var(--muted); white-space: nowrap; }
 .plugin-row-desc { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .plugin-row-ops { display: flex; align-items: center; gap: 8px; flex: none; }
+.plugin-trust-btn { min-width: 96px; justify-content: center; gap: 6px; transition: opacity 0.16s ease, background 0.16s ease, transform 0.16s var(--spring); }
+.plugin-trust-btn[data-busy="1"] { opacity: 0.85; cursor: progress; }
+.switch-ui.is-pending { opacity: 0.72; cursor: progress; pointer-events: none; }
+.plugin-op-enter { animation: pluginOpIn 0.2s var(--spring) both; }
+@keyframes pluginOpIn { from { opacity: 0; transform: translateX(6px) scale(0.96); } to { opacity: 1; transform: translateX(0) scale(1); } }
 .plugin-spec-top { display: grid; grid-template-columns: 1fr 1.2fr; gap: 16px; align-items: stretch; }
 .plugin-spec-card { padding: 20px 24px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .plugin-spec-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; }

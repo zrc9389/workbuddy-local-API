@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.4-r7';
+  const CLIENT_WEB_REV = '4.0.0-beta.4-r8';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -4881,12 +4881,76 @@
     return { label: '已停用', tone: 's4' };
   }
 
+  function patchPluginRowInPlace(row, p) {
+    const meta = pluginStatusMeta(p);
+    const titleEl = row.querySelector('.plugin-row-title');
+    if (titleEl) {
+      const nextPill = pill(meta.label, meta.tone);
+      const oldPill = [...titleEl.querySelectorAll('.pill')].at(-1);
+      if (oldPill) {
+        if (oldPill.outerHTML !== nextPill) oldPill.outerHTML = nextPill;
+      }
+    }
+    const descEl = row.querySelector('.plugin-row-desc');
+    const nextDesc = p.error || p.description || '暂无说明';
+    if (descEl && descEl.textContent !== nextDesc) descEl.textContent = nextDesc;
+    const ops = row.querySelector('.plugin-row-ops');
+    if (!ops) return;
+    const needTrust = (!p.trusted || p.fingerprint_changed) && !p.error;
+    const canToggle = p.trusted && !p.fingerprint_changed && !p.error;
+    const trustBtn = ops.querySelector('[data-plugin-trust]');
+    if (!needTrust && trustBtn) trustBtn.remove();
+    else if (needTrust && !trustBtn) {
+      ops.insertAdjacentHTML('afterbegin', `<button type="button" class="btn-primary btn-sm plugin-trust-btn" data-plugin-trust="${esc(p.id)}">信任并启用</button>`);
+    }
+    const wantCtrl = !!(p.enabled && p.has_control_page);
+    const ctrlBtn = ops.querySelector('[data-plugin-open]');
+    if (wantCtrl && !ctrlBtn) {
+      const detBtn = ops.querySelector('[data-plugin-detail]');
+      if (detBtn) detBtn.insertAdjacentHTML('beforebegin', `<button type="button" class="btn btn-sm plugin-op-enter" data-plugin-open="${esc(p.id)}">控制页</button>`);
+    } else if (!wantCtrl && ctrlBtn) {
+      ctrlBtn.remove();
+    }
+    const sw = ops.querySelector('[data-plugin-toggle]');
+    if (canToggle && sw) {
+      sw.classList.remove('is-pending');
+      sw.disabled = false;
+      sw.setAttribute('aria-checked', p.enabled ? 'true' : 'false');
+      sw.title = p.enabled ? '停用插件' : '启用插件';
+    } else if (canToggle && !sw) {
+      ops.insertAdjacentHTML('beforeend', `<button type="button" role="switch" aria-checked="${p.enabled ? 'true' : 'false'}" class="switch-ui plugin-op-enter" data-plugin-toggle="${esc(p.id)}" title="${p.enabled ? '停用插件' : '启用插件'}"><i></i></button>`);
+    } else if (!canToggle && sw) {
+      sw.remove();
+    }
+  }
+
   function applyPluginsSnapshot(res) {
     if (!res || !Array.isArray(res.plugins)) return;
     state.plugins = res.plugins;
     if (res.revision != null) state.pluginsRevision = res.revision;
     drawMenu(false);
-    if (state.page === 'plugin') renderPlugin();
+    if (state.page !== 'plugin') return;
+    const host = $('plugin-list-host');
+    if (host && (state.pluginTab || 'installed') === 'installed') {
+      const q = (state.pluginQuery || '').trim().toLowerCase();
+      const flt = state.pluginFilter || 'all';
+      const filtered = res.plugins.filter(p => {
+        if (flt === 'enabled' && !p.enabled) return false;
+        if (flt === 'disabled' && p.enabled) return false;
+        if (flt === 'attention' && !['untrusted', 'tampered', 'error'].includes(p.state)) return false;
+        if (q && !`${p.id} ${p.name || ''} ${p.description || ''}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const existingRows = [...host.querySelectorAll('.plugin-row[data-plugin-row]')];
+      const sameIds = existingRows.length === filtered.length
+        && existingRows.every((el, idx) => el.dataset.pluginRow === filtered[idx].id);
+      if (sameIds) {
+        // 原位更新单行状态，保留现有 .switch-ui DOM，让滑块平滑过渡而不是重绘瞬移
+        filtered.forEach((p, idx) => patchPluginRowInPlace(existingRows[idx], p));
+        return;
+      }
+    }
+    renderPlugin();
   }
 
   function buildPluginRowsHtml(items) {
@@ -4896,7 +4960,7 @@
     return items.map(p => {
       const meta = pluginStatusMeta(p);
       const trustBtn = (!p.trusted || p.fingerprint_changed) && !p.error
-        ? `<button type="button" class="btn-primary btn-sm" data-plugin-trust="${esc(p.id)}">信任并启用</button>`
+        ? `<button type="button" class="btn-primary btn-sm plugin-trust-btn" data-plugin-trust="${esc(p.id)}">信任并启用</button>`
         : '';
       const toggleSw = p.trusted && !p.fingerprint_changed && !p.error
         ? `<button type="button" role="switch" aria-checked="${p.enabled ? 'true' : 'false'}" class="switch-ui" data-plugin-toggle="${esc(p.id)}" title="${p.enabled ? '停用插件' : '启用插件'}"><i></i></button>`
@@ -7654,19 +7718,45 @@
     if (pDet) { openPluginDrawer(pDet.dataset.pluginDetail); return; }
     const pTrust = e.target.closest('[data-plugin-trust]');
     if (pTrust && window.WB_BRIDGE?.isLive) {
+      if (pTrust.dataset.busy === '1') return;
       const pid = pTrust.dataset.pluginTrust;
+      const origHtml = pTrust.innerHTML;
+      pTrust.dataset.busy = '1';
+      pTrust.disabled = true;
+      pTrust.innerHTML = `<span class="spin-ring"></span><span>启用中</span>`;
       window.WB_BRIDGE.trustPlugin(pid, { enable: true, expectedRevision: state.pluginsRevision })
         .then(res => { applyPluginsSnapshot(res); sonner('已信任并启用插件'); })
-        .catch(err => sonner(err.message || '启用失败', 'error'));
+        .catch(err => {
+          if (pTrust.isConnected) {
+            delete pTrust.dataset.busy;
+            pTrust.disabled = false;
+            pTrust.innerHTML = origHtml;
+          }
+          sonner(err.message || '启用失败', 'error');
+        });
       return;
     }
     const pTog = e.target.closest('[data-plugin-toggle]');
     if (pTog && window.WB_BRIDGE?.isLive) {
+      if (pTog.classList.contains('is-pending')) return;
       const pid = pTog.dataset.pluginToggle;
       const cur = findPluginById(pid);
-      window.WB_BRIDGE.updatePlugin(pid, { enabled: !cur?.enabled }, state.pluginsRevision)
-        .then(res => { applyPluginsSnapshot(res); sonner(cur?.enabled ? '已停用插件' : '已启用插件'); })
-        .catch(err => sonner(err.message || '切换失败', 'error'));
+      const prevEnabled = !!cur?.enabled;
+      const nextEnabled = !prevEnabled;
+      // 点击瞬间先做平滑乐观滑动，避免等后端进程启停造成按钮冻结感
+      pTog.setAttribute('aria-checked', String(nextEnabled));
+      pTog.classList.add('is-pending');
+      pTog.disabled = true;
+      window.WB_BRIDGE.updatePlugin(pid, { enabled: nextEnabled }, state.pluginsRevision)
+        .then(res => { applyPluginsSnapshot(res); sonner(prevEnabled ? '已停用插件' : '已启用插件'); })
+        .catch(err => {
+          if (pTog.isConnected) {
+            pTog.setAttribute('aria-checked', String(prevEnabled));
+            pTog.classList.remove('is-pending');
+            pTog.disabled = false;
+          }
+          sonner(err.message || '切换失败', 'error');
+        });
       return;
     }
     const pCtrlTab = e.target.closest('[data-plugin-ctrl-tab]');
