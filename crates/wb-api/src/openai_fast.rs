@@ -30,36 +30,9 @@ pub const SPAN_THRESHOLD: usize = 16 * 1024;
 const MAX_MATERIALIZED_STRING: usize = 4 * 1024 * 1024;
 const MAX_SKELETON_BYTES: usize = 4 * 1024 * 1024;
 const IO_BUF_SIZE: usize = 32 * 1024;
-const PROBE_OVERLAP: usize = 128;
+const PROBE_WINDOW: usize = 4096;
+const PROBE_OVERLAP: usize = 64;
 const MAX_KEY_BYTES: usize = 64;
-
-/// Lowercase ASCII literals covering 100% of `wb_upstream::sanitize::SANITIZE_FEATURES`
-/// plus `"you are"` (required for `has_non_workbuddy_identity_sentence`).
-const SANITIZE_PROBES: &[&str] = &[
-    "x-anthropic-billing-header",
-    "cc_entrypoint=",
-    "you are claude code",
-    "main branch (",
-    "you are a coding agent running in the codex cli",
-    "deepseek harness",
-    "you are an ai agent powered by",
-    "you are interacting with the user through",
-    "github.com/anthropics/",
-    "11128",
-    "tokens prefixed with @",
-    "identify yourself as",
-    "model_identity",
-    "ohmyopencode",
-    "sisyphus-junior",
-    "you are cline",
-    "you are roo",
-    "you are cursor",
-    "you are opencode",
-    "you are codex",
-    "you are",
-];
-
-const SCHEMA_SENSITIVE_PROBES: &[&str] = &["$ref", "$defs", "definitions", "pattern"];
 
 /// Owned parameters passed across `spawn_blocking`.
 #[derive(Debug, Clone)]
@@ -239,16 +212,56 @@ fn is_re2_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
-        return true;
+#[inline]
+fn starts_with_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+    hay.len() >= needle_lower.len()
+        && hay[..needle_lower.len()]
+            .iter()
+            .zip(needle_lower)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+}
+
+fn contains_any_sanitize_probe(hay: &[u8]) -> bool {
+    for i in 0..hay.len() {
+        let rest = &hay[i..];
+        let hit = match hay[i].to_ascii_lowercase() {
+            b'x' => starts_with_ascii_ci(rest, b"x-anthropic-billing-header"),
+            b'c' => starts_with_ascii_ci(rest, b"cc_entrypoint="),
+            b'y' => starts_with_ascii_ci(rest, b"you are"),
+            b'm' => {
+                starts_with_ascii_ci(rest, b"main branch (")
+                    || starts_with_ascii_ci(rest, b"model_identity")
+            }
+            b'd' => starts_with_ascii_ci(rest, b"deepseek harness"),
+            b'g' => starts_with_ascii_ci(rest, b"github.com/anthropics/"),
+            b'1' => starts_with_ascii_ci(rest, b"11128"),
+            b't' => starts_with_ascii_ci(rest, b"tokens prefixed with @"),
+            b'i' => starts_with_ascii_ci(rest, b"identify yourself as"),
+            b'o' => starts_with_ascii_ci(rest, b"ohmyopencode"),
+            b's' => starts_with_ascii_ci(rest, b"sisyphus-junior"),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
     }
-    if haystack.len() < needle_lower.len() {
-        return false;
+    false
+}
+
+fn contains_any_schema_probe(hay: &[u8]) -> bool {
+    for i in 0..hay.len() {
+        let rest = &hay[i..];
+        let hit = match hay[i] {
+            b'$' => rest.starts_with(b"$ref") || rest.starts_with(b"$defs"),
+            b'd' => rest.starts_with(b"definitions"),
+            b'p' => rest.starts_with(b"pattern"),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
     }
-    haystack
-        .windows(needle_lower.len())
-        .any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+    false
 }
 
 /// Exact streaming matcher for `(!word) "workspace" ([ \t])+ "root" (!word)` (ASCII CI).
@@ -341,6 +354,8 @@ struct CleanProbe {
     check_ws_root: bool,
     check_schema_keys: bool,
     sentinel_prefix: Vec<u8>,
+    sent_state: usize,
+    prev_underscore: bool,
     window: Vec<u8>,
     ws_root: WsRootFsm,
     saw_non_ws: bool,
@@ -353,12 +368,15 @@ impl CleanProbe {
     fn for_string(role: StrRole, sanitize_enabled: bool, sentinel_prefix: &[u8]) -> Self {
         let check_sanitize = sanitize_enabled && role != StrRole::ImageUrl;
         let check_ws_root = sanitize_enabled && role == StrRole::Content;
+        let win_cap = if check_sanitize { PROBE_WINDOW + PROBE_OVERLAP } else { 0 };
         Self {
             check_sanitize,
             check_ws_root,
             check_schema_keys: false,
             sentinel_prefix: sentinel_prefix.to_vec(),
-            window: Vec::with_capacity(PROBE_OVERLAP * 2),
+            sent_state: 0,
+            prev_underscore: false,
+            window: Vec::with_capacity(win_cap),
             ws_root: WsRootFsm::default(),
             saw_non_ws: false,
             first_non_ws: None,
@@ -373,7 +391,9 @@ impl CleanProbe {
             check_ws_root: false,
             check_schema_keys: true,
             sentinel_prefix: sentinel_prefix.to_vec(),
-            window: Vec::with_capacity(PROBE_OVERLAP * 2),
+            sent_state: 0,
+            prev_underscore: false,
+            window: Vec::with_capacity(PROBE_WINDOW + PROBE_OVERLAP),
             ws_root: WsRootFsm::default(),
             saw_non_ws: true,
             first_non_ws: Some(b'{'),
@@ -383,24 +403,110 @@ impl CleanProbe {
     }
 
     #[inline]
+    fn feed_sentinel_byte(&mut self, b: u8) {
+        if self.saw_sentinel || self.sentinel_prefix.is_empty() {
+            return;
+        }
+        let lo = b.to_ascii_lowercase();
+        if self.sent_state == 0 && lo != b'_' {
+            self.prev_underscore = false;
+            return;
+        }
+        if lo == self.sentinel_prefix[self.sent_state] {
+            self.sent_state += 1;
+            if self.sent_state == self.sentinel_prefix.len() {
+                self.saw_sentinel = true;
+                self.dirty = true;
+            }
+        } else if lo == b'_' {
+            self.sent_state = if self.prev_underscore { 2 } else { 1 };
+        } else {
+            self.sent_state = 0;
+        }
+        self.prev_underscore = lo == b'_';
+    }
+
+    #[inline]
     fn feed_decoded(&mut self, b: u8) {
         if !self.saw_non_ws && !is_json_ws(b) {
             self.saw_non_ws = true;
             self.first_non_ws = Some(b);
         }
-        if self.dirty && self.saw_sentinel {
+        if !self.saw_sentinel {
+            self.feed_sentinel_byte(b);
+        }
+        if self.dirty {
             return;
         }
-        if self.check_ws_root && !self.dirty {
+        if self.check_ws_root {
             self.ws_root.feed(b);
             if self.ws_root.matched {
                 self.dirty = true;
+                return;
             }
         }
-        if self.check_sanitize || self.check_schema_keys || !self.saw_sentinel {
+        if self.check_sanitize || self.check_schema_keys {
             self.window.push(b);
-            if self.window.len() >= PROBE_OVERLAP * 2 {
+            if self.window.len() >= PROBE_WINDOW + PROBE_OVERLAP {
                 self.scan_and_trim();
+            }
+        }
+    }
+
+    /// Tight chunk fast path for unescaped raw string slices (avoids per-byte Option & drain overhead).
+    fn feed_plain_slice(&mut self, slice: &[u8]) {
+        if !self.saw_non_ws {
+            if let Some(pos) = slice.iter().position(|&b| !is_json_ws(b)) {
+                self.saw_non_ws = true;
+                self.first_non_ws = Some(slice[pos]);
+            }
+        }
+        if !self.saw_sentinel {
+            // Fast skip when idle and slice contains no '_' (covers 99% of base64/text chunks).
+            let mut idx = 0usize;
+            while idx < slice.len() {
+                if self.sent_state == 0 {
+                    match slice[idx..].iter().position(|&b| b == b'_') {
+                        Some(rel) => idx += rel,
+                        None => break,
+                    }
+                }
+                self.feed_sentinel_byte(slice[idx]);
+                if self.saw_sentinel {
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        if self.dirty {
+            return;
+        }
+        if !self.check_sanitize && !self.check_ws_root && !self.check_schema_keys {
+            return;
+        }
+        if self.check_ws_root {
+            for &b in slice {
+                self.ws_root.feed(b);
+                if self.ws_root.matched {
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
+        if self.check_sanitize || self.check_schema_keys {
+            let mut off = 0usize;
+            while off < slice.len() && !self.dirty {
+                let space = (PROBE_WINDOW + PROBE_OVERLAP).saturating_sub(self.window.len());
+                if space == 0 {
+                    self.scan_and_trim();
+                    continue;
+                }
+                let take = space.min(slice.len() - off);
+                self.window.extend_from_slice(&slice[off..off + take]);
+                off += take;
+                if self.window.len() >= PROBE_WINDOW + PROBE_OVERLAP {
+                    self.scan_and_trim();
+                }
             }
         }
     }
@@ -416,29 +522,19 @@ impl CleanProbe {
     }
 
     fn scan_and_trim(&mut self) {
-        if !self.saw_sentinel && contains_ascii_ci(&self.window, &self.sentinel_prefix) {
-            self.saw_sentinel = true;
+        if self.window.is_empty() {
+            return;
+        }
+        if !self.dirty && self.check_sanitize && contains_any_sanitize_probe(&self.window) {
             self.dirty = true;
         }
-        if !self.dirty && self.check_sanitize {
-            for probe in SANITIZE_PROBES {
-                if contains_ascii_ci(&self.window, probe.as_bytes()) {
-                    self.dirty = true;
-                    break;
-                }
-            }
-        }
-        if !self.dirty && self.check_schema_keys {
-            for probe in SCHEMA_SENSITIVE_PROBES {
-                if self.window.windows(probe.len()).any(|w| w == probe.as_bytes()) {
-                    self.dirty = true;
-                    break;
-                }
-            }
+        if !self.dirty && self.check_schema_keys && contains_any_schema_probe(&self.window) {
+            self.dirty = true;
         }
         if self.window.len() > PROBE_OVERLAP {
             let drop_n = self.window.len() - PROBE_OVERLAP;
-            self.window.drain(..drop_n);
+            self.window.copy_within(drop_n.., 0);
+            self.window.truncate(PROBE_OVERLAP);
         }
     }
 }
@@ -789,6 +885,28 @@ impl SkeletonBuilder {
         let mut escaped = false;
 
         loop {
+            if exceeded_threshold && !escaped {
+                if reader.pos_in_buf >= reader.len && reader.refill().map_err(|e| format!("read str: {e}"))? == 0 {
+                    return Err("unterminated string".to_string());
+                }
+                let avail = &reader.buf[reader.pos_in_buf..reader.len];
+                if let Some(rel) = avail.iter().position(|&b| b == b'"' || b == b'\\') {
+                    if rel > 0 {
+                        probe.feed_plain_slice(&avail[..rel]);
+                    }
+                    let term = avail[rel];
+                    reader.pos_in_buf += rel + 1;
+                    if term == b'"' {
+                        break;
+                    }
+                    escaped = true;
+                    continue;
+                } else {
+                    probe.feed_plain_slice(avail);
+                    reader.pos_in_buf = reader.len;
+                    continue;
+                }
+            }
             let b = reader
                 .next_byte()
                 .map_err(|e| format!("read str: {e}"))?
@@ -1693,5 +1811,26 @@ mod tests {
         });
         let (fast_t, _legacy_t, _) = run_both(trunc_body, true);
         assert!(fast_t.is_none());
+    }
+
+    #[test]
+    fn sentinel_kmp_matcher_handles_leading_underscores_and_chunk_splits() {
+        let prefix = b"__wbs_0123456789abcdef0123456789abcdef_";
+        for input in [
+            &b"AAA__WBS_0123456789ABCDEF0123456789ABCDEF_BBB"[..],
+            &b"AAA___wbs_0123456789abcdef0123456789abcdef_BBB"[..],
+            &b"__wbs__wbs_0123456789abcdef0123456789abcdef_"[..],
+        ] {
+            let mut p = CleanProbe::for_string(StrRole::ImageUrl, true, prefix);
+            for chunk in input.chunks(5) {
+                p.feed_plain_slice(chunk);
+            }
+            p.finish();
+            assert!(p.saw_sentinel && p.dirty, "failed to detect sentinel");
+        }
+        let mut clean = CleanProbe::for_string(StrRole::ImageUrl, true, prefix);
+        clean.feed_plain_slice(b"data:image/png;base64,AAA___wbs_deadbeef___BBB");
+        clean.finish();
+        assert!(!clean.saw_sentinel && !clean.dirty);
     }
 }
