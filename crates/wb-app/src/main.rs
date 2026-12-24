@@ -155,6 +155,13 @@ async fn shutdown_signal(notify: std::sync::Arc<tokio::sync::Notify>) {
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+fn collect_thread_heap_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
+}
+
 fn trim_heap_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
@@ -168,8 +175,10 @@ fn configure_allocator_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         // libmimalloc-sys 0.1.49 (mimalloc v3): enum 值核验自 c_src/mimalloc/v3/include/mimalloc.h
-        // 关闭 arena_eager_commit（4→0）防止启动即预提交 ~10MB；限制 arena_reserve（23→64MiB）；
-        // purge_decommits=1（5→1）+ purge_delay=0（15→0）+ arena_purge_mult=1（24→1）确保对话结束后立即归还物理页
+        // 关闭 arena_eager_commit（4→0）防止启动即预提交；限制 arena_reserve（23→16MiB）；
+        // purge_decommits=1（5→1）+ purge_delay=0（15→0）+ arena_purge_mult=1（24→1）；
+        // 关闭 allow_thp（43→0）并设 minimal_purge_size=64KiB（44→64），防止 THP 把回收阈值抬到 2MiB
+        // 导致 <2MiB 的已释放页长期滞留 Private_Dirty。
         const MI_OPTION_ARENA_EAGER_COMMIT: libmimalloc_sys::mi_option_t = 4;
         const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
         const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
@@ -178,6 +187,9 @@ fn configure_allocator_arenas() {
         const MI_OPTION_GENERIC_COLLECT: libmimalloc_sys::mi_option_t = 34;
         const MI_OPTION_PAGE_RECLAIM_ON_FREE: libmimalloc_sys::mi_option_t = 35;
         const MI_OPTION_PAGE_FULL_RETAIN: libmimalloc_sys::mi_option_t = 36;
+        const MI_OPTION_PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
+        const MI_OPTION_ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
+        const MI_OPTION_MINIMAL_PURGE_SIZE: libmimalloc_sys::mi_option_t = 44;
         libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 0);
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DECOMMITS, 1);
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
@@ -186,6 +198,9 @@ fn configure_allocator_arenas() {
         libmimalloc_sys::mi_option_set(MI_OPTION_GENERIC_COLLECT, 2000);
         libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_RECLAIM_ON_FREE, 1);
         libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_FULL_RETAIN, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        libmimalloc_sys::mi_option_set(MI_OPTION_ALLOW_THP, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_MINIMAL_PURGE_SIZE, 64);
         // 同时限制 glibc arena 数，防止 C 依赖（boring/rusqlite）多线程膨胀
         const M_ARENA_MAX: libc::c_int = -8;
         libc::mallopt(M_ARENA_MAX, 2);
@@ -195,6 +210,7 @@ fn configure_allocator_arenas() {
 fn main() -> ExitCode {
     configure_allocator_arenas();
     wb_api::state::register_heap_trim_hook(trim_heap_memory);
+    wb_api::state::register_thread_collect_hook(collect_thread_heap_memory);
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(4)

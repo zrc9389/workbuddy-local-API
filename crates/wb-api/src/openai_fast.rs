@@ -1304,10 +1304,19 @@ fn redact_summary_sentinels(summary: String, sentinel_prefix: &str) -> String {
     out
 }
 
+struct ThreadCollectGuard;
+
+impl Drop for ThreadCollectGuard {
+    fn drop(&mut self) {
+        crate::state::collect_current_thread_heap();
+    }
+}
+
 /// Attempts to prepare a large OpenAI `/v1/chat/completions` payload into a temp file
 /// with near-zero RAM overhead. Returns `Ok(None)` when the request should fall back
 /// cleanly to the standard full-DOM path.
 pub fn try_prepare_openai_file_body(input: OpenAiFastInput) -> Result<Option<PreparedFileBody>, String> {
+    let _collect_guard = ThreadCollectGuard;
     let src_file = File::open(&input.src_path).map_err(|e| format!("open src spool: {e}"))?;
     let mut reader = ChunkReader::new(src_file);
     let nonce = Uuid::new_v4().simple().to_string();

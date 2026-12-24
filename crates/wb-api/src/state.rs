@@ -54,10 +54,23 @@ pub const POOL_STICKY_KV_KEY: &str = "pool/sticky_v4";
 pub const MOBILE_DEVICES_KV_KEY: &str = "mobile/devices_v4";
 
 static HEAP_TRIM_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static THREAD_COLLECT_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 static LAST_HEAP_TRIM_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 pub fn register_heap_trim_hook(f: fn()) {
     let _ = HEAP_TRIM_HOOK.set(f);
+}
+
+pub fn register_thread_collect_hook(f: fn()) {
+    let _ = THREAD_COLLECT_HOOK.set(f);
+}
+
+/// Immediately collects only the calling thread's mimalloc heap without taking glibc locks.
+/// Used at the end of `spawn_blocking` tasks so worker threads do not hold freed MBs until idle-exit.
+pub fn collect_current_thread_heap() {
+    if let Some(f) = THREAD_COLLECT_HOOK.get() {
+        f();
+    }
 }
 
 pub fn trigger_heap_trim_now() {

@@ -456,8 +456,10 @@ impl Drop for ActiveStreamGuard {
                 }
             }
         }
-        // 大于 256KB 的对话/推理结束后提示分配器回收空页（带 5s 全局节流防抢锁）
+        // 大于 256KB 的对话/推理结束后立即回收当前工作线程的 mimalloc 空闲页（无锁、按线程），
+        // 并按 2s 全局节流触发 glibc malloc_trim 回收 C 依赖（boring/rusqlite）临时页。
         if self.total_bytes >= 256 * 1024 {
+            crate::state::collect_current_thread_heap();
             crate::state::trigger_heap_trim();
         }
     }
@@ -2863,7 +2865,7 @@ async fn ingest_streaming_body(
                         )
                     })?;
                     let reader = std::io::BufReader::with_capacity(32 * 1024, file);
-                    parse_ingest_meta_from_reader(reader).map_err(|msg| {
+                    let res = parse_ingest_meta_from_reader(reader).map_err(|msg| {
                         let is_utf8 = msg.contains("UTF-8") || msg.contains("utf-8");
                         (
                             StatusCode::BAD_REQUEST,
@@ -2878,7 +2880,9 @@ async fn ingest_streaming_body(
                                 format!("请求体 JSON 格式错误: {msg}")
                             },
                         )
-                    })
+                    });
+                    crate::state::collect_current_thread_heap();
+                    res
                 },
             )
             .await
@@ -2954,8 +2958,10 @@ async fn load_ingested_json(ingested: &IngestedRequest) -> Result<Value, String>
         let file =
             std::fs::File::open(&path).map_err(|e| format!("打开大请求落盘文件失败: {e}"))?;
         let reader = std::io::BufReader::with_capacity(64 * 1024, file);
-        serde_json::from_reader::<_, Value>(reader)
-            .map_err(|e| format!("解析大请求落盘 JSON 失败: {e}"))
+        let res = serde_json::from_reader::<_, Value>(reader)
+            .map_err(|e| format!("解析大请求落盘 JSON 失败: {e}"));
+        crate::state::collect_current_thread_heap();
+        res
     })
     .await
     .map_err(|e| format!("读取大请求落盘任务异常: {e}"))?
