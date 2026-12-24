@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.4-r5';
+  const CLIENT_WEB_REV = '4.0.0-beta.4-r6';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -4470,10 +4470,6 @@
                 <button type="button" role="switch" aria-checked="${s.dailyTasks}" class="switch-ui" data-action="toggle-daily"><i></i></button>
               </div>
               <div class="toggle-row" style="margin-top:8px">
-                <div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div>
-                <button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button>
-              </div>
-              <div class="toggle-row" style="margin-top:8px">
                 <div><b class="tip-label" style="font-size:14px" data-tip="开启后隐藏并移除账号池、账号出口与插件页面的搜索栏（防止 Chrome 等浏览器误自动填充），并清空当前搜索词；关闭后恢复。">禁用搜索栏（防自动填充）</b></div>
                 <button type="button" role="switch" aria-checked="${hideSearch}" class="switch-ui" data-action="toggle-lock-search"><i></i></button>
               </div>
@@ -4482,6 +4478,7 @@
           <section class="panel set-card stagger" style="--i:2">
             <div class="set-card-head"><div><h3>路由与自愈策略</h3></div></div>
             <div class="set-switches-grid">
+              <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div><button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button></div>
               <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
               <div class="toggle-row"><div><b style="font-size:14px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
             </div>
@@ -5234,7 +5231,12 @@
         </div>`;
       }).join('');
       const metaHtml = Array.isArray(sec.meta) && sec.meta.length
-        ? `<div class="plugin-ov-meta">${sec.meta.map(m => `<span${m.tip ? ` class="tip-label" data-tip="${esc(m.tip)}"` : ''}>${esc(m.label || '')}${m.value ? ` <b class="mono">${esc(m.value)}</b>` : ''}</span>`).join('')}</div>`
+        ? `<div class="plugin-ov-meta">${sec.meta.map((m, mi) => {
+            const fullTip = m.tip || (mi === sec.meta.length - 1 && m.value ? `${m.label || ''} ${m.value}`.trim() : '');
+            const cls = m.tip ? 'tip-label' : '';
+            const tipAttr = fullTip ? ` data-tip="${esc(fullTip)}"` : '';
+            return `<span class="${cls}"${tipAttr}>${esc(m.label || '')}${m.value ? ` <b class="mono">${esc(m.value)}</b>` : ''}</span>`;
+          }).join('')}</div>`
         : '';
       const opsHtml = Array.isArray(sec.actions) && sec.actions.length
         ? `<div class="plugin-ov-ops">${sec.actions.map(a => renderPluginBtn(pluginId, a)).join('')}</div>`
@@ -5291,8 +5293,10 @@
       const chipHtml = chips.length
         ? `<div class="plugin-tile-filters">${chips.map(c => `<button type="button" class="s-chip${curFlt === c.key ? ' on' : ''}" data-plugin-tile-filter="${esc(fltKey)}" data-plugin-id="${esc(pluginId)}" data-sec-idx="${si}" data-sec-id="${esc(sec.id || '')}" data-val="${esc(c.key)}">${esc(c.label || c.key)}<b>${Number(c.count ?? 0)}</b></button>`).join('')}</div>`
         : '';
+      const showCountChip = !chips.length && (sec.count_badge || items.length > 0);
+      const countHtml = showCountChip ? `<span class="count-chip">${esc(sec.count_badge || items.length)}</span>` : '';
       const topBar = (sec.title || chipHtml || sec.badge)
-        ? `<div class="plugin-tile-bar"><div class="plugin-tile-bar-left">${headTitle}${sec.count_badge ? `<span class="count-chip">${esc(sec.count_badge)}</span>` : `<span class="count-chip">${items.length}</span>`}${headBadge}</div>${chipHtml}</div>`
+        ? `<div class="plugin-tile-bar"><div class="plugin-tile-bar-left">${headTitle}${countHtml}${headBadge}</div>${chipHtml}</div>`
         : '';
       const inner = buildPluginTilesInner(sec, curFlt);
       return `<section class="plugin-tiles-block">${topBar}<div id="plugin-tiles-host-${esc(pluginId)}-${esc(sec.id || si)}">${inner}</div></section>`;
