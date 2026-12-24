@@ -175,11 +175,17 @@ fn configure_allocator_arenas() {
         const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
         const MI_OPTION_ARENA_RESERVE: libmimalloc_sys::mi_option_t = 23;
         const MI_OPTION_ARENA_PURGE_MULT: libmimalloc_sys::mi_option_t = 24;
+        const MI_OPTION_GENERIC_COLLECT: libmimalloc_sys::mi_option_t = 34;
+        const MI_OPTION_PAGE_RECLAIM_ON_FREE: libmimalloc_sys::mi_option_t = 35;
+        const MI_OPTION_PAGE_FULL_RETAIN: libmimalloc_sys::mi_option_t = 36;
         libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 0);
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DECOMMITS, 1);
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
-        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_RESERVE, 64 * 1024);
+        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_RESERVE, 16 * 1024);
         libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_PURGE_MULT, 1);
+        libmimalloc_sys::mi_option_set(MI_OPTION_GENERIC_COLLECT, 2000);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_RECLAIM_ON_FREE, 1);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_FULL_RETAIN, 0);
         // 同时限制 glibc arena 数，防止 C 依赖（boring/rusqlite）多线程膨胀
         const M_ARENA_MAX: libc::c_int = -8;
         libc::mallopt(M_ARENA_MAX, 2);
@@ -191,6 +197,7 @@ fn main() -> ExitCode {
     wb_api::state::register_heap_trim_hook(trim_heap_memory);
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .max_blocking_threads(4)
         .enable_all()
         .build()
     {

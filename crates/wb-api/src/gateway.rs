@@ -1005,6 +1005,13 @@ async fn handle_inference(
             if thinking_strip_retry_used {
                 attempt_caps.force_strip_thinking = true;
             }
+            // 大请求（>=256KB）仅在解析+转换短暂 CPU 窗口内串行化，防止多路 1-2MB DOM 同时叠加把堆顶高；
+            // 网络发包与 SSE 流式转发完全不受此信号量限制，保持全并发。
+            let prep_permit = if ingested.total_bytes >= INLINE_BODY_LIMIT as u64 {
+                state.large_prep_sem.acquire().await.ok()
+            } else {
+                None
+            };
             let mut v = match first_parsed.take() {
                 Some(v) => v,
                 None => match load_ingested_json(&ingested).await {
@@ -1038,6 +1045,7 @@ async fn handle_inference(
                 ingested.total_bytes as usize,
             );
             drop(v);
+            drop(prep_permit);
             if ingested.total_bytes >= 32 * 1024 {
                 crate::state::trigger_heap_trim();
             }
@@ -1895,6 +1903,11 @@ async fn handle_inference(
             if thinking_strip_retry_used {
                 attempt_caps.force_strip_thinking = true;
             }
+            let prep_permit = if ingested.total_bytes >= INLINE_BODY_LIMIT as u64 {
+                state.large_prep_sem.acquire().await.ok()
+            } else {
+                None
+            };
             let mut v = match first_parsed.take() {
                 Some(v) => v,
                 None => match load_ingested_json(&ingested).await {
@@ -1928,6 +1941,7 @@ async fn handle_inference(
                 ingested.total_bytes as usize,
             );
             drop(v);
+            drop(prep_permit);
             if ingested.total_bytes >= 32 * 1024 {
                 crate::state::trigger_heap_trim();
             }

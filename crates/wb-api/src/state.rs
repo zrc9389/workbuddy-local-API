@@ -3637,6 +3637,8 @@ pub struct AppState {
     pub routing_tx: broadcast::Sender<RoutingEvent>,
     pub mobile_revoke_tx: broadcast::Sender<String>,
     pub gateway_sem: RwLock<Option<Arc<Semaphore>>>,
+    /// 仅串行化 >256KB 大请求短暂的 JSON 解析+规范化窗口（~20ms），发包前即释放，不影响流式并发。
+    pub large_prep_sem: Arc<Semaphore>,
     pub auth_sem: Arc<Semaphore>,
     pub upstream: LiveUpstreamClient,
     pub no_auto_upstream: Arc<AtomicBool>,
@@ -3948,6 +3950,7 @@ impl AppState {
             routing_tx,
             mobile_revoke_tx,
             gateway_sem: RwLock::new(max_concurrent_opt),
+            large_prep_sem: Arc::new(Semaphore::new(1)),
             auth_sem: Arc::new(Semaphore::new(4)),
             upstream: LiveUpstreamClient::new(),
             no_auto_upstream: Arc::new(AtomicBool::new(false)),
