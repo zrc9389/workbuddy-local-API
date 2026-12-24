@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.4-r6';
+  const CLIENT_WEB_REV = '4.0.0-beta.4-r7';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -4456,7 +4456,7 @@
       content = `
         <div class="settings-stack">
           <div class="set-grid">
-            <section class="panel set-card stagger" style="--i:0">
+            <section class="panel set-card set-card-mid stagger" style="--i:0">
               <div class="set-card-head"><div><h3>配额保护与订阅</h3></div></div>
               <div class="form-grid">
                 <label class="field"><div class="field-label"><span class="tip-label" data-tip="当账号已知余额低于该阈值时自动标记为低额保护，优先暂停普通推理消耗。">低额退池阈值</span></div><div class="input-wrap"><input id="s-threshold" data-set-input="1" type="number" min="0" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${s.threshold}"></div></label>
