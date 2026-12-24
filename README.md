@@ -2,7 +2,7 @@
 
 WorkBuddy `V4.0.0-beta.4` 是一套基于 **Rust 2024 / Tokio / Axum 0.8** 的单二进制推理网关与运维控制台，配合无构建依赖的原生 HTML / CSS / JavaScript 控制台界面，用于统一管理账号池、节点出口、每日定时任务、用量观测、移动配对与自检更新。
 
-> 当前版本为 **`V4.0.0-beta.4`**（预发布测试版 · 开发中，Cargo SemVer 标识为 `4.0.0-beta.4`）。
+> 当前版本为 **`V4.0.0-beta.4`**（预发布测试版，Cargo SemVer 标识为 `4.0.0-beta.4`）。
 
 ## 核心特性
 
@@ -11,7 +11,9 @@ WorkBuddy `V4.0.0-beta.4` 是一套基于 **Rust 2024 / Tokio / Axum 0.8** 的�
 - **内置纯 Rust 单出口代理内核（`wb-proxy-core`）**：原生支持 `VLESS / REALITY`、`Hysteria2`、`Trojan`、`Shadowsocks / SS2022`、`VMess`、`SOCKS5`、`HTTP`，默认 Fail-Closed 单出口隔离；TLS 根证书与配置 `OnceLock` 缓存、TCP/Hysteria2 `mport` 错峰竞速与 `AbortOnDrop` 清理、双 `204` 测速重试。
 - **双域模型目录与账号池**：自动校正 `domain ↔ realm`，缺失模型提供 `24h` 宽限保留（`missing_since`）与大小写去重；支持 6 态语义色契约、模型级冷却 2 秒同步抽屉、ZIP 压缩包导入与同名覆盖。
 - **每日任务错峰排程**：令牌续期/签到/活跃/猫猫旅行首窗统一前移至 `05:00 CST`，仅夜猫子限夜间窗口并去掉 `00:00` 处分割线；支持 CST 零点滚动、失败退避与任务后置余额校准。
-- **高信号节流日志与控制台精修**：内置零额外内存表节流日志（覆盖同号重试、切换、失败、`503`、401 续期隔离、冷却、模型同步与任务异常），支持 `1–7 天` 留存、磁盘最低预留保护与每页 `25` 条分页；概览「实时路由」固定 8 槽同轴舞台 +「最近调用」4 行原地轻量粒子消散；完成 `/unslop` + CJK 排印与 `4px` 间距网格精修。
+- **高信号节流日志与控制台精修**：内置零额外内存表节流日志（覆盖同号重试、切换、失败、`503`、401 续期隔离、冷却、模型同步与任务异常），支持 `1–7 天` 留存、磁盘最低预留保护与每页 `25` 条分页；概览「实时路由」固定 8 槽同轴舞台 +「最近调用」4 行原地轻量粒子消散；系统设置新增「自动分配节点」（默认关闭，按最低延迟 1:1 绑定空闲健康节点，超量保持未绑定冷却）。
+- **OpenAI 流式快路径与内存优化**：新增 `/v1/chat/completions` `>256 KB` 零整包 DOM 流式快路径，结合 `mimalloc v3` `allow_thp=0`、`minimal_purge_size=64 KiB` 与阻塞线程主动回收，显著降低多 MB 并发内存与 CPU 占用。
+- **插件宿主与内置官方插件**：支持官方防伪徽章、`exclusive_group` 互斥隔离、诊断快照与日志写入权限，全量插件性能与流量统一计入概览统计；发布包内置 **`plugins/dev-monitor`**（开发者监控）与 **`plugins/gdrive-backup`**（Google 云盘备份，自建 OAuth + `drive.file` + 历史无上限保留）两款零外部依赖官方插件（含源码与 Linux amd64 预编译二进制）。
 - **安全控制面与移动端配对**：控制台采用 Cookie 会话 + CSRF 校验 + 乐观锁 `expected_revision` + 登录防爆破 IP 锁；移动端支持 `WBS2 P-256 SPAKE2` + `TLS 1.3` 证书固定与热轮换；数据落盘 `SQLite WAL`，凭证独立隔离存储。
 
 ## 目录结构
@@ -35,7 +37,7 @@ workbuddy-rs/
 │       ├── api/bridge.js       # API/SSE 通信桥接层
 │       └── console-21.js       # 控制台交互逻辑
 ├── deployment/linux/           # systemd 服务单元、部署/回滚脚本与配置示例
-└── docs/                       # 架构设计与技术规范文档
+└── plugins/                    # 官方零外部依赖轻量插件（dev-monitor、gdrive-backup）
 ```
 
 ## 环境要求
@@ -119,16 +121,17 @@ location /panel/api/events/routing {
 - **认证**：`GET /auth/session`、`POST /auth/login`、`POST /auth/logout`、`POST /auth/password`
 - **控制台观测与设置**：
   - `GET /panel/api/overview`、`POST /panel/api/refresh`、`GET /panel/api/telemetry`
-  - `GET /panel/api/accounts`、`POST /panel/api/accounts/import`、`DELETE /panel/api/accounts/{uid}`、`GET /panel/api/accounts/{uid}/export`、`POST /panel/api/accounts/export-zip`、`POST /panel/api/accounts/{uid}/refresh`
+  - `POST /panel/api/accounts/import`、`DELETE /panel/api/accounts/{uid}`、`GET /panel/api/accounts/{uid}/export`、`POST /panel/api/accounts/export-zip`、`POST /panel/api/accounts/{uid}/refresh`
   - `PATCH /panel/api/meta/accounts/{uid}`、`POST /panel/api/meta/accounts/{uid}/force-enable`、`POST /panel/api/meta/accounts/{uid}/bind`
   - `POST /panel/api/login/start`、`GET /panel/api/login/poll`
-  - `GET /panel/api/egress`、`POST /panel/api/egress/probe`、`POST /panel/api/egress/test`、`POST /panel/api/egress/nodes/import`、`POST /panel/api/egress/nodes/{id}/test`
+  - `GET /panel/api/egress`、`POST /panel/api/egress/test`、`POST /panel/api/egress/nodes/{id}/test`
   - `POST /panel/api/egress/subscriptions`、`PATCH/DELETE /panel/api/egress/subscriptions/{id}`、`POST /panel/api/egress/subscriptions/{id}/refresh`
-  - `GET /panel/api/maintenance/status`、`POST /panel/api/maintenance/run`、`POST /panel/api/maintenance/pause`
-  - `GET /panel/api/models`、`POST /panel/api/models/refresh`、`POST /panel/api/models/{id}/probe`、`GET/POST /panel/api/model_policy`
-  - `GET /panel/api/credits/history`、`GET /panel/api/usage`、`GET /panel/api/logs`
+  - `GET /panel/api/maintenance/status`、`POST /panel/api/maintenance/run`
+  - `GET /panel/api/models`、`POST /panel/api/models/refresh`、`GET/POST /panel/api/model_policy`
+  - `GET /panel/api/credits/history`、`GET /panel/api/logs`
   - `GET/PATCH /panel/api/settings`、`GET/POST /panel/api/preferences`
   - `GET/PATCH /panel/api/pairing`、`POST /panel/api/pairing/code`、`POST /panel/api/pairing/tls/rotate`、`DELETE /panel/api/pairing/devices/{id}`
+  - `GET /panel/api/plugins`、`POST /panel/api/plugins/rescan`、`PATCH/DELETE /panel/api/plugins/{id}`、`POST /panel/api/plugins/{id}/trust`、`GET /panel/api/plugins/{id}/ui`、`POST /panel/api/plugins/{id}/action`
   - `GET /panel/api/version`、`GET/POST /panel/api/version/check`、`POST /panel/api/version/update`
   - `GET /panel/api/routing/recent`、`GET /panel/api/events/routing`（SSE）
 - **移动端 TLS 1.3 (`WBS2`)**：`/api/v2/*`（配对、状态、账号、代理、任务、用量、日志、设置与设备管理）。

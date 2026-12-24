@@ -1724,7 +1724,7 @@ pub async fn update_plugin(
             return json_err(StatusCode::FORBIDDEN, "插件尚未信任或指纹已变更");
         }
         let pkg_group = pkg.exclusive_group.clone();
-        drop(rec);
+        let _ = rec;
         if req.enabled == Some(true) {
             if let Some((_, other_name)) = find_exclusive_conflict(
                 &scanned,

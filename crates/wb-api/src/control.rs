@@ -5202,9 +5202,9 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
     json!([
         {
             "ver": "V4.0.0-beta.4",
-            "date": current_date,
-            "badge": "开发中",
-            "tone": "s5",
+            "date": "2026-12-24",
+            "badge": "测试版",
+            "tone": "s4",
             "items": [
                 ["性能", "新增 OpenAI /v1/chat/completions 大请求零整包 DOM 流式快路径，并优化 mimalloc v3 2 MiB THP 归还阈值与阻塞线程堆回收，高并发多 MB 请求内存与 CPU 明显下降。"],
                 ["新增", "扩展插件宿主安全能力：官方防伪徽章、exclusive_group 互斥隔离（严禁多云盘工具并存）、诊断快照与日志写入权限，所有插件性能与流量统一计入概览总资源。"],

@@ -1,0 +1,16 @@
+{
+  "manifest_version": 1,
+  "id": "dev-monitor",
+  "name": "开发者监控",
+  "version": "0.1.0",
+  "description": "官方轻量监控：按需限时记录内存、CPU、上下行速率与脱敏报错原因，直接出趋势图并严格限容防爆盘。",
+  "author": "WorkBuddy Official",
+  "publisher": "official",
+  "entry": "dev-monitor",
+  "args": [],
+  "order": 10,
+  "mode": "daemon",
+  "capabilities": ["diagnostics:read", "logs:write"],
+  "has_control_page": true,
+  "risk_summary": "仅申请只读诊断（diagnostics:read）与低风险操作日志写入（logs:write），不读取账号凭证、请求正文或明文令牌；录制到期自动停止，磁盘占用达到设定上限时自动淘汰最旧记录。"
+}

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "id": "gdrive-backup",
+  "name": "Google 云盘备份",
+  "version": "0.1.0",
+  "description": "官方零依赖 Drive 备份：自建 OAuth + drive.file 独立目录存档首次与覆盖版本；请勿与其他云盘工具同时启用。",
+  "author": "WorkBuddy Official",
+  "publisher": "official",
+  "exclusive_group": "cloud-backup",
+  "exclusive_note": "请勿与其他带云盘备份功能的插件同时启用，防止重复上传、触发 Google Drive API 403 限流及凭证冲突。",
+  "risk_summary": "高权限提示：accounts:backup_read 可读取账号首次及覆盖后的登录凭证并上传至你的 Google Drive；diagnostics:read 仅用于将本插件云盘出入站流量计入系统网络速率；logs:write 用于写入脱敏备份结果日志。请仅使用个人专用云盘并开启两步验证，切勿公开分享备份目录；更换 client_id 后将无法看到旧目录。",
+  "entry": "gdrive-backup",
+  "args": [],
+  "order": 20,
+  "mode": "daemon",
+  "capabilities": ["accounts:backup_read", "diagnostics:read", "logs:write"],
+  "has_control_page": true
+}
