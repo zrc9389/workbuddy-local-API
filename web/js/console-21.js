@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.4-r2';
+  const CLIENT_WEB_REV = '4.0.0-beta.4-r3';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -60,6 +60,27 @@
     trash: 'M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6h14ZM10 11v6M14 11v6',
     shield: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'
   };
+  const NAV_ICON_SVG = {
+    overview: '<rect class="ni-tile ni-t1" x="3" y="3" width="7" height="9" rx="1"/><rect class="ni-tile ni-t2" x="14" y="3" width="7" height="5" rx="1"/><rect class="ni-tile ni-t3" x="3" y="16" width="7" height="5" rx="1"/><rect class="ni-tile ni-t4" x="14" y="12" width="7" height="9" rx="1"/>',
+    tasks: '<circle class="ni-ring" cx="12" cy="12" r="9.5"/><path class="ni-hand" d="M12 6.5v5.5l3.8 2"/>',
+    people: '<path class="ni-user-a" d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z"/><path class="ni-user-b" d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
+    exit: '<rect class="ni-hub" x="9" y="3" width="6" height="5" rx="1"/><path class="ni-branch" d="M12 8v4M5.5 16v-3h13v3"/><rect class="ni-leaf ni-l1" x="2" y="16" width="7" height="5" rx="1"/><rect class="ni-leaf ni-l2" x="15" y="16" width="7" height="5" rx="1"/>',
+    box: '<g class="ni-cube"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></g>',
+    pie: '<path class="ni-pie-base" d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path class="ni-pie-wedge" d="M22 12A10 10 0 0 0 12 2v10z"/>',
+    bar: '<line class="ni-bar ni-b1" x1="4" y1="20" x2="4" y2="13"/><line class="ni-bar ni-b2" x1="12" y1="20" x2="12" y2="4"/><line class="ni-bar ni-b3" x1="20" y1="20" x2="20" y2="9"/>',
+    logs: '<rect class="ni-doc" x="5" y="3" width="14" height="18" rx="1.5"/><line class="ni-line ni-ln1" x1="9" y1="8" x2="15" y2="8"/><line class="ni-line ni-ln2" x1="9" y1="12" x2="15" y2="12"/><line class="ni-line ni-ln3" x1="9" y1="16" x2="13" y2="16"/>',
+    settings: '<path class="ni-rail" d="M4 6h16M4 12h16M4 18h16"/><line class="ni-knob ni-k1" x1="10" y1="4" x2="10" y2="8"/><line class="ni-knob ni-k2" x1="6" y1="10" x2="6" y2="14"/><line class="ni-knob ni-k3" x1="14" y1="16" x2="14" y2="20"/>',
+    plugin: '<g class="ni-spark"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/></g>',
+    version: '<g class="ni-tag"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1" fill="currentColor"/></g>',
+    monitor: '<rect class="ni-mon-frame" x="3" y="4" width="18" height="16" rx="2"/><path class="ni-mon-wave" pathLength="100" d="M6.5 14l2.8-4 3 5.5 2.6-3.8 2.6 2.3"/>',
+    cloud: '<path class="ni-cloud" d="M17.5 19H7a4.5 4.5 0 0 1-.4-8.98A6 6 0 0 1 18.2 9.2a4.9 4.9 0 0 1-.7 9.8Z"/>'
+  };
+  const PLUGIN_ICON_MAP = {
+    'dev-monitor': 'monitor',
+    'gdrive-backup': 'cloud'
+  };
+  const navIcon = (name, size = 17) =>
+    `<svg class="nav-svg" aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${NAV_ICON_SVG[name] || `<path d="${PATHS[name] || PATHS.box}"/>`}</svg>`;
   const icon = (name, size = 15) =>
     `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${PATHS[name] || PATHS.box}"/></svg>`;
   const $ = id => document.getElementById(id);
@@ -1376,13 +1397,13 @@
     });
   }
 
-  function niceCeiling(peak, floor, steps) {
+  function niceCeiling(peak, floor, steps, headroom = 0.68) {
     const p = Math.max(0, Number(peak) || 0);
-    if (p <= floor * 0.85) return floor;
+    if (p <= floor * headroom) return floor;
     for (const s of steps) {
-      if (p <= s * 0.88) return s;
+      if (p <= s * headroom) return s;
     }
-    return Math.ceil((p * 1.25) / 10) * 10;
+    return Math.ceil((p / headroom) / 10) * 10;
   }
 
   function smoothBezierPath(pts) {
@@ -1417,10 +1438,10 @@
   function dualAreaSvg(seriesList, w = 520, h = 142, yMax = 100, opts = {}) {
     const valid = seriesList.filter(s => Array.isArray(s.values) && s.values.length > 0);
     if (!valid.length) return '<div class="muted" style="padding:36px 0;text-align:center;font-size:12px">暂无遥测采样</div>';
-    const plotTop = 14, plotBot = h - 8, plotH = plotBot - plotTop;
-    const grid = [0.25, 0.5, 0.75].map(f => {
+    const plotTop = 24, plotBot = h - 8, plotH = plotBot - plotTop;
+    const grid = [0.25, 0.5, 0.75, 1].map(f => {
       const y = (plotBot - f * plotH).toFixed(1);
-      return `<line x1="0" y1="${y}" x2="${w}" y2="${y}" stroke="rgba(255,255,255,0.055)" stroke-dasharray="${f === 0.5 ? '4 4' : '2 5'}"/>`;
+      return `<line x1="0" y1="${y}" x2="${w}" y2="${y}" stroke="rgba(255,255,255,${f === 1 ? '0.075' : '0.055'})" stroke-dasharray="${f === 0.5 ? '4 4' : (f === 1 ? '2 4' : '2 5')}"/>`;
     }).join('') + `<line x1="0" y1="${plotBot}" x2="${w}" y2="${plotBot}" stroke="rgba(255,255,255,0.09)"/>`;
     let defs = '<defs>', paths = '';
     const gidBase = opts.idPrefix || 'dg';
@@ -2771,7 +2792,7 @@
     const linePaths = svg.querySelectorAll('path[fill="none"]');
     const circles = svg.querySelectorAll('circle');
     if (!valid.length || linePaths.length !== valid.length || areaPaths.length !== valid.length) return false;
-    const plotTop = 14, plotBot = h - 8, plotH = plotBot - plotTop;
+    const plotTop = 24, plotBot = h - 8, plotH = plotBot - plotTop;
     valid.forEach((s, i) => {
       const maxV = Math.max(1, Number(s.max || yMax));
       const fixedVals = padSeriesFixed(s.values, 24);
@@ -3053,11 +3074,12 @@
     lastHostSig = nextHostSig;
     const cpuPeak = state.host.cpu.length ? Math.max(...state.host.cpu.map(v => Math.max(0, Number(v) || 0)), 0) : 0;
     const memPeak = state.host.mem.length ? Math.max(...state.host.mem.map(v => Math.max(0, Number(v) || 0)), 0) : 0;
-    const cpuMax = Math.max(100, Math.ceil(cpuPeak * 1.15));
-    const memMax = niceCeiling(memPeak, 64, [64, 128, 256, 512, 1024, 2048]);
+    // 预留约 30%+ 顶部余量：内存与网络均动态抬升顶尺，防止高并发时曲线贴顶导致看不到波动。
+    const cpuMax = Math.max(100, Math.ceil((cpuPeak / 0.85) / 10) * 10);
+    const memMax = niceCeiling(memPeak, 48, [48, 64, 80, 96, 128, 160, 192, 256, 384, 512, 768, 1024, 1536, 2048], 0.68);
     const netAll = [...state.host.up, ...state.host.down].map(v => Math.max(0, Number(v) || 0));
     const netPeak = netAll.length ? Math.max(...netAll, 0) : 0;
-    const netMax = niceCeiling(netPeak, 16, [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]);
+    const netMax = niceCeiling(netPeak, 16, [16, 32, 64, 128, 256, 512, 1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384], 0.68);
     const sysSeries = [
       { values: state.host.cpu, color: '#3fb97a', max: cpuMax },
       { values: state.host.mem, color: '#6b9bd2', max: memMax }
@@ -3066,17 +3088,19 @@
       { values: state.host.up, color: '#3fb97a', max: netMax },
       { values: state.host.down, color: '#b4b4bc', max: netMax }
     ];
+    const sysLabel = `顶 ${memMax} MB`;
+    const netLabel = `顶 ${fmtRate(netMax)}`;
     const sysEl = $('chart-sys');
     if (sysEl) {
-      if (!silent || force || !morphHostSvg(sysEl, sysSeries, 520, 142, 100, `顶 ${memMax} MB`)) {
-        sysEl.innerHTML = dualAreaSvg(sysSeries, 520, 142, 100, { idPrefix: 'dg_sys', scaleLabel: `顶 ${memMax} MB` });
+      if (!silent || force || !morphHostSvg(sysEl, sysSeries, 520, 142, 100, sysLabel)) {
+        sysEl.innerHTML = dualAreaSvg(sysSeries, 520, 142, 100, { idPrefix: 'dg_sys', scaleLabel: sysLabel });
       }
       bindHostDualTooltip(sysEl, 'sys');
     }
     const netEl = $('chart-net');
     if (netEl) {
-      if (!silent || force || !morphHostSvg(netEl, netSeries, 520, 142, netMax, `顶 ${fmtRate(netMax)}`)) {
-        netEl.innerHTML = dualAreaSvg(netSeries, 520, 142, netMax, { idPrefix: 'dg_net', scaleLabel: `顶 ${fmtRate(netMax)}` });
+      if (!silent || force || !morphHostSvg(netEl, netSeries, 520, 142, netMax, netLabel)) {
+        netEl.innerHTML = dualAreaSvg(netSeries, 520, 142, netMax, { idPrefix: 'dg_net', scaleLabel: netLabel });
       }
       bindHostDualTooltip(netEl, 'net');
     }
@@ -4865,8 +4889,8 @@
           <div class="plugin-row-main">
             <div class="plugin-row-title">
               <b>${esc(p.name || p.id)}</b>
-              ${p.official ? pill('官方', 's5') : ''}
               <span class="plugin-row-ver">${esc(p.version || '—')}</span>
+              ${p.official ? pill('官方', 's5') : ''}
               ${pill(meta.label, meta.tone)}
             </div>
             <p class="plugin-row-desc">${esc(p.error || p.description || '暂无说明')}</p>
@@ -5207,21 +5231,25 @@
       if (!series.length) {
         return `<section class="plugin-sheet">${head}<p class="plugin-empty-line">${esc(sec.empty_text || '暂无采集数据，启用录制后将自动生成趋势图')}</p></section>`;
       }
-      const W = 640, H = Math.max(120, Math.min(260, Number(sec.height) || 156));
-      const padL = 42, padR = 12, padT = 12, padB = 22;
+      const W = 560, H = Math.max(150, Math.min(260, Number(sec.height) || 176));
+      const padL = 50, padR = 14, padT = 16, padB = 26;
       const plotW = W - padL - padR, plotH = H - padT - padB;
       const allVals = series.flatMap(s => s.values.map(v => Number(v)).filter(v => Number.isFinite(v)));
       const rawMin = allVals.length ? Math.min(...allVals) : 0;
       const rawMax = allVals.length ? Math.max(...allVals) : 1;
       const minV = rawMin >= 0 ? 0 : rawMin;
-      const maxV = rawMax <= minV ? minV + 1 : rawMax * 1.08;
       const unit = String(sec.unit || '');
+      const maxV = rawMax <= minV
+        ? minV + 1
+        : (unit.trim() === '%'
+          ? Math.max(100, Math.ceil((rawMax / 0.85) / 10) * 10)
+          : niceCeiling(rawMax, unit.includes('MB') ? 32 : 16, [16, 32, 48, 64, 80, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096, 8192, 16384], 0.72));
       const toneColor = t => ({ s0: '#3fb97a', s1: '#e05d5d', s2: '#e2a336', s4: '#85858e', s5: '#6b9bd2' }[safeTone(t)] || '#6b9bd2');
       const gridLines = [0, 0.5, 1].map(f => {
         const y = (padT + plotH * (1 - f)).toFixed(1);
         const val = minV + (maxV - minV) * f;
         const txt = val >= 100 ? Math.round(val) : Number(val.toFixed(1));
-        return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="rgba(255,255,255,0.07)" stroke-width="1"/><text x="${padL - 6}" y="${Number(y) + 3}" text-anchor="end" fill="#85858e" font-size="10" font-family="monospace">${esc(txt)}</text>`;
+        return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="rgba(255,255,255,0.08)" stroke-width="1"/><text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" fill="#a8a8b2" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${esc(txt)}</text>`;
       }).join('');
       const polylines = series.map(s => {
         const n = s.values.length;
@@ -5233,10 +5261,10 @@
           return `${x.toFixed(1)},${y.toFixed(1)}`;
         }).join(' ');
         const col = toneColor(s.tone || 's5');
-        return `<polyline fill="none" stroke="${col}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/>`;
+        return `<polyline fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/>`;
       }).join('');
-      const xFirst = labels[0] ? `<text x="${padL}" y="${H - 5}" text-anchor="start" fill="#85858e" font-size="10" font-family="monospace">${esc(labels[0])}</text>` : '';
-      const xLast = labels.length > 1 && labels[labels.length - 1] ? `<text x="${W - padR}" y="${H - 5}" text-anchor="end" fill="#85858e" font-size="10" font-family="monospace">${esc(labels[labels.length - 1])}</text>` : '';
+      const xFirst = labels[0] ? `<text x="${padL}" y="${H - 6}" text-anchor="start" fill="#a8a8b2" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${esc(labels[0])}</text>` : '';
+      const xLast = labels.length > 1 && labels[labels.length - 1] ? `<text x="${W - padR}" y="${H - 6}" text-anchor="end" fill="#a8a8b2" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${esc(labels[labels.length - 1])}</text>` : '';
       const legend = series.map(s => {
         const vals = s.values.map(v => Number(v)).filter(v => Number.isFinite(v));
         const last = vals.length ? vals[vals.length - 1] : 0;
@@ -5290,11 +5318,15 @@
     for (let i = 0; i < sections.length; i++) {
       const a = sections[i];
       const b = sections[i + 1];
+      const canPairCharts = a && b && a.kind === 'chart' && b.kind === 'chart';
       const canPair = a && b && a.kind === 'kv' && (
         b.kind === 'balance' ||
         (b.kind === 'form' && Array.isArray(b.fields) && b.fields.length === 1 && b.fields[0]?.type === 'textarea')
       );
-      if (canPair) {
+      if (canPairCharts) {
+        blocks.push(`<div class="plugin-chart-grid">${renderPluginSingleSection(pluginId, a, i)}${renderPluginSingleSection(pluginId, b, i + 1)}</div>`);
+        i++;
+      } else if (canPair) {
         blocks.push(`<div class="plugin-pair-grid">${renderPluginSingleSection(pluginId, a, i)}${renderPluginSingleSection(pluginId, b, i + 1)}</div>`);
         i++;
       } else {
@@ -5392,8 +5424,8 @@
             <div class="plugin-ctrl-head-meta">
               <span class="plugin-ctrl-dot ${dotCls}" title="${esc(meta.label)}"></span>
               <h1>${esc(p.name || p.id)}</h1>
-              ${p.official ? pill('官方', 's5') : ''}
               <span class="plugin-row-ver">${esc(p.version || '—')}</span>
+              ${p.official ? pill('官方', 's5') : ''}
             </div>
             <div class="head-actions">
               <button type="button" class="btn" data-plugin-refresh-ui="${esc(p.id)}">${icon('reset', 13)}刷新</button>
@@ -6776,7 +6808,7 @@
     plugin: renderPlugin, version: renderVersion
   };
 
-  const NAV_ANIM = { overview: 'pop', tasks: 'spin', people: 'nudge', exit: 'nudge', box: 'nudge', pie: 'pop', bar: 'pop', logs: 'nudge', settings: 'spin', plugin: 'nudge', version: 'spin' };
+  const NAV_ANIM = { overview: 'overview', tasks: 'tasks', people: 'people', exit: 'exit', box: 'box', pie: 'pie', bar: 'bar', logs: 'logs', settings: 'settings', plugin: 'plugin', version: 'version' };
   let menuBuilt = false;
   function syncNavSlider(animate = true) {
     const menu = $('menu'), slider = $('nav-slider');
@@ -6802,7 +6834,7 @@
           <h3>${group}</h3>
           ${items.map(([k, label]) => `
             <button type="button" class="navitem" data-nav="${k}" data-anim="${NAV_ANIM[k] || 'pop'}" title="${label}">
-              ${icon(k, 17)}<span>${label}</span>
+              ${navIcon(k, 17)}<span>${label}</span>
               ${k === 'people' ? `<span class="nav-badge" id="nav-badge-people">${state.accounts.length}</span>` : ''}
             </button>
           `).join('')}
@@ -6813,7 +6845,8 @@
           <h3>插件</h3>
           ${ctrlPlugins.map(p => {
             const label = p.name || p.id;
-            return `<button type="button" class="navitem" data-nav="plugin:${esc(p.id)}" data-anim="nudge" title="${esc(label)}">${icon('plugin', 17)}<span>${esc(label)}</span></button>`;
+            const icoKey = PLUGIN_ICON_MAP[p.id] || 'plugin';
+            return `<button type="button" class="navitem" data-nav="plugin:${esc(p.id)}" data-anim="${icoKey}" title="${esc(label)}">${navIcon(icoKey, 17)}<span>${esc(label)}</span></button>`;
           }).join('')}
         </section>` : '';
       menu.innerHTML = `<div class="nav-slider" id="nav-slider" aria-hidden="true"></div>` + baseHtml + pluginGroupHtml;
