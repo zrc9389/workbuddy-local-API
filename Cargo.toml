@@ -58,6 +58,7 @@ url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [profile.release]
+opt-level = "s"
 panic = "unwind"
 lto = "thin"
 codegen-units = 1

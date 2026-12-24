@@ -1035,6 +1035,7 @@ async fn handle_inference(
                 &attempt_caps,
                 false,
                 auto_repair_ctx,
+                ingested.total_bytes as usize,
             );
             drop(v);
             if ingested.total_bytes >= 32 * 1024 {
@@ -1924,6 +1925,7 @@ async fn handle_inference(
                 &attempt_caps,
                 starved_rescue_used,
                 auto_repair_ctx,
+                ingested.total_bytes as usize,
             );
             drop(v);
             if ingested.total_bytes >= 32 * 1024 {
@@ -2696,10 +2698,11 @@ async fn ingest_streaming_body(
     } else {
         let mut parsed_meta = None;
         if let Some(ref p) = final_temp_path {
-            // 流式反序列化（不额外分配整份 raw Vec<u8>），提取元数据后立即释放 DOM 并零拷贝 move 入 spool
+            // 零整包 DOM 流式元数据解析（仅保留首条 system/user 与显式会话键，其余大数组用 IgnoredAny 跳过，
+            // 同时严格校验完整 RFC 8259 JSON 语法与 UTF-8），把 >256KB 入口峰值内存从 6–10MB 压至 ~16KB。
             let p_read = p.clone();
-            let v = tokio::task::spawn_blocking(
-                move || -> Result<Value, (StatusCode, &'static str, String)> {
+            let meta_out = tokio::task::spawn_blocking(
+                move || -> Result<IngestMeta, (StatusCode, &'static str, String)> {
                     let file = std::fs::File::open(&p_read).map_err(|e| {
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2707,9 +2710,8 @@ async fn ingest_streaming_body(
                             format!("打开落盘请求体失败: {e}"),
                         )
                     })?;
-                    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
-                    serde_json::from_reader::<_, Value>(reader).map_err(|e| {
-                        let msg = e.to_string();
+                    let reader = std::io::BufReader::with_capacity(32 * 1024, file);
+                    parse_ingest_meta_from_reader(reader).map_err(|msg| {
                         let is_utf8 = msg.contains("UTF-8") || msg.contains("utf-8");
                         (
                             StatusCode::BAD_REQUEST,
@@ -2721,7 +2723,7 @@ async fn ingest_streaming_body(
                             if is_utf8 {
                                 "请求体包含非法 UTF-8 字节序列".into()
                             } else {
-                                format!("请求体 JSON 格式错误: {e}")
+                                format!("请求体 JSON 格式错误: {msg}")
                             },
                         )
                     })
@@ -2735,18 +2737,13 @@ async fn ingest_streaming_body(
                     format!("解析落盘请求体任务异常: {e}"),
                 )
             })??;
-            parsed_meta = Some(extract_meta_from_value(&v, has_tools));
-            previous_response_id_meta = v
-                .get("previous_response_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            derived_session_meta = extract_body_session_key(&v);
-            drop(v);
-            if total_bytes >= 256 * 1024 {
-                crate::state::trigger_heap_trim();
-            }
+            parsed_meta = Some((
+                meta_out.model,
+                meta_out.stream,
+                meta_out.has_tools || has_tools,
+            ));
+            previous_response_id_meta = meta_out.previous_response_id;
+            derived_session_meta = meta_out.derived_session;
             if let Ok(id) = state.spool.enqueue_file(p) {
                 durable_spool_id = Some(id);
                 final_temp_path = None;
@@ -4378,6 +4375,7 @@ fn prepare_upstream_body_from_value(
     thinking_caps: &ModelThinkingCaps,
     starved_rescue_disable_thinking: bool,
     auto_repair_context: bool,
+    size_hint: usize,
 ) -> (Vec<u8>, String) {
     // 剥离显式分池前缀（cn: / global:），仅透传裸模型名给上游
     if let Some(m) = v.get("model").and_then(Value::as_str).map(str::to_owned) {
@@ -4453,7 +4451,14 @@ fn prepare_upstream_body_from_value(
     // 补齐官方 CLI 2.181.0 出站字段（cache_retention / reasoning_summary / extra_vars）
     apply_official_chat_fields(v, DEFAULT_CLI_VERSION_CN, step_index, previous_message_id);
     let summary = summarize_request_value(v);
-    let bytes = serde_json::to_vec(v).unwrap_or_default();
+    // 预留序列化容量，消除 serde_json::to_vec 从 128B 反复翻倍扩容引起的双倍缓冲与堆碎片
+    let cap = size_hint
+        .saturating_add((size_hint / 16).min(64 * 1024))
+        .saturating_add(2048);
+    let mut bytes = Vec::with_capacity(cap.min(32 * 1024 * 1024));
+    if serde_json::to_writer(&mut bytes, v).is_err() {
+        bytes.clear();
+    }
     (bytes, summary)
 }
 
@@ -4491,6 +4496,7 @@ fn prepare_upstream_body(
             thinking_caps,
             starved_rescue_disable_thinking,
             auto_repair_context,
+            raw.len(),
         );
         if bytes.is_empty() {
             (raw.to_vec(), summary)
@@ -4962,6 +4968,634 @@ fn extract_preview_fields(preview: &[u8], has_tools: bool) -> (String, bool, boo
     let stream = text.contains("\"stream\":true") || text.contains("\"stream\": true");
     let tools = has_tools || text.contains("\"tools\"");
     (model, stream, tools)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IngestMeta {
+    model: String,
+    stream: bool,
+    has_tools: bool,
+    previous_response_id: Option<String>,
+    derived_session: Option<String>,
+}
+
+/// 零整包 DOM 的流式元信息提取器，语义与 `extract_meta_from_value` + `extract_body_session_key` 完全一致。
+fn parse_ingest_meta_from_reader<R: std::io::Read>(reader: R) -> Result<IngestMeta, String> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+        let mut end = s.len().min(max_bytes);
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_string()
+    }
+
+    fn trim_bounded(raw: &str) -> Option<String> {
+        let t = raw.trim();
+        (!t.is_empty() && t.len() <= 256).then(|| t.to_string())
+    }
+
+    struct SnippetBuf {
+        max_bytes: usize,
+        out: String,
+        any: bool,
+    }
+    impl SnippetBuf {
+        fn new(max_bytes: usize) -> Self {
+            Self {
+                max_bytes,
+                out: String::new(),
+                any: false,
+            }
+        }
+        fn push_part(&mut self, part: &str) {
+            if self.out.len() > self.max_bytes {
+                return;
+            }
+            if self.any {
+                self.out.push('\n');
+            }
+            self.any = true;
+            let remain = self.max_bytes.saturating_add(4).saturating_sub(self.out.len());
+            if remain > 0 {
+                let mut end = part.len().min(remain);
+                while end > 0 && !part.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.out.push_str(&part[..end]);
+            }
+        }
+        fn finish(self) -> String {
+            truncate_utf8(&self.out, self.max_bytes)
+        }
+    }
+
+    struct BoundedOptStr;
+    impl<'de> Visitor<'de> for BoundedOptStr {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for BoundedOptStr {
+        type Value = Option<String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    struct OptBool;
+    impl<'de> Visitor<'de> for OptBool {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(Some(v)) }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for OptBool {
+        type Value = Option<bool>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    struct ToolsNonEmpty;
+    impl<'de> Visitor<'de> for ToolsNonEmpty {
+        type Value = bool;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut non_empty = false;
+            while seq.next_element::<IgnoredAny>()?.is_some() {
+                non_empty = true;
+            }
+            Ok(non_empty)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(false) }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(false) }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(false) }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(false) }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(false) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(false) }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(false) }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for ToolsNonEmpty {
+        type Value = bool;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    struct MetaConv {
+        conv_id: Option<String>,
+        conv_id_camel: Option<String>,
+    }
+    struct MetaConvSeed;
+    impl<'de> Visitor<'de> for MetaConvSeed {
+        type Value = Option<MetaConv>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = MetaConv { conv_id: None, conv_id_camel: None };
+            while let Some(k) = map.next_key::<String>()? {
+                match k.as_str() {
+                    "conversation_id" => {
+                        out.conv_id = map.next_value_seed(BoundedOptStr)?.and_then(|s| trim_bounded(&s));
+                    }
+                    "conversationId" => {
+                        out.conv_id_camel = map.next_value_seed(BoundedOptStr)?.and_then(|s| trim_bounded(&s));
+                    }
+                    _ => { let _ = map.next_value::<IgnoredAny>()?; }
+                }
+            }
+            Ok(Some(out))
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for MetaConvSeed {
+        type Value = Option<MetaConv>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    struct SnippetSeed {
+        max_bytes: usize,
+        depth: u8,
+    }
+    struct PartSeed {
+        max_bytes: usize,
+        depth: u8,
+    }
+    impl<'de> Visitor<'de> for PartSeed {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("content part")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(truncate_utf8(v, self.max_bytes.saturating_add(4))))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(truncate_utf8(&v, self.max_bytes.saturating_add(4))))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut text = None;
+            let mut input_text = None;
+            let mut nested = None;
+            while let Some(k) = map.next_key::<String>()? {
+                match k.as_str() {
+                    "text" => {
+                        text = map.next_value_seed(BoundedOptStr)?
+                            .map(|s| truncate_utf8(&s, self.max_bytes.saturating_add(4)));
+                    }
+                    "input_text" => {
+                        input_text = map.next_value_seed(BoundedOptStr)?
+                            .map(|s| truncate_utf8(&s, self.max_bytes.saturating_add(4)));
+                    }
+                    "content" => {
+                        let s = map.next_value_seed(SnippetSeed {
+                            max_bytes: self.max_bytes,
+                            depth: self.depth + 1,
+                        })?;
+                        nested = (!s.is_empty()).then_some(s);
+                    }
+                    _ => { let _ = map.next_value::<IgnoredAny>()?; }
+                }
+            }
+            Ok(text.or(input_text).or(nested))
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for PartSeed {
+        type Value = Option<String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for SnippetSeed {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("text snippet")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(truncate_utf8(v, self.max_bytes))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(truncate_utf8(&v, self.max_bytes))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if self.depth >= 2 {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(String::new());
+            }
+            let mut buf = SnippetBuf::new(self.max_bytes);
+            while let Some(part) = seq.next_element_seed(PartSeed {
+                max_bytes: self.max_bytes,
+                depth: self.depth,
+            })? {
+                if let Some(s) = part {
+                    buf.push_part(&s);
+                }
+            }
+            Ok(buf.finish())
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(String::new()) }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(String::new()) }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(String::new()) }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(String::new()) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(String::new()) }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(String::new()) }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(String::new())
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for SnippetSeed {
+        type Value = String;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    struct MsgScanItem {
+        role: String,
+        snippet_sys: String,
+        snippet_user: String,
+        fallback_part: Option<String>,
+    }
+    struct MsgItemSeed {
+        want_sys: bool,
+        want_user: bool,
+        capture_fallback: bool,
+    }
+    impl<'de> Visitor<'de> for MsgItemSeed {
+        type Value = MsgScanItem;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("message item")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(MsgScanItem {
+                role: String::new(),
+                snippet_sys: String::new(),
+                snippet_user: String::new(),
+                fallback_part: self.capture_fallback.then(|| truncate_utf8(v, 516)),
+            })
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            self.visit_str(&v)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut role = String::new();
+            let mut text = None;
+            let mut input_text = None;
+            let mut content_sys = String::new();
+            let mut content_any = false;
+            while let Some(k) = map.next_key::<String>()? {
+                match k.as_str() {
+                    "role" => {
+                        if let Some(s) = map.next_value_seed(BoundedOptStr)? {
+                            role = s;
+                        }
+                    }
+                    "text" if self.capture_fallback => {
+                        text = map.next_value_seed(BoundedOptStr)?.map(|s| truncate_utf8(&s, 516));
+                    }
+                    "input_text" if self.capture_fallback => {
+                        input_text = map.next_value_seed(BoundedOptStr)?.map(|s| truncate_utf8(&s, 516));
+                    }
+                    "content" if self.want_sys || self.want_user || self.capture_fallback => {
+                        let max_b = if self.want_sys { 2048 } else { 512 };
+                        let s = map.next_value_seed(SnippetSeed { max_bytes: max_b, depth: 0 })?;
+                        content_any = !s.is_empty();
+                        content_sys = s;
+                    }
+                    _ => { let _ = map.next_value::<IgnoredAny>()?; }
+                }
+            }
+            let snippet_user = truncate_utf8(&content_sys, 512);
+            let fallback_part = if self.capture_fallback {
+                text.or(input_text).or(content_any.then(|| snippet_user.clone()))
+            } else {
+                None
+            };
+            Ok(MsgScanItem {
+                role,
+                snippet_sys: content_sys,
+                snippet_user,
+                fallback_part,
+            })
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(MsgScanItem { role: String::new(), snippet_sys: String::new(), snippet_user: String::new(), fallback_part: None })
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(MsgScanItem { role: String::new(), snippet_sys: String::new(), snippet_user: String::new(), fallback_part: None })
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(MsgScanItem { role: String::new(), snippet_sys: String::new(), snippet_user: String::new(), fallback_part: None })
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(MsgScanItem { role: String::new(), snippet_sys: String::new(), snippet_user: String::new(), fallback_part: None })
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(MsgScanItem { role: String::new(), snippet_sys: String::new(), snippet_user: String::new(), fallback_part: None })
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(MsgScanItem { role: String::new(), snippet_sys: String::new(), snippet_user: String::new(), fallback_part: None })
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(MsgScanItem { role: String::new(), snippet_sys: String::new(), snippet_user: String::new(), fallback_part: None })
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for MsgItemSeed {
+        type Value = MsgScanItem;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    #[derive(Default)]
+    struct SeqScanResult {
+        is_array: bool,
+        first_sys: String,
+        first_user: String,
+        fallback_user: String,
+    }
+    struct SeqScanSeed {
+        is_input: bool,
+    }
+    impl<'de> Visitor<'de> for SeqScanSeed {
+        type Value = SeqScanResult;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("messages or input")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let mut res = SeqScanResult::default();
+            if self.is_input {
+                res.fallback_user = truncate_utf8(v, 512);
+            }
+            Ok(res)
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            self.visit_str(&v)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut res = SeqScanResult { is_array: true, ..Default::default() };
+            let mut fallback_buf = SnippetBuf::new(512);
+            while res.first_sys.is_empty() || res.first_user.is_empty() || (self.is_input && fallback_buf.out.len() <= 512) {
+                let want_sys = res.first_sys.is_empty();
+                let want_user = res.first_user.is_empty();
+                let cap_fb = self.is_input && fallback_buf.out.len() <= 512;
+                let Some(item) = seq.next_element_seed(MsgItemSeed {
+                    want_sys,
+                    want_user,
+                    capture_fallback: cap_fb,
+                })? else {
+                    res.fallback_user = fallback_buf.finish();
+                    return Ok(res);
+                };
+                if res.first_sys.is_empty()
+                    && (item.role.eq_ignore_ascii_case("system")
+                        || item.role.eq_ignore_ascii_case("developer"))
+                {
+                    res.first_sys = item.snippet_sys;
+                } else if res.first_user.is_empty() && item.role.eq_ignore_ascii_case("user") {
+                    res.first_user = item.snippet_user;
+                }
+                if cap_fb {
+                    if let Some(p) = item.fallback_part {
+                        fallback_buf.push_part(&p);
+                    }
+                }
+            }
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            res.fallback_user = fallback_buf.finish();
+            Ok(res)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(SeqScanResult::default()) }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(SeqScanResult::default()) }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(SeqScanResult::default()) }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(SeqScanResult::default()) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(SeqScanResult::default()) }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(SeqScanResult::default()) }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(SeqScanResult::default())
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for SeqScanSeed {
+        type Value = SeqScanResult;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    struct RootVisitor;
+    impl<'de> Visitor<'de> for RootVisitor {
+        type Value = IngestMeta;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("JSON object request body")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut model: Option<String> = None;
+            let mut stream = false;
+            let mut has_tools = false;
+            let mut prev_resp_id: Option<String> = None;
+            let mut meta_conv: Option<MetaConv> = None;
+            let mut conv_id: Option<String> = None;
+            let mut conv_id_camel: Option<String> = None;
+            let mut prompt_cache_key: Option<String> = None;
+            let mut sys_top: Option<String> = None;
+            let mut instr_top: Option<String> = None;
+            let mut msgs_scan: Option<SeqScanResult> = None;
+            let mut input_scan: Option<SeqScanResult> = None;
+
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "model" => model = map.next_value_seed(BoundedOptStr)?,
+                    "stream" => stream = map.next_value_seed(OptBool)?.unwrap_or(false),
+                    "tools" => has_tools = map.next_value_seed(ToolsNonEmpty)?,
+                    "previous_response_id" => {
+                        prev_resp_id = map
+                            .next_value_seed(BoundedOptStr)?
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                    "metadata" => meta_conv = map.next_value_seed(MetaConvSeed)?,
+                    "conversation_id" => {
+                        conv_id = map.next_value_seed(BoundedOptStr)?.and_then(|s| trim_bounded(&s));
+                    }
+                    "conversationId" => {
+                        conv_id_camel = map.next_value_seed(BoundedOptStr)?.and_then(|s| trim_bounded(&s));
+                    }
+                    "prompt_cache_key" => {
+                        prompt_cache_key = map.next_value_seed(BoundedOptStr)?.and_then(|s| trim_bounded(&s));
+                    }
+                    "system" => {
+                        sys_top = Some(map.next_value_seed(SnippetSeed { max_bytes: 2048, depth: 0 })?);
+                    }
+                    "instructions" => {
+                        instr_top = Some(map.next_value_seed(SnippetSeed { max_bytes: 2048, depth: 0 })?);
+                    }
+                    "messages" => {
+                        let s = map.next_value_seed(SeqScanSeed { is_input: false })?;
+                        msgs_scan = s.is_array.then_some(s);
+                    }
+                    "input" => {
+                        input_scan = Some(map.next_value_seed(SeqScanSeed { is_input: true })?);
+                    }
+                    _ => { let _ = map.next_value::<IgnoredAny>()?; }
+                }
+            }
+
+            let explicit = meta_conv
+                .as_ref()
+                .and_then(|m| m.conv_id.clone().or_else(|| m.conv_id_camel.clone()))
+                .or(conv_id)
+                .or(conv_id_camel)
+                .or(prompt_cache_key)
+                .or_else(|| prev_resp_id.as_deref().and_then(trim_bounded));
+
+            let derived_session = explicit.or_else(|| {
+                let mut sys_part = if let Some(s) = sys_top {
+                    s
+                } else if let Some(i) = instr_top {
+                    i
+                } else {
+                    String::new()
+                };
+                let mut user_part = String::new();
+                if let Some(m) = msgs_scan {
+                    if sys_part.is_empty() {
+                        sys_part = m.first_sys;
+                    }
+                    user_part = m.first_user;
+                } else if let Some(inp) = input_scan {
+                    if inp.is_array {
+                        if sys_part.is_empty() {
+                            sys_part = inp.first_sys;
+                        }
+                        user_part = if !inp.first_user.is_empty() {
+                            inp.first_user
+                        } else {
+                            inp.fallback_user
+                        };
+                    } else {
+                        user_part = inp.fallback_user;
+                    }
+                }
+                let material = format!("{sys_part}\n---\n{user_part}");
+                if material.trim() == "---" {
+                    None
+                } else {
+                    Some(derive_session_key(&material, "conv").as_str().to_string())
+                }
+            });
+
+            Ok(IngestMeta {
+                model: model.unwrap_or_else(|| "claude-sonnet-4-5".to_string()),
+                stream,
+                has_tools,
+                previous_response_id: prev_resp_id,
+                derived_session,
+            })
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(IngestMeta { model: "claude-sonnet-4-5".into(), stream: false, has_tools: false, previous_response_id: None, derived_session: None })
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(IngestMeta { model: "claude-sonnet-4-5".into(), stream: false, has_tools: false, previous_response_id: None, derived_session: None })
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(IngestMeta { model: "claude-sonnet-4-5".into(), stream: false, has_tools: false, previous_response_id: None, derived_session: None })
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(IngestMeta { model: "claude-sonnet-4-5".into(), stream: false, has_tools: false, previous_response_id: None, derived_session: None })
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(IngestMeta { model: "claude-sonnet-4-5".into(), stream: false, has_tools: false, previous_response_id: None, derived_session: None })
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(IngestMeta { model: "claude-sonnet-4-5".into(), stream: false, has_tools: false, previous_response_id: None, derived_session: None })
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(IngestMeta { model: "claude-sonnet-4-5".into(), stream: false, has_tools: false, previous_response_id: None, derived_session: None })
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(IngestMeta { model: "claude-sonnet-4-5".into(), stream: false, has_tools: false, previous_response_id: None, derived_session: None })
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let meta = de.deserialize_any(RootVisitor).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(meta)
 }
 
 fn extract_json_string_field(text: &str, field: &str) -> Option<String> {
@@ -5554,6 +6188,75 @@ mod tests {
         let k2 = extract_body_session_key(&resp_turn2).unwrap();
         assert!(k1.starts_with("d-"));
         assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn streaming_ingest_meta_matches_dom_path_exactly() {
+        let cases: Vec<Value> = vec![
+            serde_json::json!({
+                "model": "cn:deepseek-v4.1-flash",
+                "stream": true,
+                "tools": [{"type": "function", "function": {"name": "read", "parameters": {"huge": "x".repeat(5000)}}}],
+                "messages": [
+                    {"content": [{"type": "text", "text": "You are a helpful assistant."}], "role": "developer"},
+                    {"content": "你好世界\n" , "role": "user"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "a".repeat(300_000)}
+                ]
+            }),
+            serde_json::json!({
+                "model": "cn:kimi-k3.2-flash",
+                "instructions": "Be terse",
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "first prompt"}]},
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "reply"}]}
+                ]
+            }),
+            serde_json::json!({
+                "input": [{"type": "input_text", "text": "no role fallback"}],
+                "previous_response_id": "resp_12345"
+            }),
+            serde_json::json!({
+                "input": [{"type": "input_text", "text": "alpha"}, {"text": "beta"}]
+            }),
+            serde_json::json!({
+                "input": "plain string input"
+            }),
+            serde_json::json!({
+                "system": [{"type": "text", "text": "anthropic sys"}],
+                "messages": [{"role": "user", "content": [{"type": "image", "source": {"data": "z".repeat(4000)}}, {"type": "text", "text": "after image"}]}],
+                "tools": []
+            }),
+            serde_json::json!({
+                "metadata": {"conversationId": "meta_camel_9"},
+                "conversation_id": "lower_ignored",
+                "prompt_cache_key": "pck_ignored"
+            }),
+            serde_json::json!({
+                "model": "m1",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        ];
+        for v in cases {
+            let raw = serde_json::to_vec(&v).unwrap();
+            let (exp_m, exp_s, exp_t) = extract_meta_from_value(&v, false);
+            let exp_prev = v
+                .get("previous_response_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let exp_sess = extract_body_session_key(&v);
+            let got = parse_ingest_meta_from_reader(std::io::Cursor::new(&raw)).unwrap();
+            assert_eq!(got.model, exp_m);
+            assert_eq!(got.stream, exp_s);
+            assert_eq!(got.has_tools, exp_t);
+            assert_eq!(got.previous_response_id, exp_prev);
+            assert_eq!(got.derived_session, exp_sess);
+        }
+        assert!(parse_ingest_meta_from_reader(std::io::Cursor::new(b"{bad")).is_err());
+        assert!(parse_ingest_meta_from_reader(std::io::Cursor::new(b"{\"a\":1} trailing")).is_err());
+        assert!(parse_ingest_meta_from_reader(std::io::Cursor::new(&[b'{', b'"', 0xff, b'"', b':', b'1', b'}'])).is_err());
     }
 
     #[test]

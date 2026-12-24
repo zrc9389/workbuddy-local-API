@@ -70,7 +70,7 @@ pub fn trigger_heap_trim_now() {
 pub fn trigger_heap_trim() {
     let now_ms = Utc::now().timestamp_millis();
     let prev = LAST_HEAP_TRIM_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) < 5_000 {
+    if now_ms.saturating_sub(prev) < 2_000 {
         return;
     }
     if LAST_HEAP_TRIM_MS
