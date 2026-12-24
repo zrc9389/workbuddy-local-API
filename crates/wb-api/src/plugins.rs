@@ -85,11 +85,18 @@ pub const KNOWN_CAPABILITIES: &[CapabilitySpec] = &[
         desc: "基于账号绑定节点拉起一次性随机账密 HTTP/SOCKS5 代理端口，TTL 到期销毁。",
     },
     CapabilitySpec {
+        id: "accounts:backup_read",
+        label: "凭证备份读取",
+        risk: "高权限",
+        tone: "s1",
+        desc: "只读读取账号首次快照、当前凭证与变更哈希，仅供受信任备份插件使用，不可修改或删除账号。",
+    },
+    CapabilitySpec {
         id: "diagnostics:read",
         label: "诊断指标订阅",
         risk: "只读",
         tone: "s0",
-        desc: "读取脱敏后的运行状态与账号摘要。",
+        desc: "读取脱敏后的系统资源、报错摘要与账号摘要。",
     },
     CapabilitySpec {
         id: "public_route",
@@ -106,6 +113,64 @@ pub const KNOWN_CAPABILITIES: &[CapabilitySpec] = &[
         desc: "写入经宿主脱敏处理的插件运行日志。",
     },
 ];
+
+/// 官方插件白名单（严禁信任 plugin.json 自报的 official 字段）。
+const OFFICIAL_PLUGIN_IDS: &[&str] = &["dev-monitor", "gdrive-backup"];
+
+/// 预留官方插件仓库 Ed25519/P-256 签名验签入口。
+/// 后续独立官方插件仓库发布签名后，在此填入固定官方公钥并校验 `{id}:{sha256}`。
+fn verify_official_badge(
+    id: &str,
+    _sha256: &str,
+    key_id: Option<&str>,
+    sig: Option<&str>,
+) -> bool {
+    if OFFICIAL_PLUGIN_IDS.contains(&id) {
+        return true;
+    }
+    let _ = (key_id, sig);
+    false
+}
+
+fn find_exclusive_conflict(
+    scanned: &[ScannedPlugin],
+    records: &BTreeMap<String, PluginTrustRecord>,
+    target_id: &str,
+    target_group: Option<&str>,
+) -> Option<(String, String)> {
+    let group = target_group?.trim();
+    if group.is_empty() {
+        return None;
+    }
+    for other in scanned {
+        if other.id == target_id {
+            continue;
+        }
+        let other_group = other.exclusive_group.as_deref().map(str::trim).unwrap_or("");
+        if other_group != group {
+            continue;
+        }
+        if records.get(&other.id).is_some_and(|r| r.enabled) {
+            return Some((other.id.clone(), other.name.clone()));
+        }
+    }
+    None
+}
+
+fn redact_diag_text(input: &str, max_chars: usize) -> String {
+    let mut out = input.to_string();
+    for marker in ["Bearer ", "bearer ", "access_token=", "refresh_token=", "client_secret="] {
+        if let Some(pos) = out.find(marker) {
+            let start = pos + marker.len();
+            let end = out[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '&' | ')'))
+                .map(|d| start + d)
+                .unwrap_or(out.len());
+            out.replace_range(start..end, "<redacted>");
+        }
+    }
+    out.chars().take(max_chars).collect()
+}
 
 pub fn is_known_capability(id: &str) -> bool {
     KNOWN_CAPABILITIES.iter().any(|c| c.id == id)
@@ -139,6 +204,20 @@ pub struct PluginManifest {
     pub description: String,
     #[serde(default)]
     pub author: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub official_key_id: Option<String>,
+    #[serde(default)]
+    pub official_sig: Option<String>,
+    #[serde(default)]
+    pub exclusive_group: Option<String>,
+    #[serde(default)]
+    pub exclusive_note: Option<String>,
+    #[serde(default)]
+    pub risk_summary: Option<String>,
+    #[serde(default)]
+    pub repo_url: Option<String>,
     pub entry: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -167,6 +246,12 @@ struct ScannedPlugin {
     version: String,
     description: String,
     author: String,
+    official_key_id: Option<String>,
+    official_sig: Option<String>,
+    exclusive_group: Option<String>,
+    exclusive_note: Option<String>,
+    risk_summary: Option<String>,
+    repo_url: Option<String>,
     entry: String,
     args: Vec<String>,
     mode: String,
@@ -189,6 +274,11 @@ pub struct PluginView {
     pub version: String,
     pub description: String,
     pub author: String,
+    pub official: bool,
+    pub exclusive_group: Option<String>,
+    pub exclusive_note: Option<String>,
+    pub risk_summary: Option<String>,
+    pub repo_url: Option<String>,
     pub entry: String,
     pub mode: String,
     pub order: i32,
@@ -541,6 +631,12 @@ fn scan_one_package(dir_name: &str, pkg_dir: &Path) -> Option<ScannedPlugin> {
                 version: "—".into(),
                 description: String::new(),
                 author: String::new(),
+                official_key_id: None,
+                official_sig: None,
+                exclusive_group: None,
+                exclusive_note: None,
+                risk_summary: None,
+                repo_url: None,
                 entry: String::new(),
                 args: Vec::new(),
                 mode: "daemon".into(),
@@ -566,6 +662,12 @@ fn scan_one_package(dir_name: &str, pkg_dir: &Path) -> Option<ScannedPlugin> {
                 version: "—".into(),
                 description: String::new(),
                 author: String::new(),
+                official_key_id: None,
+                official_sig: None,
+                exclusive_group: None,
+                exclusive_note: None,
+                risk_summary: None,
+                repo_url: None,
                 entry: String::new(),
                 args: Vec::new(),
                 mode: "daemon".into(),
@@ -648,6 +750,12 @@ fn scan_one_package(dir_name: &str, pkg_dir: &Path) -> Option<ScannedPlugin> {
         version: manifest.version.trim().chars().take(32).collect(),
         description: manifest.description.trim().chars().take(240).collect(),
         author: manifest.author.trim().chars().take(64).collect(),
+        official_key_id: manifest.official_key_id.map(|s| s.trim().chars().take(64).collect::<String>()).filter(|s| !s.is_empty()),
+        official_sig: manifest.official_sig.map(|s| s.trim().chars().take(256).collect::<String>()).filter(|s| !s.is_empty()),
+        exclusive_group: manifest.exclusive_group.map(|s| s.trim().chars().take(48).collect::<String>()).filter(|s| !s.is_empty()),
+        exclusive_note: manifest.exclusive_note.map(|s| s.trim().chars().take(240).collect::<String>()).filter(|s| !s.is_empty()),
+        risk_summary: manifest.risk_summary.map(|s| s.trim().chars().take(300).collect::<String>()).filter(|s| !s.is_empty()),
+        repo_url: manifest.repo_url.map(|s| s.trim().chars().take(200).collect::<String>()).filter(|s| !s.is_empty() && (s.starts_with("https://") || s.starts_with("http://"))),
         entry: manifest.entry.trim().chars().take(128).collect(),
         args: manifest.args.into_iter().take(16).collect(),
         // on_demand 尚未实现；统一对外报告实际运行语义，避免管理台展示虚假的按需模式。
@@ -742,6 +850,7 @@ fn resolve_public_host(state: &AppState) -> String {
 pub async fn start_enabled_plugins(state: &Arc<AppState>) {
     let scanned = scan_plugin_dir_async(&state.data_dir).await;
     let records = state.runtime.read().data.plugin_records.clone();
+    let mut started_groups = BTreeSet::new();
     for pkg in scanned {
         let Some(rec) = records.get(&pkg.id) else {
             continue;
@@ -754,6 +863,16 @@ pub async fn start_enabled_plugins(state: &Arc<AppState>) {
         };
         if rec.trusted_sha256.as_deref() != Some(cur_sha) {
             continue;
+        }
+        if let Some(group) = pkg.exclusive_group.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !started_groups.insert(group.to_string()) {
+                tracing::warn!(
+                    plugin = %pkg.id,
+                    exclusive_group = %group,
+                    "skipping plugin startup due to exclusive_group conflict"
+                );
+                continue;
+            }
         }
         let granted: BTreeSet<String> = rec
             .granted_capabilities
@@ -808,8 +927,10 @@ async fn spawn_plugin_process(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Ok(rc) = std::env::var("RCLONE_CONFIG") {
-        cmd.env("RCLONE_CONFIG", rc);
+    if pkg.exclusive_group.as_deref() != Some("cloud-backup") {
+        if let Ok(rc) = std::env::var("RCLONE_CONFIG") {
+            cmd.env("RCLONE_CONFIG", rc);
+        }
     }
 
     let child = cmd
@@ -1331,6 +1452,17 @@ fn compose_plugin_views(
             version: pkg.version.clone(),
             description: pkg.description.clone(),
             author: pkg.author.clone(),
+            official: pkg.error.is_none()
+                && verify_official_badge(
+                    &pkg.id,
+                    &cur_sha,
+                    pkg.official_key_id.as_deref(),
+                    pkg.official_sig.as_deref(),
+                ),
+            exclusive_group: pkg.exclusive_group.clone(),
+            exclusive_note: pkg.exclusive_note.clone(),
+            risk_summary: pkg.risk_summary.clone(),
+            repo_url: pkg.repo_url.clone(),
             entry: pkg.entry.clone(),
             mode: pkg.mode.clone(),
             order,
@@ -1501,6 +1633,21 @@ pub async fn trust_plugin(
         if let Err(c) = check_revision(req.expected_revision, rt.data.plugins_revision, latest) {
             return c;
         }
+        if enable {
+            if let Some((_, other_name)) = find_exclusive_conflict(
+                &scanned,
+                &rt.data.plugin_records,
+                &id,
+                pkg.exclusive_group.as_deref(),
+            ) {
+                return json_err(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "互斥冲突：本插件与已启用的「{other_name}」不能同时启用，请先停用对方后再试"
+                    ),
+                );
+            }
+        }
         let order = rt
             .data
             .plugin_records
@@ -1576,6 +1723,26 @@ pub async fn update_plugin(
         {
             return json_err(StatusCode::FORBIDDEN, "插件尚未信任或指纹已变更");
         }
+        let pkg_group = pkg.exclusive_group.clone();
+        drop(rec);
+        if req.enabled == Some(true) {
+            if let Some((_, other_name)) = find_exclusive_conflict(
+                &scanned,
+                &rt.data.plugin_records,
+                &id,
+                pkg_group.as_deref(),
+            ) {
+                return json_err(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "互斥冲突：本插件与已启用的「{other_name}」不能同时启用，请先停用对方后再试"
+                    ),
+                );
+            }
+        }
+        let Some(rec) = rt.data.plugin_records.get_mut(&id) else {
+            return json_err(StatusCode::FORBIDDEN, "插件尚未核准信任指纹");
+        };
         if let Some(en) = req.enabled {
             rec.enabled = en;
         }
@@ -2018,6 +2185,166 @@ pub(crate) async fn host_report_net_bytes(
     Json(json!({ "ok": true })).into_response()
 }
 
+/// 开发者监控只读脱敏快照（仅限 `diagnostics:read`）。
+pub async fn host_diagnostics_snapshot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    if let Err(e) = require_plugin_host_auth(
+        &state,
+        &headers,
+        peer.as_ref().map(|Extension(c)| c),
+        &["diagnostics:read"],
+    ) {
+        return e;
+    }
+    let now = Utc::now();
+    let snap = state.sysmon.sample(now.timestamp());
+    let plugin_pids_count = state.plugins.running_pids().len();
+    let (account_count, active_routes, errors) = {
+        let rt = state.runtime.read();
+        let errs: Vec<Value> = rt
+            .data
+            .logs
+            .iter()
+            .rev()
+            .filter(|l| {
+                matches!(l.tone.as_str(), "s1" | "s2")
+                    || ["失败", "错误", "超时", "限流", "隔离", "冷却", "503", "502", "401", "403", "429"]
+                        .iter()
+                        .any(|kw| l.status.contains(kw) || l.msg.contains(kw))
+            })
+            .take(40)
+            .map(|l| {
+                json!({
+                    "id": l.id,
+                    "time": l.time,
+                    "created_at_unix": l.created_at.timestamp(),
+                    "category": l.category,
+                    "status": redact_diag_text(&l.status, 32),
+                    "tone": crate::state::normalize_log_tone(&l.tone),
+                    "msg": redact_diag_text(&l.msg, 160),
+                    "detail": redact_diag_text(&l.detail, 240),
+                })
+            })
+            .collect();
+        (rt.data.accounts.len(), rt.routes.active.len(), errs)
+    };
+    Json(json!({
+        "ts_unix": now.timestamp(),
+        "uptime_seconds": (now - state.started_at).num_seconds().max(0),
+        "cpu_percent": snap.cpu_percent,
+        "host_cpu_percent": snap.host_cpu_percent,
+        "memory_rss_bytes": snap.memory_rss_bytes,
+        "memory_rss_mb": snap.memory_rss_mb,
+        "host_mem_used_mb": snap.host_mem_used_mb,
+        "host_mem_total_mb": snap.host_mem_total_mb,
+        "net_up_kbps": snap.net_up_kbps,
+        "net_down_kbps": snap.net_down_kbps,
+        "load_avg_1m": snap.load_avg_1m,
+        "disk_free_bytes": snap.disk_free_bytes,
+        "disk_total_bytes": snap.disk_total_bytes,
+        "disk_guard_ok": snap.disk_guard_ok,
+        "account_count": account_count,
+        "active_routes": active_routes,
+        "plugin_pids_count": plugin_pids_count,
+        "errors": errors,
+    }))
+    .into_response()
+}
+
+/// 受信任备份插件专用的只读凭证读取口（仅限高权限 `accounts:backup_read`）。
+pub async fn host_backup_accounts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    use wb_storage::Repository;
+    if let Err(e) = require_plugin_host_auth(
+        &state,
+        &headers,
+        peer.as_ref().map(|Extension(c)| c),
+        &["accounts:backup_read"],
+    ) {
+        return e;
+    }
+    let hash_one = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let accounts_meta: Vec<_> = state.runtime.read().data.accounts.clone();
+    let mut out = Vec::with_capacity(accounts_meta.len());
+    for acc in accounts_meta {
+        let uid_short: String = acc.uid.chars().take(8).collect();
+        let cred_opt = state.creds.load(&acc.uid).ok().flatten();
+        let initial_meta = state
+            .store
+            .get(&crate::state::AppState::account_initial_key(&acc.uid))
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let (has_credential, cred_sha, rt_sha, backup_json) = if let Some(cred) = cred_opt {
+            let rt_str = cred.refresh_token.as_deref().unwrap_or("");
+            let exp_str = cred.expires_at.map(|v| v.to_string()).unwrap_or_default();
+            let c_sha = hash_one(format!("{}|{}|{}", cred.access_token, rt_str, exp_str).as_bytes());
+            let r_sha = if rt_str.is_empty() {
+                String::new()
+            } else {
+                hash_one(rt_str.as_bytes())
+            };
+            let realm_str = match acc.realm {
+                wb_domain::account::AccountRealm::CnPersonal => "cn_personal",
+                wb_domain::account::AccountRealm::Global => "global",
+                wb_domain::account::AccountRealm::Enterprise => "enterprise",
+            };
+            let payload = json!({
+                "account": {
+                    "uid": acc.uid,
+                    "name": acc.name,
+                    "realm": realm_str,
+                    "enterpriseId": acc.enterprise_id.clone().unwrap_or_default(),
+                    "domain": acc.domain.clone().unwrap_or_default(),
+                    "status": acc.status,
+                },
+                "auth": {
+                    "accessToken": cred.access_token,
+                    "refreshToken": cred.refresh_token.clone().unwrap_or_default(),
+                    "expiresAt": cred.expires_at,
+                    "realm": realm_str,
+                    "domain": acc.domain.clone().unwrap_or_default(),
+                    "enterpriseId": acc.enterprise_id.clone().unwrap_or_default(),
+                },
+                "meta": {
+                    "node_name": acc.node_name,
+                    "credits": acc.credits,
+                    "source": acc.source,
+                    "exported_by": "workbuddy-backup-host",
+                }
+            });
+            (true, c_sha, r_sha, Some(payload))
+        } else {
+            (false, String::new(), String::new(), None)
+        };
+        out.push(json!({
+            "uid": acc.uid,
+            "uid_short": uid_short,
+            "name": acc.name,
+            "revision": acc.revision,
+            "status": acc.status,
+            "node_name": acc.node_name,
+            "has_credential": has_credential,
+            "credential_sha256": cred_sha,
+            "refresh_token_sha256": rt_sha,
+            "initial_meta": initial_meta,
+            "backup_json": backup_json,
+        }));
+    }
+    Json(json!({ "accounts": out, "ts_unix": Utc::now().timestamp() })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2308,5 +2635,78 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn official_badge_cannot_be_spoofed_by_manifest() {
+        assert!(verify_official_badge("dev-monitor", "abc", None, None));
+        assert!(verify_official_badge("gdrive-backup", "abc", None, None));
+        assert!(!verify_official_badge(
+            "third-party-evil",
+            "abc",
+            Some("official-k1"),
+            Some("fake-sig")
+        ));
+    }
+
+    #[test]
+    fn exclusive_group_detects_enabled_peer_conflict() {
+        let mk = |id: &str, group: Option<&str>| ScannedPlugin {
+            id: id.into(),
+            name: id.into(),
+            version: "0.1.0".into(),
+            description: String::new(),
+            author: String::new(),
+            official_key_id: None,
+            official_sig: None,
+            exclusive_group: group.map(str::to_string),
+            exclusive_note: None,
+            risk_summary: None,
+            repo_url: None,
+            entry: "run".into(),
+            args: Vec::new(),
+            mode: "daemon".into(),
+            manifest_order: 10,
+            declared_capabilities: Vec::new(),
+            unknown_capabilities: Vec::new(),
+            public_prefix: None,
+            has_control_page: true,
+            ui_schema: None,
+            sha256: Some("aaa".into()),
+            error: None,
+            package_dir: PathBuf::from("."),
+            entry_abs: None,
+        };
+        let scanned = vec![
+            mk("backup-a", Some("cloud-backup")),
+            mk("backup-b", Some("cloud-backup")),
+            mk("dev-monitor", None),
+        ];
+        let mut records = BTreeMap::new();
+        records.insert(
+            "backup-a".into(),
+            PluginTrustRecord {
+                trusted_sha256: Some("aaa".into()),
+                enabled: true,
+                granted_capabilities: Vec::new(),
+                order: 10,
+                updated_at: Utc::now(),
+            },
+        );
+        assert_eq!(
+            find_exclusive_conflict(&scanned, &records, "backup-b", Some("cloud-backup")),
+            Some(("backup-a".into(), "backup-a".into()))
+        );
+        assert!(find_exclusive_conflict(&scanned, &records, "backup-a", Some("cloud-backup")).is_none());
+        assert!(find_exclusive_conflict(&scanned, &records, "dev-monitor", None).is_none());
+    }
+
+    #[test]
+    fn redact_diag_text_masks_tokens_and_secrets() {
+        let raw = "upstream err Bearer eyJhbGciOiJIUzI1NiJ9.secret token refresh_token=abc123&x=1";
+        let out = redact_diag_text(raw, 200);
+        assert!(!out.contains("eyJhbGci"));
+        assert!(!out.contains("abc123"));
+        assert!(out.contains("<redacted>"));
     }
 }

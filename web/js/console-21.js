@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.4-r1';
+  const CLIENT_WEB_REV = '4.0.0-beta.4-r2';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -4865,6 +4865,7 @@
           <div class="plugin-row-main">
             <div class="plugin-row-title">
               <b>${esc(p.name || p.id)}</b>
+              ${p.official ? pill('官方', 's5') : ''}
               <span class="plugin-row-ver">${esc(p.version || '—')}</span>
               ${pill(meta.label, meta.tone)}
             </div>
@@ -5144,7 +5145,7 @@
       }).join('');
       const note = renderPluginNoteBlock(sec.note);
       const foot = Array.isArray(sec.actions) && sec.actions.length
-        ? `<div class="plugin-sheet-foot">${sec.actions.map(a => `<button type="button" class="${a.primary ? 'btn-primary' : 'btn'} btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}">${esc(a.label || '')}</button>`).join('')}</div>`
+        ? `<div class="plugin-sheet-foot">${sec.actions.map(a => `<button type="button" class="${a.primary ? 'btn-primary' : (a.danger ? 'btn-danger' : 'btn')} btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(a.action || '')}"${a.confirm ? ` data-confirm="${esc(a.confirm)}"` : ''}>${esc(a.label || '')}</button>`).join('')}</div>`
         : '';
       return `<section class="plugin-sheet plugin-sheet-flex">${head}<div class="plugin-sheet-body">${rows}${note}</div>${foot}</section>`;
     }
@@ -5200,6 +5201,52 @@
       }).join('')}${r.action ? `<td><button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(r.action.action || '')}" data-count="${esc(r.action.count ?? '')}" data-request-id="${esc(r.action.request_id || '')}">${esc(r.action.label || '操作')}</button></td>` : (sec.has_action_col ? '<td class="muted">—</td>' : '')}</tr>`).join('');
       return `<section class="plugin-sheet">${head}<div class="plugin-table-wrap"><table class="data-table"><thead>${thead}</thead><tbody>${rows}</tbody></table></div></section>`;
     }
+    if (kind === 'chart') {
+      const labels = Array.isArray(sec.labels) ? sec.labels : [];
+      const series = Array.isArray(sec.series) ? sec.series.filter(s => s && Array.isArray(s.values) && s.values.length > 0) : [];
+      if (!series.length) {
+        return `<section class="plugin-sheet">${head}<p class="plugin-empty-line">${esc(sec.empty_text || '暂无采集数据，启用录制后将自动生成趋势图')}</p></section>`;
+      }
+      const W = 640, H = Math.max(120, Math.min(260, Number(sec.height) || 156));
+      const padL = 42, padR = 12, padT = 12, padB = 22;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const allVals = series.flatMap(s => s.values.map(v => Number(v)).filter(v => Number.isFinite(v)));
+      const rawMin = allVals.length ? Math.min(...allVals) : 0;
+      const rawMax = allVals.length ? Math.max(...allVals) : 1;
+      const minV = rawMin >= 0 ? 0 : rawMin;
+      const maxV = rawMax <= minV ? minV + 1 : rawMax * 1.08;
+      const unit = String(sec.unit || '');
+      const toneColor = t => ({ s0: '#3fb97a', s1: '#e05d5d', s2: '#e2a336', s4: '#85858e', s5: '#6b9bd2' }[safeTone(t)] || '#6b9bd2');
+      const gridLines = [0, 0.5, 1].map(f => {
+        const y = (padT + plotH * (1 - f)).toFixed(1);
+        const val = minV + (maxV - minV) * f;
+        const txt = val >= 100 ? Math.round(val) : Number(val.toFixed(1));
+        return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="rgba(255,255,255,0.07)" stroke-width="1"/><text x="${padL - 6}" y="${Number(y) + 3}" text-anchor="end" fill="#85858e" font-size="10" font-family="monospace">${esc(txt)}</text>`;
+      }).join('');
+      const polylines = series.map(s => {
+        const n = s.values.length;
+        const pts = s.values.map((raw, idx) => {
+          const v = Number(raw);
+          const safe = Number.isFinite(v) ? Math.max(minV, Math.min(maxV, v)) : minV;
+          const x = n === 1 ? padL + plotW / 2 : padL + (plotW * idx) / (n - 1);
+          const y = padT + plotH * (1 - (safe - minV) / (maxV - minV));
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(' ');
+        const col = toneColor(s.tone || 's5');
+        return `<polyline fill="none" stroke="${col}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/>`;
+      }).join('');
+      const xFirst = labels[0] ? `<text x="${padL}" y="${H - 5}" text-anchor="start" fill="#85858e" font-size="10" font-family="monospace">${esc(labels[0])}</text>` : '';
+      const xLast = labels.length > 1 && labels[labels.length - 1] ? `<text x="${W - padR}" y="${H - 5}" text-anchor="end" fill="#85858e" font-size="10" font-family="monospace">${esc(labels[labels.length - 1])}</text>` : '';
+      const legend = series.map(s => {
+        const vals = s.values.map(v => Number(v)).filter(v => Number.isFinite(v));
+        const last = vals.length ? vals[vals.length - 1] : 0;
+        const max = vals.length ? Math.max(...vals) : 0;
+        const fmtV = v => v >= 100 ? String(Math.round(v)) : String(Number(v.toFixed(1)));
+        const col = toneColor(s.tone || 's5');
+        return `<span class="plugin-chart-stat"><i style="background:${col}"></i>${esc(s.label || '')} <b class="mono">${esc(fmtV(last))}${esc(unit)}</b> <em>峰值 ${esc(fmtV(max))}${esc(unit)}</em></span>`;
+      }).join('');
+      return `<section class="plugin-sheet"><div class="plugin-sheet-head"><h3>${esc(sec.title || '趋势')}</h3>${headBadge}</div><div class="plugin-chart-legend">${legend}</div><div class="plugin-chart-wrap"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${esc(sec.title || '趋势图')}">${gridLines}${polylines}${xFirst}${xLast}</svg></div></section>`;
+    }
     if (kind === 'form' && Array.isArray(sec.fields)) {
       const fid = `plugin-form-${pluginId}-${si}`;
       const isSingleTextarea = sec.fields.length === 1 && sec.fields[0]?.type === 'textarea';
@@ -5207,6 +5254,11 @@
         if (fl.type === 'checkbox') {
           const checked = fl.default === true || fl.default === 'true' || fl.default === '1';
           return `<div class="plugin-switch-row"><span>${esc(fl.label || fl.name || '')}</span><input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>`;
+        }
+        if (fl.type === 'select' && Array.isArray(fl.options)) {
+          const curVal = String(fl.default ?? '');
+          const opts = fl.options.map(o => `<option value="${esc(o.value ?? '')}"${String(o.value ?? '') === curVal ? ' selected' : ''}>${esc(o.label ?? o.value ?? '')}</option>`).join('');
+          return `<label class="field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><div class="input-wrap"><select class="plugin-select" name="${esc(fl.name || '')}">${opts}</select></div></label>`;
         }
         if (fl.type === 'textarea') {
           return `<label class="field plugin-textarea-field"><div class="field-label"><span>${esc(fl.label || fl.name || '')}</span></div><textarea class="d-textarea plugin-textarea" name="${esc(fl.name || '')}" rows="${Number(fl.rows || 4)}" autocomplete="off" spellcheck="false" placeholder="${esc(fl.placeholder || '')}">${esc(fl.default ?? '')}</textarea></label>`;
@@ -5218,9 +5270,13 @@
       return `<section class="plugin-sheet plugin-sheet-flex">${head}<form class="plugin-form-fill" id="${esc(fid)}" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.action || 'save_config')}"><div class="plugin-sheet-body plugin-form-body"><div class="${isSingleTextarea ? 'plugin-form-single' : 'plugin-form-grid'}">${fieldsHtml}</div></div><div class="plugin-sheet-foot"><button type="submit" class="btn-primary btn-sm">${esc(sec.submit_label || '保存')}</button></div></form></section>`;
     }
     if (kind === 'actions' && Array.isArray(sec.items)) {
-      return `<section class="plugin-sheet">${head}<div class="plugin-sheet-body" style="padding:14px 20px"><div class="plugin-actions-row">${sec.items.map(it => `<button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(it.action || it.id || '')}" data-count="${esc(it.count ?? '')}">${esc(it.label || '')}</button>`).join('')}</div></div></section>`;
+      return `<section class="plugin-sheet">${head}<div class="plugin-sheet-body" style="padding:14px 20px"><div class="plugin-actions-row">${sec.items.map(it => `<button type="button" class="btn btn-sm${it.primary ? ' btn-primary' : (it.danger ? ' btn-danger' : '')}" data-plugin-act="${esc(pluginId)}" data-act="${esc(it.action || it.id || '')}" data-count="${esc(it.count ?? '')}"${it.confirm ? ` data-confirm="${esc(it.confirm)}"` : ''}>${esc(it.label || '')}</button>`).join('')}</div></div></section>`;
     }
-    return `<section class="plugin-sheet">${head}<p class="plugin-sheet-note" style="border-top:0;font-size:13px">${esc(sec.text || '')}</p></section>`;
+    const nTone = safeTone(sec.tone || 's4');
+    const bullets = Array.isArray(sec.items) && sec.items.length
+      ? `<ul class="plugin-notice-list">${sec.items.map(it => `<li>${esc(it)}</li>`).join('')}</ul>`
+      : '';
+    return `<section class="plugin-sheet plugin-notice tone-${nTone}">${head}<div class="plugin-notice-body">${sec.text ? `<p>${esc(sec.text)}</p>` : ''}${bullets}</div></section>`;
   }
 
   function renderPluginSchemaSections(pluginId, sections) {
@@ -5336,6 +5392,7 @@
             <div class="plugin-ctrl-head-meta">
               <span class="plugin-ctrl-dot ${dotCls}" title="${esc(meta.label)}"></span>
               <h1>${esc(p.name || p.id)}</h1>
+              ${p.official ? pill('官方', 's5') : ''}
               <span class="plugin-row-ver">${esc(p.version || '—')}</span>
             </div>
             <div class="head-actions">
@@ -5399,12 +5456,16 @@
     openDrawer(p.name || p.id, `
       <div class="plugin-drawer-body">
         <div class="kv-row"><span>状态</span>${pill(meta.label, meta.tone)}</div>
+        <div class="kv-row"><span>来源</span>${p.official ? pill('官方', 's5') : pill(p.author || '第三方', 's4')}</div>
         <div class="kv-row"><span>插件 ID</span><b class="mono">${esc(p.id)}</b></div>
         <div class="kv-row"><span>版本</span><b class="mono">${esc(p.version || '—')}</b></div>
+        ${p.exclusive_group ? `<div class="kv-row"><span>互斥组</span>${pill(p.exclusive_group, 's2')}</div>` : ''}
         <div class="kv-row"><span>菜单排序</span><b class="mono">${esc(p.order ?? 0)}</b></div>
         <div class="kv-row"><span>运行模式</span><b class="mono">${esc(p.mode || 'daemon')}</b></div>
         <div class="kv-row"><span>校验指纹</span><b class="mono">${esc(p.sha256_short || '未校验')}</b></div>
         <div class="kv-row"><span>声明能力</span><div class="plugin-cap-list-inline">${caps.length ? caps.map(c => `<span>${esc(c)}</span>`).join('') : '<span class="muted">无</span>'}</div></div>
+        ${p.exclusive_note ? `<div class="plugin-drawer-note"><b>互斥提醒</b><p>${esc(p.exclusive_note)}</p></div>` : ''}
+        ${p.risk_summary ? `<div class="plugin-drawer-note is-warn"><b>风险说明</b><p>${esc(p.risk_summary)}</p></div>` : ''}
       </div>
     `);
   }
@@ -7450,6 +7511,8 @@
     const pAct = e.target.closest('[data-plugin-act]');
     if (pAct && window.WB_BRIDGE?.isLive) {
       const pid = pAct.dataset.pluginAct;
+      const confirmMsg = pAct.dataset.confirm;
+      if (confirmMsg && !window.confirm(confirmMsg)) return;
       const payload = { action: pAct.dataset.act };
       if (pAct.dataset.uid) payload.uid = pAct.dataset.uid;
       if (pAct.dataset.proxyId) payload.proxy_id = pAct.dataset.proxyId;

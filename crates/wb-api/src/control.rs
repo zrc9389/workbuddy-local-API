@@ -180,6 +180,14 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
             "/internal/plugin-host/v1/telemetry/net",
             post(crate::plugins::host_report_net_bytes),
         )
+        .route(
+            "/internal/plugin-host/v1/diagnostics/snapshot",
+            get(crate::plugins::host_diagnostics_snapshot),
+        )
+        .route(
+            "/internal/plugin-host/v1/backup/accounts",
+            get(crate::plugins::host_backup_accounts),
+        )
         // Version & Routing SSE & Health
         .route("/panel/api/version", get(get_version))
         .route(
