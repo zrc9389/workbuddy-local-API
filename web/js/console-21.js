@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r1';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r2';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -5476,10 +5476,11 @@
         : '';
       const formNote = sec.note ? `<div class="plugin-form-note">${renderPluginNoteBlock(sec.note)}</div>` : '';
       const fieldsHtml = sec.fields.map(fl => {
+        const spanCls = (fl.span === 2 || fl.wide) ? ' span-2' : '';
         if (fl.type === 'checkbox') {
           const checked = fl.default === true || fl.default === 'true' || fl.default === '1';
           if (isTileLayout || fl.tile) {
-            return `<div class="plugin-field-tile plugin-field-tile-switch">
+            return `<div class="plugin-field-tile plugin-field-tile-switch${spanCls}">
               <div class="plugin-field-tile-top">${tipLabelHtml(fl.label || fl.name || '', fl.tip, 'plugin-field-tile-label')}<input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>
               ${fl.sub ? `<small class="plugin-field-tile-sub">${esc(fl.sub)}</small>` : ''}
             </div>`;
@@ -5491,7 +5492,7 @@
           const opts = fl.options.map(o => `<option value="${esc(o.value ?? '')}"${String(o.value ?? '') === curVal ? ' selected' : ''}>${esc(o.label ?? o.value ?? '')}</option>`).join('');
           const isUnlim = !!fl.highlight_zero && curVal === '0';
           if (isTileLayout) {
-            return `<label class="plugin-field-tile${isUnlim ? ' is-unlimited' : ''}">
+            return `<label class="plugin-field-tile${spanCls}${isUnlim ? ' is-unlimited' : ''}">
               <div class="plugin-field-tile-top">${tipLabelHtml(fl.label || fl.name || '', fl.tip, 'plugin-field-tile-label')}${isUnlim ? '<span class="pill s5 mono">∞</span>' : ''}</div>
               <div class="input-wrap"><select class="plugin-select" name="${esc(fl.name || '')}"${fl.highlight_zero ? ' data-highlight-zero="1"' : ''}>${opts}</select></div>
               ${fl.sub ? `<small class="plugin-field-tile-sub">${esc(fl.sub)}</small>` : ''}
@@ -5500,11 +5501,22 @@
           return `<label class="field"><div class="field-label">${tipLabelHtml(fl.label || fl.name || '', fl.tip, '')}</div><div class="input-wrap"><select class="plugin-select" name="${esc(fl.name || '')}">${opts}</select></div></label>`;
         }
         if (fl.type === 'textarea') {
+          if (isTileLayout) {
+            return `<label class="plugin-field-tile plugin-textarea-field${spanCls}"><div class="plugin-field-tile-top">${tipLabelHtml(fl.label || fl.name || '', fl.tip, 'plugin-field-tile-label')}</div><textarea class="d-textarea plugin-textarea" name="${esc(fl.name || '')}" rows="${Number(fl.rows || 4)}" autocomplete="off" spellcheck="false" placeholder="${esc(fl.placeholder || '')}">${esc(fl.default ?? '')}</textarea></label>`;
+          }
           return `<label class="field plugin-textarea-field"><div class="field-label">${tipLabelHtml(fl.label || fl.name || '', fl.tip, '')}</div><textarea class="d-textarea plugin-textarea" name="${esc(fl.name || '')}" rows="${Number(fl.rows || 4)}" autocomplete="off" spellcheck="false" placeholder="${esc(fl.placeholder || '')}">${esc(fl.default ?? '')}</textarea></label>`;
         }
         const typ = fl.type === 'password' ? 'password' : (fl.type === 'number' ? 'number' : 'text');
         const extra = typ === 'number' ? ` min="${Number(fl.min ?? 1)}" max="${Number(fl.max ?? 999)}"` : '';
-        return `<label class="field"><div class="field-label">${tipLabelHtml(fl.label || fl.name || '', fl.tip, '')}</div><div class="input-wrap"><input name="${esc(fl.name || '')}" type="${typ}"${extra} autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div></label>`;
+        const inpCls = fl.mono ? ' class="mono"' : '';
+        if (isTileLayout) {
+          return `<label class="plugin-field-tile${spanCls}">
+            <div class="plugin-field-tile-top">${tipLabelHtml(fl.label || fl.name || '', fl.tip, 'plugin-field-tile-label')}</div>
+            <div class="input-wrap"><input${inpCls} name="${esc(fl.name || '')}" type="${typ}"${extra} autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div>
+            ${fl.sub ? `<small class="plugin-field-tile-sub">${esc(fl.sub)}</small>` : ''}
+          </label>`;
+        }
+        return `<label class="field"><div class="field-label">${tipLabelHtml(fl.label || fl.name || '', fl.tip, '')}</div><div class="input-wrap"><input${inpCls} name="${esc(fl.name || '')}" type="${typ}"${extra} autocomplete="off" data-lpignore="true" value="${esc(fl.default ?? '')}" placeholder="${esc(fl.placeholder || '')}"></div></label>`;
       }).join('');
       const bodyCls = isTileLayout ? 'plugin-form-tiles' : (isSingleTextarea ? 'plugin-form-single' : 'plugin-form-grid');
       const wrapCls = isTileLayout ? 'plugin-sheet-body plugin-form-body is-flush' : 'plugin-sheet-body plugin-form-body';
