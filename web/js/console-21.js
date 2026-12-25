@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r8';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r9';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -6781,19 +6781,17 @@
     const thSup = m.thinking_supported !== false;
     const thCanOff = !!m.thinking_can_disable;
     const thEfforts = Array.isArray(m.thinking_efforts) ? m.thinking_efforts.filter(Boolean) : [];
-    const thDef = String(m.thinking_default || '').toLowerCase();
     const thChips = [];
     if (thSup && thCanOff && !thEfforts.some(e => { const l = String(e).toLowerCase(); return l === 'none' || l === 'off'; })) {
-      thChips.push({ code: 'off', isOff: true, isDefault: false });
+      thChips.push('off');
     }
     if (thSup) {
       thEfforts.forEach(e => {
-        const k = String(e).toLowerCase();
-        thChips.push({ code: k, isOff: k === 'none' || k === 'off', isDefault: thDef === k });
+        thChips.push(String(e).toLowerCase());
       });
     }
     const effortsHtml = thChips.length
-      ? `<div class="effort-chips">${thChips.map(t => `<span class="effort-chip${t.isOff ? ' is-off' : ''}${t.isDefault ? ' is-default' : ''}"${t.isDefault ? ' title="默认档"' : ''}>${esc(t.code)}</span>`).join('')}</div>`
+      ? `<div class="effort-chips">${thChips.map(code => `<span class="effort-chip">${esc(code)}</span>`).join('')}</div>`
       : '<b class="muted">—</b>';
     openDrawer(m.name, `
       <div class="drawer-stats">

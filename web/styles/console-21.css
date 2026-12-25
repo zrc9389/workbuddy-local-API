@@ -2035,7 +2035,7 @@ body.console-locked .canvas { opacity: 0 !important; }
 .think-tick:hover { color: var(--ink-2); }
 .think-tick.on { color: var(--ink); font-weight: 500; }
 
-/* Model Drawer Metadata Compact English Effort Chips (monochrome, no green highlight) */
+/* Model Drawer Metadata Compact English Effort Chips (uniform matte) */
 .kv-row.kv-row-efforts { align-items: center; gap: 12px; }
 .effort-chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
 .effort-chip {
@@ -2045,8 +2045,6 @@ body.console-locked .canvas { opacity: 0 !important; }
   border: 1px solid var(--border); color: var(--ink-2);
   font: 500 11px/1 var(--mono); letter-spacing: 0.01em;
 }
-.effort-chip.is-off { border-style: dashed; border-color: var(--border-strong); color: var(--muted); }
-.effort-chip.is-default { border-color: var(--border-strong); color: var(--ink); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
