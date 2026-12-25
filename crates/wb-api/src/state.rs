@@ -2529,23 +2529,35 @@ impl ControlRuntime {
                 } else if existing.out.trim() == "0" {
                     existing.out.clear();
                 }
-                if !um.supported_efforts.is_empty() {
-                    existing.supported_efforts = um.supported_efforts;
-                    existing.single_effort.clear();
-                } else if !um.single_effort.is_empty() {
+                if um.supports_reasoning == Some(false) {
+                    existing.supports_reasoning = Some(false);
+                    existing.only_reasoning = false;
+                    existing.can_disable_thinking = Some(false);
                     existing.supported_efforts.clear();
-                    existing.single_effort = um.single_effort;
-                }
-                if !um.default_effort.is_empty() {
-                    existing.default_effort = um.default_effort.clone();
-                    existing.tier = um.default_effort;
-                }
-                if um.supports_reasoning.is_some() {
-                    existing.supports_reasoning = um.supports_reasoning;
-                }
-                existing.only_reasoning = um.only_reasoning;
-                if um.can_disable_thinking.is_some() {
-                    existing.can_disable_thinking = um.can_disable_thinking;
+                    existing.single_effort.clear();
+                    existing.default_effort.clear();
+                    existing.tier = "Auto".into();
+                } else {
+                    if !um.supported_efforts.is_empty() {
+                        existing.supported_efforts = um.supported_efforts;
+                        existing.single_effort.clear();
+                    } else if !um.single_effort.is_empty() {
+                        existing.supported_efforts.clear();
+                        existing.single_effort = um.single_effort;
+                    }
+                    if !um.default_effort.is_empty() {
+                        existing.default_effort = um.default_effort.clone();
+                        existing.tier = um.default_effort;
+                    }
+                    if um.supports_reasoning.is_some() {
+                        existing.supports_reasoning = um.supports_reasoning;
+                    }
+                    existing.only_reasoning = um.only_reasoning;
+                    if um.can_disable_thinking.is_some() {
+                        existing.can_disable_thinking = um.can_disable_thinking;
+                    } else if complete && um.supports_reasoning == Some(true) {
+                        existing.can_disable_thinking = None;
+                    }
                 }
                 existing.synced = cst_hhmm.clone();
                 existing.last_seen_at = Some(now);
@@ -5743,6 +5755,76 @@ mod state_tests {
         let persisted: HashMap<String, (String, DateTime<Utc>)> =
             serde_json::from_slice(&raw).unwrap();
         assert_eq!(persisted, expected);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_realm_model_snapshot_syncs_and_clears_thinking_caps() {
+        let dir = std::env::temp_dir().join(format!("wb-model-sync-{}", uuid::Uuid::new_v4().simple()));
+        let state = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+        let mut rt = state.runtime.write();
+        let now = Utc::now();
+        // 1. 初始全量同步：可关闭思考模型
+        let m1 = wb_upstream::UpstreamModel {
+            id: "test-think-1".into(),
+            name: "Test Think 1".into(),
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            supported_efforts: vec!["low".into(), "high".into(), "max".into()],
+            default_effort: "high".into(),
+            supports_reasoning: Some(true),
+            only_reasoning: true,
+            can_disable_thinking: Some(true),
+            single_effort: String::new(),
+            ..Default::default()
+        };
+        let _ = rt.merge_realm_model_snapshot("CN", vec![m1], now, true);
+        let cur = rt.data.models.iter().find(|m| m.id == "test-think-1").unwrap();
+        assert_eq!(cur.supported_efforts, vec!["low", "high", "max"]);
+        assert_eq!(cur.can_disable_thinking, Some(true));
+
+        // 2. 上游更新档位并撤销 canDisableThinking（complete=true）
+        let m2 = wb_upstream::UpstreamModel {
+            id: "test-think-1".into(),
+            name: "Test Think 1".into(),
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_effort: "medium".into(),
+            supports_reasoning: Some(true),
+            only_reasoning: true,
+            can_disable_thinking: None,
+            single_effort: String::new(),
+            ..Default::default()
+        };
+        let _ = rt.merge_realm_model_snapshot("CN", vec![m2], now, true);
+        let cur = rt.data.models.iter().find(|m| m.id == "test-think-1").unwrap();
+        assert_eq!(cur.supported_efforts, vec!["low", "medium", "high"]);
+        assert_eq!(cur.default_effort, "medium");
+        assert_eq!(cur.can_disable_thinking, None);
+
+        // 3. 上游改为非思考模型：清空所有残留档位
+        let m3 = wb_upstream::UpstreamModel {
+            id: "test-think-1".into(),
+            name: "Test Think 1".into(),
+            context_window: 1_000_000,
+            max_tokens: 64_000,
+            supports_reasoning: Some(false),
+            only_reasoning: false,
+            can_disable_thinking: None,
+            ..Default::default()
+        };
+        let _ = rt.merge_realm_model_snapshot("CN", vec![m3], now, true);
+        let cur = rt.data.models.iter().find(|m| m.id == "test-think-1").unwrap();
+        assert_eq!(cur.supports_reasoning, Some(false));
+        assert!(!cur.only_reasoning);
+        assert_eq!(cur.can_disable_thinking, Some(false));
+        assert!(cur.supported_efforts.is_empty());
+        assert!(cur.single_effort.is_empty());
+        assert!(cur.default_effort.is_empty());
+        assert_eq!(cur.tier, "Auto");
+        drop(rt);
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

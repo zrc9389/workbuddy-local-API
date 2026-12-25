@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r4';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r5';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -264,7 +264,7 @@
     const prefix = String(m?.realm || 'CN').toUpperCase() === 'GLOBAL' ? 'global' : 'cn';
     return `${prefix}:${base}`;
   };
-  const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${modelKey(m)}:${m.name}:${m.request_count}:${m.ttft}:${m.synced}:${m.missing_since || ''}`).join(',')}`;
+  const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${modelKey(m)}:${m.name}:${m.request_count}:${m.ttft}:${m.synced}:${m.missing_since || ''}:${m.thinking_supported !== false ? 1 : 0}:${m.thinking_can_disable ? 1 : 0}:${(m.thinking_efforts || []).join('/')}:${m.thinking_default || ''}`).join(',')}`;
   const computeLogSig = () => `${state.logFilter}|${state.logPage}|${LOGS.length}|${LOGS.map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
 
   function buildAccountHeatmapHtml(a, withDelay = false) {
@@ -4451,17 +4451,13 @@
   const INF_SVG = '<svg class="inf-svg" viewBox="0 0 46 22" aria-label="无限"><path d="M13 5C8 5 5 8 5 11C5 14 8 17 13 17C19 17 25 5 33 5C38 5 41 8 41 11C41 14 38 17 33 17C27 17 21 5 13 5Z"/></svg>';
 
   const THINK_FALLBACK_STOPS = [
-    { key: 'auto', zh: '默认', en: 'Auto', color: 'var(--muted)', bars: 0 },
-    { key: 'low', zh: '低', en: 'Low', color: 'var(--sky)', bars: 1 },
-    { key: 'medium', zh: '中', en: 'Medium', color: 'var(--accent)', bars: 2 },
-    { key: 'high', zh: '高', en: 'High', color: 'var(--ink)', bars: 3 },
-    { key: 'xhigh', zh: '超高', en: 'XHigh', color: 'var(--warn)', bars: 4 },
-    { key: 'max', zh: '最高', en: 'Max', color: 'var(--primary-bg)', bars: 5 }
+    { key: 'auto', zh: '默认', tick: 'auto', color: 'var(--muted)' },
+    { key: 'low', zh: '低', tick: 'low', color: 'var(--sky)' },
+    { key: 'medium', zh: '中', tick: 'med', color: 'var(--accent)' },
+    { key: 'high', zh: '高', tick: 'high', color: 'var(--ink)' },
+    { key: 'xhigh', zh: '超高', tick: 'xhigh', color: 'var(--warn)' },
+    { key: 'max', zh: '最高', tick: 'max', color: 'var(--primary-bg)' }
   ];
-  const EFFORT_ZH = {
-    off: '不思考', none: '不思考', minimal: '极低', low: '低',
-    medium: '中', high: '高', xhigh: '超高', max: '最高'
-  };
   const normThinkFallback = raw => {
     const k = String(raw || '').trim().toLowerCase();
     if (k === 'default') return 'auto';
@@ -4472,28 +4468,28 @@
     const stop = THINK_FALLBACK_STOPS[safeIdx];
     state.settings.invalidThinkingFallback = stop.key;
     const rng = $('s-think-fb-rng');
-    if (rng) {
-      rng.value = String(safeIdx);
-      rng.style.setProperty('--pct', ((safeIdx / (THINK_FALLBACK_STOPS.length - 1)) * 100).toFixed(1) + '%');
-      rng.style.setProperty('--sl-col', stop.color);
+    if (rng) rng.value = String(safeIdx);
+    const box = $('s-think-fb-box');
+    if (box) {
+      box.style.setProperty('--idx', String(safeIdx));
+      box.style.setProperty('--sl-col', stop.color);
+      box.querySelectorAll('.think-dot').forEach((d, i) => {
+        d.classList.toggle('is-pass', i <= safeIdx);
+        d.classList.toggle('is-cur', i === safeIdx);
+      });
     }
+    const card = $('s-think-fb-card');
+    if (card) card.classList.toggle('is-max', stop.key === 'max');
     const disp = $('s-think-fb-disp');
     if (disp) {
-      disp.textContent = stop.zh;
+      disp.innerHTML = `${esc(stop.key)} <small>${esc(stop.zh)}</small>`;
       disp.style.color = stop.color === 'var(--primary-bg)' ? 'var(--ink)' : stop.color;
       if (animate) {
-        disp.classList.remove('is-pop');
+        disp.classList.remove('is-roll');
         void disp.offsetWidth;
-        disp.classList.add('is-pop');
+        disp.classList.add('is-roll');
       }
     }
-    const wire = $('s-think-fb-wire');
-    if (wire) wire.textContent = stop.en;
-    document.querySelectorAll('.think-bar').forEach((bar, i) => {
-      const on = i < stop.bars;
-      bar.classList.toggle('is-on', on);
-      bar.style.setProperty('--bar-col', stop.color);
-    });
     document.querySelectorAll('[data-action="set-think-fb"]').forEach(btn => {
       btn.classList.toggle('on', Number(btn.dataset.val) === safeIdx);
     });
@@ -4572,21 +4568,23 @@
               const fbKey = normThinkFallback(s.invalidThinkingFallback);
               const fbIdx = Math.max(0, THINK_FALLBACK_STOPS.findIndex(x => x.key === fbKey));
               const fb = THINK_FALLBACK_STOPS[fbIdx];
-              const fbPct = ((fbIdx / (THINK_FALLBACK_STOPS.length - 1)) * 100).toFixed(1);
               return `
-            <section class="panel set-card think-fb-card stagger" style="--i:3">
-              <div class="set-card-head">
-                <div><h3><span class="tip-label" data-tip="当客户端传入无法识别的非关闭思考参数时，按此兜底档位向模型白名单向上取最接近支持档；设为「默认」时交由上游默认处理。">兜底思考程度</span></h3></div>
-                <span class="think-wire-badge" id="s-think-fb-wire">${esc(fb.en)}</span>
+            <section class="panel set-card think-fb-card${fb.key === 'max' ? ' is-max' : ''} stagger" id="s-think-fb-card" style="--i:3">
+              <div class="limit-tile-top">
+                <div class="limit-tile-title"><span class="tip-label" data-tip="当客户端传入无法识别的非关闭思考参数时，按此兜底档位向模型白名单向上取最接近支持档；设为 auto 时交由上游默认处理。">兜底思考程度</span></div>
               </div>
-              <div class="think-fb-hero">
-                <span class="think-fb-val" id="s-think-fb-disp" style="color:${fb.color === 'var(--primary-bg)' ? 'var(--ink)' : fb.color}">${esc(fb.zh)}</span>
-                <div class="think-bars" aria-hidden="true">${[0, 1, 2, 3, 4].map(i => `<span class="think-bar${i < fb.bars ? ' is-on' : ''}" style="--bar-col:${fb.color}"></span>`).join('')}</div>
+              <div class="think-fb-readout">
+                <span class="think-fb-val" id="s-think-fb-disp" style="color:${fb.color === 'var(--primary-bg)' ? 'var(--ink)' : fb.color}">${esc(fb.key)} <small>${esc(fb.zh)}</small></span>
               </div>
               <div class="think-fb-slider-wrap">
-                <input class="range-slider" id="s-think-fb-rng" style="--pct:${fbPct}%;--sl-col:${fb.color}" type="range" min="0" max="5" step="1" value="${fbIdx}" data-think-fb-range="1" aria-label="兜底思考程度">
-                <div class="think-fb-stops">
-                  ${THINK_FALLBACK_STOPS.map((st, idx) => `<button type="button" class="think-stop-btn${idx === fbIdx ? ' on' : ''}" data-action="set-think-fb" data-val="${idx}">${esc(st.zh)}</button>`).join('')}
+                <div class="think-slider-box" id="s-think-fb-box" style="--idx:${fbIdx};--sl-col:${fb.color}">
+                  <div class="think-rail" aria-hidden="true"><div class="think-rail-fill"></div></div>
+                  <div class="think-dots" aria-hidden="true">${THINK_FALLBACK_STOPS.map((_, i) => `<span class="think-dot${i <= fbIdx ? ' is-pass' : ''}${i === fbIdx ? ' is-cur' : ''}"></span>`).join('')}</div>
+                  <span class="think-thumb" aria-hidden="true"></span>
+                  <input class="think-range-native" id="s-think-fb-rng" type="range" min="0" max="5" step="1" value="${fbIdx}" data-think-fb-range="1" aria-label="兜底思考程度">
+                </div>
+                <div class="think-fb-ticks">
+                  ${THINK_FALLBACK_STOPS.map((st, idx) => `<button type="button" class="think-tick${idx === fbIdx ? ' on' : ''}" data-action="set-think-fb" data-val="${idx}">${esc(st.tick)}</button>`).join('')}
                 </div>
               </div>
             </section>`;
@@ -6787,33 +6785,26 @@
     const lbls = hasHourly
       ? hourly.map(h => `${String(h.hour ?? 0).padStart(2, '0')}:00`)
       : vals.map((_, k) => k === vals.length - 1 ? '最新' : `T-${vals.length - 1 - k}`);
+    const avgSum = activeHours.reduce((s, h) => s + Number(h.sum_ms || (Number(h.avg_ms || 0) * Number(h.count || 0))), 0);
+    const avgCnt = activeHours.reduce((s, h) => s + Number(h.count || 0), 0);
+    const avgTtft = avgCnt > 0 ? Math.round(avgSum / avgCnt) : (m.ttft || 0);
     const thSup = m.thinking_supported !== false;
     const thCanOff = !!m.thinking_can_disable;
     const thEfforts = Array.isArray(m.thinking_efforts) ? m.thinking_efforts.filter(Boolean) : [];
-    const thDef = String(m.thinking_default || '');
-    const thSrcMap = { remote: '腾讯上游目录', whitelist: '静态白名单兜底', unknown: '未声明' };
-    const thSrcText = thSrcMap[m.thinking_source] || '未声明';
-    const thPill = !thSup ? pill('非思考模型', 's4') : (thCanOff ? pill('支持不思考', 's0') : pill('强制思考', 's5'));
-    const thTiles = [];
-    if (thSup && thCanOff && !thEfforts.includes('none')) {
-      thTiles.push({ key: 'off', zh: '不思考', code: 'off', isOff: true, isDefault: false });
+    const thDef = String(m.thinking_default || '').toLowerCase();
+    const thChips = [];
+    if (thSup && thCanOff && !thEfforts.some(e => { const l = String(e).toLowerCase(); return l === 'none' || l === 'off'; })) {
+      thChips.push({ code: 'off', isOff: true, isDefault: false });
     }
-    thEfforts.forEach(e => {
-      const k = String(e).toLowerCase();
-      thTiles.push({ key: k, zh: EFFORT_ZH[k] || k, code: k, isOff: k === 'none', isDefault: thDef.toLowerCase() === k });
-    });
-    const tn = thTiles.length;
-    const thCols = tn <= 1 ? 'cols-1' : (tn === 2 || tn === 4) ? 'cols-2' : (tn === 3 || tn === 6) ? 'cols-3' : tn === 5 ? 'cols-5' : 'cols-4';
-    const thBodyHtml = !thSup
-      ? '<div class="d-notice">该模型不支持思考模式，网关会自动剥离请求中的思考参数。</div>'
-      : tn === 0
-        ? '<div class="d-notice">上游未声明固定思考档位，网关按保守兼容模式处理。</div>'
-        : `<div class="effort-tile-grid ${thCols}">${thTiles.map(t => `
-            <div class="effort-tile${t.isOff ? ' is-off' : ''}${t.isDefault ? ' is-default' : ''}">
-              ${t.isDefault ? '<span class="effort-tile-def">默认</span>' : ''}
-              <span class="effort-tile-zh">${esc(t.zh)}</span>
-              <span class="effort-tile-code">${esc(t.code)}</span>
-            </div>`).join('')}</div>`;
+    if (thSup) {
+      thEfforts.forEach(e => {
+        const k = String(e).toLowerCase();
+        thChips.push({ code: k, isOff: k === 'none' || k === 'off', isDefault: thDef === k });
+      });
+    }
+    const effortsHtml = thChips.length
+      ? `<div class="effort-chips">${thChips.map(t => `<span class="effort-chip${t.isOff ? ' is-off' : ''}${t.isDefault ? ' is-default' : ''}"${t.isDefault ? ' title="默认档"' : ''}>${esc(t.code)}</span>`).join('')}</div>`
+      : '<b class="muted">—</b>';
     openDrawer(m.name, `
       <div class="drawer-stats">
         <div class="d-stat"><span>上下文</span><b>${esc(m.ctx && m.ctx !== '0' ? m.ctx : '—')}</b></div>
@@ -6822,21 +6813,17 @@
         <div class="d-stat"><span>TTFT</span><b class="green">${m.ttft ? m.ttft + 'ms' : '—'}</b></div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>思考能力与合法档位</span>${thPill}</div>
-        ${thBodyHtml}
-        <div class="effort-meta-foot"><span>能力来源：${esc(thSrcText)}</span><span>${!thSup ? '自动剥离思考参数' : (thCanOff ? '允许关闭思考' : '不可关闭思考')}</span></div>
-      </div>
-      <div class="d-card">
-        <div class="d-card-head"><span>24 小时首字延迟趋势（ms）</span><span class="mono muted">${hasHourly ? '按小时汇总' : '持久化延迟'}</span></div>
+        <div class="d-card-head"><span>24 小时首字延迟趋势（ms）</span><span class="mono muted">${hasHourly ? '按小时汇总' : '平均延迟'}</span></div>
         ${vals.length >= 2
           ? interactiveLineChart({ values: vals, labels: lbls, color: m.color, unit: ' ms', w: 460, h: 152 })
-          : `<div class="muted" style="padding:36px 0;text-align:center;font-size:12px">${m.ttft ? `当前持久化延迟 ${m.ttft} ms（暂无多点趋势）` : '暂无调用延迟记录'}</div>`}
+          : `<div class="muted" style="padding:36px 0;text-align:center;font-size:12px">${avgTtft ? `当前平均延迟 ${avgTtft} ms（暂无多点趋势）` : '暂无调用延迟记录'}</div>`}
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>模型元数据</span></div>
         <div class="kv-row"><span>模型标识</span><b class="mono">${esc(modelApiId(m))}</b></div>
         <div class="kv-row"><span>所属域</span><b>${esc(m.realm)}</b></div>
-        <div class="kv-row"><span>持久化延迟</span><b class="mono green">${m.ttft ? m.ttft + ' ms' : '—'}</b></div>
+        <div class="kv-row kv-row-efforts"><span>思考档位</span>${effortsHtml}</div>
+        <div class="kv-row"><span>平均延迟</span><b class="mono green">${avgTtft ? avgTtft + ' ms' : '—'}</b></div>
         ${m.missing_since ? `<div class="kv-row"><span>同步状态</span><b class="amber">缺失宽限中（24h 后自动清理）</b></div>` : ''}
       </div>
     `, {
