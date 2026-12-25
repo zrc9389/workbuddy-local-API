@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r5';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r6';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -9427,17 +9427,27 @@
   const closeLogin = (animated = true) => {
     const ov = $('login-overlay');
     if (!ov.classList.contains('open') || ov.classList.contains('splitting')) return;
+    const syncLayoutAfterUnlock = () => {
+      requestAnimationFrame(() => {
+        syncNavSlider(false);
+        positionSegments();
+        positionSubnav();
+        if (state.page === 'overview') syncSvgViewBox();
+      });
+    };
     if (!animated || reducedMotion()) {
       ov.classList.remove('open', 'splitting');
       ov.setAttribute('aria-hidden', 'true');
       $('login-card').classList.remove('unlocked');
       document.body.classList.remove('console-locked');
+      syncLayoutAfterUnlock();
       return;
     }
     $('login-card').classList.add('unlocked');
     setTimeout(() => {
       ov.classList.add('splitting');
       document.body.classList.remove('console-locked');
+      syncLayoutAfterUnlock();
     }, 70);
     setTimeout(() => {
       ov.classList.remove('open', 'splitting');
@@ -9947,6 +9957,7 @@
 
   window.addEventListener('resize', () => { positionSegments(); positionSubnav(); refreshOverflowFades(); });
   (async () => {
+    if ($('login-hud-host')) $('login-hud-host').textContent = location.host || 'localhost';
     if (window.WB_BRIDGE) {
       const s = await window.WB_BRIDGE.getSession();
       if (s && s.initialized === false) {
@@ -9955,8 +9966,41 @@
         loginInitialized = true;
       }
       if (s && s.authenticated) {
-        await hydrateFromRust({ rerender: true });
-        closeLogin(false);
+        if (reducedMotion()) {
+          await hydrateFromRust({ rerender: true });
+          closeLogin(false);
+          return;
+        }
+        const btn = $('login-submit');
+        const pwd = $('login-pwd');
+        if (btn) {
+          btn.disabled = true;
+          btn.innerHTML = '<span class="spin-ring"></span><span>会话已验证 · 正在进入…</span>';
+        }
+        if (pwd) pwd.readOnly = true;
+        const token = ++loginAnimToken;
+        const hydrateTask = hydrateFromRust({ rerender: true });
+        const slots = [...document.querySelectorAll('#login-key-dots .lk-slot')];
+        slots.forEach(el => el.classList.remove('lit', 'waiting', 'err'));
+        for (let k = 0; k < slots.length; k++) {
+          if (token !== loginAnimToken) return;
+          slots[k].classList.add('flipping', 'lit');
+          setTimeout(() => slots[k]?.classList.remove('flipping'), 320);
+          if (k < slots.length - 1) await sleep(38);
+        }
+        try { await hydrateTask; } catch {}
+        if (token !== loginAnimToken) return;
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        if (token !== loginAnimToken) return;
+        closeLogin(true);
+        setTimeout(() => {
+          if (btn) {
+            btn.disabled = false;
+            applyLoginModeUi();
+          }
+          if (pwd) pwd.readOnly = false;
+          resetLoginSlots();
+        }, 760);
         return;
       }
     }
