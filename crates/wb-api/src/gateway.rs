@@ -610,6 +610,44 @@ async fn handle_inference(
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .map(str::to_owned);
 
+    // FIFO fair concurrency queue via hot-swappable Tokio Semaphore (None = unlimited).
+    // Acquire BEFORE reading/spilling large request bodies so queued requests never pile up on disk.
+    let sem_opt = state.gateway_sem.read().clone();
+    let permit = match sem_opt {
+        None => None,
+        Some(sem) if queue_timeout_sec == 0 => match sem.acquire_owned().await {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return error_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gateway_closed",
+                    "推理队列已关闭",
+                );
+            }
+        },
+        Some(sem) => {
+            match tokio::time::timeout(Duration::from_secs(queue_timeout_sec), sem.acquire_owned())
+                .await
+            {
+                Ok(Ok(p)) => Some(p),
+                Ok(Err(_)) => {
+                    return error_resp(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "gateway_closed",
+                        "推理队列已关闭",
+                    );
+                }
+                Err(_) => {
+                    return error_resp(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "queue_timeout",
+                        "推理并发队列等待超时",
+                    );
+                }
+            }
+        }
+    };
+
     let mut ingested = match ingest_streaming_body(&state, req.into_body(), max_body_bytes).await {
         Ok(v) => v,
         Err((code, kind, msg)) => return error_resp(code, kind, &msg),
@@ -689,43 +727,6 @@ async fn handle_inference(
         None
     };
     let session_hint = explicit_session_hint.or(derived_session);
-
-    // FIFO fair concurrency queue via hot-swappable Tokio Semaphore (None = unlimited).
-    let sem_opt = state.gateway_sem.read().clone();
-    let permit = match sem_opt {
-        None => None,
-        Some(sem) if queue_timeout_sec == 0 => match sem.acquire_owned().await {
-            Ok(p) => Some(p),
-            Err(_) => {
-                return error_resp(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "gateway_closed",
-                    "推理队列已关闭",
-                );
-            }
-        },
-        Some(sem) => {
-            match tokio::time::timeout(Duration::from_secs(queue_timeout_sec), sem.acquire_owned())
-                .await
-            {
-                Ok(Ok(p)) => Some(p),
-                Ok(Err(_)) => {
-                    return error_resp(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "gateway_closed",
-                        "推理队列已关闭",
-                    );
-                }
-                Err(_) => {
-                    return error_resp(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "queue_timeout",
-                        "推理并发队列等待超时",
-                    );
-                }
-            }
-        }
-    };
 
     let (explicit_realm, bare_model_raw) = wb_upstream::split_realm_prefix(&ingested.model);
     let (bare_model_stripped, _) = wb_upstream::strip_model_thinking_suffix(bare_model_raw);
@@ -6141,6 +6142,60 @@ mod tests {
             .expect_err("large spilled request must be blocked when disk is below reserve");
         assert_eq!(err.0, StatusCode::INSUFFICIENT_STORAGE);
         assert_eq!(err.1, "insufficient_storage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gateway_sem_queues_and_times_out_before_spilling_body() {
+        let dir = std::env::temp_dir().join(format!("wb-sem-first-{}", Uuid::new_v4()));
+        let mut cfg = wb_domain::config::AppConfig::default();
+        cfg.max_concurrent = 1;
+        cfg.queue_timeout_ms = 1000;
+        let state = AppState::open(dir.clone(), None, cfg, 27864).unwrap();
+        {
+            let mut rt = state.runtime.write();
+            rt.data.settings.max_concurrent = 1;
+            rt.data.settings.queue_timeout_sec = 1;
+        }
+        let held = state
+            .gateway_sem
+            .read()
+            .clone()
+            .expect("semaphore configured")
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let big_tools = "q".repeat(300 * 1024);
+        let big_payload = format!(
+            r#"{{"model":"cn:deepseek-v4.1-flash","tools":[{{"type":"function","description":"{big_tools}"}}],"messages":[{{"role":"user","content":"hi"}}]}}"#
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(big_payload))
+            .unwrap();
+        let resp = handle_inference(state.clone(), req, GatewayProtocol::Chat).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body_bytes).contains("queue_timeout"));
+
+        let tmp_dir = dir.join("tmp");
+        let leaked_spools = std::fs::read_dir(&tmp_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("req-") && n.ends_with(".spool")
+            })
+            .count();
+        assert_eq!(leaked_spools, 0, "queued timeout request must not spill body to disk");
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r11';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r12';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -190,6 +190,7 @@
     rtCacheSig: '',
     travelWinMode: 'auto',
     settingsTab: 'basic',
+    routePolicyPage: 0,
     settingsDirty: false,
     settingsBaseline: null,
     nodeBindNodeId: null,
@@ -904,13 +905,13 @@
     const thr = Math.min(1e9, Math.max(0, Number.isFinite(Number(s.threshold)) ? Number(s.threshold) : 100));
     const ref = Math.min(8760, Math.max(1, Math.round(Number.isFinite(Number(s.refreshHours)) ? Number(s.refreshHours) : 12)));
     const rawBody = Number(s.maxBodyMb);
-    const maxBodyMb = (!Number.isFinite(rawBody) || rawBody <= 0 || rawBody > 1024) ? 0 : Math.max(1, Math.round(rawBody));
+    const maxBodyMb = (!Number.isFinite(rawBody) || rawBody <= 0 || rawBody >= 128) ? 0 : Math.max(1, Math.round(rawBody));
     const rawCon = Number(s.maxConcurrent);
-    const maxConcurrent = (!Number.isFinite(rawCon) || rawCon <= 0 || rawCon > 512) ? 0 : Math.max(1, Math.round(rawCon));
+    const maxConcurrent = (!Number.isFinite(rawCon) || rawCon <= 0 || rawCon >= 64) ? 0 : Math.max(1, Math.round(rawCon));
     const rawDisk = Number(s.minDiskFreeGb);
     const minDiskFreeGb = Number((Math.min(512, Math.max(0.5, Number.isFinite(rawDisk) ? rawDisk : 1))).toFixed(1));
     const rawQ = Number(s.queueTimeoutSec);
-    const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0 || rawQ > 3600) ? 0 : Math.max(5, Math.round(rawQ));
+    const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0 || rawQ >= 120) ? 0 : Math.max(5, Math.round(rawQ));
     const rawSticky = Number(s.stickySessionHours);
     const stickySessionHours = Number.isFinite(rawSticky) ? Math.min(24, Math.max(0, Math.round(rawSticky))) : 12;
     const concurrencyStrategy = String(s.concurrencyStrategy || '').trim().toLowerCase() === 'sticky' ? 'sticky' : 'spread';
@@ -4505,6 +4506,37 @@
     });
   }
 
+  function renderRoutePolicyBody(s, page) {
+    if (page === 1) {
+      const concStrat = String(s.concurrencyStrategy || '').trim().toLowerCase() === 'sticky' ? 'sticky' : 'spread';
+      return `
+        <div class="conc-panel">
+          <div class="conc-panel-head">
+            <b class="tip-label" style="font-size:13.5px" data-tip="均衡：同会话并发优先分散到空闲账号（单轮仍走粘性保缓存）；缓存：同会话并发优先叠满原粘性账号（最高 3 并发）再溢出。">并发策略</b>
+            <span id="conc-strat-label" class="mono muted" style="font-size:11.5px">${concStrat === 'sticky' ? '缓存优先' : '均衡优先'}</span>
+          </div>
+          <div class="conc-choice-grid" role="radiogroup" aria-label="并发策略">
+            <button type="button" role="radio" aria-checked="${concStrat !== 'sticky'}" class="conc-choice${concStrat !== 'sticky' ? ' on' : ''}" data-conc-strategy="spread">
+              <div class="conc-choice-top"><b>均衡优先</b><span class="conc-radio" aria-hidden="true"></span></div>
+              <div class="conc-choice-desc"><span>并发打散到空闲账号</span><span>单轮仍走粘性保缓存</span></div>
+            </button>
+            <button type="button" role="radio" aria-checked="${concStrat === 'sticky'}" class="conc-choice${concStrat === 'sticky' ? ' on' : ''}" data-conc-strategy="sticky">
+              <div class="conc-choice-top"><b>缓存优先</b><span class="conc-radio" aria-hidden="true"></span></div>
+              <div class="conc-choice-desc"><span>同会话叠满 3 并发</span><span>最大化并行缓存命中</span></div>
+            </button>
+          </div>
+        </div>
+      `;
+    }
+    return `
+      <div style="display:grid;gap:8px">
+        <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div><button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button></div>
+        <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
+        <div class="toggle-row"><div><b style="font-size:14px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
+      </div>
+    `;
+  }
+
   function renderSettings(dir = '') {
     const s = state.settings;
     const hideSearch = !!state.settings.lockSearchInputs;
@@ -4537,7 +4569,7 @@
         { id: 's-body', key: 'maxBodyMb', label: '请求体上限', tip: '单次推理请求允许的最大 HTTP 请求体体积，拉至最右端表示不限制。', unit: 'MB', min: 1, max: 128, step: 1, noInf: false },
         { id: 's-con', key: 'maxConcurrent', label: '最大并发流', tip: '网关同时转发至上游的流式推理连接上限，防止瞬时高并发触发限流。', unit: '个', min: 1, max: 64, step: 1, noInf: false },
         { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当磁盘可用空间低于该值时，系统自动清理早期非置顶日志，并拒绝超过 256 KB 的大请求落盘（小请求仍走内存不受影响）。', unit: 'GB', min: 0.5, max: 50, step: 0.5, noInf: true },
-        { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '当并发已满或临时无空闲账号时，新请求在队列中等待的最大秒数。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
+        { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '仅在限制「最大并发流」且并发占满时生效，新请求排队等待的最大秒数（拉至最右端表示不限；最大并发流为不限时此项不触发）。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
         { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
         { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true },
         { id: 's-fail-cd', key: 'consecutiveFailThreshold', label: '连败冷却阈值', tip: '单账号在同号重试仍失败后，连续失败达到该次数才进入 5 分钟临时冷却；调大可减少节点偶发丢包导致的频繁换号。', unit: '次', min: 3, max: 10, step: 1, noInf: true },
@@ -4566,23 +4598,27 @@
             </section>
           </div>
           <div class="set-grid">
+            ${(() => {
+              const rp = state.routePolicyPage === 1 ? 1 : 0;
+              return `
             <section class="panel set-card stagger" style="--i:2">
-              <div class="set-card-head set-card-head-wrap">
+              <div class="set-card-head">
                 <div><h3>路由与自愈策略</h3></div>
-                <div class="set-head-ctrl">
-                  <span class="tip-label muted" style="font-size:12px" data-tip="均衡优先（默认）：串行多轮对话仍走粘性复用缓存；同会话同时并发时优先打散到空闲账号（一账号一并发），全忙后再叠至 3 并发。缓存优先：同会话并发优先叠加到原粘性账号直至 3 并发满再溢出。">并发策略</span>
-                  <div class="seg seg-sm" id="s-conc-seg">
-                    <button type="button" class="${s.concurrencyStrategy !== 'sticky' ? 'on' : ''}" data-conc-strategy="spread">均衡</button>
-                    <button type="button" class="${s.concurrencyStrategy === 'sticky' ? 'on' : ''}" data-conc-strategy="sticky">缓存</button>
+                <div class="card-pager" id="route-policy-pager" aria-label="策略卡片分页">
+                  <button type="button" class="pager-arrow is-prev" data-route-page-step="-1" aria-label="上一页"${rp === 0 ? ' disabled' : ''}>${icon('chev', 12)}</button>
+                  <div class="pager-dots">
+                    <button type="button" class="pager-dot${rp === 0 ? ' on' : ''}" data-route-page-to="0" aria-label="第 1 页"></button>
+                    <button type="button" class="pager-dot${rp === 1 ? ' on' : ''}" data-route-page-to="1" aria-label="第 2 页"></button>
                   </div>
+                  <span class="pager-num" id="route-policy-pnum">${rp + 1}/2</span>
+                  <button type="button" class="pager-arrow is-next" data-route-page-step="1" aria-label="下一页"${rp === 1 ? ' disabled' : ''}>${icon('chev', 12)}</button>
                 </div>
               </div>
-              <div style="display:grid;gap:8px">
-                <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div><button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button></div>
-                <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
-                <div class="toggle-row"><div><b style="font-size:14px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
+              <div class="route-policy-viewport">
+                <div id="route-policy-body" class="route-policy-body">${renderRoutePolicyBody(s, rp)}</div>
               </div>
-            </section>
+            </section>`;
+            })()}
             ${(() => {
               const fbKey = normThinkFallback(s.invalidThinkingFallback);
               const fbIdx = Math.max(0, THINK_FALLBACK_STOPS.findIndex(x => x.key === fbKey));
@@ -8130,16 +8166,46 @@
       }).catch(err => sonner(err.message || '插件操作失败', 'error')).finally(() => { if (pAct.isConnected) pAct.disabled = false; });
       return;
     }
+    const rpStep = e.target.closest('[data-route-page-step]');
+    const rpTo = e.target.closest('[data-route-page-to]');
+    if (rpStep || rpTo) {
+      const cur = state.routePolicyPage === 1 ? 1 : 0;
+      const next = rpTo
+        ? (Number(rpTo.dataset.routePageTo) === 1 ? 1 : 0)
+        : Math.min(1, Math.max(0, cur + Number(rpStep.dataset.routePageStep || 0)));
+      if (next === cur) return;
+      state.routePolicyPage = next;
+      const body = $('route-policy-body');
+      if (body) {
+        body.innerHTML = renderRoutePolicyBody(state.settings, next);
+        body.classList.remove('win-slide-right', 'win-slide-left');
+        if (!reducedMotion()) {
+          void body.offsetWidth;
+          body.classList.add(next > cur ? 'win-slide-right' : 'win-slide-left');
+        }
+      }
+      const pager = $('route-policy-pager');
+      if (pager) {
+        pager.querySelector('.pager-arrow.is-prev')?.toggleAttribute('disabled', next === 0);
+        pager.querySelector('.pager-arrow.is-next')?.toggleAttribute('disabled', next === 1);
+        pager.querySelectorAll('.pager-dot').forEach(d => d.classList.toggle('on', Number(d.dataset.routePageTo) === next));
+      }
+      const pnum = $('route-policy-pnum');
+      if (pnum) pnum.textContent = `${next + 1}/2`;
+      return;
+    }
     const concBtn = e.target.closest('[data-conc-strategy]');
     if (concBtn) {
       const next = concBtn.dataset.concStrategy === 'sticky' ? 'sticky' : 'spread';
       if (state.settings.concurrencyStrategy === next) return;
       state.settings.concurrencyStrategy = next;
-      const seg = $('s-conc-seg');
-      if (seg) {
-        seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.concStrategy === next));
-        positionSegments(seg.parentElement);
-      }
+      document.querySelectorAll('[data-conc-strategy]').forEach(b => {
+        const on = b.dataset.concStrategy === next;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-checked', String(on));
+      });
+      const lbl = $('conc-strat-label');
+      if (lbl) lbl.textContent = next === 'sticky' ? '缓存优先' : '均衡优先';
       syncSettingsDirtyUi();
       return;
     }
