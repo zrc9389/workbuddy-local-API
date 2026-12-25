@@ -64,7 +64,8 @@
     }
     if (data && data.csrf_token) csrfToken = data.csrf_token;
     if (!resp.ok) {
-      if (!String(path || '').startsWith('/auth/login')) {
+      const pStr = String(path || '');
+      if (!pStr.startsWith('/auth/login') && !pStr.startsWith('/auth/password')) {
         notifyAuthExpired(resp.status);
       }
       const msg =
@@ -256,7 +257,7 @@
       return api('/panel/api/version');
     },
     async checkVersion() {
-      return api('/panel/api/version/check', { timeoutMs: 25000 });
+      return api('/panel/api/version/check', { method: 'POST', body: {}, timeoutMs: 25000 });
     },
     async applyVersionUpdate() {
       return api('/panel/api/version/update', { method: 'POST', body: {}, timeoutMs: 120000 });

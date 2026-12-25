@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r12';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r13';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -336,9 +336,9 @@
     if (a.importCooldown || a.s === 7) return { text: '冷却', tone: 's5', tip: '未绑定节点', healthy: false };
     const lowQ = isAccLowQuota(a);
     if (lowQ && !a.forceEnabled) return { text: '低额保护', tone: 's6', tip: '余额低于低额保护阈值', healthy: false };
-    if (lowQ && a.forceEnabled) return { text: '强行启用', tone: 's0', tip: '低额保护下人工强行放行', healthy: true };
     if (a.s === 6) return { text: '节点超时', tone: 's7', tip: '绑定节点测速超时', healthy: false };
     if (a.s === 2) return { text: '限流冷却', tone: 's2', tip: '账号级临时限流冷却中', healthy: false };
+    if (lowQ && a.forceEnabled) return { text: '强行启用', tone: 's0', tip: '低额保护下人工强行放行', healthy: true };
     if (a.s === 3) return { text: '执行中', tone: 's3', tip: '', healthy: true };
     return { text: '正常', tone: 's0', tip: '', healthy: true };
   }
@@ -528,6 +528,7 @@
             uid: a.uid,
             revision: a.revision || 1,
             name: a.name || a.uid,
+            realm: a.realm || 'cn_personal',
             node: a.node_name || '',
             nodeId: a.node_id || null,
             s: sCode,
@@ -905,13 +906,13 @@
     const thr = Math.min(1e9, Math.max(0, Number.isFinite(Number(s.threshold)) ? Number(s.threshold) : 100));
     const ref = Math.min(8760, Math.max(1, Math.round(Number.isFinite(Number(s.refreshHours)) ? Number(s.refreshHours) : 12)));
     const rawBody = Number(s.maxBodyMb);
-    const maxBodyMb = (!Number.isFinite(rawBody) || rawBody <= 0 || rawBody >= 128) ? 0 : Math.max(1, Math.round(rawBody));
+    const maxBodyMb = (!Number.isFinite(rawBody) || rawBody <= 0) ? 0 : Math.min(1024, Math.max(1, Math.round(rawBody)));
     const rawCon = Number(s.maxConcurrent);
-    const maxConcurrent = (!Number.isFinite(rawCon) || rawCon <= 0 || rawCon >= 64) ? 0 : Math.max(1, Math.round(rawCon));
+    const maxConcurrent = (!Number.isFinite(rawCon) || rawCon <= 0) ? 0 : Math.min(512, Math.max(1, Math.round(rawCon)));
     const rawDisk = Number(s.minDiskFreeGb);
     const minDiskFreeGb = Number((Math.min(512, Math.max(0.5, Number.isFinite(rawDisk) ? rawDisk : 1))).toFixed(1));
     const rawQ = Number(s.queueTimeoutSec);
-    const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0 || rawQ >= 120) ? 0 : Math.max(5, Math.round(rawQ));
+    const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0) ? 0 : Math.min(3600, Math.max(5, Math.round(rawQ)));
     const rawSticky = Number(s.stickySessionHours);
     const stickySessionHours = Number.isFinite(rawSticky) ? Math.min(24, Math.max(0, Math.round(rawSticky))) : 12;
     const concurrencyStrategy = String(s.concurrencyStrategy || '').trim().toLowerCase() === 'sticky' ? 'sticky' : 'spread';
@@ -3171,6 +3172,7 @@
       return { label: '待回收', tone: 's5', cat: 'waiting', cls: 'is-wait', rank: 15 };
     }
     if (st === 'cooldown') return { label: '冷却', tone: 's2', cat: 'skip', cls: 'is-skip', rank: 40 };
+    if (st === 'retry_wait') return { label: '待重试', tone: 's2', cat: 'pending', cls: 'is-wait', rank: 22 };
     if (st === 'skipped') return { label: '跳过', tone: 's2', cat: 'skip', cls: 'is-skip', rank: 42 };
     if (st === 'node_timeout') return { label: '节点超时', tone: 's1', cat: 'fail', cls: 'is-fail', rank: 50 };
     if (st === 'failed') return { label: '报错', tone: 's1', cat: 'fail', cls: 'is-fail', rank: 52 };
@@ -3338,11 +3340,12 @@
   }
 
   function computeTaskSummaryCounts() {
-    const runningAccs = TASKS.reduce((s, t) => s + (t.running?.length || 0), 0);
-    const pendingAccs = TASKS.reduce((s, t) => s + Math.max(0, t.total - (t.done?.length || 0) - (t.skipped?.length || 0) - (t.failed?.length || 0) - (t.isolated?.length || 0) - (t.disabled?.length || 0) - (t.waiting?.length || 0)), 0);
-    const waitingAccs = TASKS.filter(t => t.key === 'travel').reduce((s, t) => s + (t.waiting_claim ?? t.waiting?.length ?? 0), 0);
-    const retryAccs = TASKS.reduce((s, t) => s + (t.failed?.length || 0) + (t.isolated?.length || 0), 0);
-    const doneAccs = TASKS.reduce((s, t) => s + (t.done?.length || 0), 0);
+    const active = TASKS.filter(t => t.key !== 'token');
+    const runningAccs = active.reduce((s, t) => s + (t.running?.length || 0), 0);
+    const pendingAccs = active.reduce((s, t) => s + Math.max(0, t.total - (t.done?.length || 0) - (t.running?.length || 0) - (t.skipped?.length || 0) - (t.failed?.length || 0) - (t.isolated?.length || 0) - (t.disabled?.length || 0) - (t.waiting?.length || 0)), 0);
+    const waitingAccs = active.filter(t => t.key === 'travel').reduce((s, t) => s + (t.waiting_claim ?? t.waiting?.length ?? 0), 0);
+    const retryAccs = active.reduce((s, t) => s + (t.failed?.length || 0) + (t.isolated?.length || 0), 0);
+    const doneAccs = active.reduce((s, t) => s + (t.done?.length || 0), 0);
     return { runningAccs, pendingAccs, waitingAccs, retryAccs, doneAccs };
   }
 
@@ -4506,33 +4509,35 @@
     });
   }
 
-  function renderRoutePolicyBody(s, page) {
-    if (page === 1) {
-      const concStrat = String(s.concurrencyStrategy || '').trim().toLowerCase() === 'sticky' ? 'sticky' : 'spread';
-      return `
-        <div class="conc-panel">
-          <div class="conc-panel-head">
-            <b class="tip-label" style="font-size:13.5px" data-tip="均衡：同会话并发优先分散到空闲账号（单轮仍走粘性保缓存）；缓存：同会话并发优先叠满原粘性账号（最高 3 并发）再溢出。">并发策略</b>
-            <span id="conc-strat-label" class="mono muted" style="font-size:11.5px">${concStrat === 'sticky' ? '缓存优先' : '均衡优先'}</span>
-          </div>
-          <div class="conc-choice-grid" role="radiogroup" aria-label="并发策略">
-            <button type="button" role="radio" aria-checked="${concStrat !== 'sticky'}" class="conc-choice${concStrat !== 'sticky' ? ' on' : ''}" data-conc-strategy="spread">
-              <div class="conc-choice-top"><b>均衡优先</b><span class="conc-radio" aria-hidden="true"></span></div>
-              <div class="conc-choice-desc"><span>并发打散到空闲账号</span><span>单轮仍走粘性保缓存</span></div>
-            </button>
-            <button type="button" role="radio" aria-checked="${concStrat === 'sticky'}" class="conc-choice${concStrat === 'sticky' ? ' on' : ''}" data-conc-strategy="sticky">
-              <div class="conc-choice-top"><b>缓存优先</b><span class="conc-radio" aria-hidden="true"></span></div>
-              <div class="conc-choice-desc"><span>同会话叠满 3 并发</span><span>最大化并行缓存命中</span></div>
-            </button>
+  function renderRoutePolicyStack(s, page) {
+    const concStrat = String(s.concurrencyStrategy || '').trim().toLowerCase() === 'sticky' ? 'sticky' : 'spread';
+    const rp = page === 1 ? 1 : 0;
+    return `
+      <div class="rp-stack" id="route-policy-stack">
+        <div class="rp-pane is-prev-dir${rp === 0 ? ' on' : ''}" data-rp-pane="0" aria-hidden="${rp === 0 ? 'false' : 'true'}">
+          <div style="display:grid;gap:8px">
+            <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div><button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button></div>
+            <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
+            <div class="toggle-row"><div><b style="font-size:14px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
           </div>
         </div>
-      `;
-    }
-    return `
-      <div style="display:grid;gap:8px">
-        <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div><button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button></div>
-        <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
-        <div class="toggle-row"><div><b style="font-size:14px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
+        <div class="rp-pane${rp === 1 ? ' on' : ''}" data-rp-pane="1" aria-hidden="${rp === 1 ? 'false' : 'true'}">
+          <div class="conc-panel">
+            <div class="conc-panel-head">
+              <b class="tip-label" style="font-size:13.5px" data-tip="均衡：同会话并发优先分散到空闲账号（单轮仍走粘性保缓存）；缓存：同会话并发优先叠满原粘性账号（最高 3 并发）再溢出。">并发策略</b>
+            </div>
+            <div class="conc-choice-grid" role="radiogroup" aria-label="并发策略">
+              <button type="button" role="radio" aria-checked="${concStrat !== 'sticky'}" class="conc-choice${concStrat !== 'sticky' ? ' on' : ''}" data-conc-strategy="spread">
+                <div class="conc-choice-top"><b>均衡优先</b><span class="conc-radio" aria-hidden="true"></span></div>
+                <div class="conc-choice-desc"><span>并发打散到空闲账号</span><span>单轮仍走粘性保缓存</span></div>
+              </button>
+              <button type="button" role="radio" aria-checked="${concStrat === 'sticky'}" class="conc-choice${concStrat === 'sticky' ? ' on' : ''}" data-conc-strategy="sticky">
+                <div class="conc-choice-top"><b>缓存优先</b><span class="conc-radio" aria-hidden="true"></span></div>
+                <div class="conc-choice-desc"><span>同会话叠满 3 并发</span><span>最大化并行缓存命中</span></div>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     `;
   }
@@ -4566,10 +4571,10 @@
     let content = '';
     if (state.settingsTab === 'basic') {
       const tiles = [
-        { id: 's-body', key: 'maxBodyMb', label: '请求体上限', tip: '单次推理请求允许的最大 HTTP 请求体体积，拉至最右端表示不限制。', unit: 'MB', min: 1, max: 128, step: 1, noInf: false },
-        { id: 's-con', key: 'maxConcurrent', label: '最大并发流', tip: '网关同时转发至上游的流式推理连接上限，防止瞬时高并发触发限流。', unit: '个', min: 1, max: 64, step: 1, noInf: false },
-        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当磁盘可用空间低于该值时，系统自动清理早期非置顶日志，并拒绝超过 256 KB 的大请求落盘（小请求仍走内存不受影响）。', unit: 'GB', min: 0.5, max: 50, step: 0.5, noInf: true },
-        { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '仅在限制「最大并发流」且并发占满时生效，新请求排队等待的最大秒数（拉至最右端表示不限；最大并发流为不限时此项不触发）。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
+        { id: 's-body', key: 'maxBodyMb', label: '请求体上限', tip: '单次推理请求允许的最大 HTTP 请求体体积，拉至最右端（或输入 0）表示不限制。', unit: 'MB', min: 1, max: 128, inputMax: 1024, step: 1, noInf: false },
+        { id: 's-con', key: 'maxConcurrent', label: '最大并发流', tip: '网关同时转发至上游的流式推理连接上限，拉至最右端（或输入 0）表示不限制。', unit: '个', min: 1, max: 64, inputMax: 512, step: 1, noInf: false },
+        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当磁盘可用空间低于该值时，系统自动清理早期非置顶日志，并拒绝超过 256 KB 的大请求落盘（小请求仍走内存不受影响）。', unit: 'GB', min: 0.5, max: 50, inputMax: 512, step: 0.5, noInf: true },
+        { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '仅在限制「最大并发流」且并发占满时生效，新请求排队等待的最大秒数（拉至最右端或输入 0 表示不限；最大并发流为不限时此项不触发）。', unit: '秒', min: 5, max: 120, inputMax: 3600, step: 1, noInf: false },
         { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
         { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true },
         { id: 's-fail-cd', key: 'consecutiveFailThreshold', label: '连败冷却阈值', tip: '单账号在同号重试仍失败后，连续失败达到该次数才进入 5 分钟临时冷却；调大可减少节点偶发丢包导致的频繁换号。', unit: '次', min: 3, max: 10, step: 1, noInf: true },
@@ -4604,19 +4609,12 @@
             <section class="panel set-card stagger" style="--i:2">
               <div class="set-card-head">
                 <div><h3>路由与自愈策略</h3></div>
-                <div class="card-pager" id="route-policy-pager" aria-label="策略卡片分页">
-                  <button type="button" class="pager-arrow is-prev" data-route-page-step="-1" aria-label="上一页"${rp === 0 ? ' disabled' : ''}>${icon('chev', 12)}</button>
-                  <div class="pager-dots">
-                    <button type="button" class="pager-dot${rp === 0 ? ' on' : ''}" data-route-page-to="0" aria-label="第 1 页"></button>
-                    <button type="button" class="pager-dot${rp === 1 ? ' on' : ''}" data-route-page-to="1" aria-label="第 2 页"></button>
-                  </div>
-                  <span class="pager-num" id="route-policy-pnum">${rp + 1}/2</span>
-                  <button type="button" class="pager-arrow is-next" data-route-page-step="1" aria-label="下一页"${rp === 1 ? ' disabled' : ''}>${icon('chev', 12)}</button>
+                <div class="seg rp-tabs" id="route-policy-seg" role="tablist" aria-label="策略视图切换">
+                  <button type="button" role="tab" aria-selected="${rp === 0}" class="${rp === 0 ? 'on' : ''}" data-route-page-to="0">基础策略</button>
+                  <button type="button" role="tab" aria-selected="${rp === 1}" class="${rp === 1 ? 'on' : ''}" data-route-page-to="1">并发调度</button>
                 </div>
               </div>
-              <div class="route-policy-viewport">
-                <div id="route-policy-body" class="route-policy-body">${renderRoutePolicyBody(s, rp)}</div>
-              </div>
+              ${renderRoutePolicyStack(s, rp)}
             </section>`;
             })()}
             ${(() => {
@@ -4647,22 +4645,29 @@
           <div class="limit-tile-grid">
             ${tiles.map((c, idx) => {
               const raw = Number(s[c.key]);
-              const isInf = !c.noInf && (raw <= 0 || raw >= c.max);
-              const sliderVal = c.noInf ? Math.max(c.min, Math.min(c.max, isNaN(raw) ? c.min : raw)) : (isInf ? c.max : raw);
-              const pct = (((sliderVal - c.min) / Math.max(0.001, c.max - c.min)) * 100).toFixed(1);
+              const infVal = c.noInf ? c.max : c.max + c.step;
+              const isInf = !c.noInf && (!isNaN(raw) && raw <= 0);
+              const inpMax = c.inputMax || c.max;
+              const inpVal = c.noInf
+                ? Math.max(c.min, Math.min(inpMax, isNaN(raw) ? c.min : raw))
+                : (isInf ? 0 : Math.max(c.min, Math.min(inpMax, raw)));
+              const rngVal = c.noInf
+                ? Math.max(c.min, Math.min(c.max, inpVal))
+                : (isInf ? infVal : Math.max(c.min, Math.min(c.max, inpVal)));
+              const pct = (((rngVal - c.min) / Math.max(0.001, infVal - c.min)) * 100).toFixed(1);
               return `
-                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}${c.full ? ';grid-column:1/-1' : ''}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-no-inf="${c.noInf ? '1' : '0'}">
+                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}${c.full ? ';grid-column:1/-1' : ''}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-input-max="${inpMax}" data-inf-val="${infVal}" data-no-inf="${c.noInf ? '1' : '0'}">
                   <div class="limit-tile-top">
                     <div class="limit-tile-title"><span class="tip-label" data-tip="${c.tip}">${c.label}</span></div>
                   </div>
                   <div class="limit-big-wrap">
-                    <div class="limit-big-val" id="${c.id}-disp">${isInf ? INF_SVG : `${sliderVal} <small>${c.unit}</small>`}</div>
+                    <div class="limit-big-val" id="${c.id}-disp">${isInf ? INF_SVG : `${inpVal} <small>${c.unit}</small>`}</div>
                     <div class="limit-num-box">
-                      <input id="${c.id}" type="number" min="${c.min}" max="${c.max}" step="${c.step}" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${sliderVal}" data-limit-input="${c.id}" aria-label="${c.label}">
+                      <input id="${c.id}" type="number" min="${c.noInf ? c.min : 0}" max="${inpMax}" step="${c.step}" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${inpVal}" data-limit-input="${c.id}" aria-label="${c.label}">
                     </div>
                   </div>
                   <div class="ruler-slider-wrap">
-                    <input class="range-slider" id="${c.id}-rng" style="--pct:${pct}%" type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${sliderVal}" data-limit-range="${c.id}">
+                    <input class="range-slider" id="${c.id}-rng" style="--pct:${pct}%" type="range" min="${c.min}" max="${infVal}" step="${c.step}" value="${rngVal}" data-limit-range="${c.id}">
                     <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(11)}</div>
                   </div>
                   ${c.note ? `<div class="tile-note">${esc(c.note)}</div>` : ''}
@@ -4764,12 +4769,19 @@
       void host.offsetWidth;
       host.classList.add(dir === 'right' ? 'slide-from-right' : 'slide-from-left');
     }
+    state.lastRenderedSetSig = JSON.stringify({
+      s: state.settingsBaseline,
+      spki: state.settings.spki,
+      ep: state.settings.endpoint,
+      devs: (state.settings.devices || []).map(d => d.id + ':' + d.lastSeen)
+    });
     requestAnimationFrame(() => { positionSubnav(root); positionSegments(root); });
   }
 
   const PLUGIN_CAP_CATALOG = [
     { id: 'accounts:import', label: '账号导入与替换', risk: '高权限', tone: 's1', desc: '经宿主校验接口新增或同名覆盖账号，不直接写入 auths/ 目录。' },
-    { id: 'accounts:export_single', label: '单账号凭证导出', risk: '高权限', tone: 's1', desc: '仅按指定 UID 导出单一账号快照，禁止遍历全量账号池。' },
+    { id: 'accounts:backup_read', label: '凭证备份读取', risk: '高权限', tone: 's1', desc: '仅限官方备份插件在宿主授权下读取凭证原文用于云盘归档。' },
+    { id: 'accounts:export_single', label: '账号元信息读取', risk: '敏感', tone: 's2', desc: '仅按指定 UID 读取脱敏元信息，不含明文令牌，禁止遍历全量池。' },
     { id: 'egress:temp_proxy', label: '临时单节点代理', risk: '敏感', tone: 's2', desc: '基于账号绑定节点创建一次性随机账密与短时 TTL 转发端口。' },
     { id: 'diagnostics:read', label: '诊断指标订阅', risk: '只读', tone: 's0', desc: '按需采样脱敏后的内存、耗时、队列水位与节点延迟，关闭零开销。' },
     { id: 'public_route', label: '受限外部回调', risk: '敏感', tone: 's2', desc: '在 /plugins/<id>/* 挂载限体、限速、带独立令牌的接收端点。' },
@@ -5586,7 +5598,7 @@
           return `<td>${cell.tone ? pill(cell.text ?? '—', cell.tone) : `<span class="${cell.mono ? 'mono' : ''}">${esc(cell.text ?? '—')}</span>`}</td>`;
         }
         return `<td>${esc(cell ?? '—')}</td>`;
-      }).join('')}${r.action ? `<td><button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(r.action.action || '')}" data-count="${esc(r.action.count ?? '')}" data-request-id="${esc(r.action.request_id || '')}">${esc(r.action.label || '操作')}</button></td>` : (sec.has_action_col ? '<td class="muted">—</td>' : '')}</tr>`).join('');
+      }).join('')}${r.action ? `<td><button type="button" class="btn btn-sm" data-plugin-act="${esc(pluginId)}" data-act="${esc(r.action.action || '')}"${r.action.count != null ? ` data-count="${esc(r.action.count)}"` : ''} data-request-id="${esc(r.action.request_id || '')}">${esc(r.action.label || '操作')}</button></td>` : (sec.has_action_col ? '<td class="muted">—</td>' : '')}</tr>`).join('');
       return `<section class="plugin-sheet">${head}<div class="plugin-table-wrap"><table class="data-table"><thead>${thead}</thead><tbody>${rows}</tbody></table></div></section>`;
     }
     if (kind === 'chart') {
@@ -5695,7 +5707,7 @@
       return `<section class="plugin-sheet plugin-sheet-flex">${head}<form class="plugin-form-fill" id="${esc(fid)}" data-plugin-form="${esc(pluginId)}" data-form-action="${esc(sec.action || 'save_config')}"><div class="${wrapCls}">${topOps}${formNote}<div class="${bodyCls}">${fieldsHtml}</div></div><div class="plugin-sheet-foot"><button type="submit" class="btn-primary btn-sm"${sec.submit_tip ? ` data-tip="${esc(sec.submit_tip)}"` : ''}>${esc(sec.submit_label || '保存')}</button></div></form></section>`;
     }
     if (kind === 'actions' && Array.isArray(sec.items)) {
-      return `<section class="plugin-sheet">${head}<div class="plugin-sheet-body" style="padding:14px 20px"><div class="plugin-actions-row">${sec.items.map(it => `<button type="button" class="btn btn-sm${it.primary ? ' btn-primary' : (it.danger ? ' btn-danger' : '')}" data-plugin-act="${esc(pluginId)}" data-act="${esc(it.action || it.id || '')}" data-count="${esc(it.count ?? '')}"${it.confirm ? ` data-confirm="${esc(it.confirm)}"` : ''}>${esc(it.label || '')}</button>`).join('')}</div></div></section>`;
+      return `<section class="plugin-sheet">${head}<div class="plugin-sheet-body" style="padding:14px 20px"><div class="plugin-actions-row">${sec.items.map(it => `<button type="button" class="btn btn-sm${it.primary ? ' btn-primary' : (it.danger ? ' btn-danger' : '')}" data-plugin-act="${esc(pluginId)}" data-act="${esc(it.action || it.id || '')}"${it.count != null ? ` data-count="${esc(it.count)}"` : ''}${it.confirm ? ` data-confirm="${esc(it.confirm)}"` : ''}>${esc(it.label || '')}</button>`).join('')}</div></div></section>`;
     }
     const nTone = safeTone(sec.tone || 's4');
     const bullets = Array.isArray(sec.items) && sec.items.length
@@ -6488,8 +6500,8 @@
     const succRate = reqTotal ? (a.ok / reqTotal * 100).toFixed(1) + '%' : '—';
     const nodeIdx = ALL_NODES.findIndex(([nm, , , nid]) => (a.nodeId && nid === a.nodeId) || nm === a.node);
     const hm = buildAccountHeatmapHtml(a, false);
-    const showForceBtn = a.s === 5 || a.forceEnabled;
     const lowQ = isAccLowQuota(a);
+    const showForceBtn = lowQ && !a.disabled && !a.importCooldown && a.s !== 1 && a.s !== 8 && a.s !== 9;
     const curRng = state.accDrawerRange === '30D' ? '30D' : '7D';
     const trend = buildAccountCreditTrend(a, curRng);
     const cdState = formatCooldownState(a);
@@ -6984,9 +6996,10 @@
     const protoText = String(protocol || 'PROXY').toUpperCase();
     const curKey = nodeId || name;
     const isSameNode = state.nodeBindNodeId === curKey;
+    const isAccBound = a => Boolean(a.nodeId) || (Boolean(a.node) && a.node !== '未绑定' && a.node !== '—');
     const otherAccounts = state.accounts.filter(a => !bound || a.uid !== bound.uid);
-    const freeAccounts = otherAccounts.filter(a => !a.nodeId && !a.node);
-    const busyAccounts = otherAccounts.filter(a => a.nodeId || a.node);
+    const freeAccounts = otherAccounts.filter(a => !isAccBound(a));
+    const busyAccounts = otherAccounts.filter(a => isAccBound(a));
     if (!isSameNode) {
       state.nodeBindNodeId = curKey;
       state.nodeBindTargetUid = '';
@@ -6997,8 +7010,8 @@
     const showFilter = freeAccounts.length > 0 && busyAccounts.length > 0;
     const effFilter = showFilter ? state.nodeBindFilter : (freeAccounts.length > 0 ? 'free' : 'all');
     const poolAccounts = (effFilter === 'free' ? freeAccounts : otherAccounts).slice().sort((x, y) => {
-      const xf = (!x.nodeId && !x.node) ? 0 : 1;
-      const yf = (!y.nodeId && !y.node) ? 0 : 1;
+      const xf = !isAccBound(x) ? 0 : 1;
+      const yf = !isAccBound(y) ? 0 : 1;
       if (xf !== yf) return xf - yf;
       const xh = accountPillMeta(x).healthy ? 0 : 1;
       const yh = accountPillMeta(y).healthy ? 0 : 1;
@@ -7006,7 +7019,7 @@
       return String(x.name || '').localeCompare(String(y.name || ''));
     });
     const selAcc = state.nodeBindTargetUid ? otherAccounts.find(a => a.uid === state.nodeBindTargetUid) : null;
-    const selMoving = !!(selAcc && (selAcc.nodeId || selAcc.node));
+    const selMoving = !!(selAcc && isAccBound(selAcc));
     const curBindHtml = bound ? (() => {
       const pm = accountPillMeta(bound);
       const realmTag = String(bound.realm || 'CN').toUpperCase().includes('GLOBAL') ? 'GLOBAL' : 'CN';
@@ -7027,7 +7040,7 @@
     const tilesHtml = poolAccounts.length
       ? poolAccounts.map(a => {
           const pm = accountPillMeta(a);
-          const isFree = !a.nodeId && !a.node;
+          const isFree = !isAccBound(a);
           const isSel = state.nodeBindTargetUid === a.uid;
           return `<button type="button" class="nb-acc-tile${isSel ? ' is-selected' : ''}" data-nb-pick="${esc(a.uid)}" data-nb-moving="${isFree ? '0' : '1'}" data-nb-from="${esc(a.node || '')}" data-nb-name="${esc(a.name)}">
             <div class="nb-acc-top">
@@ -7526,7 +7539,7 @@
         sonner(`「${t.name}」${onlyFailed ? '重试' : '执行'}完成 · 成 ${dc}${skipTxt} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
         hydrateFromRust({ rerender: false }).then(() => {
           updateTasksLiveInPlace();
-          if (inDrawer && $('drawer').open) openTaskDrawer(idx, true);
+          if (inDrawer && $('drawer').open) openTaskDrawer(idx, -1, null, true);
         });
       }).catch(err => {
         sonner(err.message || `任务${onlyFailed ? '重试' : '执行'}失败`, 'error');
@@ -7602,7 +7615,7 @@
       accToggle.dataset.busy = '1';
       accToggle.disabled = true;
       const targetUid = a.uid;
-      const nextDisabled = a.s !== 4;
+      const nextDisabled = !(a.disabled || a.s === 4);
       window.WB_BRIDGE.updateAccount(targetUid, { disabled: nextDisabled }, a.revision).then(async res => {
         if (res && res.revision) a.revision = res.revision;
         await hydrateFromRust();
@@ -8145,9 +8158,9 @@
       const payload = { action: pAct.dataset.act };
       if (pAct.dataset.uid) payload.uid = pAct.dataset.uid;
       if (pAct.dataset.proxyId) payload.proxy_id = pAct.dataset.proxyId;
-      if (pAct.dataset.count !== undefined) {
+      if (pAct.dataset.count !== undefined && pAct.dataset.count !== '') {
         const parsedCnt = Number(pAct.dataset.count);
-        payload.count = Number.isFinite(parsedCnt) ? parsedCnt : 1;
+        if (Number.isFinite(parsedCnt)) payload.count = parsedCnt;
       }
       if (pAct.dataset.requestId) payload.request_id = pAct.dataset.requestId;
       pAct.disabled = true;
@@ -8166,32 +8179,28 @@
       }).catch(err => sonner(err.message || '插件操作失败', 'error')).finally(() => { if (pAct.isConnected) pAct.disabled = false; });
       return;
     }
-    const rpStep = e.target.closest('[data-route-page-step]');
     const rpTo = e.target.closest('[data-route-page-to]');
-    if (rpStep || rpTo) {
-      const cur = state.routePolicyPage === 1 ? 1 : 0;
-      const next = rpTo
-        ? (Number(rpTo.dataset.routePageTo) === 1 ? 1 : 0)
-        : Math.min(1, Math.max(0, cur + Number(rpStep.dataset.routePageStep || 0)));
-      if (next === cur) return;
+    if (rpTo) {
+      const next = Number(rpTo.dataset.routePageTo) === 1 ? 1 : 0;
+      if (state.routePolicyPage === next) return;
       state.routePolicyPage = next;
-      const body = $('route-policy-body');
-      if (body) {
-        body.innerHTML = renderRoutePolicyBody(state.settings, next);
-        body.classList.remove('win-slide-right', 'win-slide-left');
-        if (!reducedMotion()) {
-          void body.offsetWidth;
-          body.classList.add(next > cur ? 'win-slide-right' : 'win-slide-left');
-        }
+      const seg = $('route-policy-seg');
+      if (seg) {
+        seg.querySelectorAll('button').forEach(b => {
+          const on = Number(b.dataset.routePageTo) === next;
+          b.classList.toggle('on', on);
+          b.setAttribute('aria-selected', String(on));
+        });
+        positionSegments(seg.parentElement);
       }
-      const pager = $('route-policy-pager');
-      if (pager) {
-        pager.querySelector('.pager-arrow.is-prev')?.toggleAttribute('disabled', next === 0);
-        pager.querySelector('.pager-arrow.is-next')?.toggleAttribute('disabled', next === 1);
-        pager.querySelectorAll('.pager-dot').forEach(d => d.classList.toggle('on', Number(d.dataset.routePageTo) === next));
+      const stack = $('route-policy-stack');
+      if (stack) {
+        stack.querySelectorAll('[data-rp-pane]').forEach(p => {
+          const on = Number(p.dataset.rpPane) === next;
+          p.classList.toggle('on', on);
+          p.setAttribute('aria-hidden', String(!on));
+        });
       }
-      const pnum = $('route-policy-pnum');
-      if (pnum) pnum.textContent = `${next + 1}/2`;
       return;
     }
     const concBtn = e.target.closest('[data-conc-strategy]');
@@ -8204,8 +8213,6 @@
         b.classList.toggle('on', on);
         b.setAttribute('aria-checked', String(on));
       });
-      const lbl = $('conc-strat-label');
-      if (lbl) lbl.textContent = next === 'sticky' ? '缓存优先' : '均衡优先';
       syncSettingsDirtyUi();
       return;
     }
@@ -8750,8 +8757,10 @@
           hydrateFromRust();
           const n = (res.imported || []).length;
           const ov = (res.overwritten || []).length;
-          const sk = (res.skipped || []).length;
-          sonner(`文件导入完成：新增 ${n} 个${ov ? `，覆盖 ${ov} 个` : ''}${sk ? `，跳过 ${sk} 个` : ''}`);
+          const skList = Array.isArray(res.skipped) ? res.skipped : [];
+          const sk = skList.length;
+          const skReason = sk && skList[0]?.reason ? `（${skList[0].reason}）` : '';
+          sonner(`文件导入完成：新增 ${n} 个${ov ? `，覆盖 ${ov} 个` : ''}${sk ? `，跳过 ${sk} 个${skReason}` : ''}`);
         }).catch(err => sonner(err.message || '账号文件解析或导入失败', 'error'));
       }
       else if (act === 'delete-account') {
@@ -9043,9 +9052,12 @@
       const username = raw.username || raw.account?.username || undefined;
       const nickname = raw.nickname || raw.account?.nickname || undefined;
       const realm = raw.realm || raw.auth?.realm || 'cn_personal';
+      const domain = raw.domain || raw.auth?.domain || undefined;
+      const enterprise_id = raw.enterprise_id || raw.enterpriseId || raw.account?.enterpriseId || undefined;
+      const restore_deleted = typeof raw.restore_deleted === 'boolean' ? raw.restore_deleted : undefined;
       const access_token = raw.access_token || raw.accessToken || raw.auth?.accessToken || raw.auth?.access_token || '';
       const refresh_token = raw.refresh_token || raw.refreshToken || raw.auth?.refreshToken || raw.auth?.refresh_token || undefined;
-      return { uid, name: name || undefined, phone, mobile, email, username, nickname, realm, access_token, refresh_token, credits: raw.credits ?? undefined };
+      return { uid, name: name || undefined, phone, mobile, email, username, nickname, realm, domain, enterprise_id, restore_deleted, access_token, refresh_token, credits: raw.credits ?? undefined };
     });
   }
 
@@ -9287,17 +9299,26 @@
     const num = Number(rawVal);
     const minVal = Number(tile.dataset.min || 1);
     const maxVal = Number(tile.dataset.max || 100);
-    if (rng) {
-      const cVal = isNaN(num) ? minVal : Math.min(maxVal, Math.max(minVal, num));
-      const pct = (((cVal - minVal) / Math.max(0.001, maxVal - minVal)) * 100).toFixed(1);
-      rng.style.setProperty('--pct', pct + '%');
-    }
+    const inpMax = Number(tile.dataset.inputMax || maxVal);
+    const infVal = Number(tile.dataset.infVal || maxVal);
     if (noInf) {
-      const clamped = isNaN(num) ? minVal : Math.min(maxVal, Math.max(minVal, num));
+      const clamped = isNaN(num) ? minVal : Math.min(inpMax, Math.max(minVal, num));
+      if (rng) {
+        const cVal = Math.min(maxVal, Math.max(minVal, clamped));
+        const pct = (((cVal - minVal) / Math.max(0.001, maxVal - minVal)) * 100).toFixed(1);
+        rng.value = String(cVal);
+        rng.style.setProperty('--pct', pct + '%');
+      }
       disp.innerHTML = `${clamped} <small>${tile.dataset.unit}</small>`;
       return;
     }
-    const isInf = !isNaN(num) && (num <= 0 || num >= maxVal);
+    const isInf = !isNaN(num) && num <= 0;
+    if (rng) {
+      const cVal = isInf ? infVal : (isNaN(num) ? minVal : Math.min(maxVal, Math.max(minVal, num)));
+      const pct = (((cVal - minVal) / Math.max(0.001, infVal - minVal)) * 100).toFixed(1);
+      rng.value = String(cVal);
+      rng.style.setProperty('--pct', pct + '%');
+    }
     const wasInf = tile.classList.contains('unlimited');
     tile.classList.toggle('unlimited', isInf);
     if (isInf) {
@@ -9310,7 +9331,8 @@
         sonarPing(r.left + r.width / 2, r.top + r.height / 2);
       }
     } else {
-      disp.innerHTML = `${isNaN(num) ? rawVal : num} <small>${tile.dataset.unit}</small>`;
+      const clamped = isNaN(num) ? rawVal : Math.min(inpMax, Math.max(minVal, num));
+      disp.innerHTML = `${clamped} <small>${tile.dataset.unit}</small>`;
     }
   }
 
@@ -9324,16 +9346,19 @@
     const rng = e.target.closest('[data-limit-range]');
     if (rng) {
       const id = rng.dataset.limitRange, inp = $(id);
-      if (inp) inp.value = rng.value;
-      syncLimitTile(id, rng.value, false);
+      const tile = document.querySelector(`[data-limit-tile="${id}"]`);
+      const noInf = tile?.dataset.noInf === '1';
+      const infVal = Number(tile?.dataset.infVal || rng.max);
+      const nextVal = (!noInf && Number(rng.value) >= infVal) ? '0' : rng.value;
+      if (inp) inp.value = nextVal;
+      syncLimitTile(id, nextVal);
       syncSettingsDirtyUi();
       return;
     }
     const lin = e.target.closest('[data-limit-input]');
     if (lin) {
-      const id = lin.dataset.limitInput, r = $(id + '-rng');
-      if (r && lin.value !== '') r.value = lin.value;
-      syncLimitTile(id, lin.value, false);
+      const id = lin.dataset.limitInput;
+      syncLimitTile(id, lin.value);
       syncSettingsDirtyUi();
     }
   });
@@ -9508,7 +9533,7 @@
       } else if (act === 'reset-basic') {
         const defaults = {
           threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
-          maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
+          maxBodyMb: 32, maxConcurrent: 16, minDiskFreeGb: 1, queueTimeoutSec: 30, stickySessionHours: 12,
           concurrencyStrategy: 'spread',
           autoFailoverRetries: 2, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
           soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
@@ -9516,8 +9541,12 @@
         const commitLocal = () => {
           Object.assign(state.settings, defaults);
           state.lockSearchInputs = false;
+          state.maintMeta.paused = !defaults.dailyTasks;
+          state.logMeta.retentionDays = defaults.logRetentionDays;
+          state.logMeta.minDiskFreeGb = defaults.minDiskFreeGb;
           captureSettingsBaseline();
           renderSettings();
+          if (window.WB_BRIDGE?.isLive) hydrateFromRust({ rerender: false });
           markHoldDone(act, 'view-settings', seq);
           sonner('设置已恢复默认并持久化');
         };
@@ -9943,6 +9972,7 @@
           PACKAGES[idx] = Array.isArray(a.packages) ? a.packages.filter(p => Number(p.remaining ?? 0) > 0).map(p => ({ name: p.name, remain: p.remaining, total: p.total, days: p.days })) : [];
           return {
             i: idx, uid: a.uid, revision: a.revision || 1, name: a.name || a.uid,
+            realm: a.realm || 'cn_personal',
             node: a.node_name || '', nodeId: a.node_id || null, s: sCode,
             banned: !!a.banned || a.status === 'banned',
             importCooldown: !!a.import_cooldown || a.status === 'import_cooldown',
@@ -10261,6 +10291,17 @@
       } else if (state.page === 'logs' && !isTyping && snap.logs) {
         if (computeLogSig() !== lastLogSig) {
           renderLogs(true, true);
+        }
+      } else if (state.page === 'settings' && !isTyping && !state.settingsDirty && (snap.settings || snap.pairing)) {
+        const nextSetSig = JSON.stringify({
+          s: state.settingsBaseline,
+          spki: state.settings.spki,
+          ep: state.settings.endpoint,
+          devs: (state.settings.devices || []).map(d => d.id + ':' + d.lastSeen)
+        });
+        if (state.lastRenderedSetSig !== nextSetSig) {
+          state.lastRenderedSetSig = nextSetSig;
+          renderSettings();
         }
       }
     } catch {} finally {

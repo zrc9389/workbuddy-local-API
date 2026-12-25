@@ -909,6 +909,7 @@ async fn mobile_tasks_pause(
             .unwrap_or(!rt.data.tasks_paused);
         rt.data.tasks_paused = next;
         rt.data.settings.daily_tasks = !next;
+        rt.data.settings.revision = rt.data.settings.revision.saturating_add(1);
         rt.evaluate_task_windows(now);
         rt.upsert_daily_task_pinned_log(now);
         next
@@ -1093,6 +1094,7 @@ async fn mobile_save_settings(
                 ));
             }
         }
+        let mut settings_changed = false;
         if let Some(th) = req.threshold {
             if !th.is_finite() || th < 0.0 || th > 1_000_000_000.0 {
                 return Err((
@@ -1100,19 +1102,32 @@ async fn mobile_save_settings(
                     Json(json!({ "error": "threshold must be a finite number in [0, 1e9]" })),
                 ));
             }
-            rt.data.settings.threshold = th;
+            if (rt.data.settings.threshold - th).abs() > f64::EPSILON {
+                rt.data.settings.threshold = th;
+                settings_changed = true;
+            }
             rt.reevaluate_low_quota(now);
         }
         if let Some(rh) = req.refresh_hours {
-            rt.data.settings.refresh_hours = rh.clamp(1, 168);
+            let nv = rh.clamp(1, 8760);
+            if rt.data.settings.refresh_hours != nv {
+                rt.data.settings.refresh_hours = nv;
+                settings_changed = true;
+            }
         }
         if let Some(dt) = req.daily_tasks {
             let was_paused = rt.data.tasks_paused;
+            if rt.data.settings.daily_tasks != dt {
+                settings_changed = true;
+            }
             rt.data.settings.daily_tasks = dt;
             rt.data.tasks_paused = !dt;
             if was_paused && dt {
                 rt.reschedule_missed_on_resume(now);
             }
+        }
+        if settings_changed {
+            rt.data.settings.revision = rt.data.settings.revision.saturating_add(1);
         }
         rt.sync_account_pool();
         rt.evaluate_task_windows(now);

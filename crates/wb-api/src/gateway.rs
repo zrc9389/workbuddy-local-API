@@ -287,71 +287,6 @@ fn has_code_token(text: &str, code: &str) -> bool {
     false
 }
 
-async fn refresh_token_singleflight(
-    state: &Arc<AppState>,
-    uid: &str,
-    failed_access_token: &str,
-    fallback_refresh_token: &str,
-    device_profile: Option<wb_domain::account::DeviceProfile>,
-    base: &str,
-    enterprise_id: Option<&str>,
-    is_global: bool,
-    proxy: Option<&str>,
-) -> Result<Option<wb_storage::Credential>, (bool, String)> {
-    let lock = {
-        let mut map = state.refresh_locks.lock();
-        if map.len() > 256 {
-            map.retain(|_, v| Arc::strong_count(v) > 1);
-        }
-        map.entry(uid.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    };
-    let _guard = lock.lock().await;
-    if let Ok(Some(latest)) = state.creds.load(uid) {
-        if !latest.access_token.is_empty() && latest.access_token != failed_access_token {
-            return Ok(Some(latest));
-        }
-    }
-    let rt_tok = state
-        .creds
-        .load(uid)
-        .ok()
-        .flatten()
-        .and_then(|c| c.refresh_token)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback_refresh_token.to_string());
-    if rt_tok.is_empty() {
-        return Err((false, "缺少 refresh_token".into()));
-    }
-    match state
-        .upstream
-        .refresh_token_for(base, &rt_tok, uid, enterprise_id, is_global, proxy)
-        .await
-    {
-        Ok(tr) if !tr.access_token.is_empty() => {
-            let new_cred = wb_storage::Credential {
-                uid: uid.to_string(),
-                access_token: tr.access_token,
-                refresh_token: if tr.refresh_token.is_empty() {
-                    Some(rt_tok)
-                } else {
-                    Some(tr.refresh_token)
-                },
-                expires_at: tr.expires_at,
-                device_profile,
-            };
-            let _ = state.creds.save(&new_cred);
-            Ok(Some(new_cred))
-        }
-        Ok(_) => Err((true, "刷新接口返回空 access_token".into())),
-        Err(LiveClientError::Status { status, body }) if matches!(status, 400 | 401 | 403) => {
-            Err((false, format!("HTTP {status}: {body}")))
-        }
-        Err(e) => Err((true, e.to_string())),
-    }
-}
-
 async fn try_switch_failover(
     state: &Arc<AppState>,
     guard: &mut ActiveStreamGuard,
@@ -429,6 +364,9 @@ impl ActiveStreamGuard {
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
+        // 先释放出口锁与全局并发许可，再扣减账号并发计数，最后执行堆回收，杜绝释放倒挂。
+        let _ = self._egress_permit.take();
+        let _ = self._permit.take();
         {
             let mut rt = self.state.runtime.write();
             rt.active_streams = rt.active_streams.saturating_sub(1);
@@ -1014,7 +952,7 @@ async fn handle_inference(
                 && ingested.spilled_to_disk
                 && responses_base_msgs.is_none()
                 && first_parsed.is_none()
-                && state.sysmon.sample(Utc::now().timestamp()).disk_guard_ok
+                && state.sysmon.check_disk_free().is_ok()
             {
                 if let Some(src_path) = ingested_spool_path(&ingested) {
                     let input = crate::openai_fast::OpenAiFastInput {
@@ -1252,9 +1190,9 @@ async fn handle_inference(
                     if status_opt == Some(401) && !refreshed_on_401 {
                         if let Some(rt_tok) = cred.refresh_token.clone().filter(|s| !s.is_empty()) {
                             refreshed_on_401 = true;
-                            match refresh_token_singleflight(
-                                &state,
-                                &active_acc.uid,
+                            match state
+                                .refresh_token_singleflight(
+                                    &active_acc.uid,
                                 &cred.access_token,
                                 &rt_tok,
                                 cred.device_profile.clone(),
@@ -1282,7 +1220,10 @@ async fn handle_inference(
                                     );
                                     continue;
                                 }
-                                Err((is_transient, _)) => transient_refresh_err = is_transient,
+                                Err(err) => {
+                                    transient_refresh_err =
+                                        matches!(err, crate::state::RefreshTokenError::Transient(_));
+                                }
                                 Ok(None) => {}
                             }
                         }
@@ -1894,7 +1835,7 @@ async fn handle_inference(
                 && ingested.spilled_to_disk
                 && responses_base_msgs.is_none()
                 && first_parsed.is_none()
-                && state.sysmon.sample(Utc::now().timestamp()).disk_guard_ok
+                && state.sysmon.check_disk_free().is_ok()
             {
                 if let Some(src_path) = ingested_spool_path(&ingested) {
                     let input = crate::openai_fast::OpenAiFastInput {
@@ -2197,9 +2138,9 @@ async fn handle_inference(
                     if status_opt == Some(401) && !refreshed_on_401 {
                         if let Some(rt_tok) = cred.refresh_token.clone().filter(|s| !s.is_empty()) {
                             refreshed_on_401 = true;
-                            match refresh_token_singleflight(
-                                &state,
-                                &active_acc.uid,
+                            match state
+                                .refresh_token_singleflight(
+                                    &active_acc.uid,
                                 &cred.access_token,
                                 &rt_tok,
                                 cred.device_profile.clone(),
@@ -2227,7 +2168,10 @@ async fn handle_inference(
                                     );
                                     continue;
                                 }
-                                Err((is_transient, _)) => transient_refresh_err = is_transient,
+                                Err(err) => {
+                                    transient_refresh_err =
+                                        matches!(err, crate::state::RefreshTokenError::Transient(_));
+                                }
                                 Ok(None) => {}
                             }
                         }
@@ -2601,7 +2545,7 @@ async fn ingest_streaming_body(
         if let Some(f) = spill_file.as_mut() {
             if total_bytes.saturating_sub(last_disk_check_bytes) >= 1024 * 1024 {
                 last_disk_check_bytes = total_bytes;
-                if !state.sysmon.sample(Utc::now().timestamp()).disk_guard_ok {
+                if !state.sysmon.check_disk_free().is_ok() {
                     return Err((
                         StatusCode::INSUFFICIENT_STORAGE,
                         "insufficient_storage",
@@ -2617,7 +2561,7 @@ async fn ingest_streaming_body(
                 )
             })?;
         } else if inline_buf.len() + chunk.len() > INLINE_BODY_LIMIT {
-            if !state.sysmon.sample(Utc::now().timestamp()).disk_guard_ok {
+            if !state.sysmon.check_disk_free().is_ok() {
                 return Err((
                     StatusCode::INSUFFICIENT_STORAGE,
                     "insufficient_storage",
@@ -4889,6 +4833,7 @@ fn record_gateway_failure_with_opts(
         if is_hard_credit {
             acc.credits = Some(0.0);
             acc.credits_known = true;
+            acc.hard_cooldown = true;
             acc.cooldown_until = Some(next_cst_4am(now));
             acc.status = if threshold > 0.0 {
                 "low_quota".into()

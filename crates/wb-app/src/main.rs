@@ -346,6 +346,7 @@ async fn async_main() -> ExitCode {
     let bg_state = state.clone();
     let retention_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut tick_count: u64 = 0;
         ticker.tick().await;
         loop {
@@ -385,7 +386,7 @@ async fn async_main() -> ExitCode {
                 }
             }
             tick_count = tick_count.wrapping_add(1);
-            let disk_free = bg_state.sysmon.sample(now.timestamp()).disk_free_bytes;
+            let disk_free = bg_state.sysmon.disk_free_bytes();
             let pruned_for_disk = {
                 let mut rt = bg_state.runtime.write();
                 rt.prune_ephemeral_memory(now);
@@ -412,6 +413,7 @@ async fn async_main() -> ExitCode {
     let tel_state = state.clone();
     let telemetry_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
             ticker.tick().await;
@@ -450,6 +452,7 @@ async fn async_main() -> ExitCode {
     let rq_state = state.clone();
     let refresh_queue_task = tokio::spawn(async move {
         let mut rq_ticker = tokio::time::interval(Duration::from_millis(250));
+        rq_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         rq_ticker.tick().await;
         loop {
             rq_ticker.tick().await;
@@ -531,6 +534,7 @@ async fn async_main() -> ExitCode {
     let worker_state = state.clone();
     let refresh_worker_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut per_acc_next_at: std::collections::HashMap<String, chrono::DateTime<Utc>> =
             std::collections::HashMap::new();
         let mut token_retry_after: std::collections::HashMap<String, chrono::DateTime<Utc>> =
@@ -565,6 +569,7 @@ async fn async_main() -> ExitCode {
                         wb_api::state::ManagedAccount,
                         Option<String>,
                         Option<String>,
+                        String,
                         String,
                     )>,
                     bool,
@@ -642,6 +647,7 @@ async fn async_main() -> ExitCode {
                                         acc.clone(),
                                         override_ep.clone(),
                                         proxy,
+                                        cred.access_token.clone(),
                                         cred.refresh_token.unwrap_or_default(),
                                     ));
                                 }
@@ -677,7 +683,7 @@ async fn async_main() -> ExitCode {
                 if token_skipped_changed {
                     let _ = worker_state.persist_runtime();
                 }
-                if let Some((acc, override_ep, proxy, rt_tok)) = token_candidate {
+                if let Some((acc, override_ep, proxy, old_at, rt_tok)) = token_candidate {
                     per_acc_next_at.insert(
                         acc.uid.clone(),
                         now + chrono::Duration::seconds(
@@ -686,40 +692,29 @@ async fn async_main() -> ExitCode {
                     );
                     let base = acc.upstream_base(override_ep.as_deref());
                     let is_global = acc.realm == wb_domain::account::AccountRealm::Global;
+                    let dp_for_refresh = worker_state
+                        .creds
+                        .load(&acc.uid)
+                        .ok()
+                        .flatten()
+                        .and_then(|c| c.device_profile)
+                        .or_else(|| acc.device_profile.clone());
                     match worker_state
-                        .upstream
-                        .refresh_token_for(
-                            &base,
-                            &rt_tok,
+                        .refresh_token_singleflight(
                             &acc.uid,
+                            &old_at,
+                            &rt_tok,
+                            dp_for_refresh,
+                            &base,
                             acc.enterprise_id.as_deref(),
                             is_global,
                             proxy.as_deref(),
                         )
                         .await
                     {
-                        Ok(tr) if !tr.access_token.is_empty() => {
+                        Ok(Some(_)) => {
                             token_retry_after.remove(&acc.uid);
                             token_fail_counts.remove(&acc.uid);
-                            let existing_dp = worker_state
-                                .creds
-                                .load(&acc.uid)
-                                .ok()
-                                .flatten()
-                                .and_then(|c| c.device_profile)
-                                .or_else(|| acc.device_profile.clone());
-                            let new_cred = wb_storage::Credential {
-                                uid: acc.uid.clone(),
-                                access_token: tr.access_token,
-                                refresh_token: if tr.refresh_token.is_empty() {
-                                    Some(rt_tok)
-                                } else {
-                                    Some(tr.refresh_token)
-                                },
-                                expires_at: tr.expires_at,
-                                device_profile: existing_dp,
-                            };
-                            let _ = worker_state.creds.save(&new_cred);
                             let mut rt = worker_state.runtime.write();
                             if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token") {
                                 if let Some(s) =
@@ -734,40 +729,16 @@ async fn async_main() -> ExitCode {
                             drop(rt);
                             let _ = worker_state.persist_runtime();
                         }
-                        Ok(_) => {
-                            let fails = token_fail_counts.entry(acc.uid.clone()).or_insert(0);
-                            *fails = fails.saturating_add(1);
-                            if *fails >= 2 {
-                                token_retry_after
-                                    .insert(acc.uid.clone(), now + chrono::Duration::hours(24));
-                                let mut rt = worker_state.runtime.write();
-                                if let Some(t) = rt.data.tasks.iter_mut().find(|t| t.key == "token")
-                                {
-                                    if let Some(s) =
-                                        t.schedule_slots.iter_mut().find(|s| s.uid == acc.uid)
-                                    {
-                                        s.state = "failed".into();
-                                        s.reason = "自动续期返回空令牌，已停止自动重放".into();
-                                    }
-                                }
-                                rt.evaluate_task_windows(now);
-                                drop(rt);
-                                let _ = worker_state.persist_runtime();
-                            } else {
-                                token_retry_after
-                                    .insert(acc.uid.clone(), now + chrono::Duration::minutes(15));
-                            }
-                        }
-                        Err(e) => {
+                        Ok(None) => {}
+                        Err(err) => {
                             let permanent = matches!(
-                                e,
-                                wb_upstream::LiveClientError::Status {
-                                    status: 401 | 403,
-                                    ..
-                                }
+                                err,
+                                wb_api::state::RefreshTokenError::PermanentAuth(_)
                             );
-                            let recoverable =
-                                !permanent && wb_api::state::is_recoverable_task_error(&e);
+                            let recoverable = matches!(
+                                err,
+                                wb_api::state::RefreshTokenError::Transient(_)
+                            );
                             if recoverable {
                                 let fails = token_fail_counts.entry(acc.uid.clone()).or_insert(0);
                                 *fails = fails.saturating_add(1);

@@ -786,6 +786,8 @@ pub struct ManagedAccount {
     pub consecutive_fails: u32,
     #[serde(default)]
     pub session_dead_streak: u32,
+    #[serde(default)]
+    pub hard_cooldown: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_confirmed_credits: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -840,6 +842,7 @@ impl ManagedAccount {
             cooldown_until: None,
             consecutive_fails: 0,
             session_dead_streak: 0,
+            hard_cooldown: false,
             last_confirmed_credits: None,
             device_profile: None,
         }
@@ -1359,10 +1362,18 @@ impl SettingsRecord {
             refresh_hours: 12,
             daily_tasks: true,
             auto_assign_node: false,
-            max_body_mb: (app.max_body_bytes / (1024 * 1024)).max(1),
-            max_concurrent: app.max_concurrent.max(1),
+            max_body_mb: if app.max_body_bytes == 0 {
+                0
+            } else {
+                (app.max_body_bytes / (1024 * 1024)).max(1)
+            },
+            max_concurrent: app.max_concurrent,
             min_disk_free_gb: 1.0,
-            queue_timeout_sec: (app.queue_timeout_ms / 1000).max(1),
+            queue_timeout_sec: if app.queue_timeout_ms == 0 {
+                0
+            } else {
+                (app.queue_timeout_ms / 1000).max(5)
+            },
             sticky_session_hours: app.sticky_session_hours.min(24),
             concurrency_strategy: default_concurrency_strategy(),
             auto_failover_retries: 2,
@@ -2752,11 +2763,14 @@ impl ControlRuntime {
             {
                 acc.status = "healthy".into();
                 acc.cooldown_until = None;
+                acc.hard_cooldown = false;
                 acc.session_dead_streak = 0;
             } else if acc.status == "low_quota" && acc.cooldown_until.is_some_and(|u| now >= u) {
                 acc.cooldown_until = None;
+                acc.hard_cooldown = false;
             } else if acc.status == "healthy" && acc.cooldown_until.is_some() {
                 acc.cooldown_until = None;
+                acc.hard_cooldown = false;
             }
             if acc.source == "估算" {
                 acc.credits_estimated = true;
@@ -2787,8 +2801,8 @@ impl ControlRuntime {
             {
                 PoolRoutingStatus::Unbound
             } else if acc.cooldown_until.is_some_and(|u| now < u) {
-                // 402 低额硬冷却至次日 04:00 CST 使用 CoolHard（严禁兜底），其他软冷却使用 CoolSoft（仅全池耗尽时兜底）
-                if acc.status == "low_quota" {
+                // 402 低额硬冷却至次日 04:00 CST 使用 CoolHard（严禁兜底，不受 threshold==0 影响），其他软冷却使用 CoolSoft（仅全池耗尽时兜底）
+                if acc.hard_cooldown || acc.status == "low_quota" {
                     PoolRoutingStatus::CoolHard
                 } else {
                     PoolRoutingStatus::CoolSoft
@@ -2828,6 +2842,8 @@ impl ControlRuntime {
                 }
             };
             let credits = acc.credits.unwrap_or(0.0).round() as i64;
+            let in_active_cooldown = acc.cooldown_until.is_some_and(|u| now < u);
+            let is_free_tier = acc.credits_known && credits == 0 && !in_active_cooldown && !acc.hard_cooldown;
             let expiring_soon = acc
                 .packages
                 .iter()
@@ -2854,7 +2870,7 @@ impl ControlRuntime {
                     last_used: None,
                     used_seq: 0,
                     peak_ewma_ms: acc.latency_ms.unwrap_or(1500) as f64,
-                    free_tier: acc.credits_known && credits == 0,
+                    free_tier: is_free_tier,
                     credits_expiring_soon: expiring_soon,
                     hourly_24h: hourly,
                     today_bonus: acc.today_bonus.round() as i64,
@@ -2879,7 +2895,7 @@ impl ControlRuntime {
             entry.credits = credits;
             entry.low_balance_floor = low_balance && !acc.force_enabled;
             entry.credits_known = acc.credits_known;
-            entry.free_tier = acc.credits_known && credits == 0;
+            entry.free_tier = is_free_tier;
             entry.credits_expiring_soon = expiring_soon;
             entry.hourly_24h = hourly;
             entry.today_bonus = acc.today_bonus.round() as i64;
@@ -3697,6 +3713,88 @@ pub fn parse_task_kind(key: &str) -> Option<TaskKind> {
         "growth" => Some(TaskKind::Growth),
         "night" | "blackcat" => Some(TaskKind::Blackcat),
         _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RefreshTokenError {
+    /// 上游刷新接口返回 401/403（永久鉴权失效，可隔离）。
+    PermanentAuth(String),
+    /// 缺少 refresh_token 或 400 等不可重放错误（严禁反复重放）。
+    PermanentOther(String),
+    /// 临时网络/传输/5xx 错误（安全退避重试）。
+    Transient(String),
+}
+
+impl AppState {
+    pub async fn refresh_token_singleflight(
+        &self,
+        uid: &str,
+        failed_access_token: &str,
+        fallback_refresh_token: &str,
+        device_profile: Option<wb_domain::account::DeviceProfile>,
+        base: &str,
+        enterprise_id: Option<&str>,
+        is_global: bool,
+        proxy: Option<&str>,
+    ) -> Result<Option<wb_storage::Credential>, RefreshTokenError> {
+        let lock = {
+            let mut map = self.refresh_locks.lock();
+            if map.len() > 256 {
+                map.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            map.entry(uid.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+        if let Ok(Some(latest)) = self.creds.load(uid) {
+            if !latest.access_token.is_empty() && latest.access_token != failed_access_token {
+                return Ok(Some(latest));
+            }
+        }
+        let rt_tok = self
+            .creds
+            .load(uid)
+            .ok()
+            .flatten()
+            .and_then(|c| c.refresh_token)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_refresh_token.to_string());
+        if rt_tok.is_empty() {
+            return Err(RefreshTokenError::PermanentOther("缺少 refresh_token".into()));
+        }
+        match self
+            .upstream
+            .refresh_token_for(base, &rt_tok, uid, enterprise_id, is_global, proxy)
+            .await
+        {
+            Ok(tr) if !tr.access_token.is_empty() => {
+                let new_cred = wb_storage::Credential {
+                    uid: uid.to_string(),
+                    access_token: tr.access_token,
+                    refresh_token: if tr.refresh_token.is_empty() {
+                        Some(rt_tok)
+                    } else {
+                        Some(tr.refresh_token)
+                    },
+                    expires_at: tr.expires_at,
+                    device_profile,
+                };
+                let _ = self.creds.save(&new_cred);
+                Ok(Some(new_cred))
+            }
+            Ok(_) => Err(RefreshTokenError::Transient("刷新接口返回空 access_token".into())),
+            Err(wb_upstream::LiveClientError::Status { status, body })
+                if matches!(status, 401 | 403) =>
+            {
+                Err(RefreshTokenError::PermanentAuth(format!("HTTP {status}: {body}")))
+            }
+            Err(wb_upstream::LiveClientError::Status { status, body }) if status == 400 => {
+                Err(RefreshTokenError::PermanentOther(format!("HTTP {status}: {body}")))
+            }
+            Err(e) => Err(RefreshTokenError::Transient(e.to_string())),
+        }
     }
 }
 
@@ -5284,6 +5382,51 @@ mod state_tests {
         assert_eq!(pruned, 15);
         assert_eq!(rt.data.logs.len(), 21);
         assert!(rt.data.logs.iter().any(|e| e.id == "pin_guard"));
+    }
+
+    #[test]
+    fn settings_from_app_preserves_zero_unlimited_and_402_is_cool_hard() {
+        let mut app = AppConfig::default();
+        app.max_body_bytes = 0;
+        app.max_concurrent = 0;
+        app.queue_timeout_ms = 0;
+        let s = SettingsRecord::from_app(app, 1);
+        assert_eq!(s.max_body_mb, 0);
+        assert_eq!(s.max_concurrent, 0);
+        assert_eq!(s.queue_timeout_sec, 0);
+
+        let now = Utc::now();
+        let mut acc = ManagedAccount::new("u402".into(), "u402".into(), AccountRealm::CnPersonal, "cooldown");
+        acc.credits = Some(0.0);
+        acc.credits_known = true;
+        acc.status = "cooldown".into();
+        acc.hard_cooldown = true;
+        acc.cooldown_until = Some(now + chrono::Duration::hours(2));
+        let mut data = PersistedRuntime::default_with_config(AppConfig::default(), 27864);
+        data.settings.threshold = 0.0;
+        data.accounts = vec![acc];
+        let mut rt = ControlRuntime {
+            data,
+            pool: AccountPool::default(),
+            restrict_gate: RestrictGate::new(),
+            waf_gate: WafIpGate::default(),
+            starved_rescue: StarvedRescue::default(),
+            refresh_queue: RefreshQueue::default(),
+            daily_plan: None,
+            deletion_plans: HashMap::new(),
+            oauth_sessions: HashMap::new(),
+            host_history: HostHistory::default(),
+            recent_req_timestamps: VecDeque::new(),
+            last_cst_day: cst_date(now),
+            active_streams: 0,
+            routes: LiveRoutes::default(),
+            log_seq: 1,
+            local_node_proxies: HashMap::new(),
+        };
+        rt.sync_account_pool();
+        let p = rt.pool.accounts.get("u402").unwrap();
+        assert_eq!(p.routing, PoolRoutingStatus::CoolHard);
+        assert!(!p.free_tier);
     }
 
     #[test]

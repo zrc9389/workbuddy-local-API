@@ -1179,33 +1179,35 @@ pub fn import_vps_snapshot(
                     .pointer("/panel/subscription_refresh_hours")
                     .and_then(Value::as_u64)
                 {
-                    s.refresh_hours = v.clamp(1, 168) as u32;
+                    s.refresh_hours = v.clamp(1, 8760) as u32;
                 }
                 if let Some(v) = cfg
                     .pointer("/resources/max_body_mb")
                     .and_then(Value::as_u64)
                 {
-                    s.max_body_mb = v.clamp(1, 1024);
+                    s.max_body_mb = if v == 0 { 0 } else { v.clamp(1, 1024) };
                     s.app.max_body_bytes = s.max_body_mb.saturating_mul(1024 * 1024);
                 }
                 if let Some(v) = cfg
                     .pointer("/resources/max_concurrent")
                     .and_then(Value::as_u64)
                 {
-                    s.max_concurrent = v.clamp(1, 10_000) as u32;
+                    s.max_concurrent = if v == 0 { 0 } else { v.clamp(1, 512) as u32 };
                     s.app.max_concurrent = s.max_concurrent;
                 }
                 if let Some(v) = cfg
                     .pointer("/resources/min_disk_free_gb")
-                    .and_then(Value::as_u64)
+                    .and_then(Value::as_f64)
                 {
-                    s.min_disk_free_gb = v.clamp(1, 100_000) as f64;
+                    if v.is_finite() {
+                        s.min_disk_free_gb = v.clamp(0.5, 512.0);
+                    }
                 }
                 if let Some(v) = cfg
                     .pointer("/resources/queue_timeout_sec")
                     .and_then(Value::as_u64)
                 {
-                    s.queue_timeout_sec = v.clamp(5, 3600);
+                    s.queue_timeout_sec = if v == 0 { 0 } else { v.clamp(5, 3600) };
                     s.app.queue_timeout_ms = s.queue_timeout_sec.saturating_mul(1000);
                 }
                 if let Some(v) = cfg
@@ -1270,6 +1272,20 @@ pub fn import_vps_snapshot(
         }
     }
 
+    let (hot_mc, hot_disk_bytes) = {
+        let rt = state.runtime.read();
+        let s = &rt.data.settings;
+        (
+            s.max_concurrent,
+            (s.min_disk_free_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0).round() as u64,
+        )
+    };
+    state.sysmon.set_min_disk_free_bytes(hot_disk_bytes);
+    *state.gateway_sem.write() = if hot_mc == 0 {
+        None
+    } else {
+        Some(std::sync::Arc::new(tokio::sync::Semaphore::new(hot_mc as usize)))
+    };
     state.persist_runtime()?;
     Ok(report)
 }
@@ -1336,7 +1352,7 @@ mod tests {
 
         fs::write(
             etc.join("config.json"),
-            r#"{"pool":{"credit_floor":150},"resources":{"max_body_mb":32,"max_concurrent":8}}"#,
+            r#"{"pool":{"credit_floor":150},"resources":{"max_body_mb":0,"max_concurrent":0,"min_disk_free_gb":0.5,"queue_timeout_sec":0}}"#,
         )
         .unwrap();
         fs::write(
@@ -1389,6 +1405,14 @@ mod tests {
             state.runtime.read().data.accounts[0].node_name,
             "香港节点01"
         );
+        {
+            let rt = state.runtime.read();
+            assert_eq!(rt.data.settings.max_body_mb, 0);
+            assert_eq!(rt.data.settings.max_concurrent, 0);
+            assert_eq!(rt.data.settings.queue_timeout_sec, 0);
+            assert!((rt.data.settings.min_disk_free_gb - 0.5).abs() < f64::EPSILON);
+        }
+        assert!(state.gateway_sem.read().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

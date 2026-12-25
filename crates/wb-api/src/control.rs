@@ -900,7 +900,7 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .collect();
     let available_accounts = accounts
         .iter()
-        .filter(|a| a.status == "healthy" || a.force_enabled)
+        .filter(|a| !a.disabled && (a.status == "healthy" || (a.force_enabled && a.status == "low_quota")))
         .count();
     let credits: f64 = accounts.iter().filter_map(|a| a.credits).sum();
     let credits_estimated = accounts
@@ -2393,11 +2393,22 @@ async fn oauth_poll(
         return json_err(StatusCode::NOT_FOUND, "OAuth 会话已过期，请重新发起登录");
     }
     if sess.status == "done" {
+        let completed_name = sess.completed_uid.as_deref().and_then(|uid| {
+            state
+                .runtime
+                .read()
+                .data
+                .accounts
+                .iter()
+                .find(|a| a.uid == uid)
+                .map(|a| a.name.clone())
+        });
         return Json(json!({
             "id": sess.id,
             "done": true,
             "status": "done",
             "uid": sess.completed_uid,
+            "name": completed_name,
             "realm": sess.realm,
         }))
         .into_response();
@@ -5061,7 +5072,7 @@ async fn update_settings(
         state.sysmon.set_min_disk_free_bytes(bytes);
     }
     let now_upd = Utc::now();
-    let free_now = state.sysmon.sample(now_upd.timestamp()).disk_free_bytes;
+    let free_now = state.sysmon.disk_free_bytes();
     let pruned_logs = {
         let mut rt = state.runtime.write();
         rt.sort_logs(now_upd);
@@ -5329,6 +5340,7 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
             "badge": "开发中",
             "tone": "s5",
             "items": [
+                ["修复", "r13 全量前后端一致性对齐与无抖动重构：「路由与自愈策略」改为 Grid 叠层 + 分段标签（0px 抖动，移除并发策略小字）；∞ 滑块改用独立哨兵值杜绝把后端大上限抹成 0；修复改密输错原密码触发 401 退登、出口抽屉误判未绑定账号与 GLOBAL 域、设置页 2s 轮询未刷新 DOM、导入丢失 domain/enterprise_id、移动端设置未递增 settings.revision、后台与网关令牌并发刷新竞态、402 硬冷却退化为 CoolSoft 及热路径磁盘检查重复扫描 /proc。"],
                 ["优化", "r12 「路由与自愈策略」卡片新增翻页（第 2 页为「并发策略」双卡对比：均衡优先 / 缓存优先，说明精简直观）；修复请求体上限/最大并发流/排队超时拉至 ∞ 未保存为后端 0（无限）的错位；将全局并发信号量排队提前到大请求落盘之前，避免排队请求堆积临时磁盘；修正排队超时提示说明。"],
                 ["优化", "r11 调整磁盘最低预留门禁为仅拦截超过 256 KB 的大请求落盘（小请求全程走内存不受影响）；新增「并发策略」紧凑分段切换（均衡优先默认 / 缓存优先）；取消登录页倒数第二格缓冲冷却；模型默认思考档位改为低饱和柔白标记；出口延迟采样补全日期并重做绑定关系选择面板；加固 max 兜底在仅支持 high 或 none 时的安全回退。"],
                 ["安全加固", "全面封堵安全隐患：SPAKE2 配对窗口新增不可重置尝试上限防 PIN 爆破；插件宿主禁止 data/ 入口绕过指纹并隔离公网/动作响应 CSP 与 Content-Type 防同源 XSS；代理内核增加 DNS Rebinding / SSRF 解析后 IP 校验；Clash YAML 增加嵌套深度上限防栈溢出；移除失败日志中的系统提示词前缀并补齐诊断 Token 全量脱敏。"],
