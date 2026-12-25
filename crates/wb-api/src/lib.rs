@@ -88,6 +88,9 @@ mod integration_tests {
             running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
             update_apply_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             persist_lock: parking_lot::Mutex::new(()),
+            sticky_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sticky_flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hot_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             plugins: std::sync::Arc::new(plugins::PluginSupervisor::new()),
             temp_proxies: std::sync::Arc::new(temp_proxy::TempProxyManager::new()),
         });
@@ -657,6 +660,9 @@ mod integration_tests {
             running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
             update_apply_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             persist_lock: parking_lot::Mutex::new(()),
+            sticky_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sticky_flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hot_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             plugins: std::sync::Arc::new(plugins::PluginSupervisor::new()),
             temp_proxies: std::sync::Arc::new(temp_proxy::TempProxyManager::new()),
         });
@@ -1556,6 +1562,9 @@ mod integration_tests {
             running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
             update_apply_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             persist_lock: parking_lot::Mutex::new(()),
+            sticky_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sticky_flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hot_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             plugins: std::sync::Arc::new(plugins::PluginSupervisor::new()),
             temp_proxies: std::sync::Arc::new(temp_proxy::TempProxyManager::new()),
         });

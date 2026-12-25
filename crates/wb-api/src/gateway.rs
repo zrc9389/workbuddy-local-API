@@ -214,14 +214,28 @@ impl SpoolFileGuard {
 
 impl Drop for SpoolFileGuard {
     fn drop(&mut self) {
-        if let (Some(id), Some(sp)) = (self.spool_id.take(), self.spool.take()) {
-            if self.dispatched.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = sp.mark_complete(id);
-            }
-            let _ = sp.remove(id);
+        let spool_id = self.spool_id.take();
+        let spool = self.spool.take();
+        let dispatched = self.dispatched.load(std::sync::atomic::Ordering::SeqCst);
+        let path = self.path.take();
+        if spool_id.is_none() && path.is_none() {
+            return;
         }
-        if let Some(p) = self.path.take() {
-            let _ = std::fs::remove_file(p);
+        let cleanup = move || {
+            if let (Some(id), Some(sp)) = (spool_id, spool) {
+                if dispatched {
+                    let _ = sp.mark_complete(id);
+                }
+                let _ = sp.remove(id);
+            }
+            if let Some(p) = path {
+                let _ = std::fs::remove_file(p);
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(cleanup);
+        } else {
+            cleanup();
         }
     }
 }
@@ -596,16 +610,25 @@ async fn handle_inference(
     if protocol == GatewayProtocol::Responses {
         let mut request = match ingested.parsed_json.take() {
             Some(v) => v,
-            None => match load_ingested_json(&ingested).await {
-                Ok(v) => v,
-                Err(_) => {
-                    return error_resp(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "spool_read_failed",
-                        "读取请求失败",
-                    );
+            None => {
+                let prep_permit = if ingested.total_bytes >= INLINE_BODY_LIMIT as u64 {
+                    state.large_prep_sem.acquire().await.ok()
+                } else {
+                    None
+                };
+                let loaded = load_ingested_json(&ingested).await;
+                drop(prep_permit);
+                match loaded {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return error_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "spool_read_failed",
+                            "读取请求失败",
+                        );
+                    }
                 }
-            },
+            }
         };
         store_response = request
             .get("store")
@@ -755,7 +778,7 @@ async fn handle_inference(
         thinking_caps.force_strip_thinking = true;
     }
     // Choose account via AccountPool (Water-Filling + 3-tier observed cost + conditional exploration + 6004 exemption + credit floor + persistent sticky).
-    let (selected, active_count, sticky_dirty, sticky_hit) = {
+    let (mut selected, active_count, sticky_dirty, sticky_hit) = {
         let mut rt = state.runtime.write();
         rt.active_streams += 1;
         let active = rt.active_streams;
@@ -797,7 +820,7 @@ async fn handle_inference(
         (acc, active, sticky_dirty, sticky_hit)
     };
     if sticky_dirty {
-        let _ = state.persist_sticky();
+        state.schedule_persist_sticky();
     }
     if let (Some(trace), Some(acc)) = (observation.as_ref(), selected.as_ref()) {
         trace.set_selection(Some(&acc.uid), acc.node_id.as_deref(), sticky_hit);
@@ -816,9 +839,14 @@ async fn handle_inference(
         route: RouteTracker::new(&req_id),
     };
 
+    let mut failover_from: Option<String> = None;
+    let mut initial_tried_uids: HashSet<String> = HashSet::new();
+
     // Acquire per-egress-key anti-concurrency guard when an account is bound to an exit node.
-    if let Some(ref acc) = selected {
-        let key = guard.resolve_egress(acc);
+    // On first-hop egress queue timeout, immediately try failing over to another healthy account on a distinct exit node.
+    if let Some(acc) = selected.clone() {
+        initial_tried_uids.insert(acc.uid.clone());
+        let key = guard.resolve_egress(&acc);
         let q_started = Instant::now();
         match state.egress_guard.acquire_for(&key, &acc.uid).await {
             Ok(p) => {
@@ -826,17 +854,53 @@ async fn handle_inference(
                 guard._egress_permit = Some(p);
             }
             Err(_) => {
-                drop(guard);
-                return error_resp(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "egress_guard_timeout",
-                    "同一出口节点并发排队超时",
-                );
+                if let Some(next_acc) = try_switch_failover(
+                    &state,
+                    &mut guard,
+                    &mut initial_tried_uids,
+                    is_global_model,
+                    realm_key,
+                    &canon_model_key,
+                    Utc::now(),
+                )
+                .await
+                {
+                    guard.route.queue_ms = q_started.elapsed().as_millis() as u64;
+                    failover_from = Some(acc.name.clone());
+                    {
+                        let mut rt = state.runtime.write();
+                        let prefix = format!("出口排队超时切换 · {}", acc.name);
+                        rt.push_log_throttled(
+                            "网关",
+                            format!("{prefix} → {} · {canon_model_key}", next_acc.name),
+                            "告警",
+                            "s2",
+                            "首跳出口节点排队超时，已自动切换至备用健康账号。",
+                            vec![
+                                ("原账号".into(), acc.name.clone()),
+                                ("目标账号".into(), next_acc.name.clone()),
+                                ("模型".into(), canon_model_key.clone()),
+                            ],
+                            &prefix,
+                            60,
+                            Utc::now(),
+                        );
+                    }
+                    if let Some(trace) = observation.as_ref() {
+                        trace.set_selection(Some(&next_acc.uid), next_acc.node_id.as_deref(), false);
+                    }
+                    selected = Some(next_acc);
+                } else {
+                    drop(guard);
+                    return error_resp(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "egress_guard_timeout",
+                        "同一出口节点并发排队超时",
+                    );
+                }
             }
         }
     }
-
-    let mut failover_from: Option<String> = None;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
@@ -872,7 +936,8 @@ async fn handle_inference(
         let auto_repair_ctx = true;
         let mut first_parsed = ingested.parsed_json.take();
         let mut active_acc = first_acc;
-        let mut tried_uids: HashSet<String> = HashSet::from([active_acc.uid.clone()]);
+        let mut tried_uids: HashSet<String> = initial_tried_uids;
+        tried_uids.insert(active_acc.uid.clone());
         let mut last_err: Option<(Option<u16>, String)> = None;
         let mut ready_stream: Option<(
             crate::state::ManagedAccount,
@@ -1226,6 +1291,20 @@ async fn handle_inference(
                                 }
                                 Ok(None) => {}
                             }
+                        } else if let Ok(Some(fresh)) = state.creds.load_fresh(&active_acc.uid) {
+                            if !fresh.access_token.is_empty()
+                                && fresh.access_token != cred.access_token
+                            {
+                                refreshed_on_401 = true;
+                                emit_routing_release(
+                                    &mut guard,
+                                    protocol,
+                                    &canon_model_key,
+                                    &active_acc,
+                                    false,
+                                );
+                                continue;
+                            }
                         }
                     }
                     let err_now = Utc::now();
@@ -1431,7 +1510,7 @@ async fn handle_inference(
                     .write()
                     .pool
                     .bind_sticky(sess, acc.uid.clone(), Utc::now());
-                let _ = state.persist_sticky();
+                state.schedule_persist_sticky();
             }
         }
         if let Some(trace) = observation.as_ref() {
@@ -1453,6 +1532,12 @@ async fn handle_inference(
         ingested.parsed_json = None;
         let total_bytes = ingested.total_bytes;
         drop(ingested);
+        let responses_base_msgs_bg = if store_response {
+            responses_base_msgs.take()
+        } else {
+            drop(responses_base_msgs.take());
+            None
+        };
 
         tokio::spawn(async move {
             let mut encoder = SseStreamEncoder::new(protocol, req_id, model_bg.clone());
@@ -1575,7 +1660,7 @@ async fn handle_inference(
                     .and_then(|_| guarded.complete())
                 {
                     mid_stream_err = Some((Some(502), e.to_string()));
-                } else if let Some(messages) = responses_base_msgs.filter(|_| store_response) {
+                } else if let Some(messages) = responses_base_msgs_bg {
                     if !save_response_history(
                         state_bg.clone(),
                         req_id_bg,
@@ -1765,7 +1850,8 @@ async fn handle_inference(
         let auto_repair_ctx = true;
         let mut first_parsed = ingested.parsed_json.take();
         let mut active_acc = first_acc.clone();
-        let mut tried_uids: HashSet<String> = HashSet::from([active_acc.uid.clone()]);
+        let mut tried_uids: HashSet<String> = initial_tried_uids;
+        tried_uids.insert(active_acc.uid.clone());
         let mut final_events: Option<Vec<CanonicalEvent>> = None;
         let mut last_err: Option<(Option<u16>, String)> = None;
         let conv_seed = session_hint.as_deref().unwrap_or(&req_id);
@@ -2174,6 +2260,20 @@ async fn handle_inference(
                                 }
                                 Ok(None) => {}
                             }
+                        } else if let Ok(Some(fresh)) = state.creds.load_fresh(&active_acc.uid) {
+                            if !fresh.access_token.is_empty()
+                                && fresh.access_token != cred.access_token
+                            {
+                                refreshed_on_401 = true;
+                                emit_routing_release(
+                                    &mut guard,
+                                    protocol,
+                                    &canon_model_key,
+                                    &active_acc,
+                                    false,
+                                );
+                                continue;
+                            }
                         }
                     }
                     let err_now = Utc::now();
@@ -2307,8 +2407,13 @@ async fn handle_inference(
                             active_acc.uid.clone(),
                             Utc::now(),
                         );
-                        let _ = state.persist_sticky();
+                        state.schedule_persist_sticky();
                     }
+                }
+                ingested.inline_body = None;
+                ingested.parsed_json = None;
+                if !store_response {
+                    responses_base_msgs = None;
                 }
                 (
                     active_acc.uid,
@@ -2793,6 +2898,7 @@ fn record_gateway_success(
     credit_opt: Option<f64>,
 ) -> RoutingEvent {
     let mut rt = state.runtime.write();
+    rt.mark_hot_dirty();
     let cst_now = now + chrono::Duration::hours(8);
     let cst_hour = (cst_now.hour() as usize) % 24;
     let slot_key = format!("h:{}", cst_now.format("%Y-%m-%dT%H"));
@@ -3095,6 +3201,7 @@ fn finalize_routing_result(
     ev.duration_ms = Some(total_dur);
     ev.phase = "result".into();
     let mut rt = guard.state.runtime.write();
+    rt.mark_hot_dirty();
     rt.routes.sequence += 1;
     ev.trace.sequence = rt.routes.sequence;
     rt.routes.active.remove(&ev.trace.request_id);
@@ -4736,6 +4843,7 @@ fn record_gateway_failure_with_opts(
     penalize_account: bool,
 ) {
     let mut rt = state.runtime.write();
+    rt.mark_hot_dirty();
     rt.data.requests_24h = rt.data.requests_24h.saturating_add(1);
     let cst_now = now + chrono::Duration::hours(8);
     let slot_key = format!("h:{}", cst_now.format("%Y-%m-%dT%H"));
@@ -8005,6 +8113,132 @@ mod protocol_regression {
         assert_eq!(ev1.phase, "dispatch");
         assert_eq!(ev2.phase, "release");
         assert!(ev2.trace.sequence > ev1.trace.sequence);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn first_hop_egress_guard_timeout_fails_over_to_healthy_secondary() {
+        let dir = std::env::temp_dir().join(format!("wb-firsthop-fo-{}", Uuid::new_v4()));
+        let base = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        let short_guard = std::sync::Arc::new(wb_egress::EgressGuard::new(wb_egress::GuardConfig {
+            same_uid_jitter_min: std::time::Duration::ZERO,
+            same_uid_jitter_extra_max: std::time::Duration::ZERO,
+            min_switch_gap: std::time::Duration::from_millis(50),
+            acquire_timeout: std::time::Duration::from_millis(80),
+        }));
+        let state = std::sync::Arc::new(AppState {
+            data_dir: base.data_dir.clone(),
+            web_dir: base.web_dir.clone(),
+            started_at: base.started_at,
+            store: base.store.clone(),
+            creds: base.creds.clone(),
+            egress: base.egress.clone(),
+            egress_guard: short_guard.clone(),
+            spool: base.spool.clone(),
+            auth: base.auth.clone(),
+            pairing: base.pairing.clone(),
+            sysmon: base.sysmon.clone(),
+            mobile_tls: base.mobile_tls.clone(),
+            runtime: base.runtime.clone(),
+            routing_tx: base.routing_tx.clone(),
+            mobile_revoke_tx: base.mobile_revoke_tx.clone(),
+            gateway_sem: parking_lot::RwLock::new(base.gateway_sem.read().clone()),
+            large_prep_sem: base.large_prep_sem.clone(),
+            auth_sem: base.auth_sem.clone(),
+            upstream: base.upstream.clone(),
+            no_auto_upstream: base.no_auto_upstream.clone(),
+            panel_upstream_calls: std::sync::atomic::AtomicU64::new(0),
+            local_gateway_echo: true,
+            binary_sha256: base.binary_sha256.clone(),
+            restart_requested: base.restart_requested.clone(),
+            shutdown_notify: base.shutdown_notify.clone(),
+            verified_update: base.verified_update.clone(),
+            egress_probe: base.egress_probe.clone(),
+            conversations: base.conversations.clone(),
+            harness_steps: base.harness_steps.clone(),
+            thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            update_apply_lock: base.update_apply_lock.clone(),
+            persist_lock: parking_lot::Mutex::new(()),
+            sticky_dirty: base.sticky_dirty.clone(),
+            sticky_flushing: base.sticky_flushing.clone(),
+            hot_dirty: base.hot_dirty.clone(),
+            plugins: base.plugins.clone(),
+            temp_proxies: base.temp_proxies.clone(),
+        });
+        {
+            let mut rt = state.runtime.write();
+            let mut a1 = crate::state::ManagedAccount::new(
+                "u_busy".into(),
+                "BusyAcc".into(),
+                wb_domain::account::AccountRealm::CnPersonal,
+                "healthy",
+            );
+            a1.proxy_url = Some("http://127.0.0.1:18001".into());
+            a1.node_id = Some("n1".into());
+            a1.node_name = "Node1".into();
+            let mut a2 = crate::state::ManagedAccount::new(
+                "u_free".into(),
+                "FreeAcc".into(),
+                wb_domain::account::AccountRealm::CnPersonal,
+                "healthy",
+            );
+            a2.proxy_url = Some("http://127.0.0.1:18002".into());
+            a2.node_id = Some("n2".into());
+            a2.node_name = "Node2".into();
+            rt.data.accounts = vec![a1, a2];
+            rt.sync_account_pool();
+            rt.pool.sticky.insert(
+                "sess-fo".into(),
+                ("u_busy".into(), Utc::now()),
+            );
+        }
+        // Hold u_busy's egress key under a different UID so acquiring u_busy times out.
+        let busy_acc = state.runtime.read().data.accounts[0].clone();
+        let mut temp_guard = ActiveStreamGuard {
+            state: state.clone(),
+            uid: None,
+            total_bytes: 0,
+            _permit: None,
+            _egress_permit: None,
+            resolved_proxy: None,
+            route: RouteTracker::new("holder"),
+        };
+        let busy_key = temp_guard.resolve_egress(&busy_acc);
+        let _holder = short_guard
+            .acquire_for(&busy_key, "other-uid-holding-exit")
+            .await
+            .unwrap();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("x-session-id", "sess-fo")
+            .body(axum::body::Body::from(
+                r#"{"model":"glm-5.4","messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let resp = handle_chat_completions(axum::extract::State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rt = state.runtime.read();
+        assert!(rt
+            .data
+            .logs
+            .iter()
+            .any(|l| l.msg.contains("出口排队超时切换") && l.msg.contains("FreeAcc")));
+        drop(rt);
+        drop(_holder);
+        drop(temp_guard);
+        drop(state);
+        drop(base);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

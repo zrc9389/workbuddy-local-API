@@ -2,11 +2,12 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -36,8 +37,7 @@ pub trait Repository: Send + Sync {
 }
 
 struct WriteJob {
-    key: String,
-    value: Option<Vec<u8>>,
+    ops: Vec<(String, Option<Vec<u8>>)>,
     reply: mpsc::Sender<Result<u64>>,
 }
 pub struct SqliteWalStore {
@@ -121,15 +121,17 @@ impl SqliteWalStore {
                                 [],
                                 |r| r.get(0),
                             )?;
-                            match job.value {
-                                Some(v) => {
-                                    conn.execute(
-                                        "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                                        params![job.key, v],
-                                    )?;
-                                }
-                                None => {
-                                    conn.execute("DELETE FROM kv WHERE key=?1", params![job.key])?;
+                            for (key, value) in job.ops {
+                                match value {
+                                    Some(v) => {
+                                        conn.execute(
+                                            "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                            params![key, v],
+                                        )?;
+                                    }
+                                    None => {
+                                        conn.execute("DELETE FROM kv WHERE key=?1", params![key])?;
+                                    }
                                 }
                             }
                             conn.execute(
@@ -269,13 +271,17 @@ impl SqliteWalStore {
     }
     /// 已序列化的大快照直接移交写线程，避免排队时复制整个 BLOB。
     pub fn put_owned(&self, key: &str, value: Vec<u8>) -> Result<u64> {
+        self.put_batch_owned(vec![(key.into(), value)])
+    }
+    /// 原子批量写入多个 KV 键（单一 SQLite 事务、仅递增一次 revision）。
+    pub fn put_batch_owned(&self, items: Vec<(String, Vec<u8>)>) -> Result<u64> {
+        if items.is_empty() {
+            return Ok(self.revision.load(Ordering::SeqCst));
+        }
+        let ops = items.into_iter().map(|(k, v)| (k, Some(v))).collect();
         let (tx, rx) = mpsc::channel();
         self.writer
-            .send(WriteJob {
-                key: key.into(),
-                value: Some(value),
-                reply: tx,
-            })
+            .send(WriteJob { ops, reply: tx })
             .map_err(|_| StorageError::WriterStopped)?;
         let rev = rx.recv().map_err(|_| StorageError::WriterStopped)??;
         self.revision.fetch_max(rev, Ordering::SeqCst);
@@ -494,8 +500,7 @@ impl Repository for SqliteWalStore {
         let (tx, rx) = mpsc::channel();
         self.writer
             .send(WriteJob {
-                key: key.into(),
-                value: None,
+                ops: vec![(key.into(), None)],
                 reply: tx,
             })
             .map_err(|_| StorageError::WriterStopped)?;
@@ -535,6 +540,7 @@ impl Credential {
 pub struct CredentialFileStore {
     root: PathBuf,
     io_lock: Mutex<()>,
+    cache: RwLock<HashMap<String, Credential>>,
 }
 impl CredentialFileStore {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
@@ -553,7 +559,14 @@ impl CredentialFileStore {
         Ok(Self {
             root,
             io_lock: Mutex::new(()),
+            cache: RwLock::new(HashMap::new()),
         })
+    }
+    pub fn invalidate(&self, uid: &str) {
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(uid);
     }
     fn checked_path(&self, uid: &str) -> Result<PathBuf> {
         wb_domain::account::validate_uid(uid).map_err(|_| StorageError::InvalidCredential)?;
@@ -620,18 +633,66 @@ impl CredentialFileStore {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(c.uid.clone(), c.clone());
         Ok(())
     }
     pub fn load(&self, uid: &str) -> Result<Option<Credential>> {
+        let _ = self.checked_path(uid)?;
+        if let Some(cached) = self
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uid)
+            .cloned()
+        {
+            return Ok(Some(cached));
+        }
+        self.load_fresh(uid)
+    }
+    pub fn load_fresh(&self, uid: &str) -> Result<Option<Credential>> {
         let p = self.checked_path(uid)?;
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !p.exists() {
+            self.cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uid);
             return Ok(None);
         };
-        let c: Credential = serde_json::from_slice(&fs::read(p)?)?;
+        let bytes = match fs::read(p) {
+            Ok(b) => b,
+            Err(e) => {
+                self.cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(uid);
+                return Err(e.into());
+            }
+        };
+        let c: Credential = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                self.cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(uid);
+                return Err(e.into());
+            }
+        };
         if !c.validate() {
+            self.cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uid);
             return Err(StorageError::InvalidCredential);
         }
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uid.to_string(), c.clone());
         Ok(Some(c))
     }
     pub fn quarantine(&self, uid: &str, deleted_at: DateTime<Utc>) -> Result<()> {
@@ -662,6 +723,10 @@ impl CredentialFileStore {
                 }
             }
         }
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(uid);
         Ok(())
     }
     pub fn prune_quarantine(&self, now: DateTime<Utc>) -> Result<usize> {
@@ -1052,6 +1117,70 @@ mod tests {
         assert_eq!(reopened.revision().unwrap(), 11);
         assert_eq!(reopened.put("other/k2", b"y").unwrap(), 12);
         drop(reopened);
+        let _ = fs::remove_file(&db);
+        for suffix in ["db-wal", "db-shm"] {
+            let _ = fs::remove_file(db.with_extension(suffix));
+        }
+    }
+
+    #[test]
+    fn credential_store_write_through_cache_and_invalidation() {
+        let root = temp("cred-cache");
+        let c = CredentialFileStore::new(&root).unwrap();
+        let cred = Credential {
+            uid: "u_cache".into(),
+            access_token: "tok_v1".into(),
+            refresh_token: Some("rt_1".into()),
+            expires_at: None,
+            device_profile: None,
+        };
+        c.save(&cred).unwrap();
+        assert_eq!(c.load("u_cache").unwrap().unwrap().access_token, "tok_v1");
+
+        // External manual edit on disk: cached load still returns tok_v1 until load_fresh/invalidate.
+        let disk_path = root.join("auths/workbuddy-u_cache.json");
+        let mut ext = cred.clone();
+        ext.access_token = "tok_v2".into();
+        fs::write(&disk_path, serde_json::to_vec(&ext).unwrap()).unwrap();
+        assert_eq!(c.load("u_cache").unwrap().unwrap().access_token, "tok_v1");
+        assert_eq!(
+            c.load_fresh("u_cache").unwrap().unwrap().access_token,
+            "tok_v2"
+        );
+        assert_eq!(c.load("u_cache").unwrap().unwrap().access_token, "tok_v2");
+
+        ext.access_token = "tok_v3".into();
+        fs::write(&disk_path, serde_json::to_vec(&ext).unwrap()).unwrap();
+        c.invalidate("u_cache");
+        assert_eq!(c.load("u_cache").unwrap().unwrap().access_token, "tok_v3");
+
+        c.quarantine("u_cache", Utc::now()).unwrap();
+        assert!(c.load("u_cache").unwrap().is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn wal_put_batch_owned_is_atomic_single_revision() {
+        let db = temp("batch-owned");
+        let store = SqliteWalStore::open(&db).unwrap();
+        let rev0 = store.revision().unwrap();
+        let rev1 = store
+            .put_batch_owned(vec![
+                ("control/cold".into(), b"{\"a\":1}".to_vec()),
+                ("control/hot".into(), b"{\"b\":2}".to_vec()),
+            ])
+            .unwrap();
+        assert_eq!(rev1, rev0 + 1);
+        assert_eq!(store.revision().unwrap(), rev0 + 1);
+        assert_eq!(
+            store.get("control/cold").unwrap(),
+            Some(b"{\"a\":1}".to_vec())
+        );
+        assert_eq!(
+            store.get("control/hot").unwrap(),
+            Some(b"{\"b\":2}".to_vec())
+        );
+        drop(store);
         let _ = fs::remove_file(&db);
         for suffix in ["db-wal", "db-shm"] {
             let _ = fs::remove_file(db.with_extension(suffix));

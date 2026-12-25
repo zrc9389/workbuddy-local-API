@@ -52,6 +52,7 @@ struct GuardState {
     owner: Option<String>,
     active_count: usize,
     last_release: Option<Instant>,
+    next_dispatch_at: Option<Instant>,
     waiters: VecDeque<Waiter>,
 }
 
@@ -203,7 +204,25 @@ impl EgressGuard {
             let max = max_extra_micros.min(u64::MAX as u128) as u64;
             Duration::from_micros(rand::rng().random_range(0..=max))
         };
-        tokio::time::sleep(min.saturating_add(extra)).await;
+        let gap = min.saturating_add(extra);
+        let wait = {
+            let mut state = inner.state.lock();
+            let now = Instant::now();
+            match state.next_dispatch_at {
+                Some(next_at) if next_at > now => {
+                    let wait = next_at.saturating_duration_since(now);
+                    state.next_dispatch_at = Some(next_at + gap);
+                    wait
+                }
+                _ => {
+                    state.next_dispatch_at = Some(now + gap);
+                    Duration::ZERO
+                }
+            }
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
         Ok(permit)
     }
 

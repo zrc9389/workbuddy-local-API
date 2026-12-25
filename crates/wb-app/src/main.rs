@@ -430,6 +430,26 @@ async fn async_main() -> ExitCode {
         }
     });
 
+    // Dedicated 20-second dirty-flag hot state flusher (logs/metrics/usage/account stats/TTFT)
+    let hot_state = state.clone();
+    let hot_flush_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(20));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if !hot_state.hot_dirty.load(Ordering::Acquire) {
+                continue;
+            }
+            let st = hot_state.clone();
+            match tokio::task::spawn_blocking(move || st.persist_hot()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!(error = %e, "hot runtime flush error"),
+                Err(e) => warn!(error = %e, "hot runtime flush join error"),
+            }
+        }
+    });
+
     // 停机/重启恢复：补排逾期槽位（按容量预算随机抽签并保留 05:00 执行窗），不破坏已完成进度
     if !cli.no_auto_upstream {
         let now_boot = Utc::now();
@@ -1530,6 +1550,7 @@ async fn async_main() -> ExitCode {
     state.shutdown_notify.notify_waiters();
     retention_task.abort();
     telemetry_task.abort();
+    hot_flush_task.abort();
     refresh_queue_task.abort();
     refresh_worker_task.abort();
     if let Some(h) = mobile_handle {
@@ -1540,6 +1561,9 @@ async fn async_main() -> ExitCode {
     }
     state.plugins.stop_all();
     state.temp_proxies.revoke_all();
+    if state.sticky_dirty.load(Ordering::Acquire) {
+        let _ = state.persist_sticky();
+    }
     let _ = state.persist_runtime();
     info!("WorkBuddy V4.0.0-beta.5 graceful shutdown complete");
 

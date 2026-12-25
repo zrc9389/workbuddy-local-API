@@ -50,6 +50,7 @@ use crate::{
 pub const DELETION_JOURNAL_KV_KEY: &str = "deletion_journal/pending";
 
 pub const RUNTIME_KV_KEY: &str = "control/runtime_v4";
+pub const RUNTIME_HOT_KV_KEY: &str = "control/runtime_hot_v4";
 pub const POOL_STICKY_KV_KEY: &str = "pool/sticky_v4";
 pub const MOBILE_DEVICES_KV_KEY: &str = "mobile/devices_v4";
 
@@ -1566,15 +1567,20 @@ pub struct PersistedRuntime {
     pub models: Vec<ManagedModel>,
     pub models_refreshed_at: Option<DateTime<Utc>>,
     pub models_refresh_available_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub logs: VecDeque<LogEntry>,
     pub settings: SettingsRecord,
     pub preferences: serde_json::Value,
     pub preferences_revision: u64,
     pub pairing_config: PairingConfig,
     pub deleted_blacklist: HashSet<String>,
+    #[serde(default)]
     pub requests_24h: u64,
+    #[serde(default)]
     pub success_24h: u64,
+    #[serde(default)]
     pub input_tokens_24h: u64,
+    #[serde(default)]
     pub cached_tokens_24h: u64,
     #[serde(default)]
     pub hourly_requests_24h: Vec<u64>,
@@ -1602,6 +1608,216 @@ pub struct PersistedRuntime {
     pub plugins_revision: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_records: BTreeMap<String, crate::plugins::PluginTrustRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountHotStats {
+    pub status: String,
+    #[serde(default)]
+    pub credits: Option<f64>,
+    #[serde(default)]
+    pub credits_total: f64,
+    #[serde(default)]
+    pub credits_expiring: f64,
+    #[serde(default)]
+    pub credits_known: bool,
+    #[serde(default)]
+    pub credits_estimated: bool,
+    #[serde(default)]
+    pub credits_spent: f64,
+    #[serde(default)]
+    pub priced_tokens: u64,
+    #[serde(default)]
+    pub priced_credits: f64,
+    #[serde(default)]
+    pub today_bonus: f64,
+    #[serde(default)]
+    pub ok: u64,
+    #[serde(default)]
+    pub failed: u64,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub last_seen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub hard_cooldown: bool,
+    #[serde(default)]
+    pub consecutive_fails: u32,
+    #[serde(default)]
+    pub session_dead_streak: u32,
+    #[serde(default)]
+    pub credit_state: CreditState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_confirmed_credits: Option<f64>,
+    #[serde(default)]
+    pub packages: Vec<AccountPackageView>,
+    #[serde(default)]
+    pub hourly_24h: Vec<HourlyBucket>,
+    #[serde(default)]
+    pub daily_credits: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub hist7: Vec<f64>,
+    #[serde(default)]
+    pub hist30: Vec<f64>,
+}
+
+impl AccountHotStats {
+    pub fn from_account(a: &ManagedAccount) -> Self {
+        Self {
+            status: a.status.clone(),
+            credits: a.credits,
+            credits_total: a.credits_total,
+            credits_expiring: a.credits_expiring,
+            credits_known: a.credits_known,
+            credits_estimated: a.credits_estimated,
+            credits_spent: a.credits_spent,
+            priced_tokens: a.priced_tokens,
+            priced_credits: a.priced_credits,
+            today_bonus: a.today_bonus,
+            ok: a.ok,
+            failed: a.failed,
+            latency_ms: a.latency_ms,
+            last_seen: a.last_seen.clone(),
+            last_seen_at: a.last_seen_at,
+            cooldown_until: a.cooldown_until,
+            hard_cooldown: a.hard_cooldown,
+            consecutive_fails: a.consecutive_fails,
+            session_dead_streak: a.session_dead_streak,
+            credit_state: a.credit_state.clone(),
+            last_confirmed_credits: a.last_confirmed_credits,
+            packages: a.packages.clone(),
+            hourly_24h: a.hourly_24h.clone(),
+            daily_credits: a.daily_credits.clone(),
+            hist7: a.hist7.clone(),
+            hist30: a.hist30.clone(),
+        }
+    }
+
+    pub fn apply_to_account(&self, a: &mut ManagedAccount) {
+        a.status = self.status.clone();
+        a.credits = self.credits;
+        a.credits_total = self.credits_total;
+        a.credits_expiring = self.credits_expiring;
+        a.credits_known = self.credits_known;
+        a.credits_estimated = self.credits_estimated;
+        a.credits_spent = self.credits_spent;
+        a.priced_tokens = self.priced_tokens;
+        a.priced_credits = self.priced_credits;
+        a.today_bonus = self.today_bonus;
+        a.ok = self.ok;
+        a.failed = self.failed;
+        a.latency_ms = self.latency_ms;
+        a.last_seen = self.last_seen.clone();
+        a.last_seen_at = self.last_seen_at;
+        a.cooldown_until = self.cooldown_until;
+        a.hard_cooldown = self.hard_cooldown;
+        a.consecutive_fails = self.consecutive_fails;
+        a.session_dead_streak = self.session_dead_streak;
+        a.credit_state = self.credit_state.clone();
+        a.last_confirmed_credits = self.last_confirmed_credits;
+        a.packages = self.packages.clone();
+        a.hourly_24h = self.hourly_24h.clone();
+        a.daily_credits = self.daily_credits.clone();
+        a.hist7 = self.hist7.clone();
+        a.hist30 = self.hist30.clone();
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PersistedRuntimeCold {
+    pub revision: u64,
+    pub accounts: Vec<ManagedAccount>,
+    pub nodes: Vec<ManagedNode>,
+    pub subscriptions: Vec<ManagedSubscription>,
+    pub tasks: Vec<ManagedTask>,
+    pub tasks_paused: bool,
+    pub models: Vec<ManagedModel>,
+    pub models_refreshed_at: Option<DateTime<Utc>>,
+    pub models_refresh_available_at: Option<DateTime<Utc>>,
+    pub settings: SettingsRecord,
+    pub preferences: serde_json::Value,
+    pub preferences_revision: u64,
+    pub pairing_config: PairingConfig,
+    pub deleted_blacklist: HashSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_auto_dispatch_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_auto_gap_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_cst_day: Option<NaiveDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_night_session: Option<NaiveDate>,
+    pub plugins_revision: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_records: BTreeMap<String, crate::plugins::PluginTrustRecord>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedRuntimeHot {
+    #[serde(default)]
+    pub cold_revision: u64,
+    #[serde(default)]
+    pub logs: VecDeque<LogEntry>,
+    #[serde(default)]
+    pub requests_24h: u64,
+    #[serde(default)]
+    pub success_24h: u64,
+    #[serde(default)]
+    pub input_tokens_24h: u64,
+    #[serde(default)]
+    pub cached_tokens_24h: u64,
+    #[serde(default)]
+    pub hourly_requests_24h: Vec<u64>,
+    #[serde(default)]
+    pub usage_buckets: Vec<UsageBucketRecord>,
+    #[serde(default)]
+    pub credit_snapshots: HashMap<String, f64>,
+    #[serde(default)]
+    pub recent_routing_events: VecDeque<RoutingEvent>,
+    #[serde(default)]
+    pub request_hours: BTreeMap<i64, RequestHour>,
+    #[serde(default)]
+    pub request_hours_initialized: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub model_costs: HashMap<String, HashMap<String, wb_engine::pool::ModelCostObs>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub account_stats: HashMap<String, AccountHotStats>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub model_hourly_ttft: HashMap<String, Vec<ModelLatencyHour>>,
+}
+
+impl PersistedRuntimeHot {
+    pub fn merge_into(&self, target: &mut PersistedRuntime) {
+        target.logs = self.logs.clone();
+        target.requests_24h = self.requests_24h;
+        target.success_24h = self.success_24h;
+        target.input_tokens_24h = self.input_tokens_24h;
+        target.cached_tokens_24h = self.cached_tokens_24h;
+        target.hourly_requests_24h = self.hourly_requests_24h.clone();
+        target.usage_buckets = self.usage_buckets.clone();
+        target.credit_snapshots = self.credit_snapshots.clone();
+        target.recent_routing_events = self.recent_routing_events.clone();
+        target.request_hours = self.request_hours.clone();
+        target.request_hours_initialized = self.request_hours_initialized;
+        target.model_costs = self.model_costs.clone();
+        for acc in &mut target.accounts {
+            if let Some(st) = self.account_stats.get(&acc.uid) {
+                st.apply_to_account(acc);
+            }
+        }
+        for m in &mut target.models {
+            let key = format!("{}|{}", m.realm, m.id);
+            if let Some(slots) = self.model_hourly_ttft.get(&key) {
+                if slots.len() == 24 {
+                    m.hourly_ttft_24h = slots.clone();
+                }
+            }
+        }
+    }
 }
 
 impl PersistedRuntime {
@@ -1731,9 +1947,88 @@ pub struct ControlRuntime {
     pub log_seq: u64,
     /// 多协议代理内核（mihomo）为 vless/vmess/trojan/ss/hysteria2 节点映射的本地混合代理地址（`node_id -> http://127.0.0.1:<port>`）
     pub local_node_proxies: HashMap<String, String>,
+    pub hot_dirty_flag: Option<Arc<AtomicBool>>,
 }
 
 impl ControlRuntime {
+    pub fn mark_hot_dirty(&self) {
+        if let Some(ref flag) = self.hot_dirty_flag {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn build_cold_snapshot(&self) -> PersistedRuntimeCold {
+        let d = &self.data;
+        PersistedRuntimeCold {
+            revision: d.revision,
+            accounts: d.accounts.clone(),
+            nodes: d.nodes.clone(),
+            subscriptions: d.subscriptions.clone(),
+            tasks: d.tasks.clone(),
+            tasks_paused: d.tasks_paused,
+            models: d.models.clone(),
+            models_refreshed_at: d.models_refreshed_at,
+            models_refresh_available_at: d.models_refresh_available_at,
+            settings: d.settings.clone(),
+            preferences: d.preferences.clone(),
+            preferences_revision: d.preferences_revision,
+            pairing_config: d.pairing_config.clone(),
+            deleted_blacklist: d.deleted_blacklist.clone(),
+            last_auto_dispatch_at: d.last_auto_dispatch_at,
+            next_auto_gap_secs: d.next_auto_gap_secs,
+            last_cst_day: d.last_cst_day,
+            last_night_session: d.last_night_session,
+            plugins_revision: d.plugins_revision,
+            plugin_records: d.plugin_records.clone(),
+        }
+    }
+
+    pub fn build_hot_snapshot(&mut self, now: DateTime<Utc>) -> PersistedRuntimeHot {
+        let mut persisted_costs: HashMap<String, HashMap<String, wb_engine::pool::ModelCostObs>> =
+            HashMap::new();
+        for (uid, acc) in &self.pool.accounts {
+            let live_costs: HashMap<String, wb_engine::pool::ModelCostObs> = acc
+                .model_costs
+                .iter()
+                .filter(|(_, obs)| now < obs.expires_at)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !live_costs.is_empty() {
+                persisted_costs.insert(uid.clone(), live_costs);
+            }
+        }
+        self.data.model_costs = persisted_costs.clone();
+        let d = &self.data;
+        let account_stats = d
+            .accounts
+            .iter()
+            .map(|a| (a.uid.clone(), AccountHotStats::from_account(a)))
+            .collect();
+        let model_hourly_ttft = d
+            .models
+            .iter()
+            .filter(|m| !m.hourly_ttft_24h.is_empty())
+            .map(|m| (format!("{}|{}", m.realm, m.id), m.hourly_ttft_24h.clone()))
+            .collect();
+        PersistedRuntimeHot {
+            cold_revision: d.revision,
+            logs: d.logs.clone(),
+            requests_24h: d.requests_24h,
+            success_24h: d.success_24h,
+            input_tokens_24h: d.input_tokens_24h,
+            cached_tokens_24h: d.cached_tokens_24h,
+            hourly_requests_24h: d.hourly_requests_24h.clone(),
+            usage_buckets: d.usage_buckets.clone(),
+            credit_snapshots: d.credit_snapshots.clone(),
+            recent_routing_events: d.recent_routing_events.clone(),
+            request_hours: d.request_hours.clone(),
+            request_hours_initialized: d.request_hours_initialized,
+            model_costs: persisted_costs,
+            account_stats,
+            model_hourly_ttft,
+        }
+    }
+
     pub fn push_log(
         &mut self,
         category: &str,
@@ -1824,6 +2119,7 @@ impl ControlRuntime {
             }
             self.data.logs.pop_back();
         }
+        self.mark_hot_dirty();
     }
 
     pub fn unpin_older_pinned(&mut self, prefix: &str, keep_id: &str) {
@@ -1985,6 +2281,9 @@ impl ControlRuntime {
         }
         let deleted = before.saturating_sub(out.len());
         self.data.logs = out;
+        if deleted > 0 {
+            self.mark_hot_dirty();
+        }
         deleted
     }
 
@@ -3026,6 +3325,7 @@ impl ControlRuntime {
                 acc.hist7 = vals[start7..].to_vec();
             }
         }
+        self.mark_hot_dirty();
     }
 
     pub fn rebuild_schedule_slots(&mut self, now: DateTime<Utc>) {
@@ -3748,16 +4048,13 @@ impl AppState {
                 .clone()
         };
         let _guard = lock.lock().await;
-        if let Ok(Some(latest)) = self.creds.load(uid) {
+        let fresh_cred = self.creds.load_fresh(uid).ok().flatten();
+        if let Some(ref latest) = fresh_cred {
             if !latest.access_token.is_empty() && latest.access_token != failed_access_token {
-                return Ok(Some(latest));
+                return Ok(Some(latest.clone()));
             }
         }
-        let rt_tok = self
-            .creds
-            .load(uid)
-            .ok()
-            .flatten()
+        let rt_tok = fresh_cred
             .and_then(|c| c.refresh_token)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| fallback_refresh_token.to_string());
@@ -3837,6 +4134,9 @@ pub struct AppState {
     pub running_task_slots: parking_lot::Mutex<HashSet<(String, String)>>,
     pub update_apply_lock: Arc<tokio::sync::Mutex<()>>,
     pub persist_lock: parking_lot::Mutex<()>,
+    pub sticky_dirty: Arc<AtomicBool>,
+    pub sticky_flushing: Arc<AtomicBool>,
+    pub hot_dirty: Arc<AtomicBool>,
     pub plugins: Arc<crate::plugins::PluginSupervisor>,
     pub temp_proxies: Arc<crate::temp_proxy::TempProxyManager>,
 }
@@ -3895,6 +4195,20 @@ impl AppState {
             },
             None => PersistedRuntime::default_with_config(config.clone(), mobile_port),
         };
+        if let Some(hot_bytes) = store
+            .get(RUNTIME_HOT_KV_KEY)
+            .map_err(|e| format!("kv read hot: {e}"))?
+        {
+            match serde_json::from_slice::<PersistedRuntimeHot>(&hot_bytes) {
+                Ok(hot) => {
+                    hot.merge_into(&mut persisted);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to deserialize PersistedRuntimeHot; backing up raw bytes");
+                    let _ = store.put("control/runtime_hot_v4_corrupt_backup", &hot_bytes);
+                }
+            }
+        }
         let min_disk_bytes =
             (persisted.settings.min_disk_free_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0).round()
                 as u64;
@@ -3951,6 +4265,7 @@ impl AppState {
                 .max();
         }
         persisted.seed_request_hours(now);
+        let hot_dirty = Arc::new(AtomicBool::new(false));
         let mut runtime = ControlRuntime {
             data: persisted,
             pool: AccountPool::default(),
@@ -3968,6 +4283,7 @@ impl AppState {
             routes: LiveRoutes::default(),
             log_seq,
             local_node_proxies: HashMap::new(),
+            hot_dirty_flag: Some(hot_dirty.clone()),
         };
         runtime.sync_account_pool();
         // 恢复未过期的 6 小时模型实测成本账本，防止重启后重新触发未知层扫号
@@ -4154,6 +4470,9 @@ impl AppState {
             running_task_slots: parking_lot::Mutex::new(HashSet::new()),
             update_apply_lock: Arc::new(tokio::sync::Mutex::new(())),
             persist_lock: parking_lot::Mutex::new(()),
+            sticky_dirty: Arc::new(AtomicBool::new(false)),
+            sticky_flushing: Arc::new(AtomicBool::new(false)),
+            hot_dirty,
             plugins: Arc::new(crate::plugins::PluginSupervisor::new()),
             temp_proxies: Arc::new(crate::temp_proxy::TempProxyManager::new()),
         });
@@ -4174,40 +4493,52 @@ impl AppState {
         Ok(state)
     }
 
+    pub fn mark_hot_dirty(&self) {
+        self.hot_dirty.store(true, Ordering::Release);
+    }
+
     pub fn persist_runtime(&self) -> Result<u64, String> {
         let _guard = self.persist_lock.lock();
         let now = Utc::now();
-        let snapshot = {
+        self.hot_dirty.store(false, Ordering::Release);
+        let (cold, hot) = {
             let mut rt = self.runtime.write();
-            let mut persisted_costs: HashMap<
-                String,
-                HashMap<String, wb_engine::pool::ModelCostObs>,
-            > = HashMap::new();
-            for (uid, acc) in &rt.pool.accounts {
-                let live_costs: HashMap<String, wb_engine::pool::ModelCostObs> = acc
-                    .model_costs
-                    .iter()
-                    .filter(|(_, obs)| now < obs.expires_at)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                if !live_costs.is_empty() {
-                    persisted_costs.insert(uid.clone(), live_costs);
-                }
-            }
-            rt.data.model_costs = persisted_costs;
-            rt.data.clone()
+            let hot = rt.build_hot_snapshot(now);
+            let cold = rt.build_cold_snapshot();
+            (cold, hot)
         };
-        // Serialize a consistent snapshot after releasing the runtime lock so
-        // request routing and state reads are not blocked by large JSON writes.
-        let bytes = serde_json::to_vec(&snapshot).map_err(|e| format!("serialize runtime: {e}"))?;
-        drop(snapshot);
+        // Serialize snapshots after releasing the runtime lock so request routing
+        // and state reads are not blocked by JSON encoding.
+        let cold_bytes = serde_json::to_vec(&cold).map_err(|e| format!("serialize cold runtime: {e}"))?;
+        let hot_bytes = serde_json::to_vec(&hot).map_err(|e| format!("serialize hot runtime: {e}"))?;
+        drop(cold);
+        drop(hot);
         let rev = self
             .store
-            .put_owned(RUNTIME_KV_KEY, bytes)
-            .map_err(|e| format!("sqlite put: {e}"))?;
+            .put_batch_owned(vec![
+                (RUNTIME_KV_KEY.into(), cold_bytes),
+                (RUNTIME_HOT_KV_KEY.into(), hot_bytes),
+            ])
+            .map_err(|e| format!("sqlite batch put: {e}"))?;
         let mut rt = self.runtime.write();
         rt.data.revision = rt.data.revision.max(rev);
         Ok(rev)
+    }
+
+    /// 仅落盘热态指标/日志/账号统计/模型 TTFT，绝不递增 `rt.data.revision`，避免触发控制台 409 冲突。
+    pub fn persist_hot(&self) -> Result<u64, String> {
+        let _guard = self.persist_lock.lock();
+        let now = Utc::now();
+        self.hot_dirty.store(false, Ordering::Release);
+        let hot = {
+            let mut rt = self.runtime.write();
+            rt.build_hot_snapshot(now)
+        };
+        let hot_bytes = serde_json::to_vec(&hot).map_err(|e| format!("serialize hot runtime: {e}"))?;
+        drop(hot);
+        self.store
+            .put_owned(RUNTIME_HOT_KV_KEY, hot_bytes)
+            .map_err(|e| format!("sqlite put hot: {e}"))
     }
 
     pub fn persist_devices(&self) -> Result<(), String> {
@@ -4220,9 +4551,55 @@ impl AppState {
         Ok(())
     }
 
+    pub fn schedule_persist_sticky(self: &Arc<Self>) {
+        self.sticky_dirty.store(true, Ordering::Release);
+        if self
+            .sticky_flushing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let st = self.clone();
+            handle.spawn_blocking(move || loop {
+                while st.sticky_dirty.swap(false, Ordering::AcqRel) {
+                    let _ = st.persist_sticky();
+                }
+                st.sticky_flushing.store(false, Ordering::Release);
+                if st.sticky_dirty.load(Ordering::Acquire)
+                    && st
+                        .sticky_flushing
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            });
+        } else {
+            loop {
+                while self.sticky_dirty.swap(false, Ordering::AcqRel) {
+                    let _ = self.persist_sticky();
+                }
+                self.sticky_flushing.store(false, Ordering::Release);
+                if self.sticky_dirty.load(Ordering::Acquire)
+                    && self
+                        .sticky_flushing
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
     pub fn persist_sticky(&self) -> Result<(), String> {
         let _guard = self.persist_lock.lock();
         let now = Utc::now();
+        self.sticky_dirty.store(false, Ordering::Release);
         let snapshot: HashMap<String, (String, DateTime<Utc>)> = {
             let mut rt = self.runtime.write();
             let ttl_h = rt.pool.sticky_ttl_hours;
@@ -4864,6 +5241,7 @@ mod state_tests {
             routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
+            hot_dirty_flag: None,
         };
         let old = LogEntry {
             id: "OLD-1".into(),
@@ -4937,6 +5315,7 @@ mod state_tests {
             routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
+            hot_dirty_flag: None,
         };
         let now_midday = Utc.with_ymd_and_hms(2026, 12, 19, 5, 0, 0).unwrap(); // 13:00 CST (travel out of sys & rec)
         let now_morning = Utc.with_ymd_and_hms(2026, 12, 19, 1, 30, 0).unwrap(); // 09:30 CST (travel sys)
@@ -5297,6 +5676,7 @@ mod state_tests {
             routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
+            hot_dirty_flag: None,
         };
         let mut a = ManagedAccount::new(
             "u_cd".into(),
@@ -5346,6 +5726,7 @@ mod state_tests {
             routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
+            hot_dirty_flag: None,
         };
         let now = Utc::now();
         rt.data.settings.log_retention_days = 3;
@@ -5422,6 +5803,7 @@ mod state_tests {
             routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
+            hot_dirty_flag: None,
         };
         rt.sync_account_pool();
         let p = rt.pool.accounts.get("u402").unwrap();
@@ -5450,6 +5832,7 @@ mod state_tests {
             routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
+            hot_dirty_flag: None,
         };
         for i in 0..4 {
             rt.data.accounts.push(ManagedAccount::new(
@@ -5657,6 +6040,7 @@ mod state_tests {
             routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
+            hot_dirty_flag: None,
         };
         rt.data.accounts = vec![ManagedAccount::new(
             "u0".into(),
@@ -5767,6 +6151,7 @@ mod state_tests {
             routes: LiveRoutes::default(),
             log_seq: 1,
             local_node_proxies: HashMap::new(),
+            hot_dirty_flag: None,
         };
         let mut locked = ManagedAccount::new(
             "u_lock".into(),
@@ -6042,6 +6427,138 @@ mod state_tests {
         assert_eq!(cur.tier, "Auto");
         drop(rt);
         drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_cold_hot_persistence_roundtrip_and_revision_isolation() {
+        let dir =
+            std::env::temp_dir().join(format!("wb-cold-hot-{}", uuid::Uuid::new_v4().simple()));
+        let now = Utc::now();
+        let cold_rev;
+        {
+            let state = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+            {
+                let mut rt = state.runtime.write();
+                let mut a = ManagedAccount::new(
+                    "u_split".into(),
+                    "SplitAcc".into(),
+                    AccountRealm::CnPersonal,
+                    "healthy",
+                );
+                a.node_id = Some("node_a".into());
+                a.node_name = "Node A".into();
+                rt.data.accounts.push(a);
+                rt.data.models.push(ManagedModel {
+                    id: "glm-test".into(),
+                    name: "GLM Test".into(),
+                    realm: "CN".into(),
+                    tier: "Auto".into(),
+                    ctx: "128K".into(),
+                    out: "16K".into(),
+                    ttft: 0,
+                    color: "#fff".into(),
+                    trend: Vec::new(),
+                    synced: String::new(),
+                    request_count: 0,
+                    hourly_ttft_24h: Vec::new(),
+                    disabled: false,
+                    context_length_override: None,
+                    supported_efforts: Vec::new(),
+                    default_effort: String::new(),
+                    supports_reasoning: None,
+                    only_reasoning: false,
+                    can_disable_thinking: None,
+                    single_effort: String::new(),
+                    last_seen_at: None,
+                    missing_since: None,
+                });
+                rt.sync_account_pool();
+            }
+            cold_rev = state.persist_runtime().unwrap();
+            assert!(state.store.get(RUNTIME_KV_KEY).unwrap().is_some());
+            assert!(state.store.get(RUNTIME_HOT_KV_KEY).unwrap().is_some());
+
+            // Cold key must NOT carry logs/usage_buckets bloat.
+            let cold_raw = state.store.get(RUNTIME_KV_KEY).unwrap().unwrap();
+            let cold_val: serde_json::Value = serde_json::from_slice(&cold_raw).unwrap();
+            assert!(cold_val.get("logs").is_none());
+            assert!(cold_val.get("usage_buckets").is_none());
+
+            // Hot mutation + persist_hot must persist metrics/stats without bumping rt.data.revision.
+            {
+                let mut rt = state.runtime.write();
+                rt.data.requests_24h = 42;
+                rt.data.success_24h = 40;
+                rt.push_log("网关", "hot test log", "完成", "s0", "detail", vec![]);
+                if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == "u_split") {
+                    a.ok = 77;
+                    a.failed = 3;
+                    a.credits = Some(123.5);
+                    a.credits_known = true;
+                }
+                if let Some(m) = rt.data.models.iter_mut().find(|m| m.id == "glm-test") {
+                    m.hourly_ttft_24h = (0..24u8)
+                        .map(|h| ModelLatencyHour {
+                            hour: h,
+                            sum_ms: if h == 5 { 500 } else { 0 },
+                            count: if h == 5 { 2 } else { 0 },
+                            avg_ms: if h == 5 { 250 } else { 0 },
+                            updated_unix: now.timestamp(),
+                        })
+                        .collect();
+                }
+            }
+            assert!(state.hot_dirty.load(Ordering::Acquire));
+            let _ = state.persist_hot().unwrap();
+            assert!(!state.hot_dirty.load(Ordering::Acquire));
+            assert_eq!(state.runtime.read().data.revision, cold_rev);
+        }
+
+        // Reopen restores both cold config and latest hot metrics/account stats/TTFT.
+        let reopened = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+        let rt = reopened.runtime.read();
+        assert_eq!(rt.data.requests_24h, 42);
+        assert_eq!(rt.data.success_24h, 40);
+        assert!(rt.data.logs.iter().any(|l| l.msg == "hot test log"));
+        let a = rt.data.accounts.iter().find(|a| a.uid == "u_split").unwrap();
+        assert_eq!(a.node_id.as_deref(), Some("node_a"));
+        assert_eq!(a.ok, 77);
+        assert_eq!(a.failed, 3);
+        assert_eq!(a.credits, Some(123.5));
+        let m = rt.data.models.iter().find(|m| m.id == "glm-test").unwrap();
+        assert_eq!(m.hourly_ttft_24h[5].avg_ms, 250);
+        drop(rt);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_single_key_runtime_v4_migrates_seamlessly_to_split_kv() {
+        let dir =
+            std::env::temp_dir().join(format!("wb-legacy-mig-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        {
+            let store = SqliteWalStore::open(&db_path).unwrap();
+            let mut legacy = PersistedRuntime::default_with_config(AppConfig::default(), 27864);
+            legacy.requests_24h = 19;
+            legacy.accounts.push(ManagedAccount::new(
+                "u_leg".into(),
+                "Leg".into(),
+                AccountRealm::CnPersonal,
+                "healthy",
+            ));
+            let bytes = serde_json::to_vec(&legacy).unwrap();
+            store.put_owned(RUNTIME_KV_KEY, bytes).unwrap();
+            assert!(store.get(RUNTIME_HOT_KV_KEY).unwrap().is_none());
+        }
+        let reopened = AppState::open(dir.clone(), None, AppConfig::default(), 27864).unwrap();
+        assert_eq!(reopened.runtime.read().data.requests_24h, 19);
+        assert!(reopened.runtime.read().data.accounts.iter().any(|a| a.uid == "u_leg"));
+        assert!(reopened.store.get(RUNTIME_KV_KEY).unwrap().is_some());
+        assert!(reopened.store.get(RUNTIME_HOT_KV_KEY).unwrap().is_some());
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

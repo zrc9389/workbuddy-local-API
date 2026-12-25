@@ -39,6 +39,46 @@ async fn egress_guard_isolates_distinct_keys_and_serializes_same_key() {
     );
 }
 
+#[tokio::test]
+async fn egress_guard_idle_skips_wait_and_burst_paces() {
+    let guard = EgressGuard::new(GuardConfig {
+        same_uid_jitter_min: std::time::Duration::from_millis(120),
+        same_uid_jitter_extra_max: std::time::Duration::ZERO,
+        min_switch_gap: std::time::Duration::ZERO,
+        acquire_timeout: std::time::Duration::from_secs(2),
+    });
+
+    // 1st acquire on idle node skips jitter completely.
+    let t0 = std::time::Instant::now();
+    let p1 = guard.acquire_for("idle-node", "uid-1").await.unwrap();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(60),
+        "idle first acquire waited too long: {:?}",
+        t0.elapsed()
+    );
+    drop(p1);
+
+    // Immediate burst 2nd acquire pads the remaining gap (~120ms).
+    let t1 = std::time::Instant::now();
+    let p2 = guard.acquire_for("idle-node", "uid-1").await.unwrap();
+    assert!(
+        t1.elapsed() >= std::time::Duration::from_millis(100),
+        "burst second acquire did not pace: {:?}",
+        t1.elapsed()
+    );
+    drop(p2);
+
+    // After going idle again past the gap, 3rd acquire is instant.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let t2 = std::time::Instant::now();
+    let _p3 = guard.acquire_for("idle-node", "uid-1").await.unwrap();
+    assert!(
+        t2.elapsed() < std::time::Duration::from_millis(60),
+        "post-idle acquire waited too long: {:?}",
+        t2.elapsed()
+    );
+}
+
 #[test]
 fn parses_clash_inline_flow_and_base64_uris_gracefully() {
     let yaml = r#"
