@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r7';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r8';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -4574,7 +4574,7 @@
                   <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(11)}</div>
                 </div>
                 <div class="think-fb-ticks">
-                  ${THINK_FALLBACK_STOPS.map((st, idx) => `<button type="button" class="think-tick${idx === fbIdx ? ' on' : ''}" data-action="set-think-fb" data-val="${idx}">${esc(st.tick)}</button>`).join('')}
+                  ${THINK_FALLBACK_STOPS.map((st, idx) => `<button type="button" class="think-tick${idx === fbIdx ? ' on' : ''}" style="--i:${idx}" data-action="set-think-fb" data-val="${idx}">${esc(st.tick)}</button>`).join('')}
                 </div>
               </div>
             </section>`;

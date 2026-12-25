@@ -2019,13 +2019,19 @@ body.console-locked .canvas { opacity: 0 !important; }
   100% { opacity: 1; }
 }
 .think-fb-slider-wrap { display: grid; gap: 10px; }
-.think-fb-ticks { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 2px; }
-.think-tick {
-  padding: 2px 0; font: 400 11px var(--mono); color: var(--dim);
-  text-align: center; transition: color 0.12s ease;
+.think-fb-card .ruler-ticks {
+  left: 7px; right: 7px;
+  background: repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.18) 0 1px, transparent 1px 20%);
+  border-right: 1px solid rgba(255, 255, 255, 0.18);
 }
-.think-tick:first-child { text-align: left; }
-.think-tick:last-child { text-align: right; }
+.think-fb-ticks { position: relative; height: 18px; margin: 0 7px; }
+.think-tick {
+  position: absolute; top: 0; left: calc(var(--i) * 20%); transform: translateX(-50%);
+  padding: 2px 0; font: 400 11px var(--mono); color: var(--dim);
+  white-space: nowrap; transition: color 0.12s ease;
+}
+.think-tick:first-child { left: -7px; transform: none; }
+.think-tick:last-child { left: auto; right: -7px; transform: none; }
 .think-tick:hover { color: var(--ink-2); }
 .think-tick.on { color: var(--ink); font-weight: 500; }
 
