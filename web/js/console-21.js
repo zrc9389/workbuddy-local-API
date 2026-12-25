@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r6';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r7';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -4451,12 +4451,12 @@
   const INF_SVG = '<svg class="inf-svg" viewBox="0 0 46 22" aria-label="无限"><path d="M13 5C8 5 5 8 5 11C5 14 8 17 13 17C19 17 25 5 33 5C38 5 41 8 41 11C41 14 38 17 33 17C27 17 21 5 13 5Z"/></svg>';
 
   const THINK_FALLBACK_STOPS = [
-    { key: 'auto', zh: '默认', tick: 'auto', color: 'var(--muted)' },
-    { key: 'low', zh: '低', tick: 'low', color: 'var(--sky)' },
-    { key: 'medium', zh: '中', tick: 'med', color: 'var(--accent)' },
-    { key: 'high', zh: '高', tick: 'high', color: 'var(--ink)' },
-    { key: 'xhigh', zh: '超高', tick: 'xhigh', color: 'var(--warn)' },
-    { key: 'max', zh: '最高', tick: 'max', color: 'var(--primary-bg)' }
+    { key: 'auto', zh: '默认', tick: 'auto' },
+    { key: 'low', zh: '低', tick: 'low' },
+    { key: 'medium', zh: '中', tick: 'med' },
+    { key: 'high', zh: '高', tick: 'high' },
+    { key: 'xhigh', zh: '超高', tick: 'xhigh' },
+    { key: 'max', zh: '最高', tick: 'max' }
   ];
   const normThinkFallback = raw => {
     const k = String(raw || '').trim().toLowerCase();
@@ -4468,26 +4468,17 @@
     const stop = THINK_FALLBACK_STOPS[safeIdx];
     state.settings.invalidThinkingFallback = stop.key;
     const rng = $('s-think-fb-rng');
-    if (rng) rng.value = String(safeIdx);
-    const box = $('s-think-fb-box');
-    if (box) {
-      box.style.setProperty('--idx', String(safeIdx));
-      box.style.setProperty('--sl-col', stop.color);
-      box.querySelectorAll('.think-dot').forEach((d, i) => {
-        d.classList.toggle('is-pass', i <= safeIdx);
-        d.classList.toggle('is-cur', i === safeIdx);
-      });
+    if (rng) {
+      rng.value = String(safeIdx);
+      rng.style.setProperty('--pct', ((safeIdx / (THINK_FALLBACK_STOPS.length - 1)) * 100).toFixed(1) + '%');
     }
-    const card = $('s-think-fb-card');
-    if (card) card.classList.toggle('is-max', stop.key === 'max');
     const disp = $('s-think-fb-disp');
     if (disp) {
       disp.innerHTML = `${esc(stop.key)} <small>${esc(stop.zh)}</small>`;
-      disp.style.color = stop.color === 'var(--primary-bg)' ? 'var(--ink)' : stop.color;
       if (animate) {
-        disp.classList.remove('is-roll');
+        disp.classList.remove('is-tick');
         void disp.offsetWidth;
-        disp.classList.add('is-roll');
+        disp.classList.add('is-tick');
       }
     }
     document.querySelectorAll('[data-action="set-think-fb"]').forEach(btn => {
@@ -4568,20 +4559,19 @@
               const fbKey = normThinkFallback(s.invalidThinkingFallback);
               const fbIdx = Math.max(0, THINK_FALLBACK_STOPS.findIndex(x => x.key === fbKey));
               const fb = THINK_FALLBACK_STOPS[fbIdx];
+              const fbPct = ((fbIdx / (THINK_FALLBACK_STOPS.length - 1)) * 100).toFixed(1);
               return `
-            <section class="panel set-card think-fb-card${fb.key === 'max' ? ' is-max' : ''} stagger" id="s-think-fb-card" style="--i:3">
+            <section class="panel set-card think-fb-card stagger" id="s-think-fb-card" style="--i:3">
               <div class="limit-tile-top">
                 <div class="limit-tile-title"><span class="tip-label" data-tip="当客户端传入无法识别的非关闭思考参数时，按此兜底档位向模型白名单向上取最接近支持档；设为 auto 时交由上游默认处理。">兜底思考程度</span></div>
               </div>
-              <div class="think-fb-readout">
-                <span class="think-fb-val" id="s-think-fb-disp" style="color:${fb.color === 'var(--primary-bg)' ? 'var(--ink)' : fb.color}">${esc(fb.key)} <small>${esc(fb.zh)}</small></span>
+              <div class="limit-big-wrap">
+                <div class="limit-big-val" id="s-think-fb-disp">${esc(fb.key)} <small>${esc(fb.zh)}</small></div>
               </div>
               <div class="think-fb-slider-wrap">
-                <div class="think-slider-box" id="s-think-fb-box" style="--idx:${fbIdx};--sl-col:${fb.color}">
-                  <div class="think-rail" aria-hidden="true"><div class="think-rail-fill"></div></div>
-                  <div class="think-dots" aria-hidden="true">${THINK_FALLBACK_STOPS.map((_, i) => `<span class="think-dot${i <= fbIdx ? ' is-pass' : ''}${i === fbIdx ? ' is-cur' : ''}"></span>`).join('')}</div>
-                  <span class="think-thumb" aria-hidden="true"></span>
-                  <input class="think-range-native" id="s-think-fb-rng" type="range" min="0" max="5" step="1" value="${fbIdx}" data-think-fb-range="1" aria-label="兜底思考程度">
+                <div class="ruler-slider-wrap">
+                  <input class="range-slider" id="s-think-fb-rng" style="--pct:${fbPct}%" type="range" min="0" max="5" step="1" value="${fbIdx}" data-think-fb-range="1" aria-label="兜底思考程度">
+                  <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(11)}</div>
                 </div>
                 <div class="think-fb-ticks">
                   ${THINK_FALLBACK_STOPS.map((st, idx) => `<button type="button" class="think-tick${idx === fbIdx ? ' on' : ''}" data-action="set-think-fb" data-val="${idx}">${esc(st.tick)}</button>`).join('')}

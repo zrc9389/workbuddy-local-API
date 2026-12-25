@@ -2011,83 +2011,25 @@ body.console-locked .canvas { opacity: 0 !important; }
   .pair-grid .set-card { padding: 16px; }
   .pair-ep-display { flex-direction: column; align-items: flex-start; }
 }
-/* Redesigned Thinking Fallback Slider Card (matte spring-tracked rail) */
-.think-fb-card {
-  display: flex; flex-direction: column; justify-content: space-between; gap: 16px;
-  transition: border-color 0.22s ease, background 0.22s ease;
-}
-.think-fb-card.is-max { border-color: rgba(240, 239, 233, 0.26); }
-.think-fb-readout {
-  display: flex; align-items: baseline; justify-content: flex-start;
-  min-height: 36px; overflow: hidden;
-}
-.think-fb-val {
-  display: inline-flex; align-items: baseline; gap: 8px;
-  font: 500 28px/1.1 var(--mono); letter-spacing: -0.02em; color: var(--ink);
-  transition: color 0.2s ease;
-}
-.think-fb-val small {
-  font: 500 13px/1 var(--sans); color: var(--muted); letter-spacing: 0;
-}
-.think-fb-val.is-roll { animation: thinkSlotIn 0.24s var(--spring) both; }
-@keyframes thinkSlotIn {
-  0% { transform: translateY(8px); opacity: 0.35; }
-  100% { transform: translateY(0); opacity: 1; }
+/* Monochrome Thinking Fallback Slider Card (matches .limit-tile native feel) */
+.think-fb-card { display: flex; flex-direction: column; justify-content: space-between; gap: 16px; }
+.think-fb-card .limit-big-val.is-tick { animation: thinkValTick 0.14s ease-out both; }
+@keyframes thinkValTick {
+  0% { opacity: 0.72; }
+  100% { opacity: 1; }
 }
 .think-fb-slider-wrap { display: grid; gap: 10px; }
-.think-slider-box {
-  position: relative; height: 22px; display: flex; align-items: center;
-  --idx: 5; --sl-col: var(--primary-bg);
-}
-.think-rail {
-  position: relative; width: 100%; height: 4px; border-radius: 99px;
-  background: rgba(255, 255, 255, 0.10); overflow: hidden; pointer-events: none;
-}
-.think-rail-fill {
-  position: absolute; left: 0; top: 0; bottom: 0;
-  width: calc(var(--idx) * 20%); border-radius: 99px;
-  background: var(--sl-col);
-  transition: width 0.28s var(--spring), background 0.22s ease;
-}
-.think-dots {
-  position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%);
-  display: flex; justify-content: space-between; pointer-events: none; padding: 0 1px;
-}
-.think-dot {
-  width: 6px; height: 6px; border-radius: 50%;
-  background: var(--surface-3); border: 1px solid rgba(255, 255, 255, 0.14);
-  transition: background 0.22s ease, border-color 0.22s ease, transform 0.22s var(--spring);
-}
-.think-dot.is-pass { background: var(--sl-col); border-color: var(--sl-col); }
-.think-dot.is-cur { transform: scale(1.15); }
-.think-thumb {
-  position: absolute; top: 50%; left: calc(var(--idx) * 20%);
-  width: 14px; height: 14px; border-radius: var(--r-sm);
-  background: var(--sl-col); border: 2px solid var(--bg);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22);
-  transform: translate(-50%, -50%);
-  pointer-events: none;
-  transition: left 0.28s var(--spring), transform 0.18s var(--bounce), background 0.22s ease;
-}
-.think-slider-box:hover .think-thumb { transform: translate(-50%, -50%) scale(1.14); }
-.think-slider-box:active .think-thumb,
-.think-slider-box:focus-within .think-thumb { transform: translate(-50%, -50%) scale(1.22); }
-.think-range-native {
-  position: absolute; inset: 0; width: 100%; height: 100%;
-  margin: 0; opacity: 0; cursor: pointer; z-index: 2;
-  -webkit-appearance: none; appearance: none;
-}
 .think-fb-ticks { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 2px; }
 .think-tick {
   padding: 2px 0; font: 400 11px var(--mono); color: var(--dim);
-  text-align: center; transition: color 0.16s ease;
+  text-align: center; transition: color 0.12s ease;
 }
 .think-tick:first-child { text-align: left; }
 .think-tick:last-child { text-align: right; }
 .think-tick:hover { color: var(--ink-2); }
 .think-tick.on { color: var(--ink); font-weight: 500; }
 
-/* Model Drawer Metadata Compact English Effort Chips */
+/* Model Drawer Metadata Compact English Effort Chips (monochrome, no green highlight) */
 .kv-row.kv-row-efforts { align-items: center; gap: 12px; }
 .effort-chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
 .effort-chip {
@@ -2098,7 +2040,7 @@ body.console-locked .canvas { opacity: 0 !important; }
   font: 500 11px/1 var(--mono); letter-spacing: 0.01em;
 }
 .effort-chip.is-off { border-style: dashed; border-color: var(--border-strong); color: var(--muted); }
-.effort-chip.is-default { border-color: rgba(63, 185, 122, 0.52); background: var(--accent-dim); color: var(--accent); }
+.effort-chip.is-default { border-color: var(--border-strong); color: var(--ink); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
