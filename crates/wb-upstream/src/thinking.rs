@@ -1189,16 +1189,37 @@ fn backfill_deepseek_reasoning_content(obj: &mut Map<String, Value>, always_reas
     }
 }
 
+fn has_code_token(text: &str, code: &str) -> bool {
+    let bytes = text.as_bytes();
+    let code_bytes = code.as_bytes();
+    if code_bytes.is_empty() || bytes.len() < code_bytes.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + code_bytes.len() <= bytes.len() {
+        if &bytes[i..i + code_bytes.len()] == code_bytes {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let right_idx = i + code_bytes.len();
+            let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_digit();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// 判定上游 HTTP 400 是否因思考档位 / `thinking` 参数被拒（排除 `11128` 渠道/内容拦截）。
 pub fn is_thinking_param_rejected_400(status: Option<u16>, err_msg: &str) -> bool {
     if status != Some(400) {
         return false;
     }
-    if err_msg.contains("11128") {
+    if has_code_token(err_msg, "11128") {
         return false;
     }
     let lower = err_msg.to_ascii_lowercase();
-    if lower.contains("11150") || lower.contains("11133") {
+    if has_code_token(&lower, "11150") || has_code_token(&lower, "11133") {
         return true;
     }
     if lower.contains("reasoning effort") || lower.contains("reasoning_effort") {

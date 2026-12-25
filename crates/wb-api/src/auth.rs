@@ -264,6 +264,15 @@ impl AdminAuth {
             let mut lockouts = self.lockouts.lock();
             if !lockouts.contains_key(client_ip) {
                 Self::prune_lockouts_if_full(&mut lockouts, now);
+                if lockouts.len() >= MAX_TRACKED_IPS {
+                    return Err(AuthError::new(
+                        429,
+                        "认证限流队列已满，请稍后再试",
+                        Some(30),
+                        0,
+                        0,
+                    ));
+                }
             }
             let st = lockouts
                 .entry(client_ip.to_string())
@@ -341,6 +350,15 @@ impl AdminAuth {
             let mut lockouts = self.lockouts.lock();
             if !lockouts.contains_key(client_ip) {
                 Self::prune_lockouts_if_full(&mut lockouts, now);
+                if lockouts.len() >= MAX_TRACKED_IPS {
+                    return Err(AuthError::new(
+                        429,
+                        "认证限流队列已满，请稍后再试",
+                        Some(30),
+                        0,
+                        0,
+                    ));
+                }
             }
             let entry = lockouts
                 .entry(client_ip.to_string())

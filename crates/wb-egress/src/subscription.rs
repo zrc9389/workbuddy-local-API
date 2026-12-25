@@ -347,7 +347,7 @@ fn parse_clash_yaml(provider: &str, text: &str) -> Result<Vec<NodeSpec>> {
             item_indent = indent;
             let rest = trimmed.strip_prefix('-').unwrap_or("").trim();
             if rest.starts_with('{') && rest.ends_with('}') {
-                if let Ok(map) = parse_yaml_flow_map(rest) {
+                if let Ok(map) = parse_yaml_flow_map(rest, 0) {
                     entries.push(map);
                 }
                 current = None;
@@ -380,6 +380,8 @@ fn parse_clash_yaml(provider: &str, text: &str) -> Result<Vec<NodeSpec>> {
     Ok(nodes)
 }
 
+const MAX_YAML_DEPTH: usize = 16;
+
 fn insert_block_kv(
     root: &mut HashMap<String, YamlVal>,
     stack: &mut Vec<(usize, String)>,
@@ -399,6 +401,11 @@ fn insert_block_kv(
         } else {
             break;
         }
+    }
+    if stack.len() >= MAX_YAML_DEPTH {
+        return Err(EgressError::Subscription(
+            "YAML nesting depth exceeds limit".into(),
+        ));
     }
     let val_str = raw_v.trim();
     let val = if val_str.is_empty() {
@@ -424,7 +431,7 @@ fn insert_block_kv(
         stack.push((indent, key));
         return Ok(());
     } else if val_str.starts_with('{') && val_str.ends_with('}') {
-        YamlVal::Map(parse_yaml_flow_map(val_str).unwrap_or_default())
+        YamlVal::Map(parse_yaml_flow_map(val_str, 0)?)
     } else {
         YamlVal::Str(unquote_yaml(val_str))
     };
@@ -449,7 +456,12 @@ fn insert_block_kv(
     Ok(())
 }
 
-fn parse_yaml_flow_map(input: &str) -> Result<HashMap<String, YamlVal>> {
+fn parse_yaml_flow_map(input: &str, depth: usize) -> Result<HashMap<String, YamlVal>> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(EgressError::Subscription(
+            "YAML flow map nesting depth exceeds limit".into(),
+        ));
+    }
     let s = input.trim();
     let inner = s
         .strip_prefix('{')
@@ -470,10 +482,7 @@ fn parse_yaml_flow_map(input: &str) -> Result<HashMap<String, YamlVal>> {
         }
         let v = raw_v.trim();
         if v.starts_with('{') && v.ends_with('}') {
-            map.insert(
-                key,
-                YamlVal::Map(parse_yaml_flow_map(v).unwrap_or_default()),
-            );
+            map.insert(key, YamlVal::Map(parse_yaml_flow_map(v, depth + 1)?));
         } else {
             map.insert(key, YamlVal::Str(unquote_yaml(v)));
         }

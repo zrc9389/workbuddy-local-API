@@ -890,7 +890,11 @@ impl ManagedAccount {
         self.credits_spent = 0.0;
         self.source = "已确认".into();
         self.credit_state.calibrate(res.credits.round() as i64);
-        if !res.credit_packages.is_empty() {
+        if res.credit_packages.is_empty() {
+            self.packages.clear();
+            self.credit_state.packages.clear();
+            self.credits_expiring = 0.0;
+        } else {
             let mut domain_pkgs: Vec<CreditPackage> = Vec::with_capacity(res.credit_packages.len());
             self.packages = res
                 .credit_packages
@@ -1044,6 +1048,7 @@ impl ManagedAccount {
                         })
                         .map(|p| p.remaining)
                         .sum();
+                    self.credit_state.spent = ((self.credit_state.spent + drop_int as f64) * 100.0).round() / 100.0;
                     self.credit_state.deduct_packages(drop_int, now);
                     self.credit_state.recompute();
                 }
@@ -1873,6 +1878,16 @@ impl ControlRuntime {
         {
             self.recent_req_timestamps.shrink_to_fit();
         }
+        let sticky_ttl_h = self.pool.sticky_ttl_hours;
+        if sticky_ttl_h == 0 {
+            self.pool.sticky.clear();
+        } else {
+            let sticky_cutoff = now - chrono::Duration::hours(sticky_ttl_h as i64);
+            self.pool.sticky.retain(|_, (_, at)| *at > sticky_cutoff);
+        }
+        let probe_cutoff = now - chrono::Duration::minutes(30);
+        self.pool.free_probe_at.retain(|_, at| *at > probe_cutoff);
+        self.pool.explore_last.retain(|_, at| *at > probe_cutoff);
         if self.pool.sticky.capacity() > self.pool.sticky.len().saturating_mul(2).saturating_add(32)
         {
             self.pool.sticky.shrink_to_fit();
@@ -2746,7 +2761,9 @@ impl ControlRuntime {
                 PoolRoutingStatus::Disabled
             } else if acc.status == "locked" || acc.status == "banned" {
                 PoolRoutingStatus::Quarantined
-            } else if has_nodes && !bound_ok.contains(&acc.uid) {
+            } else if acc.status == "import_cooldown"
+                || (has_nodes && (direct_unbound.contains(&acc.uid) || !bound_ok.contains(&acc.uid)))
+            {
                 PoolRoutingStatus::Unbound
             } else if acc.cooldown_until.is_some_and(|u| now < u) {
                 // 402 低额硬冷却至次日 04:00 CST 使用 CoolHard（严禁兜底），其他软冷却使用 CoolSoft（仅全池耗尽时兜底）
@@ -2760,7 +2777,8 @@ impl ControlRuntime {
             } else {
                 match acc.status.as_str() {
                     "healthy" | "node_timeout" | "low_quota" => PoolRoutingStatus::Healthy,
-                    "cooldown" | "import_cooldown" => PoolRoutingStatus::CoolSoft,
+                    "cooldown" => PoolRoutingStatus::CoolSoft,
+                    "import_cooldown" => PoolRoutingStatus::Unbound,
                     "locked" | "banned" => PoolRoutingStatus::Quarantined,
                     "disabled" => PoolRoutingStatus::Disabled,
                     _ => PoolRoutingStatus::Healthy,
@@ -3219,6 +3237,9 @@ impl ControlRuntime {
         for (ti, t) in self.data.tasks.iter_mut().enumerate() {
             let (win_start, win_end, deadline) = task_slot_window_bounds(&t.key, now);
             for (si, s) in t.schedule_slots.iter_mut().enumerate() {
+                if s.state == "running" {
+                    s.state = "planned".into();
+                }
                 if !matches!(s.state.as_str(), "planned" | "pending") {
                     continue;
                 }
@@ -3695,6 +3716,7 @@ pub struct AppState {
     pub refresh_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 防止手动/自动任务重入同一 `(task_key, uid)` 槽位。
     pub running_task_slots: parking_lot::Mutex<HashSet<(String, String)>>,
+    pub update_apply_lock: Arc<tokio::sync::Mutex<()>>,
     pub persist_lock: parking_lot::Mutex<()>,
     pub plugins: Arc<crate::plugins::PluginSupervisor>,
     pub temp_proxies: Arc<crate::temp_proxy::TempProxyManager>,
@@ -3866,6 +3888,13 @@ impl AppState {
             runtime.data.last_cst_day = Some(cst_date(now));
             runtime.data.last_night_session = Some(wb_domain::cst_night_session_key(now));
         }
+        for t in &mut runtime.data.tasks {
+            for s in &mut t.schedule_slots {
+                if s.state == "running" {
+                    s.state = "planned".into();
+                }
+            }
+        }
         runtime.evaluate_task_windows(now);
         for m in &mut runtime.data.models {
             let norm = format_model_display_name(&m.id, &m.name);
@@ -4004,6 +4033,7 @@ impl AppState {
             thinking_strip_cache: RwLock::new(HashMap::new()),
             refresh_locks: parking_lot::Mutex::new(HashMap::new()),
             running_task_slots: parking_lot::Mutex::new(HashSet::new()),
+            update_apply_lock: Arc::new(tokio::sync::Mutex::new(())),
             persist_lock: parking_lot::Mutex::new(()),
             plugins: Arc::new(crate::plugins::PluginSupervisor::new()),
             temp_proxies: Arc::new(crate::temp_proxy::TempProxyManager::new()),
@@ -4387,7 +4417,29 @@ impl AppState {
             (specs, bindings)
         };
         if !specs.is_empty() {
-            let _ = self.egress.upsert_nodes_force(specs, true).await;
+            let _ = self.egress.upsert_nodes_force(specs.clone(), true).await;
+        }
+        let active_ids: HashSet<String> = specs.into_iter().map(|n| n.id).collect();
+        let stale_ids: Vec<String> = self
+            .egress
+            .node_snapshot()
+            .keys()
+            .filter(|id| !active_ids.contains(*id))
+            .cloned()
+            .collect();
+        if !stale_ids.is_empty() {
+            self.egress.remove_nodes(&stale_ids);
+        }
+        let bound_keys: HashSet<String> = bindings.iter().map(|(rk, _)| rk.clone()).collect();
+        let existing_routes: Vec<String> = self
+            .egress
+            .route_snapshot()
+            .keys()
+            .filter(|rk| !bound_keys.contains(*rk))
+            .cloned()
+            .collect();
+        for rk in existing_routes {
+            self.egress.unbind_route(&rk);
         }
         for (rk, nid) in bindings {
             let _ = self.egress.bind_route(&rk, nid);

@@ -883,6 +883,7 @@ impl SkeletonBuilder {
         let mut small_buf: Vec<u8> = Vec::with_capacity(1024);
         let mut exceeded_threshold = false;
         let mut escaped = false;
+        let mut prev_decoded_backslash = false;
 
         loop {
             if exceeded_threshold && !escaped {
@@ -890,6 +891,12 @@ impl SkeletonBuilder {
                     return Err("unterminated string".to_string());
                 }
                 let avail = &reader.buf[reader.pos_in_buf..reader.len];
+                if prev_decoded_backslash {
+                    if role == StrRole::ToolArguments && avail.first() == Some(&b'u') {
+                        probe.dirty = true;
+                    }
+                    prev_decoded_backslash = false;
+                }
                 if let Some(rel) = avail.iter().position(|&b| b == b'"' || b == b'\\') {
                     if rel > 0 {
                         probe.feed_plain_slice(&avail[..rel]);
@@ -937,6 +944,10 @@ impl SkeletonBuilder {
                         b
                     }
                 };
+                if role == StrRole::ToolArguments && prev_decoded_backslash && b == b'u' {
+                    probe.dirty = true;
+                }
+                prev_decoded_backslash = decoded == b'\\';
                 probe.feed_decoded(decoded);
                 continue;
             }
@@ -947,6 +958,10 @@ impl SkeletonBuilder {
             if b == b'"' {
                 break;
             }
+            if role == StrRole::ToolArguments && prev_decoded_backslash && b == b'u' {
+                probe.dirty = true;
+            }
+            prev_decoded_backslash = false;
             probe.feed_decoded(b);
         }
         let end = reader.pos();

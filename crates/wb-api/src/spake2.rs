@@ -363,6 +363,10 @@ pub struct ActivePairingWindow {
     pub code: String,
     pub pairing_id: String,
     pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub start_attempts_total: u32,
+    #[serde(default)]
+    pub start_attempts_by_ip: HashMap<String, u32>,
 }
 
 struct PendingPairSession {
@@ -440,6 +444,8 @@ impl PairingManager {
             code,
             pairing_id,
             expires_at: now + Duration::seconds(60),
+            start_attempts_total: 0,
+            start_attempts_by_ip: HashMap::new(),
         };
         let mut inner = self.inner.lock();
         inner.window = Some(win.clone());
@@ -485,13 +491,35 @@ impl PairingManager {
             return Err((429, "too many pending pairing sessions for IP".into()));
         }
 
-        let win = match inner.window.clone() {
-            Some(w) if now < w.expires_at => w,
+        let win = match inner.window.as_mut() {
+            Some(w) if now < w.expires_at => {
+                w.start_attempts_total = w.start_attempts_total.saturating_add(1);
+                let ip_count = w
+                    .start_attempts_by_ip
+                    .entry(client_ip.to_string())
+                    .or_insert(0);
+                *ip_count = ip_count.saturating_add(1);
+                let ip_attempts = *ip_count;
+                let distinct_ips = w.start_attempts_by_ip.len();
+                let total_attempts = w.start_attempts_total;
+                let snap = w.clone();
+                (snap, ip_attempts, distinct_ips, total_attempts)
+            }
             _ => {
                 inner.window = None;
                 return Err((404, "pairing window is closed".into()));
             }
         };
+        let (win, ip_attempts, distinct_ips, total_attempts) = win;
+        if distinct_ips >= 10 || total_attempts > 15 {
+            inner.window = None;
+            inner.pending.clear();
+            return Err((429, "pairing_window_attempt_limit".into()));
+        }
+        if ip_attempts > 5 {
+            record_pair_failure(&mut inner, client_ip, now);
+            return Err((429, "too many pairing attempts for IP".into()));
+        }
         // Match Go v3.2.2 PairingPolicy.Start: client chooses pairing_id (e.g. "pair-" + code)
         // and both HKDF password scalar and transcript hash bind to req.pairing_id.
         let pairing_id = req.pairing_id.trim();
@@ -974,5 +1002,44 @@ mod tests {
         assert_eq!(fin.device.platform, "android");
         assert_eq!(fin.expires_at, fin.device.expires_at);
         assert!(fin.expires_at > now.timestamp());
+    }
+
+    #[test]
+    fn pairing_start_rate_limits_same_pairing_id_brute_force() {
+        let mgr = PairingManager::new();
+        let now = Utc::now();
+        let win = mgr.open_window(now);
+        let cb = [0x42u8; 32];
+        let cb_b64 = URL_SAFE_NO_PAD.encode(cb);
+        let w = derive_password_scalar(&win.code, "fixed-pid").unwrap();
+        let x_pt = (ProjectivePoint::GENERATOR * Scalar::from(3u64)) + (point_m() * w);
+        let x_b64 = URL_SAFE_NO_PAD.encode(encode_uncompressed(&x_pt).unwrap());
+
+        for i in 0..5 {
+            let res = mgr.start(
+                "198.51.100.7",
+                &cb,
+                PairStartRequest {
+                    pairing_id: "fixed-pid".into(),
+                    client_share: x_b64.clone(),
+                    channel_binding: cb_b64.clone(),
+                    device_name: None,
+                },
+                now,
+            );
+            assert!(res.is_ok(), "attempt {i} should be allowed");
+        }
+        let blocked = mgr.start(
+            "198.51.100.7",
+            &cb,
+            PairStartRequest {
+                pairing_id: "fixed-pid".into(),
+                client_share: x_b64,
+                channel_binding: cb_b64,
+                device_name: None,
+            },
+            now,
+        );
+        assert_eq!(blocked.unwrap_err().0, 429);
     }
 }

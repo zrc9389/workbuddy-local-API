@@ -15,12 +15,14 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Notify, Semaphore},
+    sync::{Mutex as AsyncMutex, Semaphore, watch},
 };
 use uuid::Uuid;
 use wb_proxy_core::{BoxedProxyStream, dial_proxy, is_supported_proxy_uri};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 const MAX_ACTIVE_TEMP_PROXIES: usize = 8;
 const MAX_TUNNELS_PER_PROXY: usize = 16;
@@ -45,11 +47,12 @@ pub struct TempProxyView {
 struct ActiveProxy {
     view: TempProxyView,
     expires_at: DateTime<Utc>,
-    cancel: Arc<Notify>,
+    cancel_tx: watch::Sender<bool>,
 }
 
 pub struct TempProxyManager {
     inner: Mutex<HashMap<String, ActiveProxy>>,
+    create_lock: AsyncMutex<()>,
 }
 
 impl Default for TempProxyManager {
@@ -62,6 +65,7 @@ impl TempProxyManager {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            create_lock: AsyncMutex::new(()),
         }
     }
 
@@ -70,7 +74,7 @@ impl TempProxyManager {
         let mut map = self.inner.lock();
         map.retain(|_, p| {
             if p.expires_at <= now {
-                p.cancel.notify_waiters();
+                let _ = p.cancel_tx.send(true);
                 false
             } else {
                 true
@@ -84,7 +88,7 @@ impl TempProxyManager {
     pub fn revoke(&self, id: &str) -> bool {
         let mut map = self.inner.lock();
         if let Some(p) = map.remove(id) {
-            p.cancel.notify_waiters();
+            let _ = p.cancel_tx.send(true);
             true
         } else {
             false
@@ -101,7 +105,7 @@ impl TempProxyManager {
         let cnt = ids.len();
         for id in ids {
             if let Some(p) = map.remove(&id) {
-                p.cancel.notify_waiters();
+                let _ = p.cancel_tx.send(true);
             }
         }
         cnt
@@ -110,7 +114,7 @@ impl TempProxyManager {
     pub fn revoke_all(&self) {
         let mut map = self.inner.lock();
         for (_, p) in map.drain() {
-            p.cancel.notify_waiters();
+            let _ = p.cancel_tx.send(true);
         }
     }
 
@@ -122,6 +126,7 @@ impl TempProxyManager {
         public_host: String,
         ttl_secs: Option<u64>,
     ) -> Result<TempProxyView, String> {
+        let _create_guard = self.create_lock.lock().await;
         // 同账号旧临时代理先回收，避免重复占端口
         let _ = self.revoke_by_uid(&uid);
 
@@ -130,7 +135,7 @@ impl TempProxyManager {
             let mut map = self.inner.lock();
             map.retain(|_, p| {
                 if p.expires_at <= now {
-                    p.cancel.notify_waiters();
+                    let _ = p.cancel_tx.send(true);
                     false
                 } else {
                     true
@@ -175,14 +180,14 @@ impl TempProxyManager {
             created_at: now.to_rfc3339(),
             expires_at: expires_at.to_rfc3339(),
         };
-        let cancel = Arc::new(Notify::new());
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         {
             self.inner.lock().insert(
                 id.clone(),
                 ActiveProxy {
                     view: view.clone(),
                     expires_at,
-                    cancel: cancel.clone(),
+                    cancel_tx: cancel_tx.clone(),
                 },
             );
         }
@@ -199,7 +204,11 @@ impl TempProxyManager {
             tokio::pin!(sleep);
             loop {
                 tokio::select! {
-                    _ = cancel.notified() => break,
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
+                    }
                     _ = &mut sleep => break,
                     res = listener.accept() => {
                         let Ok((stream, _peer)) = res else { continue };
@@ -210,11 +219,11 @@ impl TempProxyManager {
                         let nu = node_uri.clone();
                         let ub = user_bytes.clone();
                         let pb = pass_bytes.clone();
-                        let cn = cancel.clone();
+                        let mut crx = cancel_tx.subscribe();
                         tokio::spawn(async move {
                             let _p = permit;
                             let res = tokio::select! {
-                                _ = cn.notified() => Ok(()),
+                                _ = wait_cancelled(&mut crx) => Ok(()),
                                 r = handle_client(stream, nu, ub, pb) => r,
                             };
                             if let Err(e) = res {
@@ -226,6 +235,7 @@ impl TempProxyManager {
                     }
                 }
             }
+            let _ = cancel_tx.send(true);
             mgr.inner.lock().remove(&id_task);
         });
 
@@ -233,20 +243,36 @@ impl TempProxyManager {
     }
 }
 
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn bind_ephemeral_listener() -> Result<TcpListener, String> {
     if let Ok(raw) = std::env::var("WB_TEMP_PROXY_PORT_RANGE") {
-        if let Some((lo_s, hi_s)) = raw.trim().split_once('-') {
-            if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<u16>(), hi_s.trim().parse::<u16>()) {
-                if lo > 0 && hi >= lo {
-                    for port in lo..=hi {
-                        if let Ok(l) =
-                            TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await
-                        {
-                            return Ok(l);
-                        }
-                    }
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let Some((lo_s, hi_s)) = trimmed.split_once('-') else {
+                return Err("WB_TEMP_PROXY_PORT_RANGE 格式无效".into());
+            };
+            let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<u16>(), hi_s.trim().parse::<u16>()) else {
+                return Err("WB_TEMP_PROXY_PORT_RANGE 端口解析失败".into());
+            };
+            if lo == 0 || hi < lo {
+                return Err("WB_TEMP_PROXY_PORT_RANGE 端口范围无效".into());
+            }
+            for port in lo..=hi {
+                if let Ok(l) = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await {
+                    return Ok(l);
                 }
             }
+            return Err(format!("临时代理端口段 {lo}-{hi} 已全部被占用"));
         }
     }
     TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
@@ -290,9 +316,9 @@ async fn handle_client(
     pass: Arc<Vec<u8>>,
 ) -> Result<(), String> {
     let mut first = [0u8; 1];
-    client
-        .peek(&mut first)
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, client.peek(&mut first))
         .await
+        .map_err(|_| "peek timeout".to_string())?
         .map_err(|e| format!("peek: {e}"))?;
     if first[0] == 0x05 {
         handle_socks5(client, node_uri, user, pass).await
@@ -301,16 +327,15 @@ async fn handle_client(
     }
 }
 
-async fn handle_socks5(
-    mut client: TcpStream,
-    node_uri: Arc<String>,
-    user: Arc<Vec<u8>>,
-    pass: Arc<Vec<u8>>,
-) -> Result<(), String> {
+async fn read_socks5_handshake(
+    client: &mut TcpStream,
+    user: &[u8],
+    pass: &[u8],
+) -> Result<(String, u16), String> {
     let mut hdr = [0u8; 2];
-    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut hdr))
+    client
+        .read_exact(&mut hdr)
         .await
-        .map_err(|_| "socks5 greeting timeout")?
         .map_err(|e| e.to_string())?;
     if hdr[0] != 0x05 {
         return Err("invalid socks5 version".into());
@@ -356,7 +381,7 @@ async fn handle_socks5(
         .read_exact(&mut pbuf)
         .await
         .map_err(|e| e.to_string())?;
-    if !(ct_eq(&ubuf, &user) && ct_eq(&pbuf, &pass)) {
+    if !(ct_eq(&ubuf, user) && ct_eq(&pbuf, pass)) {
         let _ = client.write_all(&[0x01, 0x01]).await;
         return Err("socks5 auth rejected".into());
     }
@@ -419,6 +444,21 @@ async fn handle_socks5(
         .await
         .map_err(|e| e.to_string())?;
     let port = u16::from_be_bytes(pb);
+    Ok((host, port))
+}
+
+async fn handle_socks5(
+    mut client: TcpStream,
+    node_uri: Arc<String>,
+    user: Arc<Vec<u8>>,
+    pass: Arc<Vec<u8>>,
+) -> Result<(), String> {
+    let (host, port) = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        read_socks5_handshake(&mut client, &user, &pass),
+    )
+    .await
+    .map_err(|_| "socks5 handshake timeout".to_string())??;
     // Strictly dial through the account's bound proxy node via embedded pure-Rust kernel (Fail-Closed).
     let upstream = match dial_bound_node(&node_uri, &host, port).await {
         Ok(s) => s,
@@ -448,9 +488,9 @@ where
     let c2u = async {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            match cr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
+            match tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, cr.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
                     wb_domain::net_meter::record_rx(n as u64);
                     if uw.write_all(&buf[..n]).await.is_err() {
                         break;
@@ -463,9 +503,9 @@ where
     let u2c = async {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            match ur.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
+            match tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, ur.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
                     wb_domain::net_meter::record_tx(n as u64);
                     if cw.write_all(&buf[..n]).await.is_err() {
                         break;
@@ -603,14 +643,14 @@ async fn handle_http(
         }
         if let Some((k, _)) = ln.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
-            if kl == "proxy-authorization" || kl == "proxy-connection" {
+            if kl == "proxy-authorization" || kl == "proxy-connection" || kl == "connection" {
                 continue;
             }
         }
         rebuilt.push_str(ln);
         rebuilt.push_str("\r\n");
     }
-    rebuilt.push_str("\r\n");
+    rebuilt.push_str("Connection: close\r\n\r\n");
     upstream
         .write_all(rebuilt.as_bytes())
         .await
@@ -621,6 +661,7 @@ async fn handle_http(
             .await
             .map_err(|e| e.to_string())?;
     }
+    // Single-request forwarding with Connection: close prevents keep-alive credential leak.
     metered_tunnel(client, upstream).await;
     Ok(())
 }

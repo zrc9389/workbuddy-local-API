@@ -80,6 +80,8 @@ impl RefreshQueue {
         transient: bool,
         permanent: bool,
     ) {
+        let day = cst_date(now);
+        self.completed.retain(|(_, _, d)| *d >= day);
         if transient && !permanent && ticket.attempt < 2 {
             ticket.attempt += 1;
             let mut rng = rand::rng();
@@ -89,11 +91,20 @@ impl RefreshQueue {
                 rng.random_range(180_000..=300_000)
             };
             ticket.due = now + Duration::milliseconds(delay_ms);
-            self.tickets.insert(ticket.uid.clone(), ticket);
+            if let Some(existing) = self.tickets.get_mut(&ticket.uid) {
+                existing.pending_steps.extend(ticket.pending_steps);
+                if ticket.due < existing.due {
+                    existing.due = ticket.due;
+                }
+                existing.attempt = existing.attempt.max(ticket.attempt);
+            } else {
+                self.tickets.insert(ticket.uid.clone(), ticket);
+            }
         }
     }
     pub fn succeeded(&mut self, ticket: RefreshTicket, now: DateTime<Utc>) {
         let day = cst_date(now);
+        self.completed.retain(|(_, _, d)| *d >= day);
         for step in ticket.pending_steps {
             self.completed.insert((ticket.uid.clone(), step, day));
         }

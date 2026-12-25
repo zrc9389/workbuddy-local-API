@@ -589,6 +589,7 @@ impl LiveUpstreamClient {
         }
     }
 
+    #[allow(dead_code)]
     async fn send_json_with_headers(
         &self,
         method: &str,
@@ -657,16 +658,31 @@ impl LiveUpstreamClient {
             .map_err(|e| LiveClientError::Transport(format!("write: {e}")))?;
 
         let mut reader = TokioBufReader::new(io);
-        let (status, chunked, content_len, _is_sse) =
+        let (status, chunked, content_len, _is_sse, content_encoding) =
             read_http_head(&mut reader, self.request_timeout).await?;
-        let payload = read_http_body_bounded(
-            &mut reader,
-            chunked,
-            content_len,
-            self.request_timeout,
-            16 * 1024 * 1024,
-        )
-        .await?;
+        let payload = if status == 204 || status == 304 || (100..200).contains(&status) {
+            Vec::new()
+        } else {
+            read_http_body_bounded(
+                &mut reader,
+                chunked,
+                content_len,
+                self.request_timeout,
+                16 * 1024 * 1024,
+            )
+            .await?
+        };
+        if !payload.is_empty() {
+            if let Some(enc) = content_encoding
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity"))
+            {
+                return Err(LiveClientError::Transport(format!(
+                    "unsupported content-encoding: {enc}"
+                )));
+            }
+        }
         Ok((status, payload))
     }
 
@@ -677,6 +693,7 @@ impl LiveUpstreamClient {
         base: &str,
         path: &str,
         token: &str,
+        account_uid: &str,
         is_global: bool,
         extra_headers: &[(&str, &str)],
         body: Option<Vec<u8>>,
@@ -695,8 +712,16 @@ impl LiveUpstreamClient {
             extra_headers,
             body_bytes.len(),
         );
-        self.send_json_with_headers(method, base, path, headers, Some(body_bytes), proxy)
-            .await
+        self.send_json_with_headers_for(
+            method,
+            base,
+            path,
+            account_uid,
+            headers,
+            Some(body_bytes),
+            proxy,
+        )
+        .await
     }
 
     async fn send_billing_json(
@@ -972,27 +997,45 @@ impl LiveUpstreamClient {
             .map_err(|e| LiveClientError::Transport(format!("chat body flush: {e}")))?;
 
         let mut reader = TokioBufReader::new(io);
-        let (status, chunked, content_len, is_sse) =
+        let (status, chunked, content_len, is_sse, content_encoding) =
             read_http_head(&mut reader, self.request_timeout).await?;
         if !(200..300).contains(&status) {
-            let raw = read_http_body(&mut reader, chunked, content_len, self.request_timeout)
-                .await
-                .unwrap_or_default();
+            let raw = if status == 204 || status == 304 || (100..200).contains(&status) {
+                Vec::new()
+            } else {
+                read_http_body(&mut reader, chunked, content_len, self.request_timeout)
+                    .await
+                    .unwrap_or_default()
+            };
             return Err(LiveClientError::Status {
                 status,
                 body: String::from_utf8_lossy(&raw).chars().take(512).collect(),
             });
         }
-
         if !is_sse {
-            let raw = read_http_body_bounded(
-                &mut reader,
-                chunked,
-                content_len,
-                self.request_timeout,
-                16 * 1024 * 1024,
-            )
-            .await?;
+            let raw = if status == 204 || status == 304 || (100..200).contains(&status) {
+                Vec::new()
+            } else {
+                read_http_body_bounded(
+                    &mut reader,
+                    chunked,
+                    content_len,
+                    self.request_timeout,
+                    16 * 1024 * 1024,
+                )
+                .await?
+            };
+            if !raw.is_empty() {
+                if let Some(enc) = content_encoding
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity"))
+                {
+                    return Err(LiveClientError::Transport(format!(
+                        "unsupported content-encoding: {enc}"
+                    )));
+                }
+            }
             // 捕获 200 OK 但业务信封 code != 0 / error 的上游错误，按语义状态码映射供上层冷却与换号重试
             if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
                 if let Some(err) = extract_business_error_from_value(&v) {
@@ -1052,10 +1095,11 @@ impl LiveUpstreamClient {
             body.len(),
         );
         let (status, raw) = self
-            .send_json_with_headers(
+            .send_json_with_headers_for(
                 "POST",
                 base,
                 "/v2/plugin/auth/token/refresh",
+                uid,
                 headers,
                 Some(body),
                 proxy,
@@ -1358,6 +1402,7 @@ impl LiveUpstreamClient {
                         &base,
                         "/v3/config",
                         &token,
+                        &uid,
                         is_global,
                         &extras,
                         None,
@@ -1402,6 +1447,7 @@ impl LiveUpstreamClient {
                             &base,
                             path,
                             &token,
+                            &uid,
                             is_global,
                             &extras,
                             None,
@@ -1492,6 +1538,7 @@ impl LiveUpstreamClient {
                 base,
                 "/v2/models",
                 token,
+                uid,
                 is_global,
                 &fb_extras,
                 None,
@@ -2326,7 +2373,7 @@ impl LiveUpstreamClient {
             .map_err(|_| LiveClientError::Transport("oauth write timeout".into()))?
             .map_err(|e| LiveClientError::Transport(format!("oauth write: {e}")))?;
         let mut reader = TokioBufReader::new(io);
-        let (status, chunked, content_len, _is_sse) =
+        let (status, chunked, content_len, _is_sse, _content_encoding) =
             read_http_head(&mut reader, self.request_timeout).await?;
         let payload =
             read_http_body(&mut reader, chunked, content_len, self.request_timeout).await?;
@@ -2685,6 +2732,9 @@ fn load_system_roots() -> RootCertStore {
             }
         }
     }
+    if roots.is_empty() {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
     roots
 }
 
@@ -2862,7 +2912,7 @@ async fn subscription_headers_are_bounded_and_unambiguous() {
 async fn read_http_head<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     dur: Duration,
-) -> Result<(u16, bool, Option<usize>, bool), LiveClientError> {
+) -> Result<(u16, bool, Option<usize>, bool, Option<String>), LiveClientError> {
     const MAX_LINE_BYTES: usize = 8 * 1024;
     const MAX_HEAD_BYTES: usize = 64 * 1024;
     const MAX_HEADERS: usize = 128;
@@ -2884,6 +2934,7 @@ async fn read_http_head<R: AsyncBufReadExt + Unpin>(
         let mut chunked = false;
         let mut content_len = None;
         let mut is_sse = false;
+        let mut content_encoding = None;
         let mut total_bytes = status_line.len();
         let mut count = 0usize;
         loop {
@@ -2926,13 +2977,15 @@ async fn read_http_head<R: AsyncBufReadExt + Unpin>(
                     && vl.to_ascii_lowercase().contains("text/event-stream")
                 {
                     is_sse = true;
+                } else if kl == "content-encoding" && !vl.is_empty() {
+                    content_encoding = Some(vl.to_ascii_lowercase());
                 }
             }
         }
         if (100..200).contains(&status) && status != 101 {
             continue;
         }
-        return Ok((status, chunked, content_len, is_sse));
+        return Ok((status, chunked, content_len, is_sse, content_encoding));
     }
     Err(LiveClientError::Transport(
         "too many 1xx interim responses".into(),
@@ -3059,6 +3112,7 @@ pub(crate) struct ChatSse {
     text: String,
     reasoning: String,
     tools: HashMap<usize, ToolStreamState>,
+    last_tool_index: Option<usize>,
     reason: Option<FinishReason>,
     usage: ChatUsage,
 }
@@ -3146,32 +3200,43 @@ impl ChatSse {
     fn normalize_tool_index(&self, mut event: CanonicalEvent) -> CanonicalEvent {
         let CanonicalEvent::ToolCallDelta {
             index,
-            id: Some(id),
+            id,
+            name,
             ..
         } = &mut event
         else {
             return event;
         };
-        if id.is_empty() {
+        let clean_id = id.as_deref().filter(|s| !s.is_empty());
+        let clean_name = name.as_deref().filter(|s| !s.is_empty());
+        // Standard OpenAI continuation frames omit both `index` and `id`: route them to
+        // the most recently opened tool call instead of clobbering tool 0.
+        if clean_id.is_none() && clean_name.is_none() && *index == 0 {
+            if let Some(last) = self.last_tool_index {
+                *index = last;
+            }
             return event;
         }
+        let Some(id_str) = clean_id else {
+            return event;
+        };
         let Some(current) = self.tools.get(index) else {
             if let Some((&existing, _)) = self
                 .tools
                 .iter()
-                .find(|(_, state)| state.id.as_deref() == Some(id.as_str()))
+                .find(|(_, state)| state.id.as_deref() == Some(id_str))
             {
                 *index = existing;
             }
             return event;
         };
-        if current.id.as_deref().is_none() || current.id.as_deref() == Some(id.as_str()) {
+        if current.id.as_deref().is_none() || current.id.as_deref() == Some(id_str) {
             return event;
         }
         if let Some((&existing, _)) = self
             .tools
             .iter()
-            .find(|(_, state)| state.id.as_deref() == Some(id.as_str()))
+            .find(|(_, state)| state.id.as_deref() == Some(id_str))
         {
             *index = existing;
         } else {
@@ -3190,6 +3255,7 @@ impl ChatSse {
                 name,
                 arguments_delta,
             } => {
+                self.last_tool_index = Some(*index);
                 let state = self.tools.entry(*index).or_default();
                 if let Some(id) = id.as_deref().filter(|s| !s.is_empty()) {
                     state.id = Some(id.to_string());
@@ -3434,6 +3500,7 @@ pub(crate) fn parse_sse_frame_data(data: &str) -> Vec<CanonicalEvent> {
 fn decode_chat_content(message: &Value, whole: bool, out: &mut Vec<CanonicalEvent>) {
     if let Some(text) = message
         .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
@@ -5882,6 +5949,34 @@ mod stream_reconciliation_regressions {
 #[cfg(test)]
 mod missing_tool_index_regressions {
     use super::*;
+
+    #[test]
+    fn continuation_without_index_or_id_routes_to_last_tool() {
+        let mut stream = ChatSse::default();
+        let f1 = stream
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n",
+                None,
+            )
+            .unwrap();
+        let f2 = stream
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"name\":\"b\",\"arguments\":\"{\\\"y\\\":\"}}]}}]}\n\n",
+                None,
+            )
+            .unwrap();
+        let f3 = stream
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"2}\"}}]}}]}\n\n",
+                None,
+            )
+            .unwrap();
+        let idx_a = match &f1[0] { CanonicalEvent::ToolCallDelta { index, .. } => *index, _ => panic!() };
+        let idx_b = match &f2[0] { CanonicalEvent::ToolCallDelta { index, .. } => *index, _ => panic!() };
+        let idx_c = match &f3[0] { CanonicalEvent::ToolCallDelta { index, .. } => *index, _ => panic!() };
+        assert_ne!(idx_a, idx_b);
+        assert_eq!(idx_c, idx_b);
+    }
 
     #[test]
     fn distinct_tool_call_ids_without_indices_are_not_merged() {

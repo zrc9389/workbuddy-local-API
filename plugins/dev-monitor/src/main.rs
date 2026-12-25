@@ -143,6 +143,7 @@ struct AppCtx {
     errors: Mutex<Vec<ErrorRecord>>,
     latest: Mutex<LatestMeta>,
     total_samples_disk: Mutex<usize>,
+    disk_lock: Mutex<()>,
 }
 
 fn round1(v: f64) -> f64 {
@@ -183,22 +184,37 @@ fn fmt_duration_cn(secs: i64) -> String {
 }
 
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
+    let nonce = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}.{}.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        std::process::id(),
+        nonce,
+        seq
+    ));
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
-    std::io::Write::write_all(&mut f, bytes)?;
-    f.sync_all()?;
+    if let Err(e) = std::io::Write::write_all(&mut f, bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     drop(f);
-    fs::rename(tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -274,6 +290,7 @@ impl AppCtx {
     }
 
     fn persist_samples_bounded(&self, new_point: Option<&SamplePoint>) {
+        let _disk_guard = self.disk_lock.lock();
         let cfg = self.cfg.lock().clone();
         let max_bytes = (cfg.max_disk_kb * 1024) as usize;
         // 留 35% 预算给 errors.json，确保两者总和不超过用户设置的磁盘上限。
@@ -306,6 +323,7 @@ impl AppCtx {
     }
 
     fn persist_errors_bounded(&self) {
+        let _disk_guard = self.disk_lock.lock();
         let cfg = self.cfg.lock().clone();
         let max_bytes = (cfg.max_disk_kb * 1024) as usize;
         let err_budget = (max_bytes * 35) / 100;
@@ -860,10 +878,15 @@ fn decode_http_body(head: &str, raw: &[u8]) -> Vec<u8> {
         if sz == 0 {
             break;
         }
-        pos += crlf + 2;
-        let end = (pos + sz).min(raw.len());
+        pos = pos.saturating_add(crlf + 2);
+        let Some(end) = pos.checked_add(sz).filter(|&e| e <= raw.len()) else {
+            break;
+        };
         out.extend_from_slice(&raw[pos..end]);
-        pos = end + 2;
+        let Some(next) = end.checked_add(2) else {
+            break;
+        };
+        pos = next;
     }
     out
 }
@@ -885,37 +908,91 @@ async fn write_json(stream: &mut TcpStream, code: u16, v: &Value) {
     let _ = stream.write_all(&body).await;
 }
 
-async fn handle_conn(mut stream: TcpStream, ctx: Arc<AppCtx>) {
-    let mut reader = BufReader::new(&mut stream);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
-        return;
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return;
-    }
-    let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or("/");
-    let mut content_len = 0usize;
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<String, ()> {
+    let mut buf = Vec::with_capacity(128);
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await.unwrap_or(0);
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let avail = reader.fill_buf().await.map_err(|_| ())?;
+        if avail.is_empty() {
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0).min(MAX_HTTP_BODY);
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_len {
+                return Err(());
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = avail.len();
+        if buf.len().saturating_add(take) > max_len {
+            return Err(());
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(take);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn handle_conn(mut stream: TcpStream, ctx: Arc<AppCtx>) {
+    let parsed = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut reader = BufReader::new(&mut stream);
+        let req_line = read_line_bounded(&mut reader, 8192).await.map_err(|_| 400u16)?;
+        if req_line.is_empty() {
+            return Err(0u16);
+        }
+        let parts: Vec<&str> = req_line.split_whitespace().collect();
+        if parts.len() < 2 {
+            return Err(400u16);
+        }
+        let method = parts[0].to_string();
+        let path = parts[1].split('?').next().unwrap_or("/").to_string();
+        let mut content_len = 0usize;
+        let mut hdr_count = 0usize;
+        loop {
+            let line = read_line_bounded(&mut reader, 8192).await.map_err(|_| 400u16)?;
+            if line.is_empty() || line == "\r\n" || line == "\n" {
+                break;
+            }
+            hdr_count += 1;
+            if hdr_count > 64 {
+                return Err(400u16);
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().map_err(|_| 400u16)?;
+                    if content_len > MAX_HTTP_BODY {
+                        return Err(413u16);
+                    }
+                }
             }
         }
-    }
-    let mut body_bytes = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body_bytes).await.is_err() {
+        let mut body_bytes = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut body_bytes).await.is_err() {
+            return Err(400u16);
+        }
+        Ok((method, path, body_bytes))
+    })
+    .await;
+    let Ok(res) = parsed else {
         return;
-    }
-    drop(reader);
-    match (method, path) {
+    };
+    let (method, path, body_bytes) = match res {
+        Ok(v) => v,
+        Err(0) => return,
+        Err(413) => {
+            write_json(&mut stream, 413, &json!({ "ok": false, "error": "请求体超出 64 KiB 上限" })).await;
+            return;
+        }
+        Err(_) => {
+            write_json(&mut stream, 400, &json!({ "ok": false, "error": "无效请求" })).await;
+            return;
+        }
+    };
+    match (method.as_str(), path.as_str()) {
         ("GET", "/ui") => {
             let ui = ctx.build_ui_schema();
             write_json(&mut stream, 200, &ui).await;
@@ -947,6 +1024,7 @@ async fn main() {
         errors: Mutex::new(Vec::new()),
         latest: Mutex::new(LatestMeta::default()),
         total_samples_disk: Mutex::new(0),
+        disk_lock: Mutex::new(()),
     });
     ctx.load_from_disk();
 

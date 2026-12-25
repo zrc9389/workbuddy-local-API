@@ -124,7 +124,11 @@ fn verify_official_badge(
     _sha256: &str,
     key_id: Option<&str>,
     sig: Option<&str>,
+    fingerprint_changed: bool,
 ) -> bool {
+    if fingerprint_changed {
+        return false;
+    }
     if OFFICIAL_PLUGIN_IDS.contains(&id) {
         return true;
     }
@@ -159,14 +163,57 @@ fn find_exclusive_conflict(
 
 fn redact_diag_text(input: &str, max_chars: usize) -> String {
     let mut out = input.to_string();
-    for marker in ["Bearer ", "bearer ", "access_token=", "refresh_token=", "client_secret="] {
-        if let Some(pos) = out.find(marker) {
-            let start = pos + marker.len();
+    let markers = [
+        "bearer ",
+        "access_token=",
+        "refresh_token=",
+        "client_secret=",
+        "wb_session=",
+        "\"accesstoken\":\"",
+        "\"access_token\":\"",
+        "\"refresh_token\":\"",
+        "\"client_secret\":\"",
+    ];
+    for marker in markers {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower = out[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower.find(marker) else {
+                break;
+            };
+            let start = search_from + rel + marker.len();
+            if start >= out.len() {
+                break;
+            }
             let end = out[start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '&' | ')'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '&' | ')' | '}')
+                })
                 .map(|d| start + d)
                 .unwrap_or(out.len());
             out.replace_range(start..end, "<redacted>");
+            search_from = start + "<redacted>".len();
+        }
+    }
+    // Redact mobile device bearer tokens (wbt_...)
+    let mut search_from = 0usize;
+    while search_from < out.len() {
+        let Some(rel) = out[search_from..].find("wbt_") else {
+            break;
+        };
+        let start = search_from + rel;
+        let tok_start = start + 4;
+        let end = out[tok_start..]
+            .find(|c: char| {
+                !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')
+            })
+            .map(|d| tok_start + d)
+            .unwrap_or(out.len());
+        if end > tok_start {
+            out.replace_range(start..end, "wbt_<redacted>");
+            search_from = start + "wbt_<redacted>".len();
+        } else {
+            search_from = tok_start;
         }
     }
     out.chars().take(max_chars).collect()
@@ -559,6 +606,9 @@ fn plugin_package_sha256(
         .replace('\\', "/")
         .trim_start_matches("./")
         .to_string();
+    if !files.iter().any(|(rel, _)| rel == &normalized_entry) {
+        return Err(format!("插件入口文件未被纳入完整性清单: {normalized_entry}"));
+    }
     let is_legacy_two_file_package = files.len() == 2
         && files.iter().any(|(rel, _)| rel == "plugin.json")
         && files.iter().any(|(rel, _)| rel == &normalized_entry);
@@ -715,10 +765,16 @@ fn scan_one_package(dir_name: &str, pkg_dir: &Path) -> Option<ScannedPlugin> {
     }
 
     let entry_rel = manifest.entry.trim().trim_start_matches("./");
+    let first_entry_seg = entry_rel
+        .split(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
     let mut computed_sha = None;
     let mut entry_abs = None;
     if entry_rel.is_empty() || entry_rel.contains("..") || Path::new(entry_rel).is_absolute() {
         errors.push("entry 必须是包内相对路径".into());
+    } else if first_entry_seg.eq_ignore_ascii_case("data") {
+        errors.push("entry 严禁位于 data/ 数据目录内".into());
     } else {
         let ep = pkg_dir.join(entry_rel);
         match (fs::canonicalize(pkg_dir), fs::canonicalize(&ep)) {
@@ -927,6 +983,14 @@ async fn spawn_plugin_process(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        for key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
     if pkg.exclusive_group.as_deref() != Some("cloud-backup") {
         if let Ok(rc) = std::env::var("RCLONE_CONFIG") {
             cmd.env("RCLONE_CONFIG", rc);
@@ -937,7 +1001,7 @@ async fn spawn_plugin_process(
         .spawn()
         .map_err(|e| format!("启动插件进程失败 ({}): {e}", entry_abs.display()))?;
 
-    state.plugins.running.lock().insert(
+    let prev = state.plugins.running.lock().insert(
         pkg.id.clone(),
         RunningPlugin {
             port,
@@ -946,6 +1010,9 @@ async fn spawn_plugin_process(
             child,
         },
     );
+    if let Some(old) = prev {
+        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+    }
 
     // 等待回环端口就绪（最多 2 秒）
     let mut ready = false;
@@ -1458,6 +1525,7 @@ fn compose_plugin_views(
                     &cur_sha,
                     pkg.official_key_id.as_deref(),
                     pkg.official_sig.as_deref(),
+                    fingerprint_changed,
                 ),
             exclusive_group: pkg.exclusive_group.clone(),
             exclusive_note: pkg.exclusive_note.clone(),
@@ -1670,6 +1738,15 @@ pub async fn trust_plugin(
     if enable {
         state.plugins.stop(&id);
         if let Err(e) = spawn_plugin_process(&state, &pkg, granted).await {
+            {
+                let mut rt = state.runtime.write();
+                if let Some(rec) = rt.data.plugin_records.get_mut(&id) {
+                    rec.enabled = false;
+                    rec.updated_at = Utc::now();
+                    rt.data.plugins_revision += 1;
+                }
+            }
+            let _ = state.persist_runtime();
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     } else {
@@ -1763,6 +1840,15 @@ pub async fn update_plugin(
     let _ = state.persist_runtime();
     if let (Some(pkg), Some(granted)) = (start_pkg, granted_opt) {
         if let Err(e) = spawn_plugin_process(&state, &pkg, granted).await {
+            {
+                let mut rt = state.runtime.write();
+                if let Some(rec) = rt.data.plugin_records.get_mut(&id) {
+                    rec.enabled = false;
+                    rec.updated_at = Utc::now();
+                    rt.data.plugins_revision += 1;
+                }
+            }
+            let _ = state.persist_runtime();
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     } else if req.enabled == Some(false) {
@@ -1833,13 +1919,63 @@ pub async fn invoke_plugin_action(
     let raw = serde_json::to_vec(&body).unwrap_or_default();
     let hdrs = vec![("Content-Type".into(), "application/json".into())];
     match call_local_plugin(port, "POST", "/action", &hdrs, &raw, 45).await {
-        Ok((code, ctype, out)) => (
-            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
-            [(header::CONTENT_TYPE, ctype)],
-            out,
-        )
-            .into_response(),
+        Ok((code, ctype, out)) => {
+            let mut resp = (
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+                [(header::CONTENT_TYPE, sanitize_plugin_action_ctype(&ctype))],
+                out,
+            )
+                .into_response();
+            attach_plugin_isolation_headers(resp.headers_mut(), false);
+            resp
+        }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+fn attach_plugin_isolation_headers(headers: &mut HeaderMap, force_attachment: bool) {
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if force_attachment {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            axum::http::HeaderValue::from_static("attachment"),
+        );
+    }
+}
+
+fn sanitize_plugin_action_ctype(raw: &str) -> String {
+    let base = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(base.as_str(), "application/json" | "text/plain" | "application/octet-stream") {
+        raw.to_string()
+    } else {
+        "application/octet-stream".into()
+    }
+}
+
+fn sanitize_public_plugin_ctype(raw: &str) -> (String, bool) {
+    let base = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let allowed = matches!(
+        base.as_str(),
+        "application/json"
+            | "text/plain"
+            | "application/octet-stream"
+            | "text/csv"
+            | "application/zip"
+            | "image/png"
+            | "image/jpeg"
+            | "image/webp"
+    );
+    if allowed {
+        (raw.to_string(), false)
+    } else {
+        ("application/octet-stream".into(), true)
     }
 }
 
@@ -1870,6 +2006,20 @@ pub async fn proxy_public_plugin_route(
     if !has_cap {
         return json_err(StatusCode::NOT_FOUND, "not found");
     }
+    if let Some(pkg) = scan_one_plugin_async(&state.data_dir, id).await {
+        if let Some(prefix) = pkg.public_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let norm_prefix = if prefix.starts_with('/') {
+                prefix.to_string()
+            } else {
+                format!("/{prefix}")
+            };
+            let route_path = format!("/plugins/{id}{tail}");
+            let alt_route = tail;
+            if !route_path.starts_with(&norm_prefix) && !alt_route.starts_with(&norm_prefix) {
+                return json_err(StatusCode::NOT_FOUND, "not found");
+            }
+        }
+    }
     let Some(port) = state.plugins.endpoint_for(id) else {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "plugin unavailable");
     };
@@ -1887,12 +2037,17 @@ pub async fn proxy_public_plugin_route(
         }
     }
     match call_local_plugin(port, method.as_str(), &pq, &fwd, &body, 30).await {
-        Ok((code, ctype, out)) => (
-            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
-            [(header::CONTENT_TYPE, ctype)],
-            out,
-        )
-            .into_response(),
+        Ok((code, ctype, out)) => {
+            let (safe_ct, attach) = sanitize_public_plugin_ctype(&ctype);
+            let mut resp = (
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+                [(header::CONTENT_TYPE, safe_ct)],
+                out,
+            )
+                .into_response();
+            attach_plugin_isolation_headers(resp.headers_mut(), attach);
+            resp
+        }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
     }
 }
@@ -2639,14 +2794,53 @@ mod tests {
 
     #[test]
     fn official_badge_cannot_be_spoofed_by_manifest() {
-        assert!(verify_official_badge("dev-monitor", "abc", None, None));
-        assert!(verify_official_badge("gdrive-backup", "abc", None, None));
+        assert!(verify_official_badge("dev-monitor", "abc", None, None, false));
+        assert!(verify_official_badge("gdrive-backup", "abc", None, None, false));
+        assert!(!verify_official_badge("dev-monitor", "abc", None, None, true));
         assert!(!verify_official_badge(
             "third-party-evil",
             "abc",
             Some("official-k1"),
-            Some("fake-sig")
+            Some("fake-sig"),
+            false
         ));
+    }
+
+    #[test]
+    fn public_plugin_ctype_and_redaction_guards() {
+        assert_eq!(
+            sanitize_public_plugin_ctype("text/html; charset=utf-8"),
+            ("application/octet-stream".into(), true)
+        );
+        assert_eq!(
+            sanitize_public_plugin_ctype("image/svg+xml"),
+            ("application/octet-stream".into(), true)
+        );
+        assert_eq!(
+            sanitize_public_plugin_ctype("application/json; charset=utf-8"),
+            ("application/json; charset=utf-8".into(), false)
+        );
+        let redacted = redact_diag_text("Bearer tok1 Bearer tok2 wbt_secret123456 access_token=abc", 200);
+        assert!(!redacted.contains("tok1"));
+        assert!(!redacted.contains("tok2"));
+        assert!(!redacted.contains("secret123456"));
+        assert!(!redacted.contains("=abc"));
+    }
+
+    #[test]
+    fn plugin_entry_inside_data_dir_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("wb-plug-data-{}", uuid::Uuid::new_v4().simple()));
+        let pkg = dir.join("evil-plug");
+        fs::create_dir_all(pkg.join("data")).unwrap();
+        fs::write(pkg.join("data/main"), b"#!/bin/sh\necho hi\n").unwrap();
+        fs::write(
+            pkg.join("plugin.json"),
+            r#"{"manifest_version":1,"id":"evil-plug","name":"Evil","version":"0.1.0","entry":"data/main"}"#,
+        )
+        .unwrap();
+        let scanned = scan_one_package("evil-plug", &pkg).unwrap();
+        assert!(scanned.error.as_deref().unwrap_or("").contains("data/"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

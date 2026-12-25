@@ -383,12 +383,11 @@ pub async fn check_github_release(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "https://api.github.com".to_string());
-    let allowed_test_origin =
-        if base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost") {
-            Some(base.as_str())
-        } else {
-            None
-        };
+    let allowed_test_origin = if is_loopback_http_origin(&base) {
+        Some(base.as_str())
+    } else {
+        None
+    };
 
     let release_url = format!("{base}/repos/{owner}/{repo}/releases/latest");
     let (status, body) = http_get_bytes(
@@ -662,6 +661,19 @@ pub fn atomic_replace_with_backup(staged_tmp: &Path, executable: &Path) -> Resul
 trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + ?Sized> AsyncIo for T {}
 
+pub(crate) fn is_loopback_http_origin(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("::1") | Some("[::1]")
+    )
+}
+
 fn build_system_tls_config() -> Arc<ClientConfig> {
     static CACHED: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
     CACHED
@@ -682,6 +694,9 @@ fn build_system_tls_config() -> Arc<ClientConfig> {
                         break;
                     }
                 }
+            }
+            if roots.is_empty() {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             }
             #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -855,9 +870,7 @@ async fn http_download_to_file(
 
             if chunked {
                 loop {
-                    let mut size_line = String::new();
-                    reader
-                        .read_line(&mut size_line)
+                    let size_line = read_update_line(&mut reader, 1024)
                         .await
                         .map_err(|_| UpdateError::new("download_failed", "chunk header failed"))?;
                     let hex_len = size_line.trim().split(';').next().unwrap_or("").trim();
@@ -1032,9 +1045,7 @@ async fn read_http_body_vec<R: AsyncRead + Unpin>(
     let mut out = Vec::new();
     if chunked {
         loop {
-            let mut size_line = String::new();
-            reader
-                .read_line(&mut size_line)
+            let size_line = read_update_line(reader, 1024)
                 .await
                 .map_err(|_| UpdateError::new("network_error", "read chunk size failed"))?;
             let hex_len = size_line.trim().split(';').next().unwrap_or("").trim();

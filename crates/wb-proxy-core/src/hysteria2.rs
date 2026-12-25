@@ -139,9 +139,22 @@ pub async fn dial_hysteria2(
             v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
         });
 
-    let base_remotes: Vec<SocketAddr> = lookup_host((server, port)).await?.collect();
-    if base_remotes.is_empty() {
+    let raw_remotes: Vec<SocketAddr> = lookup_host((server, port)).await?.collect();
+    if raw_remotes.is_empty() {
         return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "cannot resolve hy2 server"));
+    }
+    let mut base_remotes = Vec::with_capacity(raw_remotes.len());
+    let mut last_blocked = None;
+    for a in raw_remotes {
+        match crate::validate_resolved_proxy_addr(server, a) {
+            Ok(()) => base_remotes.push(a),
+            Err(e) => last_blocked = Some(e),
+        }
+    }
+    if base_remotes.is_empty() {
+        return Err(last_blocked.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "hy2 server resolved to disallowed IP")
+        }));
     }
     let candidate_ports = pick_hy2_ports(port, query.get("mport").map(String::as_str));
     let multi_port = candidate_ports.len() > 1 || base_remotes.len() > 1;

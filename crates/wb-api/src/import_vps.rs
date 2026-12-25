@@ -146,13 +146,14 @@ pub fn import_vps_snapshot(
             if !meta.file_type().is_file() {
                 continue;
             }
-            if let Some(ref base_canon) = meta_canonical {
-                let Ok(file_canon) = fs::canonicalize(&file_path) else {
-                    continue;
-                };
-                if !file_canon.starts_with(base_canon) {
-                    continue;
-                }
+            let Some(ref base_canon) = meta_canonical else {
+                continue;
+            };
+            let Ok(file_canon) = fs::canonicalize(&file_path) else {
+                continue;
+            };
+            if !file_canon.starts_with(base_canon) {
+                continue;
             }
             let Ok(raw_text) = fs::read_to_string(&file_path) else {
                 continue;
@@ -665,13 +666,15 @@ pub fn import_vps_snapshot(
                     if let Some(hour_str) = slot.rsplit('T').next() {
                         if let Ok(h) = hour_str.parse::<usize>() {
                             if h < 24 {
-                                hourly_24h[h] += q;
+                                hourly_24h[h] = hourly_24h[h].saturating_add(q);
                                 if let Some(acc) =
                                     imported_accounts.iter_mut().find(|a| a.uid == uid)
                                 {
                                     if let Some(hb) = acc.hourly_24h.get_mut(h) {
-                                        hb.ok += q.saturating_sub(e) as u32;
-                                        hb.failed += e as u32;
+                                        let ok_add = q.saturating_sub(e).min(u32::MAX as u64) as u32;
+                                        let err_add = e.min(u32::MAX as u64) as u32;
+                                        hb.ok = hb.ok.saturating_add(ok_add);
+                                        hb.failed = hb.failed.saturating_add(err_add);
                                     }
                                 }
                             }
@@ -1168,40 +1171,42 @@ pub fn import_vps_snapshot(
             if let Ok(cfg) = serde_json::from_slice::<Value>(&bytes) {
                 let s = &mut rt.data.settings;
                 if let Some(v) = cfg.pointer("/pool/credit_floor").and_then(Value::as_f64) {
-                    s.threshold = v;
+                    if v.is_finite() && v >= 0.0 {
+                        s.threshold = v.clamp(0.0, 1_000_000_000.0);
+                    }
                 }
                 if let Some(v) = cfg
                     .pointer("/panel/subscription_refresh_hours")
                     .and_then(Value::as_u64)
                 {
-                    s.refresh_hours = v.max(1) as u32;
+                    s.refresh_hours = v.clamp(1, 168) as u32;
                 }
                 if let Some(v) = cfg
                     .pointer("/resources/max_body_mb")
                     .and_then(Value::as_u64)
                 {
-                    s.max_body_mb = v.max(1);
-                    s.app.max_body_bytes = s.max_body_mb * 1024 * 1024;
+                    s.max_body_mb = v.clamp(1, 1024);
+                    s.app.max_body_bytes = s.max_body_mb.saturating_mul(1024 * 1024);
                 }
                 if let Some(v) = cfg
                     .pointer("/resources/max_concurrent")
                     .and_then(Value::as_u64)
                 {
-                    s.max_concurrent = v.max(1) as u32;
+                    s.max_concurrent = v.clamp(1, 10_000) as u32;
                     s.app.max_concurrent = s.max_concurrent;
                 }
                 if let Some(v) = cfg
                     .pointer("/resources/min_disk_free_gb")
                     .and_then(Value::as_u64)
                 {
-                    s.min_disk_free_gb = v.max(1) as f64;
+                    s.min_disk_free_gb = v.clamp(1, 100_000) as f64;
                 }
                 if let Some(v) = cfg
                     .pointer("/resources/queue_timeout_sec")
                     .and_then(Value::as_u64)
                 {
-                    s.queue_timeout_sec = v.max(5);
-                    s.app.queue_timeout_ms = s.queue_timeout_sec * 1000;
+                    s.queue_timeout_sec = v.clamp(5, 3600);
+                    s.app.queue_timeout_ms = s.queue_timeout_sec.saturating_mul(1000);
                 }
                 if let Some(v) = cfg
                     .pointer("/features/sanitize_blacklist_fingerprints")
@@ -1236,18 +1241,32 @@ pub fn import_vps_snapshot(
 
     // Register nodes and route bindings into live InProcessEgress
     if !egress_specs.is_empty() {
+        let valid_uids: std::collections::HashSet<String> = {
+            let rt = state.runtime.read();
+            rt.data
+                .accounts
+                .iter()
+                .filter(|a| !rt.data.deleted_blacklist.contains(&a.uid))
+                .map(|a| a.uid.clone())
+                .collect()
+        };
+        let binds: HashMap<String, (String, String, u16)> = binding_by_uid
+            .into_iter()
+            .filter(|(uid, _)| valid_uids.contains(uid))
+            .collect();
         let egress = state.egress.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let specs = egress_specs;
-            let binds = binding_by_uid;
-            tokio::task::block_in_place(|| {
-                handle.block_on(async move {
-                    let _ = egress.upsert_nodes(specs).await;
-                    for (uid, (nid, _, _)) in binds {
-                        let _ = egress.bind_route(&format!("acct:{uid}"), nid);
-                    }
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| {
+                    handle.block_on(async move {
+                        let _ = egress.upsert_nodes(specs).await;
+                        for (uid, (nid, _, _)) in binds {
+                            let _ = egress.bind_route(&format!("acct:{uid}"), nid);
+                        }
+                    });
                 });
-            });
+            }
         }
     }
 

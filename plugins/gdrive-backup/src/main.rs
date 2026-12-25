@@ -292,22 +292,37 @@ fn mask_id(s: &str) -> String {
 }
 
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
+    let nonce = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}.{}.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        std::process::id(),
+        nonce,
+        seq
+    ));
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
-    std::io::Write::write_all(&mut f, bytes)?;
-    f.sync_all()?;
+    if let Err(e) = std::io::Write::write_all(&mut f, bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     drop(f);
-    fs::rename(tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -343,10 +358,15 @@ fn decode_http_body(head: &str, raw: &[u8]) -> Vec<u8> {
         if sz == 0 {
             break;
         }
-        pos += crlf + 2;
-        let end = (pos + sz).min(raw.len());
+        pos = pos.saturating_add(crlf + 2);
+        let Some(end) = pos.checked_add(sz).filter(|&e| e <= raw.len()) else {
+            break;
+        };
         out.extend_from_slice(&raw[pos..end]);
-        pos = end + 2;
+        let Some(next) = end.checked_add(2) else {
+            break;
+        };
+        pos = next;
     }
     out
 }
@@ -731,16 +751,20 @@ impl AppCtx {
             form_encode(&q)
         );
         let (code, val) = self.drive_call("GET", &path, None, &[]).await?;
-        if code == 200 {
-            if let Some(id) = val
-                .get("files")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|f| f.get("id"))
-                .and_then(Value::as_str)
-            {
-                return Ok(id.to_string());
-            }
+        if code == 404 {
+            return Err(format!("NOT_FOUND:父目录不存在 ({name})"));
+        }
+        if code != 200 {
+            return Err(format!("查询云盘目录失败 ({code})"));
+        }
+        if let Some(id) = val
+            .get("files")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|f| f.get("id"))
+            .and_then(Value::as_str)
+        {
+            return Ok(id.to_string());
         }
         let meta = match parent_id {
             Some(pid) => json!({
@@ -955,12 +979,32 @@ impl AppCtx {
             astate.safe_label = folder_name.clone();
 
             if astate.folder_id.is_empty() {
-                astate.folder_id = self.ensure_folder(&folder_name, Some(&accs_id)).await?;
+                match self.ensure_folder(&folder_name, Some(&accs_id)).await {
+                    Ok(fid) => astate.folder_id = fid,
+                    Err(e) => {
+                        if e.starts_with("NOT_FOUND:") {
+                            let mut s = self.state.lock();
+                            s.accounts_folder_id.clear();
+                            let snap = s.clone();
+                            drop(s);
+                            self.save_state(&snap);
+                        }
+                        self.push_event(&folder_name, "目录失败", "s1", &e);
+                        continue;
+                    }
+                }
             }
             if astate.revisions_folder_id.is_empty() {
-                astate.revisions_folder_id = self
-                    .ensure_folder("revisions", Some(&astate.folder_id))
-                    .await?;
+                match self.ensure_folder("revisions", Some(&astate.folder_id)).await {
+                    Ok(rid) => astate.revisions_folder_id = rid,
+                    Err(e) => {
+                        if e.starts_with("NOT_FOUND:") {
+                            astate.folder_id.clear();
+                        }
+                        self.push_event(&folder_name, "目录失败", "s1", &e);
+                        continue;
+                    }
+                }
             }
 
             let bytes = serde_json::to_vec_pretty(backup_json).unwrap_or_else(|_| b"{}".to_vec());
@@ -975,6 +1019,12 @@ impl AppCtx {
                 if err.starts_with("NOT_FOUND:") {
                     st_ref.folder_id.clear();
                     st_ref.revisions_folder_id.clear();
+                    let mut s = self.state.lock();
+                    s.root_folder_id.clear();
+                    s.accounts_folder_id.clear();
+                    let snap = s.clone();
+                    drop(s);
+                    self.save_state(&snap);
                 }
                 st_ref.last_status = "retry".into();
                 st_ref.last_error = err.chars().take(120).collect();
@@ -1420,79 +1470,81 @@ impl AppCtx {
                 let raw_id = body.get("client_id").and_then(Value::as_str).unwrap_or("").trim();
                 let raw_sec = body.get("client_secret").and_then(Value::as_str).unwrap_or("").trim();
                 let raw_root = body.get("root_folder").and_then(Value::as_str).unwrap_or("").trim();
-                let mut c = self.cfg.lock().clone();
                 let mut changed_client = false;
-                if !raw_id.is_empty()
-                    && !raw_id.contains('…')
-                    && raw_id != "****"
-                    && raw_id != "未填写"
-                    && raw_id != c.client_id
-                {
-                    c.client_id = raw_id.to_string();
-                    changed_client = true;
-                }
-                if !raw_sec.is_empty() {
-                    c.client_secret = raw_sec.to_string();
-                }
-                if !raw_root.is_empty() {
-                    let clean = sanitize_drive_name(raw_root);
-                    if !clean.is_empty() && clean != c.root_folder {
-                        c.root_folder = clean;
-                        let mut st = self.state.lock();
-                        st.root_folder_id.clear();
-                        st.accounts_folder_id.clear();
-                        st.accounts.clear();
-                        let snap = st.clone();
-                        drop(st);
-                        self.save_state(&snap);
+                let mut root_changed = false;
+                let snap = {
+                    let mut c = self.cfg.lock();
+                    if !raw_id.is_empty()
+                        && !raw_id.contains('…')
+                        && raw_id != "****"
+                        && raw_id != "未填写"
+                        && raw_id != c.client_id
+                    {
+                        c.client_id = raw_id.to_string();
+                        changed_client = true;
                     }
-                }
-                if changed_client {
-                    // 更换 client_id 后 drive.file 无法访问旧目录，同时作废旧 PKCE 授权状态与目录缓存
-                    c.refresh_token.clear();
-                    c.access_token.clear();
-                    c.access_expires_at = 0;
-                    c.pending_state.clear();
-                    c.pending_verifier.clear();
-                    c.pending_auth_url.clear();
+                    if !raw_sec.is_empty() {
+                        c.client_secret = raw_sec.to_string();
+                    }
+                    if !raw_root.is_empty() {
+                        let clean = sanitize_drive_name(raw_root);
+                        if !clean.is_empty() && clean != c.root_folder {
+                            c.root_folder = clean;
+                            root_changed = true;
+                        }
+                    }
+                    if changed_client {
+                        c.refresh_token.clear();
+                        c.access_token.clear();
+                        c.access_expires_at = 0;
+                        c.pending_state.clear();
+                        c.pending_verifier.clear();
+                        c.pending_auth_url.clear();
+                    }
+                    c.normalize();
+                    if c.client_id.is_empty() || c.client_secret.is_empty() {
+                        return (400, json!({ "ok": false, "error": "请填写完整的 Client ID 与 Client Secret" }));
+                    }
+                    c.clone()
+                };
+                if root_changed || changed_client {
                     let mut st = self.state.lock();
                     st.root_folder_id.clear();
                     st.accounts_folder_id.clear();
                     st.accounts.clear();
-                    st.demo_mode = false;
-                    let snap = st.clone();
+                    if changed_client {
+                        st.demo_mode = false;
+                    }
+                    let ss = st.clone();
                     drop(st);
-                    self.save_state(&snap);
+                    self.save_state(&ss);
                 }
-                c.normalize();
-                if c.client_id.is_empty() || c.client_secret.is_empty() {
-                    return (400, json!({ "ok": false, "error": "请填写完整的 Client ID 与 Client Secret" }));
-                }
-                self.save_cfg(&c);
-                *self.cfg.lock() = c;
+                self.save_cfg(&snap);
                 (200, json!({ "ok": true, "message": "OAuth 客户端参数已保存，请点击「生成授权链接」", "refresh": true }))
             }
             "gen_auth_url" => {
-                let mut c = self.cfg.lock().clone();
-                if c.client_id.is_empty() || c.client_secret.is_empty() {
-                    return (400, json!({ "ok": false, "error": "请先在第 1 步保存 Client ID 与 Client Secret" }));
-                }
-                let state_tok = random_b64_token(18);
-                let verifier = random_b64_token(32);
-                let challenge = pkce_challenge(&verifier);
-                let url = format!(
-                    "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={}&code_challenge={}&code_challenge_method=S256",
-                    form_encode(&c.client_id),
-                    form_encode(OAUTH_REDIRECT_URI),
-                    form_encode(DRIVE_SCOPE),
-                    form_encode(&state_tok),
-                    form_encode(&challenge),
-                );
-                c.pending_state = state_tok;
-                c.pending_verifier = verifier;
-                c.pending_auth_url = url.clone();
-                self.save_cfg(&c);
-                *self.cfg.lock() = c;
+                let (url, snap) = {
+                    let mut c = self.cfg.lock();
+                    if c.client_id.is_empty() || c.client_secret.is_empty() {
+                        return (400, json!({ "ok": false, "error": "请先在第 1 步保存 Client ID 与 Client Secret" }));
+                    }
+                    let state_tok = random_b64_token(18);
+                    let verifier = random_b64_token(32);
+                    let challenge = pkce_challenge(&verifier);
+                    let url = format!(
+                        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={}&code_challenge={}&code_challenge_method=S256",
+                        form_encode(&c.client_id),
+                        form_encode(OAUTH_REDIRECT_URI),
+                        form_encode(DRIVE_SCOPE),
+                        form_encode(&state_tok),
+                        form_encode(&challenge),
+                    );
+                    c.pending_state = state_tok;
+                    c.pending_verifier = verifier;
+                    c.pending_auth_url = url.clone();
+                    (url, c.clone())
+                };
+                self.save_cfg(&snap);
                 (200, json!({ "ok": true, "message": "已生成授权链接并尝试复制", "copy_text": url, "refresh": true }))
             }
             "copy_auth_url" => {
@@ -1522,19 +1574,21 @@ impl AppCtx {
                         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
                         .unwrap_or(d)
                 };
-                let mut c = self.cfg.lock().clone();
-                c.auto_backup = parse_bool("auto_backup", c.auto_backup);
-                c.keep_all_refreshes = parse_bool("keep_all_refreshes", c.keep_all_refreshes);
-                c.interval_mins = parse_u64("interval_mins", c.interval_mins);
-                c.max_revisions = parse_u64("max_revisions", c.max_revisions as u64) as usize;
-                c.normalize();
-                let msg = if c.max_revisions == 0 {
-                    "策略已保存（单账号历史：无上限）"
-                } else {
-                    "自动备份与版本保留策略已保存"
+                let (msg, snap) = {
+                    let mut c = self.cfg.lock();
+                    c.auto_backup = parse_bool("auto_backup", c.auto_backup);
+                    c.keep_all_refreshes = parse_bool("keep_all_refreshes", c.keep_all_refreshes);
+                    c.interval_mins = parse_u64("interval_mins", c.interval_mins);
+                    c.max_revisions = parse_u64("max_revisions", c.max_revisions as u64) as usize;
+                    c.normalize();
+                    let msg = if c.max_revisions == 0 {
+                        "策略已保存（单账号历史：无上限）"
+                    } else {
+                        "自动备份与版本保留策略已保存"
+                    };
+                    (msg, c.clone())
                 };
-                self.save_cfg(&c);
-                *self.cfg.lock() = c;
+                self.save_cfg(&snap);
                 (200, json!({ "ok": true, "message": msg, "refresh": true }))
             }
             "test_conn" => {
@@ -1595,16 +1649,18 @@ impl AppCtx {
                 }
             }
             "disconnect" => {
-                let mut c = self.cfg.lock().clone();
-                c.refresh_token.clear();
-                c.access_token.clear();
-                c.access_expires_at = 0;
-                c.auto_backup = false;
-                c.pending_auth_url.clear();
-                c.pending_state.clear();
-                c.pending_verifier.clear();
-                self.save_cfg(&c);
-                *self.cfg.lock() = c;
+                let snap = {
+                    let mut c = self.cfg.lock();
+                    c.refresh_token.clear();
+                    c.access_token.clear();
+                    c.access_expires_at = 0;
+                    c.auto_backup = false;
+                    c.pending_auth_url.clear();
+                    c.pending_state.clear();
+                    c.pending_verifier.clear();
+                    c.clone()
+                };
+                self.save_cfg(&snap);
                 self.push_event("授权管理", "已断开", "s4", "已清除本地 Token，云盘历史文件不受影响");
                 self.emit_host_log("已断开 Google Drive 授权并关闭自动保存", "完成", "s4").await;
                 (200, json!({ "ok": true, "message": "已断开 Google Drive 授权并关闭自动保存", "refresh": true }))
@@ -1637,11 +1693,40 @@ async fn write_json(stream: &mut TcpStream, code: u16, v: &Value) {
     let _ = stream.write_all(&body).await;
 }
 
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<String, ()> {
+    let mut buf = Vec::with_capacity(128);
+    loop {
+        let avail = reader.fill_buf().await.map_err(|_| ())?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_len {
+                return Err(());
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = avail.len();
+        if buf.len().saturating_add(take) > max_len {
+            return Err(());
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(take);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 async fn handle_conn(mut stream: TcpStream, ctx: Arc<AppCtx>) {
     let read_res = tokio::time::timeout(Duration::from_secs(10), async {
         let mut reader = BufReader::new(&mut stream);
-        let mut req_line = String::new();
-        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+        let req_line = read_line_bounded(&mut reader, 8192).await.map_err(|_| 400u16)?;
+        if req_line.is_empty() {
             return Err(0u16);
         }
         let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -1653,9 +1738,8 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<AppCtx>) {
         let mut content_len = 0usize;
         let mut hdr_count = 0usize;
         loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await.unwrap_or(0);
-            if n == 0 || line == "\r\n" || line == "\n" {
+            let line = read_line_bounded(&mut reader, 8192).await.map_err(|_| 400u16)?;
+            if line.is_empty() || line == "\r\n" || line == "\n" {
                 break;
             }
             hdr_count += 1;
@@ -1744,8 +1828,23 @@ async fn main() {
             };
             if should_run {
                 if let Err(e) = bg.run_backup_cycle(false).await {
-                    bg.push_event("自动备份", "跳过/失败", "s2", &e);
-                    bg.emit_host_log(&format!("云盘自动备份跳过/失败：{e}"), "告警", "s2").await;
+                    let wait = {
+                        let mut st = bg.state.lock();
+                        if now >= st.backoff_until_unix {
+                            st.backoff_attempts = (st.backoff_attempts + 1).min(6);
+                            let w = (60i64 * (1i64 << (st.backoff_attempts - 1))).min(1800);
+                            st.backoff_until_unix = now + w;
+                            let snap = st.clone();
+                            drop(st);
+                            bg.save_state(&snap);
+                            w
+                        } else {
+                            (st.backoff_until_unix - now).max(0)
+                        }
+                    };
+                    let msg = if wait > 0 { format!("{e}（退避 {wait}s）") } else { e };
+                    bg.push_event("自动备份", "跳过/失败", "s2", &msg);
+                    bg.emit_host_log(&format!("云盘自动备份跳过/失败：{msg}"), "告警", "s2").await;
                 }
             }
         }

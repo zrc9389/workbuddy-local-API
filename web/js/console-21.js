@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r9';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r10';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -85,7 +85,12 @@
     `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${PATHS[name] || PATHS.box}"/></svg>`;
   const $ = id => document.getElementById(id);
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const safeTone = raw => /^s[0-5]$/.test(String(raw ?? '')) ? String(raw) : 's4';
+  const safeTone = raw => /^s[0-7]$/.test(String(raw ?? '')) ? String(raw) : 's4';
+  const safePluginTone = raw => /^s[0-5]$/.test(String(raw ?? '')) ? String(raw) : 's4';
+  const safeColor = (raw, fallback = '#6b9bd2') => {
+    const s = String(raw ?? '').trim();
+    return /^(#[0-9a-fA-F]{3,8}|var\(--[a-z0-9-]+\))$/.test(s) ? s : fallback;
+  };
   const fmt = n => Number(n).toLocaleString('en-US');
   const fmtPts = n => {
     const v = Number(n || 0);
@@ -410,11 +415,14 @@
 
   const SUB_LINKS = [];
 
+  let syncEpoch = 0;
   async function hydrateFromRust(opts = {}) {
     const rerender = opts.rerender !== false;
     if (!window.WB_BRIDGE) return false;
+    const myEpoch = ++syncEpoch;
     try {
       const snap = await window.WB_BRIDGE.syncAll();
+      if (myEpoch !== syncEpoch) return false;
       const ov = snap.overview || {};
       checkStaleWebRev(ov.web_rev);
       const eg = snap.egress || {};
@@ -691,7 +699,7 @@
         state.settings.spki = pr.spki;
         state.settings.endpoint = pr.endpoint || state.settings.endpoint;
         state.settings.autoEndpointUrl = pr.auto_endpoint || state.settings.autoEndpointUrl;
-        if (pr.pair_code) state.settings.pairCode = pr.pair_code;
+        if (pr.pair_code !== undefined) state.settings.pairCode = pr.pair_code || '------';
         if (Array.isArray(pr.devices)) {
           state.settings.devices = pr.devices.map(d => ({
             id: d.id,
@@ -1849,8 +1857,8 @@
       <div class="rt-node clickable" id="rt-m-${mk}" data-rt-model-key="${esc(m.id)}" data-model="${esc(m.id)}" data-rt-slot="${slotIdx ?? ''}"${topStyle} tabindex="0">
         <span class="port port-l" id="port-m-in-${mk}"></span>
         <div class="rt-model-top">
-          <div class="rt-model-name"><i class="rt-model-dot" style="background:${m.color || '#6b9bd2'}"></i><b>${esc(m.name || m.id)}</b></div>
-          <span class="tier-tag">${m.ttft ? m.ttft + 'ms' : (m.tier || 'Auto')}</span>
+          <div class="rt-model-name"><i class="rt-model-dot" style="background:${safeColor(m.color)}"></i><b>${esc(m.name || m.id)}</b></div>
+          <span class="tier-tag">${esc(m.ttft ? m.ttft + 'ms' : (m.tier || 'Auto'))}</span>
         </div>
         <span class="port port-r" id="port-m-out-${mk}"></span>
       </div>
@@ -2118,6 +2126,7 @@
     clearTimeout(rtEngine.flashTimers.get(elId));
     rtEngine.flashTimers.set(elId, setTimeout(() => {
       el.classList.remove('st-call', 'st-ok', 'st-warn', 'st-fail');
+      rtEngine.flashTimers.delete(elId);
     }, ms));
   }
 
@@ -2607,6 +2616,8 @@
       }
       rtEngine.beams.forEach(b => { b.bloom.remove(); b.line.remove(); b.head.remove(); });
       rtEngine.beams = [];
+      rtEngine.flashTimers.forEach(t => clearTimeout(t));
+      rtEngine.flashTimers.clear();
     }
   }
 
@@ -2771,7 +2782,7 @@
           <tbody id="ov-vol-tbody" class="vol-tbody">
             ${buckets.length ? buckets.map(([slot, sum, ok, fail]) => `
               <tr>
-                <td class="mono muted">${slot}</td>
+                <td class="mono muted">${esc(slot)}</td>
                 <td><div class="stacked-meter thin"><span class="sm-seg" style="width:${(ok / maxB * 100).toFixed(1)}%;background:var(--accent)"></span>${fail ? `<span class="sm-seg" style="width:${(fail / maxB * 100).toFixed(1)}%;background:var(--err)"></span>` : ''}</div></td>
                 <td class="mono"><b>${sum}</b></td>
                 <td class="mono green">${ok}</td>
@@ -3595,14 +3606,14 @@
 
                 <div class="task-time-box">
                   <div class="task-win-row">
-                    <span class="task-win-pill"><em>官方</em> ${t.offWin}</span>
-                    <span class="task-win-pill"><em>系统</em> ${t.sysWin}${t.recWin ? ` · <em>回收</em> ${t.recWin}` : ''}</span>
+                    <span class="task-win-pill"><em>官方</em> ${esc(t.offWin)}</span>
+                    <span class="task-win-pill"><em>系统</em> ${esc(t.sysWin)}${t.recWin ? ` · <em>回收</em> ${esc(t.recWin)}` : ''}</span>
                   </div>
-                  <div class="timeline-track" style="--wl:${t.wl}%;--ww:${t.ww}%;${t.recWin ? `--rwl:${t.recWl}%;--rww:${t.recWw}%;` : ''}--now:${nowPct}%">
+                  <div class="timeline-track" style="--wl:${Number(t.wl) || 0}%;--ww:${Number(t.ww) || 0}%;${t.recWin ? `--rwl:${Number(t.recWl) || 0}%;--rww:${Number(t.recWw) || 0}%;` : ''}--now:${Number(nowPct) || 0}%">
                     ${buildTimelineMarksHtml(t, true, false)}
-                    <span class="timeline-fill${isWrapLeft ? ' is-wrap-left' : ''} ${fillCls}" data-tip="系统执行窗 ${t.sysWin}"></span>
-                    ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap${isWrapRight ? ' is-wrap-right' : ''} ${fillCls}" style="${wrapStyle}" data-tip="系统执行窗 ${t.sysWin}"></span>` : ''}
-                    ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}" data-tip="二段回收窗 ${t.recWin}"></span>` : ''}
+                    <span class="timeline-fill${isWrapLeft ? ' is-wrap-left' : ''} ${fillCls}" data-tip="系统执行窗 ${esc(t.sysWin)}"></span>
+                    ${t.ww2 > 0 ? `<span class="timeline-fill is-wrap${isWrapRight ? ' is-wrap-right' : ''} ${fillCls}" style="${wrapStyle}" data-tip="系统执行窗 ${esc(t.sysWin)}"></span>` : ''}
+                    ${t.recWin ? `<span class="timeline-recover${t.rec_lit ? ' active' : ''}" data-tip="二段回收窗 ${esc(t.recWin)}"></span>` : ''}
                     <span class="timeline-now" data-tip="当前 CST"></span>
                   </div>
                   <div class="timeline-axis"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
@@ -3820,7 +3831,7 @@
 
       <div class="sub-link-bar">
         <div class="sub-link-pills">
-          ${SUB_LINKS.map(s => `<button type="button" class="s-chip ${curSub === s.id ? 'on' : ''}" data-node-sub="${s.id}">${icon('link', 13)}${esc(s.name)}</button>`).join('')}
+          ${SUB_LINKS.map(s => `<button type="button" class="s-chip ${curSub === s.id ? 'on' : ''}" data-node-sub="${esc(s.id)}">${icon('link', 13)}${esc(s.name)}</button>`).join('')}
         </div>
         ${state.lockSearchInputs ? '' : `<label class="search-box">${icon('find', 14)}<input id="node-search" type="search" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(state.nodeQuery)}" placeholder="搜索节点或账号"></label>`}
       </div>
@@ -3843,7 +3854,7 @@
       <article class="panel spotlight model-card ${animCls}" style="--i:${Math.min(i, 20)}" data-model-key="${esc(modelKey(m))}" data-model="${esc(m.id)}" data-model-realm-item="${esc(m.realm || 'CN')}" tabindex="0">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
           <div style="display:flex;align-items:center;gap:10px;min-width:0">
-            <div class="model-mark" style="color:${m.color}">${esc((m.name || m.id || 'M')[0])}</div>
+            <div class="model-mark" style="color:${safeColor(m.color)}">${esc((m.name || m.id || 'M')[0])}</div>
             <div style="min-width:0"><h3 class="fade-trunc" style="font-size:16px;font-weight:600">${esc(m.name)}</h3></div>
           </div>
         </div>
@@ -3854,7 +3865,7 @@
         </div>
         <div style="display:flex;align-items:flex-end;justify-content:space-between;margin-top:auto">
           <div><div class="muted" style="font-size:11px">首字延迟</div><div class="mono" style="font-size:20px;font-weight:500">${m.ttft ? m.ttft + ' ms' : '—'}</div></div>
-          ${sparkSvg(m.trend, m.color, 110, 32)}
+          ${sparkSvg(m.trend, safeColor(m.color), 110, 32)}
         </div>
       </article>
     `).join('') || '<div class="panel morph-item" style="grid-column:1/-1;padding:42px;text-align:center;color:var(--muted)">暂无模型目录</div>';
@@ -4101,13 +4112,13 @@
         <section class="panel spotlight chart-card ${inPlace ? '' : 'stagger'}" style="--i:5">
           <div class="card-head"><h3>模型占比</h3><span class="muted" style="font-size:12px">前 5</span></div>
           <div class="stacked-meter" id="usage-top5-meter" style="margin-bottom:14px">
-            ${top5Models.map(m => `<span class="sm-seg" style="width:${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%;background:${m.color}" data-tip="${esc(m.name)} · ${m.req} 次"></span>`).join('')}
+            ${top5Models.map(m => `<span class="sm-seg" style="width:${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%;background:${safeColor(m.color)}" data-tip="${esc(m.name)} · ${Number(m.req || 0)} 次"></span>`).join('')}
           </div>
           <div id="usage-top5-list" style="display:grid;gap:6px">
             ${top5Models.map(m => {
               const pct = (Number(m.req || 0) / top5Denom * 100).toFixed(1);
               return `<button type="button" class="rank-item" data-usage-model="${esc(m.id)}">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${safeColor(m.color)};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
               </button>`;
             }).join('') || '<div class="muted" style="padding:18px 0;text-align:center;font-size:12px">暂无模型请求</div>'}
           </div>
@@ -4161,17 +4172,17 @@
         if (curSegs.length === top5Models.length && top5Models.length > 0) {
           top5Models.forEach((m, idx) => {
             curSegs[idx].style.width = `${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%`;
-            curSegs[idx].style.background = m.color;
-            curSegs[idx].dataset.tip = `${m.name} · ${m.req} 次`;
+            curSegs[idx].style.background = safeColor(m.color);
+            curSegs[idx].dataset.tip = `${m.name} · ${Number(m.req || 0)} 次`;
           });
         } else {
-          meterEl.innerHTML = top5Models.map(m => `<span class="sm-seg" style="width:${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%;background:${m.color}" data-tip="${esc(m.name)} · ${m.req} 次"></span>`).join('');
+          meterEl.innerHTML = top5Models.map(m => `<span class="sm-seg" style="width:${(Number(m.req || 0) / top5Denom * 100).toFixed(1)}%;background:${safeColor(m.color)}" data-tip="${esc(m.name)} · ${Number(m.req || 0)} 次"></span>`).join('');
         }
       }
       const top5Html = top5Models.map(m => {
         const pct = (Number(m.req || 0) / top5Denom * 100).toFixed(1);
         return `<button type="button" class="rank-item" data-usage-model="${esc(m.id)}">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${m.color};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;min-width:0"><span class="rank-label"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${safeColor(m.color)};flex:none"></i><span class="rank-name fade-trunc">${esc(m.name)}</span></span><span class="mono muted" style="flex:none;white-space:nowrap">${pct}%</span></div>
         </button>`;
       }).join('') || '<div class="muted" style="padding:18px 0;text-align:center;font-size:12px">暂无模型请求</div>';
       if ($('usage-top5-list')) flipReorderGrid($('usage-top5-list'), '.rank-item[data-usage-model]', 'data-usage-model', top5Html, false);
@@ -4636,7 +4647,7 @@
                 <div><h3><span class="tip-label" data-tip="如需使用 APP 端观测网站，则需前往 GitHub 下载对应 APP。">6 位数字配对码</span></h3></div>
                 <button class="btn btn-sm" data-action="rotate-pair">${icon('reset', 13)}刷新</button>
               </div>
-              <div class="otp-row" id="otp-row">${s.pairCode.split('').map(d => `<span class="otp-box">${d}</span>`).join('')}</div>
+              <div class="otp-row" id="otp-row">${String(s.pairCode || '------').split('').map(d => `<span class="otp-box">${esc(d)}</span>`).join('')}</div>
             </section>
             <section class="panel set-card stagger" style="--i:1">
               <div class="set-card-head">
@@ -4685,7 +4696,7 @@
                     <div style="display:flex;align-items:center;gap:8px"><b>${esc(d.name)}</b>${pill(d.platform || 'Android', 's5')}</div>
                     <div class="pair-dev-meta"><span class="mono">${esc(d.maskedIp || '192.168.*.*')}</span><span>·</span><span class="mono">${esc(d.lastSeen || '刚刚')}</span></div>
                   </div>
-                  <button class="btn btn-sm btn-danger" data-revoke-dev="${d.id}">吊销</button>
+                  <button class="btn btn-sm btn-danger" data-revoke-dev="${esc(d.id)}">吊销</button>
                 </div>
               `).join('') || '<div class="d-notice">暂无已配对设备</div>'}
             </div>
@@ -5028,9 +5039,19 @@
     drawMenu(false);
     if (state.page !== 'plugin') return;
     const host = $('plugin-list-host');
-    if (host && (state.pluginTab || 'installed') === 'installed') {
+    if (host && (state.pluginTab || 'all') === 'all') {
       const q = (state.pluginQuery || '').trim().toLowerCase();
       const flt = state.pluginFilter || 'all';
+      const cntAll = res.plugins.length;
+      const cntOn = res.plugins.filter(p => p.enabled).length;
+      const cntOff = res.plugins.filter(p => !p.enabled).length;
+      const cntAtt = res.plugins.filter(p => ['untrusted', 'tampered', 'error'].includes(p.state)).length;
+      const cntMap = { all: cntAll, enabled: cntOn, disabled: cntOff, attention: cntAtt };
+      document.querySelectorAll('.plugin-filters [data-plugin-filter]').forEach(chip => {
+        const b = chip.querySelector('b');
+        const k = chip.dataset.pluginFilter;
+        if (b && k in cntMap) b.textContent = String(cntMap[k]);
+      });
       const filtered = res.plugins.filter(p => {
         if (flt === 'enabled' && !p.enabled) return false;
         if (flt === 'disabled' && p.enabled) return false;
@@ -5448,7 +5469,8 @@
       const items = Array.isArray(sec.items) ? sec.items : [];
       const chips = Array.isArray(sec.filter_chips) ? sec.filter_chips : [];
       state.pluginTileFilter = state.pluginTileFilter || {};
-      const fltKey = `${pluginId}:${sec.id || si}`;
+      const curTabId = state.pluginCtrlTabs[pluginId] || '';
+      const fltKey = `${pluginId}:${curTabId}:${sec.id || si}`;
       let curFlt = state.pluginTileFilter[fltKey] || (chips[0]?.key || 'all');
       if (chips.length && !chips.some(c => c.key === curFlt)) curFlt = chips[0].key;
       const chipHtml = chips.length
@@ -5578,11 +5600,11 @@
           const checked = fl.default === true || fl.default === 'true' || fl.default === '1';
           if (isTileLayout || fl.tile) {
             return `<div class="plugin-field-tile plugin-field-tile-switch${spanCls}">
-              <div class="plugin-field-tile-top">${tipLabelHtml(fl.label || fl.name || '', fl.tip, 'plugin-field-tile-label')}<input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>
+              <div class="plugin-field-tile-top">${tipLabelHtml(fl.label || fl.name || '', fl.tip, 'plugin-field-tile-label')}<input type="hidden" name="${esc(fl.name || '')}" data-bool-field="1" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>
               ${fl.sub ? `<small class="plugin-field-tile-sub">${esc(fl.sub)}</small>` : ''}
             </div>`;
           }
-          return `<div class="plugin-switch-row"><span>${tipLabelHtml(fl.label || fl.name || '', fl.tip)}</span><input type="hidden" name="${esc(fl.name || '')}" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>`;
+          return `<div class="plugin-switch-row"><span>${tipLabelHtml(fl.label || fl.name || '', fl.tip)}</span><input type="hidden" name="${esc(fl.name || '')}" data-bool-field="1" value="${checked ? 'true' : 'false'}"><button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="switch-ui" data-plugin-form-switch="${esc(fl.name || '')}"><i></i></button></div>`;
         }
         if (fl.type === 'select' && Array.isArray(fl.options)) {
           const curVal = String(fl.default ?? '');
@@ -5784,14 +5806,17 @@
         state.pluginUiLoading[pluginId] = true;
         patchPluginControlBody(root, pluginId, null);
       }
+      state.pluginUiReqSeq = state.pluginUiReqSeq || {};
+      const mySeq = (state.pluginUiReqSeq[pluginId] = (state.pluginUiReqSeq[pluginId] || 0) + 1);
       window.WB_BRIDGE.getPluginUi(pluginId).then(res => {
+        if (state.pluginUiReqSeq[pluginId] !== mySeq) return;
         state.pluginUiLoading[pluginId] = false;
         if (res && res.ui_schema) {
           state.pluginUiCache[pluginId] = res.ui_schema;
           if (state.page === 'plugin:' + pluginId && $('plugin-ui-host')) {
             const hbEl = $('plugin-ctrl-header-badge');
             if (hbEl) {
-              const nextHb = res.ui_schema.header_badge ? pill(res.ui_schema.header_badge.text || '', res.ui_schema.header_badge.tone || 's5', res.ui_schema.header_badge.tip || '') : '';
+              const nextHb = res.ui_schema.header_badge ? pill(res.ui_schema.header_badge.text || '', safePluginTone(res.ui_schema.header_badge.tone || 's5'), res.ui_schema.header_badge.tip || '') : '';
               if (hbEl.innerHTML !== nextHb) hbEl.innerHTML = nextHb;
             }
             patchPluginControlBody(root, pluginId, res.ui_schema);
@@ -6213,39 +6238,47 @@
   }
 
   function revokeDeviceWithParticles(devId, btnEl) {
-    if (window.WB_BRIDGE?.isLive) {
-      window.WB_BRIDGE.revokeDevice(devId).catch(err => sonner(err.message || '吊销设备失败', 'error'));
-    }
-    const row = btnEl?.closest('.kv-row');
-    const listWrap = row?.parentElement;
-    const commit = () => {
-      const siblings = listWrap ? [...listWrap.querySelectorAll('.kv-row')].filter(el => el !== row) : [];
-      const firstTops = new Map(siblings.map(el => [el, el.getBoundingClientRect().top]));
-      state.settings.devices = state.settings.devices.filter(d => d.id !== devId);
-      if (row) row.remove();
-      if (listWrap && !siblings.length) {
-        listWrap.innerHTML = '<div class="d-notice morph-item">暂无已配对设备</div>';
-      } else if (!reducedMotion() && siblings.length) {
-        siblings.forEach(el => {
-          const dy = firstTops.get(el) - el.getBoundingClientRect().top;
-          if (Math.abs(dy) > 0.5) { el.style.transition = 'none'; el.style.transform = `translate3d(0, ${dy}px, 0)`; }
-        });
-        void listWrap?.offsetHeight;
-        requestAnimationFrame(() => {
+    if (btnEl?.dataset.busy === '1') return;
+    if (btnEl) { btnEl.dataset.busy = '1'; btnEl.disabled = true; }
+    const runAnim = () => {
+      const row = btnEl?.closest('.kv-row');
+      const listWrap = row?.parentElement;
+      const commit = () => {
+        const siblings = listWrap ? [...listWrap.querySelectorAll('.kv-row')].filter(el => el !== row) : [];
+        const firstTops = new Map(siblings.map(el => [el, el.getBoundingClientRect().top]));
+        state.settings.devices = state.settings.devices.filter(d => d.id !== devId);
+        if (row) row.remove();
+        if (listWrap && !siblings.length) {
+          listWrap.innerHTML = '<div class="d-notice morph-item">暂无已配对设备</div>';
+        } else if (!reducedMotion() && siblings.length) {
           siblings.forEach(el => {
-            if (!el.style.transform) return;
-            el.style.transition = 'transform 0.46s cubic-bezier(0.22, 1, 0.36, 1)';
-            el.style.transform = 'translate3d(0, 0, 0)';
-            setTimeout(() => { el.style.transition = ''; el.style.transform = ''; }, 500);
+            const dy = firstTops.get(el) - el.getBoundingClientRect().top;
+            if (Math.abs(dy) > 0.5) { el.style.transition = 'none'; el.style.transform = `translate3d(0, ${dy}px, 0)`; }
           });
-        });
-      }
-      const cntChip = document.querySelector('.pair-devices-card .count-chip');
-      if (cntChip) cntChip.textContent = `${state.settings.devices.length} 台`;
-      sonner('已吊销该移动设备');
+          void listWrap?.offsetHeight;
+          requestAnimationFrame(() => {
+            siblings.forEach(el => {
+              if (!el.style.transform) return;
+              el.style.transition = 'transform 0.46s cubic-bezier(0.22, 1, 0.36, 1)';
+              el.style.transform = 'translate3d(0, 0, 0)';
+              setTimeout(() => { el.style.transition = ''; el.style.transform = ''; }, 500);
+            });
+          });
+        }
+        const cntChip = document.querySelector('.pair-devices-card .count-chip');
+        if (cntChip) cntChip.textContent = `${state.settings.devices.length} 台`;
+        sonner('已吊销该移动设备');
+      };
+      if (!row || reducedMotion()) { commit(); return; }
+      disintegrateElement(row, { mode: 'row', direction: 'up-right', accent: '#6b9bd2', erodeDur: 340, particleLife: 480, onEroded: commit });
     };
-    if (!row || reducedMotion()) { commit(); return; }
-    disintegrateElement(row, { mode: 'row', direction: 'up-right', accent: '#6b9bd2', erodeDur: 340, particleLife: 480, onEroded: commit });
+    if (!window.WB_BRIDGE?.isLive) { runAnim(); return; }
+    window.WB_BRIDGE.revokeDevice(devId)
+      .then(() => runAnim())
+      .catch(err => {
+        if (btnEl && btnEl.isConnected) { delete btnEl.dataset.busy; btnEl.disabled = false; }
+        sonner(err.message || '吊销设备失败', 'error');
+      });
   }
 
   function deleteAccountWithParticles(accId) {
@@ -6275,9 +6308,12 @@
         const host = $('acc-grid-host');
         const siblings = host ? [...host.querySelectorAll('.acc-card')].filter(el => el !== card) : [];
         const firstRects = new Map(siblings.map(el => [el, el.getBoundingClientRect()]));
-        state.accounts = state.accounts.filter(x => accUid ? x.uid !== accUid : x.i !== effId);
+        const realIdx = state.accounts.findIndex(x => accUid ? x.uid === accUid : x.i === effId);
+        if (realIdx >= 0) {
+          state.accounts.splice(realIdx, 1);
+          if (realIdx < PACKAGES.length) PACKAGES.splice(realIdx, 1);
+        }
         state.pausedMap.delete(effId);
-        if (effId >= 0 && effId < PACKAGES.length) PACKAGES.splice(effId, 1);
         state.accounts.forEach((x, ni) => { x.i = ni; });
         TASKS.forEach(t => {
           t.done = t.done.filter(id => id !== effId);
@@ -7370,7 +7406,7 @@
         sonner(`「${t.name}」${onlyFailed ? '重试' : '执行'}完成 · 成 ${dc}${skipTxt} / 败 ${fc}${firstErr}`, fc > 0 ? 'error' : 'ok');
         hydrateFromRust({ rerender: false }).then(() => {
           updateTasksLiveInPlace();
-          if (inDrawer && $('drawer').open) openTaskDrawer(idx);
+          if (inDrawer && $('drawer').open) openTaskDrawer(idx, true);
         });
       }).catch(err => {
         sonner(err.message || `任务${onlyFailed ? '重试' : '执行'}失败`, 'error');
@@ -7438,17 +7474,25 @@
     if (accToggle) {
       const i = +accToggle.dataset.accToggle, a = getAcc(i);
       if (!a || !window.WB_BRIDGE?.isLive || !a.uid) return;
-      if (a.s === 1) {
+      if (a.s === 1 || a.s === 8 || a.banned) {
         sonner('该账号处于令牌隔离或封禁状态，无法直接切换，请重新授权登录恢复', 'error');
         return;
       }
+      if (accToggle.dataset.busy === '1') return;
+      accToggle.dataset.busy = '1';
+      accToggle.disabled = true;
+      const targetUid = a.uid;
       const nextDisabled = a.s !== 4;
-      window.WB_BRIDGE.updateAccount(a.uid, { disabled: nextDisabled }, a.revision).then(async res => {
+      window.WB_BRIDGE.updateAccount(targetUid, { disabled: nextDisabled }, a.revision).then(async res => {
         if (res && res.revision) a.revision = res.revision;
         await hydrateFromRust();
-        if ($('drawer').open) openAccountDrawer(i);
+        if ($('drawer').open) {
+          const freshIdx = state.accounts.findIndex(x => x.uid === targetUid);
+          if (freshIdx >= 0) openAccountDrawer(freshIdx, true);
+        }
         sonner(`${a.name} · ${nextDisabled ? '已停用' : '已启用'}`);
-      }).catch(err => sonner(err.message || '账号状态更新失败', 'error'));
+      }).catch(err => sonner(err.message || '账号状态更新失败', 'error'))
+        .finally(() => { if (accToggle.isConnected) { delete accToggle.dataset.busy; accToggle.disabled = false; } });
       return;
     }
     const applyNode = e.target.closest('[data-apply-node]');
@@ -7909,7 +7953,26 @@
       const tabs = Array.isArray(schema?.tabs) ? schema.tabs : [];
       const curTab = tabs.find(t => t.id === (state.pluginCtrlTabs[pid] || tabs[0]?.id));
       const list = Array.isArray(curTab?.sections) ? curTab.sections : (Array.isArray(schema?.sections) ? schema.sections : []);
-      const sec = secId ? list.find(s => s && s.id === secId) : list[secIdx];
+      const findSectionRec = (sections, targetId, targetIdx) => {
+        if (!Array.isArray(sections)) return null;
+        if (targetId) {
+          for (const s of sections) {
+            if (!s) continue;
+            if (s.id === targetId) return s;
+            if (Array.isArray(s.items)) {
+              const nested = findSectionRec(s.items, targetId, -1);
+              if (nested) return nested;
+            }
+            if (Array.isArray(s.sections)) {
+              const nested = findSectionRec(s.sections, targetId, -1);
+              if (nested) return nested;
+            }
+          }
+          return null;
+        }
+        return sections[targetIdx] || null;
+      };
+      const sec = findSectionRec(list, secId, secIdx);
       const host = $(`plugin-tiles-host-${pid}-${secId || secIdx}`);
       if (sec && host) host.innerHTML = buildPluginTilesInner(sec, next);
       return;
@@ -7935,7 +7998,9 @@
     if (pFormSw) {
       const next = pFormSw.getAttribute('aria-checked') !== 'true';
       pFormSw.setAttribute('aria-checked', String(next));
-      const inp = pFormSw.parentElement?.querySelector(`input[name="${pFormSw.dataset.pluginFormSwitch}"]`);
+      const swName = String(pFormSw.dataset.pluginFormSwitch || '');
+      const escName = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(swName) : swName.replace(/"/g, '\\"');
+      const inp = pFormSw.parentElement?.querySelector(`input[name="${escName}"]`);
       if (inp) inp.value = String(next);
       return;
     }
@@ -7960,7 +8025,10 @@
       const payload = { action: pAct.dataset.act };
       if (pAct.dataset.uid) payload.uid = pAct.dataset.uid;
       if (pAct.dataset.proxyId) payload.proxy_id = pAct.dataset.proxyId;
-      if (pAct.dataset.count) payload.count = Number(pAct.dataset.count) || 1;
+      if (pAct.dataset.count !== undefined) {
+        const parsedCnt = Number(pAct.dataset.count);
+        payload.count = Number.isFinite(parsedCnt) ? parsedCnt : 1;
+      }
       if (pAct.dataset.requestId) payload.request_id = pAct.dataset.requestId;
       pAct.disabled = true;
       window.WB_BRIDGE.invokePluginAction(pid, payload).then(res => {
@@ -8335,29 +8403,40 @@
             .then(res => {
               setRowProgress(78, res.message || '等待服务重连…', 'updating');
               let tries = 0;
-              const waitBack = setInterval(async () => {
+              if (state.waitBackAbort) { try { state.waitBackAbort.abort(); } catch {} }
+              const pollBack = () => {
+                if (state.verCheckPhase !== 'updating' || document.body.classList.contains('console-locked')) return;
                 tries++;
-                if (state.verCheckPhase === 'updating') {
-                  const pct = Math.min(95, 78 + tries * 3);
-                  setRowProgress(pct, '正在等待服务重启恢复…', 'updating');
-                }
-                try {
-                  const r = await fetch('/healthz', { cache: 'no-store' });
-                  if (r.ok && tries >= 2) {
-                    clearInterval(waitBack);
-                    setRowProgress(100, '服务已恢复，正在刷新…', 'done');
-                    setTimeout(() => location.reload(), 650);
-                  }
-                } catch {}
-                if (tries >= 20) {
-                  clearInterval(waitBack);
-                  setRowProgress(100, '重连超时，请手动刷新', 'update-err');
-                  state.verTimer = setTimeout(() => {
-                    state.verCheckPhase = 'available';
-                    syncVersionActionBar();
-                  }, 3200);
-                }
-              }, 1100);
+                const pct = Math.min(95, 78 + tries * 3);
+                setRowProgress(pct, '正在等待服务重启恢复…', 'updating');
+                const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                state.waitBackAbort = ctrl;
+                const tmo = ctrl ? setTimeout(() => ctrl.abort(), 2000) : null;
+                fetch('/healthz', { cache: 'no-store', signal: ctrl?.signal })
+                  .then(r => {
+                    if (tmo) clearTimeout(tmo);
+                    if (r.ok && tries >= 2) {
+                      setRowProgress(100, '服务已恢复，正在刷新…', 'done');
+                      setTimeout(() => location.reload(), 650);
+                      return true;
+                    }
+                    return false;
+                  })
+                  .catch(() => { if (tmo) clearTimeout(tmo); return false; })
+                  .then(done => {
+                    if (done) return;
+                    if (tries >= 20) {
+                      setRowProgress(100, '重连超时，请手动刷新', 'update-err');
+                      state.verTimer = setTimeout(() => {
+                        state.verCheckPhase = 'available';
+                        syncVersionActionBar();
+                      }, 3200);
+                    } else {
+                      state.verTimer = setTimeout(pollBack, 1100);
+                    }
+                  });
+              };
+              state.verTimer = setTimeout(pollBack, 1100);
             })
             .catch(err => {
               setRowProgress(100, err.message || '更新或重启失败', 'update-err');
@@ -8711,16 +8790,21 @@
         renderSettings();
       }
       else if (act === 'confirm-mobile-tls-rotate') {
+        if (actEl.dataset.busy === '1') return;
+        actEl.dataset.busy = '1';
+        actEl.disabled = true;
         state.settings.tlsConfirm = false;
         if (!window.WB_BRIDGE?.isLive) { sonner('未连接实时核心', 'error'); return; }
         window.WB_BRIDGE.rotateSpki().then(res => {
           state.settings.spki = res.spki || state.settings.spki;
+          state.settings.pairCode = '------';
           burstSparks(e.clientX, e.clientY);
           renderSettings();
           const box = $('mobile-spki-box');
           if (box) { box.classList.add('rotating'); setTimeout(() => box.classList.remove('rotating'), 700); }
           sonner('TLS 1.3 证书已热轮换，新 SPKI 指纹已生效');
-        }).catch(err => sonner(err.message, 'error'));
+        }).catch(err => sonner(err.message, 'error'))
+          .finally(() => { if (actEl.isConnected) { delete actEl.dataset.busy; actEl.disabled = false; } });
       }
       else if (act === 'rescan-plugins' && window.WB_BRIDGE?.isLive) {
         window.WB_BRIDGE.rescanPlugins().then(res => { applyPluginsSnapshot(res); sonner(`已扫描：${(res?.plugins || []).length} 个插件`); }).catch(err => sonner(err.message || '扫描失败', 'error'));
@@ -8733,7 +8817,9 @@
       else if (act === 'submit-plugin-file') {
         const m = state.pluginUploadMeta;
         if (!state.pluginUploadFile || !m || m.status === 'error') { sonner('请先选择通过本地预检的插件包', 'error'); return; }
-        const kindLabel = m.kind === 'json' ? '清单预检通过（正式安装需提交包含入口文件的 .zip 包）' : '压缩包预检通过（待后端插件模块接入后完成解压与授权导入）';
+        const kindLabel = m.kind === 'json'
+          ? '本地清单预检通过；当前版本暂不支持网页直传安装，请将完整插件目录放至服务器 data/plugins/ 后点击「扫描」信任启用'
+          : '本地压缩包预检通过；当前版本暂不支持网页直传安装，请解压至服务器 data/plugins/ 后点击「扫描」信任启用';
         sonner(kindLabel, 'ok');
       }
       else if (act === 'copy-str') { burstSparks(e.clientX, e.clientY); navigator.clipboard?.writeText(actEl.dataset.str || '').then(() => sonner('已复制到剪贴板')).catch(() => sonner('已复制')); }
@@ -8952,7 +9038,11 @@
     new FormData(pf).forEach((v, k) => {
       const el = pf.elements.namedItem(k);
       if (el && el.type === 'checkbox') return;
-      payload[k] = el && el.type === 'number' ? Number(v) : String(v ?? '');
+      if (el && el.dataset?.boolField === '1') {
+        payload[k] = String(v) === 'true' || String(v) === '1';
+      } else {
+        payload[k] = el && el.type === 'number' ? Number(v) : String(v ?? '');
+      }
     });
     const btn = pf.querySelector('button[type="submit"]');
     if (btn) btn.disabled = true;
@@ -9399,6 +9489,25 @@
   };
   const openLogin = () => {
     stopRoutingEngine(true);
+    try { stopOAuthPolling(); } catch {}
+    if (state.waitBackAbort) { try { state.waitBackAbort.abort(); } catch {} state.waitBackAbort = null; }
+    const cmdkEl = $('cmdk');
+    if (cmdkEl?.open) { try { cmdkEl.close(); } catch {} }
+    const drawerEl = $('drawer');
+    if (drawerEl?.open) {
+      drawerEl.classList.remove('closing');
+      try { drawerEl.close(); } catch {}
+      drawerStack.length = 0;
+      document.body.classList.remove('drawer-open');
+      if (drawerScrollLocked) {
+        drawerScrollLocked = false;
+        document.body.style.position = '';
+        document.body.style.top = '';
+        document.body.style.left = '';
+        document.body.style.right = '';
+        document.body.style.width = '';
+      }
+    }
     const ov = $('login-overlay');
     if ($('login-hud-host')) $('login-hud-host').textContent = location.host || 'localhost';
     ov.classList.remove('splitting');
@@ -9412,6 +9521,11 @@
     applyLoginModeUi();
     setTimeout(() => $('login-pwd').focus(), 40);
   };
+  if (window.WB_BRIDGE) {
+    window.WB_BRIDGE.onAuthExpired = () => {
+      if (!document.body.classList.contains('console-locked')) openLogin();
+    };
+  }
   const closeLogin = (animated = true) => {
     const ov = $('login-overlay');
     if (!ov.classList.contains('open') || ov.classList.contains('splitting')) return;
@@ -9569,9 +9683,13 @@
     if (globalSyncBusy || document.hidden || !window.WB_BRIDGE?.isLive) return;
     if (document.body.classList.contains('console-locked')) return;
     globalSyncBusy = true;
+    const myEpoch = ++syncEpoch;
     try {
-      const snap = await window.WB_BRIDGE.pollLive(state.page);
-      if (!snap) return;
+      const snap = await window.WB_BRIDGE.pollLive(state.page, {
+        canUpdateSettingsRevision: () => !state.settingsDirty,
+        canUpdatePairingRevision: () => !state.settings.endpointEditing,
+      });
+      if (!snap || myEpoch !== syncEpoch) return;
       if (snap.__authExpired) {
         if (!document.body.classList.contains('console-locked')) openLogin();
         return;
@@ -9772,7 +9890,18 @@
         state.settings.spki = pr.spki;
         state.settings.endpoint = pr.endpoint || state.settings.endpoint;
         state.settings.autoEndpointUrl = pr.auto_endpoint || state.settings.autoEndpointUrl;
-        if (pr.pair_code) state.settings.pairCode = pr.pair_code;
+        state.settings.pairCode = pr.pair_code || '------';
+        const otpRow = $('otp-row');
+        if (otpRow && state.page === 'settings') {
+          const boxes = otpRow.querySelectorAll('.otp-box');
+          if (boxes.length === 6) {
+            state.settings.pairCode.split('').forEach((ch, idx) => {
+              if (boxes[idx] && boxes[idx].textContent !== ch) boxes[idx].textContent = ch;
+            });
+          } else {
+            otpRow.innerHTML = state.settings.pairCode.split('').map(d => `<span class="otp-box">${esc(d)}</span>`).join('');
+          }
+        }
         if (Array.isArray(pr.devices)) {
           state.settings.devices = pr.devices.map(d => ({
             id: d.id,
@@ -9891,7 +10020,7 @@
           const maxB = Math.max(1, ...bks.map(b => Number(b[1] || 0)));
           const nextVolHtml = bks.length ? bks.map(([slot, sum, ok, fail]) => `
               <tr>
-                <td class="mono muted">${slot}</td>
+                <td class="mono muted">${esc(slot)}</td>
                 <td><div class="stacked-meter thin"><span class="sm-seg" style="width:${(ok / maxB * 100).toFixed(1)}%;background:var(--accent)"></span>${fail ? `<span class="sm-seg" style="width:${(fail / maxB * 100).toFixed(1)}%;background:var(--err)"></span>` : ''}</div></td>
                 <td class="mono"><b>${sum}</b></td>
                 <td class="mono green">${ok}</td>

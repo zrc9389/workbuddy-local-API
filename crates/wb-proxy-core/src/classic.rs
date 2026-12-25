@@ -112,6 +112,12 @@ pub async fn dial_socks5(
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid socks5 version"));
     }
     if resp[1] == 0x02 {
+        if !has_auth {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socks5 server requested unoffered user/pass auth",
+            ));
+        }
         let user = percent_encoding::percent_decode_str(url.username()).decode_utf8_lossy();
         let pass = percent_encoding::percent_decode_str(url.password().unwrap_or("")).decode_utf8_lossy();
         let ub = user.as_bytes();

@@ -9,6 +9,16 @@
   let pairingRevision = 1;
   let preferencesRevision = 1;
   let isLive = false;
+  let onAuthExpired = null;
+
+  function notifyAuthExpired(status) {
+    if (status === 401) {
+      csrfToken = '';
+      if (typeof onAuthExpired === 'function') {
+        try { onAuthExpired(); } catch {}
+      }
+    }
+  }
 
   async function api(path, { method = 'GET', body, expectedRevision, timeoutMs = 15000 } = {}) {
     const headers = { Accept: 'application/json' };
@@ -54,6 +64,9 @@
     }
     if (data && data.csrf_token) csrfToken = data.csrf_token;
     if (!resp.ok) {
+      if (!String(path || '').startsWith('/auth/login')) {
+        notifyAuthExpired(resp.status);
+      }
       const msg =
         (data && (data.message || (typeof data.error === 'string' ? data.error : data.error?.message))) ||
         `请求失败 (${resp.status})`;
@@ -68,6 +81,9 @@
   const WB_BRIDGE = {
     get isLive() {
       return isLive;
+    },
+    set onAuthExpired(fn) {
+      onAuthExpired = typeof fn === 'function' ? fn : null;
     },
     get settingsRevision() {
       return settingsRevision;
@@ -132,7 +148,9 @@
     async refreshSnapshot() {
       return api('/panel/api/refresh', { method: 'POST', body: {}, timeoutMs: 45000 });
     },
-    async pollLive(page) {
+    async pollLive(page, opts = {}) {
+      const canUpdateSettingsRev = typeof opts.canUpdateSettingsRevision === 'function' ? opts.canUpdateSettingsRevision : () => true;
+      const canUpdatePairingRev = typeof opts.canUpdatePairingRevision === 'function' ? opts.canUpdatePairingRevision : () => true;
       const jobs = [
         ['telemetry', api('/panel/api/telemetry')],
         ['overview', api('/panel/api/overview')],
@@ -154,10 +172,13 @@
           })
         )
       );
-      if (authExpired) return { __authExpired: true };
+      if (authExpired) {
+        notifyAuthExpired(401);
+        return { __authExpired: true };
+      }
       const out = Object.fromEntries(entries);
-      if (out.settings && out.settings.revision != null) settingsRevision = out.settings.revision;
-      if (out.pairing && out.pairing.revision != null) pairingRevision = out.pairing.revision;
+      if (out.settings && out.settings.revision != null && canUpdateSettingsRev()) settingsRevision = out.settings.revision;
+      if (out.pairing && out.pairing.revision != null && canUpdatePairingRev()) pairingRevision = out.pairing.revision;
       return out;
     },
     async importAccountsBatch(items) {
@@ -297,6 +318,7 @@
       const hdrCsrf = resp.headers.get('X-CSRF-Token');
       if (hdrCsrf) csrfToken = hdrCsrf;
       if (!resp.ok) {
+        notifyAuthExpired(resp.status);
         let msg = `导出 ZIP 失败 (${resp.status})`;
         const ct = resp.headers.get('content-type') || '';
         if (ct.includes('json')) {

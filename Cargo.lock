@@ -2690,6 +2690,7 @@ dependencies = [
  "wb-proxy-core",
  "wb-storage",
  "wb-upstream",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2829,6 +2830,7 @@ dependencies = [
  "uuid",
  "wb-domain",
  "wb-proxy-core",
+ "webpki-roots",
 ]
 
 [[package]]

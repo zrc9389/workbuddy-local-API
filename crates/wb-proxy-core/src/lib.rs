@@ -118,11 +118,60 @@ pub async fn dial_proxy(
     Ok(Box::pin(stream))
 }
 
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64/10
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Fake-IP / benchmarking 198.18/15
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+/// Validates a resolved proxy server address to block DNS rebinding / SSRF against
+/// loopback, RFC1918 private networks, link-local / cloud metadata, CGNAT, and Fake-IP.
+/// Explicit literal loopback (`127.0.0.1` / `::1`) is allowed solely for local tests/proxies.
+pub(crate) fn validate_resolved_proxy_addr(host: &str, addr: SocketAddr) -> io::Result<()> {
+    let bare = strip_ipv6_brackets(host.trim());
+    if let Ok(lit) = bare.parse::<std::net::IpAddr>() {
+        if lit.is_loopback() && addr.ip().is_loopback() {
+            return Ok(());
+        }
+    }
+    if is_non_public_ip(addr.ip()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("proxy host resolved to non-public address {}", addr.ip()),
+        ));
+    }
+    Ok(())
+}
+
 /// Interleaves IPv4/IPv6 addresses and races TCP connects with a 200ms stagger (Happy Eyeballs)
 /// so a single unreachable IPv6/IPv4 record cannot burn the entire `connect_timeout`.
 pub(crate) async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> io::Result<TcpStream> {
     let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
+        let addr = SocketAddr::new(ip, port);
+        validate_resolved_proxy_addr(host, addr)?;
+        vec![addr]
     } else {
         let resolved: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
         if resolved.is_empty() {
@@ -131,9 +180,22 @@ pub(crate) async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> io::Res
                 "cannot resolve proxy host",
             ));
         }
+        let mut safe_addrs = Vec::with_capacity(resolved.len());
+        let mut last_blocked = None;
+        for a in resolved {
+            match validate_resolved_proxy_addr(host, a) {
+                Ok(()) => safe_addrs.push(a),
+                Err(e) => last_blocked = Some(e),
+            }
+        }
+        if safe_addrs.is_empty() {
+            return Err(last_blocked.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "proxy resolved to disallowed IP")
+            }));
+        }
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
-        for a in resolved {
+        for a in safe_addrs {
             if a.is_ipv4() {
                 v4.push(a);
             } else {

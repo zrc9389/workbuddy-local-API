@@ -209,11 +209,14 @@ impl EgressGuard {
 
     fn try_acquire(inner: &GuardInner, id: u64, uid: &str) -> bool {
         let mut state = inner.state.lock();
-        if state.owner.as_deref() == Some(uid) && state.waiters.is_empty() {
+        let is_front = state.waiters.front().is_some_and(|waiter| waiter.id == id);
+        if state.owner.as_deref() == Some(uid) && (state.waiters.is_empty() || is_front) {
+            if is_front {
+                state.waiters.pop_front();
+            }
             state.active_count += 1;
             return true;
         }
-        let is_front = state.waiters.front().is_some_and(|waiter| waiter.id == id);
         if state.owner.is_some() || !is_front {
             return false;
         }

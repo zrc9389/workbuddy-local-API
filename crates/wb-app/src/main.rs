@@ -520,7 +520,7 @@ async fn async_main() -> ExitCode {
                     }
                 } else {
                     let mut rt = rq_state.runtime.write();
-                    rt.refresh_queue.succeeded(ticket, now);
+                    rt.refresh_queue.failed(ticket, now, false, true);
                 }
             }
             let _ = rq_state.persist_runtime();
@@ -852,68 +852,90 @@ async fn async_main() -> ExitCode {
                                 {
                                     continue;
                                 }
-                                let _ = worker_state
-                                    .egress
-                                    .upsert_nodes_force(parsed.nodes.clone(), true)
-                                    .await;
-                                let mut rt = worker_state.runtime.write();
-                                if !rt.data.subscriptions.iter().any(|s| s.id == sub_id) {
-                                    continue;
-                                }
-                                let fetched_ids: std::collections::HashSet<String> =
-                                    parsed.nodes.iter().map(|ns| ns.id.clone()).collect();
-                                let non_empty = !fetched_ids.is_empty();
-                                for ns in parsed.nodes {
-                                    if let Some(existing) =
-                                        rt.data.nodes.iter_mut().find(|n| n.id == ns.id)
-                                    {
-                                        existing.name = ns.name;
-                                        existing.uri = ns.endpoint;
-                                        existing.subscription_id = Some(sub_id.clone());
+                                let mut removed_ids = Vec::new();
+                                let updated_specs: Option<Vec<wb_egress::NodeSpec>> = {
+                                    let mut rt = worker_state.runtime.write();
+                                    if !rt.data.subscriptions.iter().any(|s| s.id == sub_id) {
+                                        None
                                     } else {
-                                        let protocol = ns
-                                            .endpoint
-                                            .split("://")
-                                            .next()
-                                            .unwrap_or("direct")
-                                            .to_ascii_lowercase();
-                                        rt.data.nodes.push(wb_api::state::ManagedNode {
-                                            id: ns.id,
-                                            name: ns.name,
-                                            uri: ns.endpoint,
-                                            protocol,
-                                            region: "订阅".into(),
-                                            status: "idle".into(),
-                                            latency_ms: None,
-                                            account_uid: None,
-                                            account_name: None,
-                                            subscription_id: Some(sub_id.clone()),
-                                            revision: 1,
-                                            node_history: Vec::new(),
-                                            sampled_at: None,
-                                        });
-                                    }
-                                }
-                                if non_empty {
-                                    rt.data.nodes.retain(|n| {
-                                        if n.subscription_id.as_deref() == Some(sub_id.as_str())
-                                            && !fetched_ids.contains(&n.id)
-                                        {
-                                            n.account_uid.is_some()
-                                        } else {
-                                            true
+                                        let parsed_specs = parsed.nodes.clone();
+                                        let fetched_ids: std::collections::HashSet<String> =
+                                            parsed.nodes.iter().map(|ns| ns.id.clone()).collect();
+                                        let non_empty = !fetched_ids.is_empty();
+                                        for ns in parsed.nodes {
+                                            if let Some(existing) =
+                                                rt.data.nodes.iter_mut().find(|n| n.id == ns.id)
+                                            {
+                                                existing.name = ns.name;
+                                                existing.uri = ns.endpoint;
+                                                existing.subscription_id = Some(sub_id.clone());
+                                            } else {
+                                                let protocol = ns
+                                                    .endpoint
+                                                    .split("://")
+                                                    .next()
+                                                    .unwrap_or("direct")
+                                                    .to_ascii_lowercase();
+                                                rt.data.nodes.push(wb_api::state::ManagedNode {
+                                                    id: ns.id,
+                                                    name: ns.name,
+                                                    uri: ns.endpoint,
+                                                    protocol,
+                                                    region: "订阅".into(),
+                                                    status: "idle".into(),
+                                                    latency_ms: None,
+                                                    account_uid: None,
+                                                    account_name: None,
+                                                    subscription_id: Some(sub_id.clone()),
+                                                    revision: 1,
+                                                    node_history: Vec::new(),
+                                                    sampled_at: None,
+                                                });
+                                            }
                                         }
-                                    });
-                                    for n in &mut rt.data.nodes {
-                                        if n.subscription_id.as_deref() == Some(sub_id.as_str())
-                                            && !fetched_ids.contains(&n.id)
-                                            && n.account_uid.is_some()
-                                        {
-                                            n.subscription_id = None;
-                                            n.revision += 1;
+                                        if non_empty {
+                                            rt.data.nodes.retain(|n| {
+                                                if n.subscription_id.as_deref()
+                                                    == Some(sub_id.as_str())
+                                                    && !fetched_ids.contains(&n.id)
+                                                {
+                                                    if n.account_uid.is_some() {
+                                                        true
+                                                    } else {
+                                                        removed_ids.push(n.id.clone());
+                                                        false
+                                                    }
+                                                } else {
+                                                    true
+                                                }
+                                            });
+                                            for n in &mut rt.data.nodes {
+                                                if n.subscription_id.as_deref()
+                                                    == Some(sub_id.as_str())
+                                                    && !fetched_ids.contains(&n.id)
+                                                    && n.account_uid.is_some()
+                                                {
+                                                    n.subscription_id = None;
+                                                    n.revision += 1;
+                                                }
+                                            }
                                         }
+                                        Some(parsed_specs)
                                     }
+                                };
+                                let Some(specs_to_upsert) = updated_specs else {
+                                    continue;
+                                };
+                                if !specs_to_upsert.is_empty() {
+                                    let _ = worker_state
+                                        .egress
+                                        .upsert_nodes_force(specs_to_upsert, true)
+                                        .await;
                                 }
+                                if !removed_ids.is_empty() {
+                                    worker_state.egress.remove_nodes(&removed_ids);
+                                }
+                                let mut rt = worker_state.runtime.write();
                                 let count = rt
                                     .data
                                     .nodes
@@ -1033,6 +1055,14 @@ async fn async_main() -> ExitCode {
                                             skipped_any = true;
                                             continue;
                                         }
+                                        let slot_key = (t.key.clone(), s.uid.clone());
+                                        if !worker_state
+                                            .running_task_slots
+                                            .lock()
+                                            .insert(slot_key.clone())
+                                        {
+                                            continue;
+                                        }
                                         let was_waiting_claim = s.state == "waiting_claim";
                                         if is_retry_due {
                                             s.retry_done = true;
@@ -1072,6 +1102,19 @@ async fn async_main() -> ExitCode {
                     if let Some((tkey, uid, acc, override_ep, eff_proxy, was_waiting_claim)) =
                         due_slot
                     {
+                        struct AutoSlotGuard {
+                            state: std::sync::Arc<wb_api::state::AppState>,
+                            key: (String, String),
+                        }
+                        impl Drop for AutoSlotGuard {
+                            fn drop(&mut self) {
+                                self.state.running_task_slots.lock().remove(&self.key);
+                            }
+                        }
+                        let _auto_slot_guard = AutoSlotGuard {
+                            state: worker_state.clone(),
+                            key: (tkey.clone(), uid.clone()),
+                        };
                         per_acc_next_at.insert(
                             uid.clone(),
                             now + chrono::Duration::seconds(
@@ -1519,7 +1562,10 @@ async fn async_main() -> ExitCode {
     refresh_queue_task.abort();
     refresh_worker_task.abort();
     if let Some(h) = mobile_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        let abort_h = h.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(3), h).await.is_err() {
+            abort_h.abort();
+        }
     }
     state.plugins.stop_all();
     state.temp_proxies.revoke_all();

@@ -97,27 +97,44 @@ impl DispatchSpool {
                 continue;
             }
             let Ok(mut meta) = serde_json::from_slice::<DispatchMeta>(&bytes) else {
+                let _ = fs::remove_file(&manifest);
                 continue;
             };
             let Ok(id_from_path) = parse_dispatch_id(&manifest) else {
+                let _ = fs::remove_file(&manifest);
                 continue;
             };
             if id_from_path != meta.id || meta.payload_len > quota.max_item_bytes {
+                let _ = fs::remove_file(&manifest);
                 continue;
             }
             let payload_path = dispatch_payload_path(&root, meta.id);
             if !is_regular_file(&payload_path) {
+                let _ = fs::remove_file(&manifest);
                 continue;
             }
             let Ok(payload_meta) = fs::symlink_metadata(&payload_path) else {
+                let _ = fs::remove_file(&manifest);
                 continue;
             };
             if payload_meta.len() != meta.payload_len {
+                let _ = fs::remove_file(&manifest);
                 continue;
             }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
             if meta.state == DispatchState::DispatchIntent {
                 meta.state = DispatchState::Unknown;
                 write_json_atomic(&root, &manifest, &meta)?;
+            }
+            if matches!(meta.state, DispatchState::Complete | DispatchState::Unknown)
+                && now_ms.saturating_sub(meta.created_unix_ms) > 3_600_000
+            {
+                let _ = fs::remove_file(&payload_path);
+                let _ = fs::remove_file(&manifest);
+                continue;
             }
             inner.payload_bytes = inner.payload_bytes.saturating_add(meta.payload_len);
             inner.records.insert(meta.id, meta.clone());
@@ -193,12 +210,35 @@ impl DispatchSpool {
                 limit: self.quota.max_item_bytes,
             });
         }
-        let mut inner = self.inner.lock();
-        if inner.records.len() >= self.quota.max_entries
-            || inner.payload_bytes.saturating_add(payload_len) > self.quota.max_bytes
+        // Reserve quota under the lock, then hash/copy outside the lock so concurrent
+        // spool operations never stall on large SHA-256 or cross-device copies.
         {
-            return Err(SpoolError::QuotaExceeded);
+            let mut inner = self.inner.lock();
+            if inner.records.len() >= self.quota.max_entries
+                || inner.payload_bytes.saturating_add(payload_len) > self.quota.max_bytes
+            {
+                return Err(SpoolError::QuotaExceeded);
+            }
+            inner.payload_bytes = inner.payload_bytes.saturating_add(payload_len);
         }
+        struct QuotaRollback<'a> {
+            inner: &'a Mutex<DispatchInner>,
+            bytes: u64,
+            committed: bool,
+        }
+        impl Drop for QuotaRollback<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let mut inner = self.inner.lock();
+                    inner.payload_bytes = inner.payload_bytes.saturating_sub(self.bytes);
+                }
+            }
+        }
+        let mut rollback = QuotaRollback {
+            inner: &self.inner,
+            bytes: payload_len,
+            committed: false,
+        };
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         let mut file = File::open(src_path)?;
@@ -238,15 +278,19 @@ impl DispatchSpool {
                 .create_new(true)
                 .open(&body_path)?;
             if let Err(copy_err) = io::copy(&mut src, &mut dst) {
+                drop(src);
                 drop(dst);
                 let _ = fs::remove_file(&body_path);
                 return Err(copy_err.into());
             }
             if let Err(sync_err) = dst.sync_all() {
+                drop(src);
                 drop(dst);
                 let _ = fs::remove_file(&body_path);
                 return Err(sync_err.into());
             }
+            drop(src);
+            drop(dst);
             let _ = err;
             let _ = fs::remove_file(src_path);
         }
@@ -265,8 +309,9 @@ impl DispatchSpool {
             let _ = fs::remove_file(&body_path);
             return Err(error);
         }
-        inner.payload_bytes = inner.payload_bytes.saturating_add(counted);
+        let mut inner = self.inner.lock();
         inner.records.insert(id, meta);
+        rollback.committed = true;
         Ok(id)
     }
 
@@ -595,7 +640,9 @@ fn cleanup_temps(root: &Path) -> Result<(), SpoolError> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if name.starts_with("wbtmp-") && path.is_file() {
+        if (name.starts_with("wbtmp-") || name.starts_with("req-") || name.starts_with("up-"))
+            && path.is_file()
+        {
             fs::remove_file(path)?;
         }
     }
@@ -613,6 +660,7 @@ fn write_atomic(root: &Path, destination: &Path, bytes: &[u8]) -> Result<(), Spo
     }
     let mut file = options.open(&temp)?;
     if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&temp);
         return Err(error.into());
     }

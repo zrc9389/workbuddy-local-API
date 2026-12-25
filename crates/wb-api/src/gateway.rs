@@ -1151,146 +1151,29 @@ async fn handle_inference(
                     )
                     .await
             };
-            match send_res {
-                Ok(mut upstream_stream) => {
-                    // 首帧预检：仅等待第一个事件到达即确定 TTFT 并允许故障切换；不阻塞后续流
-                    match upstream_stream.next().await {
-                        Some(Ok(first_ev)) => {
-                            probe_guard.mark_succeeded();
-                            ready_stream = Some((active_acc.clone(), first_ev, upstream_stream));
-                            break;
-                        }
-                        Some(Err(err)) => {
-                            let err_str = err.to_string();
-                            let err_status = match &err {
-                                LiveClientError::Status { status, .. } => Some(*status),
-                                _ => None,
-                            };
-                            let err_now = Utc::now();
-                            if !same_acc_retry_used
-                                && is_transient_transport_retryable(err_status, &err_str)
-                            {
-                                same_acc_retry_used = true;
-                                tracing::warn!(
-                                    protocol = %protocol.display_name(),
-                                    account_ref = %observation_ref("acct_", Some(active_acc.uid.as_str())),
-                                    model = %canon_model_key,
-                                    error = %upstream_error_for_log(&err_str),
-                                    "transient first-frame transport glitch; retrying once on same account to preserve prompt cache"
-                                );
-                                {
-                                    let mut rt = state.runtime.write();
-                                    let prefix = format!("节点瞬断同号重试 · {}", active_acc.name);
-                                    let detail = format!(
-                                        "首帧前偶发抖动（{}），已退避 300ms 同号重试以保缓存",
-                                        upstream_error_for_log(&err_str)
-                                    );
-                                    rt.push_log_throttled(
-                                        "网关",
-                                        format!("{prefix} · {canon_model_key}"),
-                                        "告警",
-                                        "s2",
-                                        detail,
-                                        vec![
-                                            ("模型".into(), canon_model_key.clone()),
-                                            ("账号".into(), active_acc.name.clone()),
-                                        ],
-                                        &prefix,
-                                        120,
-                                        err_now,
-                                    );
-                                }
-                                tokio::time::sleep(Duration::from_millis(300)).await;
-                                emit_routing_release(
-                                    &state,
-                                    protocol,
-                                    &canon_model_key,
-                                    &active_acc,
-                                    false,
-                                );
-                                continue;
-                            }
-                            record_gateway_failure(
-                                &state,
-                                &active_acc.uid,
-                                &canon_model_key,
-                                err_now,
-                                err_status,
-                                &err_str,
-                            );
-                            last_err = Some((
-                                err_status.or(Some(502)),
-                                format!("上游流式首帧异常: {}", upstream_error_for_log(&err_str)),
-                            ));
-                            if failover_count < max_failovers {
-                                let prev_acc = active_acc.clone();
-                                if let Some(next_acc) = try_switch_failover(
-                                    &state,
-                                    &mut guard,
-                                    &mut tried_uids,
-                                    is_global_model,
-                                    realm_key,
-                                    &canon_model_key,
-                                    err_now,
-                                )
-                                .await
-                                {
-                                    emit_routing_attempt_fail(
-                                        &mut guard,
-                                        protocol,
-                                        &canon_model_key,
-                                        &prev_acc,
-                                        err_status.unwrap_or(502),
-                                        started.elapsed().as_millis().max(1) as u64,
-                                        failover_from.clone(),
-                                    );
-                                    {
-                                        let mut rt = state.runtime.write();
-                                        let prefix = format!(
-                                            "请求故障切换 · {} → {}",
-                                            prev_acc.name, next_acc.name
-                                        );
-                                        let err_short = upstream_error_for_log(&err_str);
-                                        rt.push_log_throttled(
-                                            "网关",
-                                            format!("{prefix} · {canon_model_key}"),
-                                            "告警",
-                                            "s2",
-                                            format!("首帧异常：{err_short}"),
-                                            vec![
-                                                ("原账号".into(), prev_acc.name.clone()),
-                                                ("目标账号".into(), next_acc.name.clone()),
-                                                ("模型".into(), canon_model_key.clone()),
-                                            ],
-                                            &prefix,
-                                            60,
-                                            err_now,
-                                        );
-                                    }
-                                    failover_from = Some(prev_acc.name);
-                                    active_acc = next_acc;
-                                    failover_count += 1;
-                                    refreshed_on_401 = false;
-                                    same_acc_retry_used = false;
-                                    continue;
-                                }
-                            }
-                            break;
-                        }
-                        None => {
-                            probe_guard.mark_succeeded();
-                            ready_stream = Some((
-                                active_acc.clone(),
-                                CanonicalEvent::Finish {
-                                    reason: FinishReason::Stop,
-                                },
-                                upstream_stream,
-                            ));
-                            break;
-                        }
+            let err = match send_res {
+                Ok(mut upstream_stream) => match upstream_stream.next().await {
+                    Some(Ok(first_ev)) => {
+                        probe_guard.mark_succeeded();
+                        ready_stream = Some((active_acc.clone(), first_ev, upstream_stream));
+                        break;
                     }
-                }
-                Err(err) => {
+                    Some(Err(err)) => err,
+                    None => {
+                        probe_guard.mark_succeeded();
+                        ready_stream = Some((
+                            active_acc.clone(),
+                            CanonicalEvent::Finish {
+                                reason: FinishReason::Stop,
+                            },
+                            upstream_stream,
+                        ));
+                        break;
+                    }
+                },
+                Err(err) => err,
+            };
+            {
                     let status_opt = match &err {
                         LiveClientError::Status { status, .. } => Some(*status),
                         _ => None,
@@ -1324,7 +1207,7 @@ async fn handle_inference(
                         }
                         fallback_11128_used = true;
                         emit_routing_release(
-                            &state,
+                            &mut guard,
                             protocol,
                             &canon_model_key,
                             &active_acc,
@@ -1363,7 +1246,7 @@ async fn handle_inference(
                         thinking_strip_retry_used = true;
                         cache_thinking_strip(&state, &canon_model_key, now);
                         emit_routing_release(
-                            &state,
+                            &mut guard,
                             protocol,
                             &canon_model_key,
                             &active_acc,
@@ -1398,7 +1281,7 @@ async fn handle_inference(
                                         rt.push_log_throttled("账号", prefix.clone(), "完成", "s0", "遇到上游 401，已通过 singleflight 自动续期并原位重放请求。", vec![("账号".into(), active_acc.name.clone())], &prefix, 300, Utc::now());
                                     }
                                     emit_routing_release(
-                                        &state,
+                                        &mut guard,
                                         protocol,
                                         &canon_model_key,
                                         &active_acc,
@@ -1446,7 +1329,7 @@ async fn handle_inference(
                         }
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         emit_routing_release(
-                            &state,
+                            &mut guard,
                             protocol,
                             &canon_model_key,
                             &active_acc,
@@ -1474,10 +1357,7 @@ async fn handle_inference(
                         error = %upstream_error_for_log(&err_str),
                         "upstream streaming request failed"
                     );
-                    last_err = Some((
-                        status_opt,
-                        format!("上游推理请求失败: {}", upstream_error_for_log(&err_str)),
-                    ));
+                    last_err = Some((status_opt, upstream_error_for_log(&err_str)));
                     let retryable = is_failover_retryable(status_opt, &err_str);
                     let is_dead_401_skip = status_opt == Some(401) && dead_401_skips < 4;
                     if (failover_count < max_failovers || is_dead_401_skip) && retryable {
@@ -1539,7 +1419,6 @@ async fn handle_inference(
                         }
                     }
                     break;
-                }
             }
         }
 
@@ -1603,7 +1482,11 @@ async fn handle_inference(
                 Some(429) => StatusCode::TOO_MANY_REQUESTS,
                 _ => StatusCode::BAD_GATEWAY,
             };
-            return error_resp(http_code, "upstream_request_failed", &err_msg);
+            return error_resp(
+                http_code,
+                "upstream_request_failed",
+                &format!("上游推理请求失败: {}", upstream_error_for_log(&err_msg)),
+            );
         };
 
         // 真首字延迟：收到上游第一帧瞬间落表；若发生故障转移则重绑粘性会话到新成功账号
@@ -1631,10 +1514,11 @@ async fn handle_inference(
         let canon_bg = canon_model_key.clone();
         let req_id_bg = req_id.clone();
         let resp_sess_bg = session_hint.clone();
-        // 流式输出期间不再需要请求体缓存；立即释放 inline_body 与 parsed_json，避免长流驻留内存
+        // 流式输出首帧已到达，不可能再重试读取请求体；立即释放 SpoolFileGuard 与内存缓存，避免长流占满磁盘配额
         ingested.inline_body = None;
         ingested.parsed_json = None;
         let total_bytes = ingested.total_bytes;
+        drop(ingested);
 
         tokio::spawn(async move {
             let mut encoder = SseStreamEncoder::new(protocol, req_id, model_bg.clone());
@@ -1865,15 +1749,13 @@ async fn handle_inference(
                 };
                 let _ = finalize_routing_result(&mut guard, ev, 200, false, started);
                 drop(guard);
-                drop(ingested);
                 return;
             }
 
             if !client_alive {
                 // 客户端已断开：不记 200 OK 计费、不保存残缺快照，但通知实时路由释放该账号在途状态
-                emit_routing_release(&state_bg, protocol, &canon_bg, &acc, true);
+                emit_routing_release(&mut guard, protocol, &canon_bg, &acc, true);
                 drop(guard);
-                drop(ingested);
                 return;
             }
             let (prompt_tok, completion_tok, cached_tok, credit_opt) =
@@ -1897,7 +1779,6 @@ async fn handle_inference(
             );
             let _ = finalize_routing_result(&mut guard, routing_ev, 200, true, started);
             drop(guard);
-            drop(ingested);
         });
 
         let live_stream = stream::unfold(rx, |mut rx| async move {
@@ -2148,11 +2029,11 @@ async fn handle_inference(
                     )
                     .await
             };
-            match send_res {
+            let nonstream_err = match send_res {
                 Ok(mut upstream_stream) => {
                     let mut collected = Vec::new();
                     let mut attempt_first_output_ms = None;
-                    let mut stream_err = None;
+                    let mut stream_err: Option<LiveClientError> = None;
                     while let Some(item) = upstream_stream.next().await {
                         match item {
                             Ok(ev) => {
@@ -2164,7 +2045,7 @@ async fn handle_inference(
                                 collected.push(ev);
                             }
                             Err(e) => {
-                                stream_err = Some(e.to_string());
+                                stream_err = Some(e);
                                 break;
                             }
                         }
@@ -2174,153 +2055,115 @@ async fn handle_inference(
                             .iter()
                             .any(|ev| matches!(ev, CanonicalEvent::Finish { .. }))
                     {
-                        stream_err = Some("upstream ended without a terminal event".into());
-                    }
-                    if let Some(err_msg) = stream_err {
-                        let err_now = Utc::now();
-                        if !same_acc_retry_used && is_transient_transport_retryable(None, &err_msg)
-                        {
-                            same_acc_retry_used = true;
-                            tracing::warn!(
-                                protocol = %protocol.display_name(),
-                                account_ref = %observation_ref("acct_", Some(active_acc.uid.as_str())),
-                                model = %canon_model_key,
-                                error = %upstream_error_for_log(&err_msg),
-                                "transient non-stream transport glitch; retrying once on same account to preserve prompt cache"
-                            );
-                            {
-                                let mut rt = state.runtime.write();
-                                let prefix = format!("节点瞬断同号重试 · {}", active_acc.name);
-                                rt.push_log_throttled(
-                                    "网关",
-                                    format!("{prefix} · {canon_model_key}"),
-                                    "告警",
-                                    "s2",
-                                    format!(
-                                        "读取流中途抖动（{}），已退避 300ms 同号重试以保缓存。",
-                                        upstream_error_for_log(&err_msg)
-                                    ),
-                                    vec![
-                                        ("账号".into(), active_acc.name.clone()),
-                                        ("模型".into(), canon_model_key.clone()),
-                                    ],
-                                    &prefix,
-                                    120,
-                                    err_now,
-                                );
-                            }
-                            tokio::time::sleep(Duration::from_millis(300)).await;
-                            emit_routing_release(
-                                &state,
-                                protocol,
-                                &canon_model_key,
-                                &active_acc,
-                                false,
-                            );
-                            continue;
-                        }
-                        record_gateway_failure(
-                            &state,
-                            &active_acc.uid,
-                            &canon_model_key,
-                            err_now,
-                            None,
-                            &err_msg,
-                        );
-                        last_err = Some((
-                            Some(502),
-                            format!("上游流式读取异常: {}", upstream_error_for_log(&err_msg)),
+                        stream_err = Some(LiveClientError::Transport(
+                            "upstream ended without a terminal event".into(),
                         ));
-                        if failover_count < max_failovers {
-                            let prev_acc = active_acc.clone();
-                            if let Some(next_acc) = try_switch_failover(
-                                &state,
-                                &mut guard,
-                                &mut tried_uids,
-                                is_global_model,
-                                realm_key,
-                                &canon_model_key,
-                                err_now,
-                            )
-                            .await
+                    }
+                    if let Some(err) = stream_err {
+                        if collected.is_empty() {
+                            Some(err)
+                        } else {
+                            let err_status = match &err {
+                                LiveClientError::Status { status, .. } => Some(*status),
+                                _ => None,
+                            };
+                            let err_msg = err.to_string();
+                            let err_now = Utc::now();
+                            if !same_acc_retry_used
+                                && is_transient_transport_retryable(err_status, &err_msg)
                             {
-                                emit_routing_attempt_fail(
+                                same_acc_retry_used = true;
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                emit_routing_release(
                                     &mut guard,
                                     protocol,
                                     &canon_model_key,
-                                    &prev_acc,
-                                    502,
-                                    started.elapsed().as_millis().max(1) as u64,
-                                    failover_from.clone(),
+                                    &active_acc,
+                                    false,
                                 );
+                                continue;
+                            }
+                            record_gateway_failure(
+                                &state,
+                                &active_acc.uid,
+                                &canon_model_key,
+                                err_now,
+                                err_status,
+                                &err_msg,
+                            );
+                            last_err = Some((err_status.or(Some(502)), upstream_error_for_log(&err_msg)));
+                            if failover_count < max_failovers
+                                && is_failover_retryable(err_status, &err_msg)
+                            {
+                                let prev_acc = active_acc.clone();
+                                if let Some(next_acc) = try_switch_failover(
+                                    &state,
+                                    &mut guard,
+                                    &mut tried_uids,
+                                    is_global_model,
+                                    realm_key,
+                                    &canon_model_key,
+                                    err_now,
+                                )
+                                .await
                                 {
-                                    let mut rt = state.runtime.write();
-                                    let prefix = format!(
-                                        "请求故障切换 · {} → {}",
-                                        prev_acc.name, next_acc.name
+                                    emit_routing_attempt_fail(
+                                        &mut guard,
+                                        protocol,
+                                        &canon_model_key,
+                                        &prev_acc,
+                                        err_status.unwrap_or(502),
+                                        started.elapsed().as_millis().max(1) as u64,
+                                        failover_from.clone(),
                                     );
-                                    let err_short = upstream_error_for_log(&err_msg);
-                                    rt.push_log_throttled(
-                                        "网关",
-                                        format!("{prefix} · {canon_model_key}"),
-                                        "告警",
-                                        "s2",
-                                        format!("流式读取异常：{err_short}"),
-                                        vec![
-                                            ("原账号".into(), prev_acc.name.clone()),
-                                            ("目标账号".into(), next_acc.name.clone()),
-                                            ("模型".into(), canon_model_key.clone()),
-                                        ],
-                                        &prefix,
-                                        60,
-                                        err_now,
-                                    );
+                                    failover_from = Some(prev_acc.name);
+                                    active_acc = next_acc;
+                                    failover_count += 1;
+                                    refreshed_on_401 = false;
+                                    same_acc_retry_used = false;
+                                    continue;
                                 }
-                                failover_from = Some(prev_acc.name);
-                                active_acc = next_acc;
-                                failover_count += 1;
-                                refreshed_on_401 = false;
-                                same_acc_retry_used = false;
+                            }
+                            break;
+                        }
+                    } else {
+                        if starved_rescue_on
+                            && !starved_rescue_used
+                            && bare_model.to_ascii_lowercase().starts_with("deepseek")
+                            && is_non_stream_starved(&collected)
+                        {
+                            let allow_rescue = state.runtime.write().starved_rescue.rescue(
+                                &active_acc.uid,
+                                wb_domain::cst_date(now),
+                                false,
+                                true,
+                            );
+                            if allow_rescue {
+                                tracing::warn!(
+                                    account_ref = %observation_ref("acct_", Some(active_acc.uid.as_str())),
+                                    model = %ingested.model,
+                                    "non-stream thinking starved (empty content); retrying with thinking disabled"
+                                );
+                                starved_rescue_used = true;
+                                emit_routing_release(
+                                    &mut guard,
+                                    protocol,
+                                    &canon_model_key,
+                                    &active_acc,
+                                    false,
+                                );
                                 continue;
                             }
                         }
+                        probe_guard.mark_succeeded();
+                        first_output_ms = attempt_first_output_ms;
+                        final_events = Some(collected);
                         break;
                     }
-                    // 非流式思考饿死自救（对齐 Go starved.go：每账号每日最多触发 1 次）
-                    if starved_rescue_on
-                        && !starved_rescue_used
-                        && bare_model.to_ascii_lowercase().starts_with("deepseek")
-                        && is_non_stream_starved(&collected)
-                    {
-                        let allow_rescue = state.runtime.write().starved_rescue.rescue(
-                            &active_acc.uid,
-                            wb_domain::cst_date(now),
-                            false,
-                            true,
-                        );
-                        if allow_rescue {
-                            tracing::warn!(
-                                account_ref = %observation_ref("acct_", Some(active_acc.uid.as_str())),
-                                model = %ingested.model,
-                                "non-stream thinking starved (empty content); retrying with thinking disabled"
-                            );
-                            starved_rescue_used = true;
-                            emit_routing_release(
-                                &state,
-                                protocol,
-                                &canon_model_key,
-                                &active_acc,
-                                false,
-                            );
-                            continue;
-                        }
-                    }
-                    probe_guard.mark_succeeded();
-                    first_output_ms = attempt_first_output_ms;
-                    final_events = Some(collected);
-                    break;
                 }
-                Err(err) => {
+                Err(err) => Some(err),
+            };
+            if let Some(err) = nonstream_err {
                     let status_opt = match &err {
                         LiveClientError::Status { status, .. } => Some(*status),
                         _ => None,
@@ -2337,13 +2180,7 @@ async fn handle_inference(
                             "upstream 11128/channel block triggered system-to-user fallback retry"
                         );
                         fallback_11128_used = true;
-                        emit_routing_release(
-                            &state,
-                            protocol,
-                            &canon_model_key,
-                            &active_acc,
-                            false,
-                        );
+                        emit_routing_release(&mut guard, protocol, &canon_model_key, &active_acc, false);
                         continue;
                     }
                     if is_thinking_param_rejected_400(status_opt, &err_str)
@@ -2360,13 +2197,7 @@ async fn handle_inference(
                         );
                         thinking_strip_retry_used = true;
                         cache_thinking_strip(&state, &canon_model_key, now);
-                        emit_routing_release(
-                            &state,
-                            protocol,
-                            &canon_model_key,
-                            &active_acc,
-                            false,
-                        );
+                        emit_routing_release(&mut guard, protocol, &canon_model_key, &active_acc, false);
                         continue;
                     }
                     let mut transient_refresh_err = false;
@@ -2395,7 +2226,7 @@ async fn handle_inference(
                                         rt.push_log_throttled("账号", prefix.clone(), "完成", "s0", "遇到上游 401，已通过 singleflight 自动续期并原位重放非流式请求。", vec![("账号".into(), active_acc.name.clone())], &prefix, 300, Utc::now());
                                     }
                                     emit_routing_release(
-                                        &state,
+                                        &mut guard,
                                         protocol,
                                         &canon_model_key,
                                         &active_acc,
@@ -2442,13 +2273,7 @@ async fn handle_inference(
                             );
                         }
                         tokio::time::sleep(Duration::from_millis(300)).await;
-                        emit_routing_release(
-                            &state,
-                            protocol,
-                            &canon_model_key,
-                            &active_acc,
-                            false,
-                        );
+                        emit_routing_release(&mut guard, protocol, &canon_model_key, &active_acc, false);
                         continue;
                     }
                     record_gateway_failure_with_opts(
@@ -2471,10 +2296,7 @@ async fn handle_inference(
                         error = %upstream_error_for_log(&err_str),
                         "upstream non-stream request failed"
                     );
-                    last_err = Some((
-                        status_opt,
-                        format!("上游推理请求失败: {}", upstream_error_for_log(&err_str)),
-                    ));
+                    last_err = Some((status_opt, upstream_error_for_log(&err_str)));
                     let retryable = is_failover_retryable(status_opt, &err_str);
                     let is_dead_401_skip = status_opt == Some(401) && dead_401_skips < 4;
                     if (failover_count < max_failovers || is_dead_401_skip) && retryable {
@@ -2536,7 +2358,6 @@ async fn handle_inference(
                         }
                     }
                     break;
-                }
             }
         }
 
@@ -2621,7 +2442,11 @@ async fn handle_inference(
                     Some(429) => StatusCode::TOO_MANY_REQUESTS,
                     _ => StatusCode::BAD_GATEWAY,
                 };
-                return error_resp(http_code, "upstream_request_failed", &err_msg);
+                return error_resp(
+                    http_code,
+                    "upstream_request_failed",
+                    &format!("上游推理请求失败: {}", upstream_error_for_log(&err_msg)),
+                );
             }
         }
     };
@@ -2890,7 +2715,8 @@ async fn ingest_streaming_body(
         meta
     } else {
         let mut parsed_meta = None;
-        if let Some(ref p) = final_temp_path {
+        let temp_path_opt = final_temp_path.clone();
+        if let Some(ref p) = temp_path_opt {
             // 零整包 DOM 流式元数据解析（仅保留首条 system/user 与显式会话键，其余大数组用 IgnoredAny 跳过，
             // 同时严格校验完整 RFC 8259 JSON 语法与 UTF-8），把 >256KB 入口峰值内存从 6–10MB 压至 ~16KB。
             let p_read = p.clone();
@@ -2939,7 +2765,11 @@ async fn ingest_streaming_body(
             ));
             previous_response_id_meta = meta_out.previous_response_id;
             derived_session_meta = meta_out.derived_session;
-            if let Ok(id) = state.spool.enqueue_file(p) {
+            let spool_clone = state.spool.clone();
+            let p_enqueue = p.clone();
+            if let Ok(Ok(id)) =
+                tokio::task::spawn_blocking(move || spool_clone.enqueue_file(&p_enqueue)).await
+            {
                 durable_spool_id = Some(id);
                 final_temp_path = None;
             }
@@ -3362,35 +3192,39 @@ fn finalize_routing_result(
 }
 
 fn emit_routing_release(
-    state: &Arc<AppState>,
+    guard: &mut ActiveStreamGuard,
     protocol: GatewayProtocol,
     canon_model: &str,
     acc: &crate::state::ManagedAccount,
     ending: bool,
 ) {
     let now = Utc::now();
-    let mut rt = state.runtime.write();
+    let mut rt = guard.state.runtime.write();
     let active = if ending {
         rt.active_streams.saturating_sub(1)
     } else {
         rt.active_streams
     };
-    let req_key = rt
-        .routes
-        .active
-        .iter()
-        .find(|(_, v)| v.uid == acc.uid && v.model == canon_model)
-        .map(|(k, _)| k.clone());
+    let req_id = guard
+        .route
+        .current
+        .as_ref()
+        .map(|ev| ev.trace.request_id.clone())
+        .filter(|s| !s.is_empty());
     let mut trace = crate::state::RouteTrace::default();
-    if let Some(k) = req_key {
+    if let Some(k) = req_id {
         if let Some(removed) = rt.routes.active.remove(&k) {
             trace = removed.trace;
         }
     }
+    if ending {
+        guard.route.retired = true;
+        guard.route.current = None;
+    }
     rt.routes.sequence += 1;
     trace.sequence = rt.routes.sequence;
     let qps = rt.current_qps(now);
-    let _ = state.routing_tx.send(RoutingEvent {
+    let _ = guard.state.routing_tx.send(RoutingEvent {
         trace,
         time: now,
         protocol: protocol.display_name().into(),
@@ -4040,6 +3874,20 @@ impl SseStreamEncoder {
                             p.2.push_str(arguments_delta);
                         }
                         _ => {
+                            let mut combined_args = String::new();
+                            let (mut eff_id, mut eff_name) = (tool_id, tool_name);
+                            if let Some((pid, pname, pargs)) =
+                                self.anthropic_pending_tools.remove(index)
+                            {
+                                if !pid.is_empty() {
+                                    eff_id = pid;
+                                }
+                                if !pname.is_empty() && pname != "tool" {
+                                    eff_name = pname;
+                                }
+                                combined_args.push_str(&pargs);
+                            }
+                            combined_args.push_str(arguments_delta);
                             if self.active_block != Some(kind) {
                                 self.close_anthropic_block(&mut out);
                                 self.active_block = Some(kind);
@@ -4050,21 +3898,21 @@ impl SseStreamEncoder {
                                         "index": self.block_idx,
                                         "content_block": {
                                             "type": "tool_use",
-                                            "id": tool_id,
-                                            "name": tool_name,
+                                            "id": eff_id,
+                                            "name": eff_name,
                                             "input": {}
                                         }
                                     })
                                     .to_string(),
                                 ));
                             }
-                            if !arguments_delta.is_empty() {
+                            if !combined_args.is_empty() {
                                 out.push((
                                     "content_block_delta".into(),
                                     json!({
                                         "type": "content_block_delta",
                                         "index": self.block_idx,
-                                        "delta": {"type": "input_json_delta", "partial_json": arguments_delta}
+                                        "delta": {"type": "input_json_delta", "partial_json": combined_args}
                                     })
                                     .to_string(),
                                 ));
@@ -4121,12 +3969,12 @@ impl SseStreamEncoder {
                 self.close_anthropic_block(&mut out);
                 self.flush_anthropic_pending_tools(&mut out);
                 let reason = anthropic_finish_reason(&self.finish_reason, self.saw_tool_calls);
-                let (pt, ct, _, _) = self.usage.unwrap_or_default();
+                let (pt, ct, _, cached) = self.usage.unwrap_or_default();
                 out.push((
                     "message_delta".into(),
                     json!({
                         "type":"message_delta", "delta":{"stop_reason":reason,"stop_sequence":null},
-                        "usage":{"input_tokens":pt,"output_tokens":ct}
+                        "usage":{"input_tokens":pt,"output_tokens":ct,"cache_read_input_tokens":cached}
                     })
                     .to_string(),
                 ));
@@ -4293,7 +4141,7 @@ fn apply_official_chat_fields(
     }
 }
 
-/// 生成上游失败排查用的安全摘要（仅顶层键名、角色计数、工具数与首条 system 前缀 180 字符）。
+/// 生成上游失败排查用的安全摘要（仅顶层键名、角色计数、工具数与首条 system 长度，严禁输出任何提示词内容）。
 fn summarize_request_value(v: &Value) -> String {
     let Some(obj) = v.as_object() else {
         return "non_object".into();
@@ -4304,33 +4152,34 @@ fn summarize_request_value(v: &Value) -> String {
         .and_then(Value::as_array)
         .map(Vec::len)
         .unwrap_or(0);
-    let mut sys_preview = String::new();
+    let mut sys_chars = 0usize;
     let mut roles = Vec::new();
     if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
         for m in msgs {
             let role = m.get("role").and_then(Value::as_str).unwrap_or("?");
             roles.push(role);
-            if sys_preview.is_empty() && role.eq_ignore_ascii_case("system") {
-                let raw_sys = m
+            if role.eq_ignore_ascii_case("system") {
+                let len = m
                     .get("content")
-                    .and_then(|c| {
-                        c.as_str().map(str::to_owned).or_else(|| {
-                            c.as_array().map(|arr| {
-                                arr.iter()
-                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join(" | ")
-                            })
+                    .map(|c| {
+                        c.as_str().map(|s| s.chars().count()).unwrap_or_else(|| {
+                            c.as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                        .map(|s| s.chars().count())
+                                        .sum()
+                                })
+                                .unwrap_or(0)
                         })
                     })
-                    .unwrap_or_default();
-                let cleaned = raw_sys.replace(['\r', '\n'], " ");
-                sys_preview = cleaned.chars().take(180).collect();
+                    .unwrap_or(0);
+                sys_chars = sys_chars.saturating_add(len);
             }
         }
     }
     format!(
-        "keys={keys:?} tools={tools_count} roles={} sys_prefix={sys_preview:?}",
+        "keys={keys:?} tools={tools_count} roles={} sys_chars={sys_chars}",
         roles.join(",")
     )
 }
@@ -4473,7 +4322,7 @@ fn is_content_or_channel_blocked(status: Option<u16>, err_msg: &str) -> bool {
     if status != Some(400) {
         return false;
     }
-    if err_msg.contains("11128") {
+    if has_code_token(err_msg, "11128") {
         return true;
     }
     let lower = err_msg.to_ascii_lowercase();
@@ -4507,13 +4356,13 @@ fn is_transient_transport_retryable(status: Option<u16>, err_msg: &str) -> bool 
 
 fn is_failover_retryable(status: Option<u16>, err_msg: &str) -> bool {
     let lower = err_msg.to_ascii_lowercase();
-    if lower.contains("content_blocked") || lower.contains("11115") {
+    if lower.contains("content_blocked") || has_code_token(&lower, "11115") {
         return false;
     }
-    if lower.contains("6004")
-        || lower.contains("14003")
-        || lower.contains("12153")
-        || lower.contains("11102")
+    if has_code_token(&lower, "6004")
+        || has_code_token(&lower, "14003")
+        || has_code_token(&lower, "12153")
+        || has_code_token(&lower, "11102")
         || lower.contains("insufficient_quota")
         || lower.contains("model busy")
         || lower.contains("model_blocked")
@@ -5013,17 +4862,17 @@ fn record_gateway_failure_with_opts(
     let is_hard_credit = status == Some(402)
         || lower_err.contains("insufficient_quota")
         || err_msg.contains("余额不足");
-    let is_model_busy_14003 = lower_err.contains("14003") || lower_err.contains("model busy");
-    let is_model_blocked_11102 = lower_err.contains("11102") || lower_err.contains("model_blocked");
-    let is_model_6004 = lower_err.contains("6004") || lower_err.contains("model_rate_limit");
-    let is_session_dead = status == Some(401) || lower_err.contains("12153");
+    let is_model_busy_14003 = has_code_token(&lower_err, "14003") || lower_err.contains("model busy");
+    let is_model_blocked_11102 = has_code_token(&lower_err, "11102") || lower_err.contains("model_blocked");
+    let is_model_6004 = has_code_token(&lower_err, "6004") || lower_err.contains("model_rate_limit");
+    let is_session_dead = status == Some(401) || has_code_token(&lower_err, "12153");
     // 仅在非已知业务/配额/会话错误时，才将 HTTP 400 / 11115 视为纯客户端请求错误豁免惩罚
     if !is_hard_credit
         && !is_model_busy_14003
         && !is_model_blocked_11102
         && !is_model_6004
         && !is_session_dead
-        && (is_client_request_error(status, err_msg) || lower_err.contains("11115"))
+        && (is_client_request_error(status, err_msg) || has_code_token(&lower_err, "11115"))
     {
         return;
     }
@@ -6065,7 +5914,8 @@ pub fn render_canonical_json(
                 "stop_reason": anthropic_finish_reason(&finish,has_tools),
                 "usage": {
                     "input_tokens": prompt_tokens,
-                    "output_tokens": completion_tokens
+                    "output_tokens": completion_tokens,
+                    "cache_read_input_tokens": cache_read
                 }
             })
         }

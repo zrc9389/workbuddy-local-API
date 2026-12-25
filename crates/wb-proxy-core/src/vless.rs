@@ -54,7 +54,8 @@ pub async fn dial_vless(
         .filter(|s| !s.is_empty())
         .unwrap_or(server);
 
-    if flow.eq_ignore_ascii_case("xtls-rprx-vision")
+    let is_vision_flow = flow.to_ascii_lowercase().starts_with("xtls-rprx-vision");
+    if is_vision_flow
         && sec.eq_ignore_ascii_case("tls")
         && !net.eq_ignore_ascii_case("ws")
     {
@@ -64,7 +65,7 @@ pub async fn dial_vless(
         ));
     }
 
-    let use_vision = flow.eq_ignore_ascii_case("xtls-rprx-vision")
+    let use_vision = is_vision_flow
         && sec.eq_ignore_ascii_case("reality")
         && !net.eq_ignore_ascii_case("ws");
 

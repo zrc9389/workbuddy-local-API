@@ -158,6 +158,24 @@ impl InProcessEgress {
         self.0.nodes.read().clone()
     }
 
+    pub fn remove_nodes(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let _update = self.0.update_lock.lock();
+        let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut nodes = (**self.0.nodes.read()).clone();
+        let before = nodes.len();
+        nodes.retain(|id, _| !id_set.contains(id.as_str()));
+        if nodes.len() == before {
+            return;
+        }
+        let mut routes = (**self.0.routes.read()).clone();
+        routes.retain(|_, bound| !id_set.contains(bound.node_id.as_str()));
+        *self.0.nodes.write() = Arc::new(nodes);
+        *self.0.routes.write() = Arc::new(routes);
+    }
+
     pub fn route_snapshot(&self) -> Arc<HashMap<RouteKey, NodeId>> {
         Arc::new(
             self.0

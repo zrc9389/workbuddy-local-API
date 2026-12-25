@@ -479,6 +479,7 @@ async fn mobile_pair_finish(
             )
         })?;
     if let Err(e) = state.persist_devices() {
+        let _ = state.pairing.revoke_device(&res.device_id);
         tracing::error!(error = %e, "mobile pair/finish persist_devices failed");
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -594,7 +595,13 @@ async fn mobile_account_action(
             rt.sync_account_pool();
             rt.evaluate_task_windows(now);
             drop(rt);
-            let rev = state.persist_runtime().unwrap_or(1);
+            if disabled_val {
+                let _ = state.temp_proxies.revoke_by_uid(&uid);
+            }
+            let rev = state.persist_runtime().map_err(|e| {
+                tracing::error!(error = %e, "mobile account toggle persist_runtime failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "状态持久化失败" })))
+            })?;
             Ok(Json(
                 json!({ "ok": true, "uid": uid, "disabled": disabled_val, "revision": rev }),
             ))
@@ -621,7 +628,10 @@ async fn mobile_account_action(
             rt.sync_account_pool();
             rt.evaluate_task_windows(now);
             drop(rt);
-            let rev = state.persist_runtime().unwrap_or(1);
+            let rev = state.persist_runtime().map_err(|e| {
+                tracing::error!(error = %e, "mobile force_enable persist_runtime failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "状态持久化失败" })))
+            })?;
             Ok(Json(
                 json!({ "ok": true, "uid": uid, "status": "healthy", "revision": rev }),
             ))
@@ -697,7 +707,10 @@ async fn mobile_account_action(
             }
             state.egress_probe.invalidate(&uid);
             state.sync_egress_from_runtime().await;
-            let rev = state.persist_runtime().unwrap_or(1);
+            let rev = state.persist_runtime().map_err(|e| {
+                tracing::error!(error = %e, "mobile rebind persist_runtime failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "状态持久化失败" })))
+            })?;
             Ok(Json(json!({ "ok": true, "uid": uid, "revision": rev })))
         }
         "remove" | "delete" => {
@@ -736,8 +749,12 @@ async fn mobile_account_action(
             let _ = state.persist_sticky();
             state.egress_probe.invalidate(&uid);
             state.egress.unbind_route(&format!("acct:{uid}"));
+            let _ = state.temp_proxies.revoke_by_uid(&uid);
             state.sync_egress_from_runtime().await;
-            let rev = state.persist_runtime().unwrap_or(1);
+            let rev = state.persist_runtime().map_err(|e| {
+                tracing::error!(error = %e, "mobile delete persist_runtime failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "状态持久化失败" })))
+            })?;
             Ok(Json(json!({ "ok": true, "uid": uid, "revision": rev })))
         }
         _ => Err((
@@ -845,7 +862,10 @@ async fn mobile_proxy_probe(
         }
         rt.sync_account_pool();
     }
-    let rev = state.persist_runtime().unwrap_or(1);
+    let rev = state.persist_runtime().map_err(|e| {
+        tracing::error!(error = %e, "mobile node test persist_runtime failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "状态持久化失败" })))
+    })?;
     Ok(Json(json!({
         "ok": true,
         "tested": ok_cnt + timeout_cnt,
@@ -893,7 +913,10 @@ async fn mobile_tasks_pause(
         rt.upsert_daily_task_pinned_log(now);
         next
     };
-    let rev = state.persist_runtime().unwrap_or(1);
+    let rev = state.persist_runtime().map_err(|e| {
+        tracing::error!(error = %e, "mobile tasks pause persist_runtime failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "状态持久化失败" })))
+    })?;
     Ok(Json(
         json!({ "ok": true, "paused": paused, "revision": rev }),
     ))
@@ -1094,7 +1117,10 @@ async fn mobile_save_settings(
         rt.sync_account_pool();
         rt.evaluate_task_windows(now);
     }
-    let rev = state.persist_runtime().unwrap_or(1);
+    let rev = state.persist_runtime().map_err(|e| {
+        tracing::error!(error = %e, "mobile save_settings persist_runtime failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "状态持久化失败" })))
+    })?;
     let settings = state.runtime.read().data.settings.clone();
     Ok(Json(
         json!({ "ok": true, "revision": rev, "settings": settings }),

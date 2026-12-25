@@ -453,12 +453,10 @@ pub async fn probe_node_via_tunnel_diag(uri: &str) -> Result<u64, String> {
                 .map_err(|e| format!("write:{e}"))?;
             stream.flush().await.map_err(|e| format!("flush:{e}"))?;
             let mut reader = BufReader::new(stream);
-            let mut status_line = String::new();
-            let n = reader
-                .read_line(&mut status_line)
+            let status_line = read_probe_line(&mut reader, 4096)
                 .await
                 .map_err(|e| format!("read:{e}"))?;
-            if n == 0 {
+            if status_line.is_empty() {
                 return Err("empty_probe_response".to_string());
             }
             let code = status_line

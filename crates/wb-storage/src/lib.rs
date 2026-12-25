@@ -61,10 +61,28 @@ impl SqliteWalStore {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(&path)?;
         configure(&conn)?;
         conn.query_row::<String, _, _>("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [
+                path.clone(),
+                PathBuf::from(format!("{}-wal", path.display())),
+                PathBuf::from(format!("{}-shm", path.display())),
+            ] {
+                if p.exists() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
         create_schema(&conn)?;
         let rev: u64 =
             conn.query_row("SELECT COALESCE(MAX(revision),0) FROM revisions", [], |r| {
@@ -218,31 +236,36 @@ impl SqliteWalStore {
     /// 采用主键游标，前一页的过期记录被删除也不会使下一页漏项。
     pub fn value_tails_page(&self, after: &str, end: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let c = self.reader.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = {
-            let mut stmt = c.prepare(
-                "SELECT key, rowid, length(value) FROM kv
-                 WHERE key > ?1 AND key < ?2 ORDER BY key LIMIT 128",
-            )?;
-            let rows = stmt.query_map(params![after, end], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut out = Vec::with_capacity(rows.len());
-        for (key, rowid, len) in rows {
-            let take = len.clamp(0, 64) as usize;
-            let mut tail = vec![0u8; take];
-            if take > 0 {
-                let blob = c.blob_open(rusqlite::MAIN_DB, "kv", "value", rowid, true)?;
-                blob.read_at_exact(&mut tail, len as usize - take)?;
+        c.execute_batch("BEGIN DEFERRED;")?;
+        let res = (|| -> Result<Vec<(String, Vec<u8>)>> {
+            let rows = {
+                let mut stmt = c.prepare(
+                    "SELECT key, rowid, length(value) FROM kv
+                     WHERE key > ?1 AND key < ?2 ORDER BY key LIMIT 128",
+                )?;
+                let rows = stmt.query_map(params![after, end], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (key, rowid, len) in rows {
+                let take = len.clamp(0, 64) as usize;
+                let mut tail = vec![0u8; take];
+                if take > 0 {
+                    let blob = c.blob_open(rusqlite::MAIN_DB, "kv", "value", rowid, true)?;
+                    blob.read_at_exact(&mut tail, len as usize - take)?;
+                }
+                out.push((key, tail));
             }
-            out.push((key, tail));
-        }
-        Ok(out)
+            Ok(out)
+        })();
+        let _ = c.execute_batch("ROLLBACK;");
+        res
     }
     /// 已序列化的大快照直接移交写线程，避免排队时复制整个 BLOB。
     pub fn put_owned(&self, key: &str, value: Vec<u8>) -> Result<u64> {
@@ -516,8 +539,17 @@ pub struct CredentialFileStore {
 impl CredentialFileStore {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(root.join("auths"))?;
-        fs::create_dir_all(root.join("deleted-accounts"))?;
+        let auths = root.join("auths");
+        let deleted = root.join("deleted-accounts");
+        fs::create_dir_all(&auths)?;
+        fs::create_dir_all(&deleted)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&auths, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&deleted, fs::Permissions::from_mode(0o700));
+        }
         Ok(Self {
             root,
             io_lock: Mutex::new(()),

@@ -86,6 +86,7 @@ mod integration_tests {
             thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
             refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            update_apply_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             persist_lock: parking_lot::Mutex::new(()),
             plugins: std::sync::Arc::new(plugins::PluginSupervisor::new()),
             temp_proxies: std::sync::Arc::new(temp_proxy::TempProxyManager::new()),
@@ -511,7 +512,7 @@ mod integration_tests {
             "tok_new"
         );
 
-        // 3. Import different UID with overlapping name (case-insensitive) -> overwrites in place
+        // 3. Import different real UID with overlapping name across realms -> kept separate (no silent clobber)
         let resp = app
             .clone()
             .oneshot(
@@ -531,24 +532,29 @@ mod integration_tests {
             .await
             .unwrap();
         let r3 = json_body(resp).await;
-        assert_eq!(r3["imported"].as_array().unwrap().len(), 0);
-        assert_eq!(r3["overwritten"][0], "ov_uid_2");
+        assert_eq!(r3["imported"].as_array().unwrap().len(), 1);
+        assert_eq!(r3["imported"][0], "ov_uid_2");
+        assert_eq!(r3["overwritten"].as_array().unwrap().len(), 0);
         {
             let rt = state.runtime.read();
-            assert_eq!(rt.data.accounts.len(), 1);
-            assert_eq!(rt.data.accounts[0].uid, "ov_uid_2");
-            assert_eq!(rt.data.accounts[0].credits, Some(500.0));
-            assert_eq!(
-                rt.data.accounts[0].realm,
-                wb_domain::account::AccountRealm::Global
-            );
+            assert_eq!(rt.data.accounts.len(), 2);
+            assert!(rt.data.accounts.iter().any(|a| a.uid == "ov_uid_1"
+                && a.realm == wb_domain::account::AccountRealm::CnPersonal
+                && a.credits == Some(250.0)));
+            assert!(rt.data.accounts.iter().any(|a| a.uid == "ov_uid_2"
+                && a.realm == wb_domain::account::AccountRealm::Global
+                && a.credits == Some(500.0)));
         }
+        assert_eq!(
+            state.creds.load("ov_uid_1").unwrap().unwrap().access_token,
+            "tok_new"
+        );
         assert_eq!(
             state.creds.load("ov_uid_2").unwrap().unwrap().access_token,
             "tok_v3"
         );
 
-        // 4. Import synthetic imp_ UID with overlapping name -> keeps existing real UID ov_uid_2
+        // 4. Import same-realm imp_ placeholder then upgrade it with a real UID of the same name
         let resp = app
             .clone()
             .oneshot(
@@ -560,24 +566,52 @@ mod integration_tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({"accounts": [
-                            {"uid": "imp_999999_0", "name": "AlphaUser", "realm": "cn_personal", "access_token": "tok_v4", "credits": 777.0}
+                            {"uid": "imp_999999_0", "name": "BetaUser", "realm": "cn_personal", "access_token": "tok_imp", "credits": 100.0}
                         ]}).to_string(),
                     ))
                     .unwrap(),
             )
             .await
             .unwrap();
-        let r4 = json_body(resp).await;
-        assert_eq!(r4["imported"].as_array().unwrap().len(), 0);
-        assert_eq!(r4["overwritten"][0], "ov_uid_2");
+        let r4a = json_body(resp).await;
+        assert_eq!(r4a["imported"].as_array().unwrap().len(), 1);
+        assert_eq!(r4a["imported"][0], "imp_999999_0");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/panel/api/accounts/import")
+                    .header(header::COOKIE, &cookie)
+                    .header("X-CSRF-Token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"accounts": [
+                            {"uid": "real_beta_1", "name": "betauser", "realm": "cn_personal", "access_token": "tok_v4", "credits": 777.0}
+                        ]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let r4b = json_body(resp).await;
+        assert_eq!(r4b["imported"].as_array().unwrap().len(), 0);
+        assert_eq!(r4b["overwritten"][0], "real_beta_1");
         {
             let rt = state.runtime.read();
-            assert_eq!(rt.data.accounts.len(), 1);
-            assert_eq!(rt.data.accounts[0].uid, "ov_uid_2");
-            assert_eq!(rt.data.accounts[0].credits, Some(777.0));
+            assert_eq!(rt.data.accounts.len(), 3);
+            assert!(!rt.data.accounts.iter().any(|a| a.uid == "imp_999999_0"));
+            let beta = rt
+                .data
+                .accounts
+                .iter()
+                .find(|a| a.uid == "real_beta_1")
+                .unwrap();
+            assert_eq!(beta.credits, Some(777.0));
         }
         assert_eq!(
-            state.creds.load("ov_uid_2").unwrap().unwrap().access_token,
+            state.creds.load("real_beta_1").unwrap().unwrap().access_token,
             "tok_v4"
         );
 
@@ -621,6 +655,7 @@ mod integration_tests {
             thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
             refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            update_apply_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             persist_lock: parking_lot::Mutex::new(()),
             plugins: std::sync::Arc::new(plugins::PluginSupervisor::new()),
             temp_proxies: std::sync::Arc::new(temp_proxy::TempProxyManager::new()),
@@ -1519,6 +1554,7 @@ mod integration_tests {
             thinking_strip_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
             refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             running_task_slots: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            update_apply_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             persist_lock: parking_lot::Mutex::new(()),
             plugins: std::sync::Arc::new(plugins::PluginSupervisor::new()),
             temp_proxies: std::sync::Arc::new(temp_proxy::TempProxyManager::new()),

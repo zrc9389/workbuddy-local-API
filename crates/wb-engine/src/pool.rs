@@ -286,7 +286,11 @@ impl AccountPool {
             .unwrap_or(2);
 
         let mut explored = false;
-        let explore_key = format!("{realm}\x1f{model}");
+        let explore_key = format!(
+            "{}\x1f{}",
+            realm.to_ascii_lowercase(),
+            model.to_ascii_lowercase()
+        );
         let mut tier: Vec<_> = if best_tier == 0 {
             if !model.is_empty() {
                 let has_tier1 = candidates.iter().any(|a| a.cost_tier(model, req.now) == 1);
@@ -394,7 +398,15 @@ impl AccountPool {
             if let Some(session) = session {
                 let ttl = Duration::hours(self.sticky_ttl_hours as i64);
                 let keep_existing = self.sticky.get(session).is_some_and(|(bound_uid, at)| {
-                    req.now - *at < ttl && self.accounts.contains_key(bound_uid)
+                    req.now - *at < ttl
+                        && self.accounts.get(bound_uid).is_some_and(|a| {
+                            !matches!(
+                                a.routing,
+                                RoutingStatus::Disabled
+                                    | RoutingStatus::Quarantined
+                                    | RoutingStatus::Unbound
+                            )
+                        })
                 });
                 if !keep_existing {
                     self.sticky.insert(session.to_owned(), (uid.clone(), req.now));

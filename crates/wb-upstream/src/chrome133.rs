@@ -500,31 +500,79 @@ where
         .send_request(req, end_of_stream)
         .map_err(|e| LiveClientError::Transport(format!("h2 send_request: {e}")))?;
     if !end_of_stream {
-        send_stream
-            .send_data(Bytes::from(body), true)
-            .map_err(|e| LiveClientError::Transport(format!("h2 send_data: {e}")))?;
+        send_h2_body_chunked(&mut send_stream, Bytes::from(body), req_timeout).await?;
     }
     let resp = tokio::time::timeout_at(deadline, resp_fut)
         .await
         .map_err(|_| LiveClientError::Transport("h2 response head timeout".into()))?
         .map_err(|e| LiveClientError::Transport(format!("h2 response head: {e}")))?;
     let status = resp.status().as_u16();
+    let content_encoding = resp
+        .headers()
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
     let mut recv_body = resp.into_body();
     let mut out = Vec::new();
-    while let Some(chunk_res) = tokio::time::timeout_at(deadline, recv_body.data())
-        .await
-        .map_err(|_| LiveClientError::Transport("h2 body timeout".into()))?
-    {
-        let chunk = chunk_res.map_err(|e| LiveClientError::Transport(format!("h2 body: {e}")))?;
-        if out.len().saturating_add(chunk.len()) > MAX_H2_BODY_BYTES {
-            return Err(LiveClientError::Transport(
-                "h2 response body exceeds 16 MiB limit".into(),
-            ));
+    if !(status == 204 || status == 304 || (100..200).contains(&status)) {
+        while let Some(chunk_res) = tokio::time::timeout_at(deadline, recv_body.data())
+            .await
+            .map_err(|_| LiveClientError::Transport("h2 body timeout".into()))?
+        {
+            let chunk =
+                chunk_res.map_err(|e| LiveClientError::Transport(format!("h2 body: {e}")))?;
+            if out.len().saturating_add(chunk.len()) > MAX_H2_BODY_BYTES {
+                return Err(LiveClientError::Transport(
+                    "h2 response body exceeds 16 MiB limit".into(),
+                ));
+            }
+            let _ = recv_body.flow_control().release_capacity(chunk.len());
+            out.extend_from_slice(&chunk);
         }
-        let _ = recv_body.flow_control().release_capacity(chunk.len());
-        out.extend_from_slice(&chunk);
+        if !out.is_empty() {
+            if let Some(enc) = content_encoding
+                .as_deref()
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity"))
+            {
+                return Err(LiveClientError::Transport(format!(
+                    "unsupported content-encoding: {enc}"
+                )));
+            }
+        }
     }
     Ok((status, out))
+}
+
+async fn send_h2_body_chunked(
+    send_stream: &mut h2::SendStream<Bytes>,
+    mut data: Bytes,
+    req_timeout: Duration,
+) -> Result<(), LiveClientError> {
+    if data.len() <= 64 * 1024 {
+        return send_stream
+            .send_data(data, true)
+            .map_err(|e| LiveClientError::Transport(format!("h2 send_data: {e}")));
+    }
+    let deadline = tokio::time::Instant::now() + req_timeout;
+    while !data.is_empty() {
+        let want = data.len().min(64 * 1024);
+        send_stream.reserve_capacity(want);
+        let granted = tokio::time::timeout_at(
+            deadline,
+            std::future::poll_fn(|cx| send_stream.poll_capacity(cx)),
+        )
+        .await
+        .map_err(|_| LiveClientError::Transport("h2 send capacity timeout".into()))?
+        .ok_or_else(|| LiveClientError::Transport("h2 send stream closed".into()))?
+        .map_err(|e| LiveClientError::Transport(format!("h2 poll_capacity: {e}")))?;
+        let n = granted.min(data.len()).max(1);
+        let chunk = data.split_to(n);
+        let eos = data.is_empty();
+        send_stream
+            .send_data(chunk, eos)
+            .map_err(|e| LiveClientError::Transport(format!("h2 send_data: {e}")))?;
+    }
+    Ok(())
 }
 
 /// 通过 Chrome 133 HTTP/2 SETTINGS 发送推理请求并返回零缓冲增量 SSE `CanonicalEvent` 流。
@@ -561,9 +609,7 @@ where
         .send_request(req, end_of_stream)
         .map_err(|e| LiveClientError::Transport(format!("h2 send_request: {e}")))?;
     if !end_of_stream {
-        send_stream
-            .send_data(Bytes::from(body), true)
-            .map_err(|e| LiveClientError::Transport(format!("h2 send_data: {e}")))?;
+        send_h2_body_chunked(&mut send_stream, Bytes::from(body), req_timeout).await?;
     }
     let resp = timeout(req_timeout, resp_fut)
         .await

@@ -192,7 +192,7 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .route("/panel/api/version", get(get_version))
         .route(
             "/panel/api/version/check",
-            get(check_version).post(check_version),
+            get(check_version).post(check_version_post),
         )
         .route("/panel/api/version/update", post(apply_version_update))
         .route("/panel/api/routing/recent", get(get_routing_recent))
@@ -746,8 +746,6 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
             );
         }
     }
-    let rt = state.runtime.read();
-    let routing = routing_snapshot(&rt, now, state.started_at);
     let pending_deletions: std::collections::HashSet<String> = state
         .store
         .get(crate::state::DELETION_JOURNAL_KV_KEY)
@@ -757,6 +755,8 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .unwrap_or_default()
         .into_iter()
         .collect();
+    let rt = state.runtime.read();
+    let routing = routing_snapshot(&rt, now, state.started_at);
     let accounts = &rt.data.accounts;
     let total_accounts = accounts.len();
     let now_cst = now + chrono::Duration::hours(8);
@@ -1479,6 +1479,23 @@ async fn update_account(
                 acc.notes = notes;
             }
             if let Some(fe) = body.force_enabled {
+                if fe {
+                    let low = threshold > 0.0
+                        && acc.credits_known
+                        && acc.credits.is_some_and(|c| c < threshold);
+                    if acc.disabled
+                        || matches!(
+                            acc.status.as_str(),
+                            "locked" | "banned" | "import_cooldown"
+                        )
+                        || !low
+                    {
+                        return json_err(
+                            StatusCode::CONFLICT,
+                            "仅低额保护且已绑定节点的可用账号允许强制启用",
+                        );
+                    }
+                }
                 acc.force_enabled = fe;
             }
             if let Some(disabled) = body.disabled {
@@ -1495,10 +1512,14 @@ async fn update_account(
                     if was {
                         reenabled = true;
                     }
+                    let now_ts = Utc::now();
+                    let still_cooling = acc.cooldown_until.is_some_and(|u| u > now_ts);
                     let low = threshold > 0.0
                         && acc.credits_known
                         && acc.credits.is_some_and(|c| c < threshold);
-                    acc.status = if low && !acc.force_enabled {
+                    acc.status = if still_cooling {
+                        "cooldown".into()
+                    } else if low && !acc.force_enabled {
                         "low_quota".into()
                     } else {
                         "healthy".into()
@@ -1748,6 +1769,15 @@ async fn delete_account(
     while let Some(stage) = plan.next() {
         stage_idx += 1;
         match stage {
+            DeleteStage::Freeze => {
+                let mut rt = state.runtime.write();
+                rt.data.deleted_blacklist.insert(uid.clone());
+                if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
+                    acc.disabled = true;
+                    acc.status = "locked".into();
+                }
+                rt.sync_account_pool();
+            }
             DeleteStage::CancelJobs => {
                 state.egress.close_route(&route_key).await;
             }
@@ -1951,8 +1981,11 @@ pub(crate) async fn import_accounts_core(
                         if clean_name_trimmed.is_empty() {
                             None
                         } else {
+                            // 仅允许按显示名合并到同域的 `imp_` 占位账号，避免同名不同真实 UID 被静默覆写。
                             rt.data.accounts.iter().position(|a| {
-                                a.name.trim().eq_ignore_ascii_case(&clean_name_trimmed)
+                                a.uid.starts_with("imp_")
+                                    && a.realm == realm
+                                    && a.name.trim().eq_ignore_ascii_case(&clean_name_trimmed)
                             })
                         }
                     })
@@ -2001,6 +2034,7 @@ pub(crate) async fn import_accounts_core(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let mut saved_new_cred = false;
         if let Some(tok) = trimmed_tok {
             let cred = Credential {
                 uid: target_uid.clone(),
@@ -2013,6 +2047,7 @@ pub(crate) async fn import_accounts_core(
                 skipped.push(json!({"uid": target_uid, "reason": format!("cred_save: {e}")}));
                 continue;
             }
+            saved_new_cred = true;
         }
         // Phase 2: 写锁内重新校验墓碑黑名单，防止并发删除后复活
         let mut rt = state.runtime.write();
@@ -2020,6 +2055,10 @@ pub(crate) async fn import_accounts_core(
             || rt.data.deleted_blacklist.contains(&target_uid))
             && !item.restore_deleted.unwrap_or(false)
         {
+            drop(rt);
+            if saved_new_cred && existing_info.is_none() {
+                let _ = state.creds.quarantine(&target_uid, Utc::now());
+            }
             skipped.push(json!({"uid": item.uid, "reason": "tombstoned_requires_restore"}));
             continue;
         }
@@ -2779,7 +2818,7 @@ async fn delete_subscription(
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
-    let (removed_name, removed_idle, detached_bound) = {
+    let (removed_name, removed_idle, detached_bound, removed_ids) = {
         let mut rt = state.runtime.write();
         let name = rt
             .data
@@ -2790,6 +2829,7 @@ async fn delete_subscription(
             .unwrap_or_else(|| id.clone());
         let before = rt.data.nodes.len();
         let mut detached = 0usize;
+        let mut removed_ids = Vec::new();
         rt.data.nodes.retain_mut(|n| {
             if n.subscription_id.as_deref() == Some(id.as_str()) {
                 if n.account_uid.is_some() {
@@ -2797,6 +2837,7 @@ async fn delete_subscription(
                     detached += 1;
                     true
                 } else {
+                    removed_ids.push(n.id.clone());
                     false
                 }
             } else {
@@ -2815,8 +2856,9 @@ async fn delete_subscription(
             "已绑定账号的节点已解除订阅归属以保障账号出口不断流。",
             vec![("订阅".into(), id)],
         );
-        (name, removed_idle, detached)
+        (name, removed_idle, detached, removed_ids)
     };
+    state.egress.remove_nodes(&removed_ids);
     let rev = state.persist_runtime().unwrap_or(1);
     Json(json!({
         "revision": rev,
@@ -2917,12 +2959,18 @@ async fn refresh_subscription(
                     });
                 }
             }
+            let mut removed_ids = Vec::new();
             if non_empty {
                 rt.data.nodes.retain(|n| {
                     if n.subscription_id.as_deref() == Some(id.as_str())
                         && !fetched_ids.contains(&n.id)
                     {
-                        n.account_uid.is_some()
+                        if n.account_uid.is_some() {
+                            true
+                        } else {
+                            removed_ids.push(n.id.clone());
+                            false
+                        }
                     } else {
                         true
                     }
@@ -2936,6 +2984,9 @@ async fn refresh_subscription(
                         n.revision += 1;
                     }
                 }
+            }
+            if !removed_ids.is_empty() {
+                state.egress.remove_nodes(&removed_ids);
             }
         }
         let count = rt
@@ -3416,6 +3467,9 @@ pub(crate) async fn run_maintenance_impl(
             .get(&(key.to_string(), acc.uid.clone()))
             .map(|s| s.as_str())
             .unwrap_or("planned");
+        if st == "running" {
+            return false;
+        }
         if only_failed {
             return st == "failed" || st == "node_timeout";
         }
@@ -4024,7 +4078,9 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 .accounts
                 .iter()
                 .filter(|a| {
-                    !a.disabled && a.status != "locked" && a.status != "banned" && !is_global_acc(a)
+                    !a.disabled
+                        && !matches!(a.status.as_str(), "locked" | "banned" | "import_cooldown")
+                        && !is_global_acc(a)
                 })
                 .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
                 .collect();
@@ -4033,7 +4089,9 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 .accounts
                 .iter()
                 .filter(|a| {
-                    !a.disabled && a.status != "locked" && a.status != "banned" && is_global_acc(a)
+                    !a.disabled
+                        && !matches!(a.status.as_str(), "locked" | "banned" | "import_cooldown")
+                        && is_global_acc(a)
                 })
                 .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
                 .collect();
@@ -4961,6 +5019,7 @@ async fn update_settings(
         }
         let eff_sticky_hours = rt.data.settings.sticky_session_hours;
         rt.pool.set_sticky_ttl_hours(eff_sticky_hours);
+        rt.sync_account_pool();
         let restart_fields = rt
             .data
             .settings
@@ -5251,6 +5310,9 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
             "badge": "开发中",
             "tone": "s5",
             "items": [
+                ["安全加固", "全面封堵安全隐患：SPAKE2 配对窗口新增不可重置尝试上限防 PIN 爆破；插件宿主禁止 data/ 入口绕过指纹并隔离公网/动作响应 CSP 与 Content-Type 防同源 XSS；代理内核增加 DNS Rebinding / SSRF 解析后 IP 校验；Clash YAML 增加嵌套深度上限防栈溢出；移除失败日志中的系统提示词前缀并补齐诊断 Token 全量脱敏。"],
+                ["稳定与一致性", "修复首帧 SSE 错误绕过自愈与非流式状态码丢失、Anthropic 交错工具块撕裂、ChatSse 双缺续帧串扰、Spool 长流占配额与 Windows 句柄泄漏、VACUUM 期间概览锁序死锁、import_cooldown 泄漏路由池及手动/自动任务重入竞争；SQLite 与数据目录收紧为 0600/0700。"],
+                ["前端修复", "锁屏立即关闭顶层抽屉/CmdK 与 SSE 轮询；补齐服务端文本/颜色转义防 DOM 注入；修复低额/超时状态色降级、删号粒子竞态、插件原位刷新、嵌套 tiles 筛选、checkbox 布尔序列化与窄屏拓扑裁剪；升级资源版本至 beta.5-r10。"],
                 ["新增", "系统设置新增「兜底思考程度」滑块（auto/low/medium/high/xhigh/max，默认 max），支持热更新与持久化；同步校准 23 个 CN 模型静态白名单，并修复 only_reasoning 覆盖 canDisableThinking=true 导致无法关闭思考的问题。"],
                 ["新增", "模型查看元数据新增紧凑英文思考档位方块（含 off），同步完善腾讯上游拉取时的思考能力覆写与非思考模型清理；「持久化延迟」替换为按 24h 活跃小时加权的「平均延迟」。"],
                 ["新增", "补齐流式输出中途断流（mid_stream_err）告警与面板节流日志，区分上游错误帧与提前 EOF 便于排查 502 断流根因；扩展插件声明式表单支持 text/password/span-2 瓦片布局。"],
@@ -5471,25 +5533,40 @@ async fn get_routing_recent(State(state): State<Arc<AppState>>, headers: HeaderM
     .into_response()
 }
 
+async fn check_version_post(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    check_version_inner(state).await
+}
+
 async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_session(&state, &headers) {
         return e;
     }
+    check_version_inner(state).await
+}
+
+async fn check_version_inner(state: Arc<AppState>) -> Response {
     use sha2::{Digest, Sha256};
     use wb_storage::Repository;
     const CURRENT_VER: &str = "V4.0.0-beta.5";
 
-    let disk_sha = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::read(p).ok())
-        .map(|bytes| {
-            let digest = Sha256::digest(&bytes);
-            digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        })
-        .unwrap_or_default();
+    let disk_sha = tokio::task::spawn_blocking(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|bytes| {
+                let digest = Sha256::digest(&bytes);
+                digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
     let sha_match = !state.binary_sha256.is_empty() && disk_sha == state.binary_sha256;
     let db_rev = state.store.revision().unwrap_or(0);
     let integrity_ok = sha_match && db_rev > 0;
@@ -5639,6 +5716,9 @@ async fn apply_version_update(State(state): State<Arc<AppState>>, headers: Heade
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
     }
+    let Ok(_apply_guard) = state.update_apply_lock.try_lock() else {
+        return json_err(StatusCode::CONFLICT, "已有更新任务正在执行中，请勿重复提交");
+    };
     let artifact = state.verified_update.lock().clone();
     let Some(art) = artifact.filter(|a| a.verified) else {
         return json_err(
@@ -5704,7 +5784,7 @@ async fn apply_version_update(State(state): State<Arc<AppState>>, headers: Heade
         let test_origin = std::env::var("WB_UPDATE_API_BASE")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"));
+            .filter(|s| crate::updater::is_loopback_http_origin(s));
         if let Err(e) =
             crate::updater::download_and_install_artifact(&art, &cur, test_origin.as_deref()).await
         {
