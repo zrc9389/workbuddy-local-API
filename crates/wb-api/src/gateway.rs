@@ -567,14 +567,6 @@ async fn handle_inference(
         )
     };
 
-    if !state.sysmon.sample(Utc::now().timestamp()).disk_guard_ok {
-        return error_resp(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "insufficient_storage",
-            "可用磁盘空间低于保护阈值，已拒绝大型请求落盘",
-        );
-    }
-
     let now = Utc::now();
     // Global anti-ban admission gates (RestrictGate 11140 + WafIpGate 403) with RAII probe release.
     let mut probe_guard = {
@@ -6116,6 +6108,39 @@ mod tests {
         assert_eq!(ingested.model, "cn:deepseek-v4.1-flash");
         assert!(ingested.has_tools);
         drop(ingested);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disk_guard_allows_small_inline_request_and_blocks_large_spill() {
+        let dir = std::env::temp_dir().join(format!("wb-disk-guard-{}", Uuid::new_v4()));
+        let state = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        state.sysmon.set_min_disk_free_bytes(u64::MAX);
+
+        let small_payload = r#"{"model":"cn:deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}"#;
+        assert!(small_payload.len() < INLINE_BODY_LIMIT);
+        let small = ingest_streaming_body(&state, Body::from(small_payload), 0)
+            .await
+            .expect("small inline request must pass even when disk is below reserve");
+        assert!(!small.spilled_to_disk);
+        drop(small);
+
+        let big_tools = "z".repeat(300 * 1024);
+        let big_payload = format!(
+            r#"{{"model":"cn:deepseek-v4.1-flash","tools":[{{"type":"function","description":"{big_tools}"}}],"messages":[{{"role":"user","content":"hi"}}]}}"#
+        );
+        assert!(big_payload.len() > INLINE_BODY_LIMIT);
+        let err = ingest_streaming_body(&state, Body::from(big_payload), 0)
+            .await
+            .expect_err("large spilled request must be blocked when disk is below reserve");
+        assert_eq!(err.0, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(err.1, "insufficient_storage");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

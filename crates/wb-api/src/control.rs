@@ -4762,6 +4762,8 @@ struct UpdateSettingsReq {
     queue_timeout_sec: Option<i64>,
     #[serde(rename = "stickySessionHours")]
     sticky_session_hours: Option<i64>,
+    #[serde(rename = "concurrencyStrategy")]
+    concurrency_strategy: Option<String>,
     #[serde(rename = "autoFailoverRetries")]
     auto_failover_retries: Option<i64>,
     #[serde(rename = "consecutiveFailThreshold")]
@@ -4903,6 +4905,20 @@ async fn update_settings(
                     ));
                 }
             }
+            if let Some(ref v) = body.concurrency_strategy {
+                let (ns, _) = crate::state::normalize_concurrency_strategy(v);
+                if s.concurrency_strategy != ns {
+                    s.concurrency_strategy = ns.to_string();
+                    changed_labels.push(format!(
+                        "并发策略 {}",
+                        if ns == "sticky" {
+                            "缓存优先"
+                        } else {
+                            "均衡优先"
+                        }
+                    ));
+                }
+            }
             if let Some(v) = body.auto_failover_retries {
                 let nv = v.clamp(0, 3) as u8;
                 if s.auto_failover_retries != nv {
@@ -5019,6 +5035,9 @@ async fn update_settings(
         }
         let eff_sticky_hours = rt.data.settings.sticky_session_hours;
         rt.pool.set_sticky_ttl_hours(eff_sticky_hours);
+        let (_, eff_conc_strat) =
+            crate::state::normalize_concurrency_strategy(&rt.data.settings.concurrency_strategy);
+        rt.pool.set_concurrency_strategy(eff_conc_strat);
         rt.sync_account_pool();
         let restart_fields = rt
             .data
@@ -5310,6 +5329,7 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
             "badge": "开发中",
             "tone": "s5",
             "items": [
+                ["优化", "r11 调整磁盘最低预留门禁为仅拦截超过 256 KB 的大请求落盘（小请求全程走内存不受影响）；新增「并发策略」紧凑分段切换（均衡优先默认 / 缓存优先）；取消登录页倒数第二格缓冲冷却；模型默认思考档位改为低饱和柔白标记；出口延迟采样补全日期并重做绑定关系选择面板；加固 max 兜底在仅支持 high 或 none 时的安全回退。"],
                 ["安全加固", "全面封堵安全隐患：SPAKE2 配对窗口新增不可重置尝试上限防 PIN 爆破；插件宿主禁止 data/ 入口绕过指纹并隔离公网/动作响应 CSP 与 Content-Type 防同源 XSS；代理内核增加 DNS Rebinding / SSRF 解析后 IP 校验；Clash YAML 增加嵌套深度上限防栈溢出；移除失败日志中的系统提示词前缀并补齐诊断 Token 全量脱敏。"],
                 ["稳定与一致性", "修复首帧 SSE 错误绕过自愈与非流式状态码丢失、Anthropic 交错工具块撕裂、ChatSse 双缺续帧串扰、Spool 长流占配额与 Windows 句柄泄漏、VACUUM 期间概览锁序死锁、import_cooldown 泄漏路由池及手动/自动任务重入竞争；SQLite 与数据目录收紧为 0600/0700。"],
                 ["前端修复", "锁屏立即关闭顶层抽屉/CmdK 与 SSE 轮询；补齐服务端文本/颜色转义防 DOM 注入；修复低额/超时状态色降级、删号粒子竞态、插件原位刷新、嵌套 tiles 筛选、checkbox 布尔序列化与窄屏拓扑裁剪；升级资源版本至 beta.5-r10。"],

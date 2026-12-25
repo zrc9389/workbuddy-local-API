@@ -1316,6 +1316,11 @@ pub struct SettingsRecord {
     )]
     pub sticky_session_hours: u32,
     #[serde(
+        rename = "concurrencyStrategy",
+        default = "default_concurrency_strategy"
+    )]
+    pub concurrency_strategy: String,
+    #[serde(
         rename = "autoFailoverRetries",
         default = "default_auto_failover_retries"
     )]
@@ -1359,6 +1364,7 @@ impl SettingsRecord {
             min_disk_free_gb: 1.0,
             queue_timeout_sec: (app.queue_timeout_ms / 1000).max(1),
             sticky_session_hours: app.sticky_session_hours.min(24),
+            concurrency_strategy: default_concurrency_strategy(),
             auto_failover_retries: 2,
             consecutive_fail_threshold: default_consecutive_fail_threshold(),
             invalid_thinking_fallback: default_invalid_thinking_fallback(),
@@ -1386,6 +1392,18 @@ impl SettingsRecord {
 
 fn default_sticky_session_hours() -> u32 {
     12
+}
+pub(crate) fn default_concurrency_strategy() -> String {
+    "spread".into()
+}
+pub(crate) fn normalize_concurrency_strategy(
+    raw: &str,
+) -> (&'static str, wb_engine::pool::ConcurrencyStrategy) {
+    if raw.trim().eq_ignore_ascii_case("sticky") {
+        ("sticky", wb_engine::pool::ConcurrencyStrategy::Sticky)
+    } else {
+        ("spread", wb_engine::pool::ConcurrencyStrategy::Spread)
+    }
 }
 fn default_log_retention_days() -> u32 {
     1
@@ -2689,6 +2707,9 @@ impl ControlRuntime {
     pub fn sync_account_pool(&mut self) {
         self.pool
             .set_sticky_ttl_hours(self.data.settings.sticky_session_hours);
+        let (_, conc_strat) =
+            normalize_concurrency_strategy(&self.data.settings.concurrency_strategy);
+        self.pool.set_concurrency_strategy(conc_strat);
         let now = Utc::now();
         let has_nodes = !self.data.nodes.is_empty();
         let bound_ok: HashSet<String> = if has_nodes {

@@ -340,6 +340,7 @@ pub fn effort_listing(
 }
 
 /// 按模型支持集合取档：精确命中保持；否则向上取最近支持档；高于最高档封顶，低于最低档取最低档。
+/// 当请求为非关闭档位（`requested != "none"`）时，绝不误落入 `"none"`；若无任何非关闭候选则返回空串由上层移除字段。
 pub fn choose_reasoning_effort(requested: &str, supported: &[&str]) -> String {
     let Some(req_rank) = effort_rank(requested) else {
         return requested.to_string();
@@ -347,9 +348,13 @@ pub fn choose_reasoning_effort(requested: &str, supported: &[&str]) -> String {
     if supported.iter().any(|c| *c == requested) {
         return requested.to_string();
     }
+    let allow_none = requested == "none";
     let mut up: Option<(&str, i32)> = None;
     let mut highest: Option<(&str, i32)> = None;
     for &cand in supported {
+        if !allow_none && cand == "none" {
+            continue;
+        }
         let Some(rank) = effort_rank(cand) else {
             continue;
         };
@@ -365,6 +370,9 @@ pub fn choose_reasoning_effort(requested: &str, supported: &[&str]) -> String {
     }
     if let Some((h, _)) = highest {
         return h.to_string();
+    }
+    if !allow_none {
+        return String::new();
     }
     requested.to_string()
 }
@@ -1032,18 +1040,26 @@ pub fn normalize_thinking_with_caps(
         // 分支 B1：已知白名单模型
         match intent {
             ThinkingIntent::InvalidNonClosing => {
-                // 非关闭非法脏值 → 按设置中的兜底思考程度处理（auto 移除，其他按白名单向上取档/封顶）
+                // 非关闭非法脏值 → 按设置中的兜底思考程度处理（auto 移除，其他按白名单向上取档/封顶，绝不误落 none）
                 let fb = normalize_invalid_thinking_fallback(&caps.invalid_fallback);
                 if fb == "auto" {
                     obj.remove("reasoning_effort");
                 } else {
                     let eff = choose_reasoning_effort(fb, &supported_refs);
-                    obj.insert("reasoning_effort".into(), Value::String(eff));
+                    if eff.is_empty() {
+                        obj.remove("reasoning_effort");
+                    } else {
+                        obj.insert("reasoning_effort".into(), Value::String(eff));
+                    }
                 }
             }
             ThinkingIntent::Effort(e) => {
                 let eff = choose_reasoning_effort(e, &supported_refs);
-                obj.insert("reasoning_effort".into(), Value::String(eff));
+                if eff.is_empty() {
+                    obj.remove("reasoning_effort");
+                } else {
+                    obj.insert("reasoning_effort".into(), Value::String(eff));
+                }
             }
             ThinkingIntent::Auto | ThinkingIntent::Unset | ThinkingIntent::Off => {
                 obj.remove("reasoning_effort");
@@ -1567,5 +1583,73 @@ mod tests {
         assert!(info_k31.can_disable_thinking);
         assert_eq!(info_k31.supported_efforts, vec!["low", "high", "max"]);
         assert_eq!(info_k31.default_effort, "high");
+    }
+
+    #[test]
+    fn invalid_fallback_max_caps_to_high_when_model_only_supports_high() {
+        let caps_low_high = ModelThinkingCaps {
+            supports_reasoning: Some(true),
+            supported_efforts: vec!["low".into(), "high".into()],
+            default_effort: "high".into(),
+            invalid_fallback: "max".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let mut req1 = json!({"model": "hy3", "reasoning_effort": "bogus_value"});
+        normalize_thinking_with_caps(&mut req1, "cn", &caps_low_high);
+        assert_eq!(req1["reasoning_effort"], "high");
+
+        let caps_high_only = ModelThinkingCaps {
+            supports_reasoning: Some(true),
+            supported_efforts: vec!["high".into()],
+            default_effort: "high".into(),
+            invalid_fallback: "max".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let mut req2 = json!({"model": "hy4-preview", "reasoning_effort": "not-valid"});
+        normalize_thinking_with_caps(&mut req2, "cn", &caps_high_only);
+        assert_eq!(req2["reasoning_effort"], "high");
+
+        let caps_none_only = ModelThinkingCaps {
+            supports_reasoning: Some(true),
+            supported_efforts: vec!["none".into()],
+            invalid_fallback: "max".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let mut req3 = json!({"model": "m-none-only", "reasoning_effort": "bogus"});
+        normalize_thinking_with_caps(&mut req3, "cn", &caps_none_only);
+        assert!(req3.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn explicit_max_effort_caps_to_high_when_model_only_supports_high() {
+        let caps = ModelThinkingCaps {
+            supports_reasoning: Some(true),
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_effort: "high".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let mut req = json!({"model": "custom-high-cap", "reasoning_effort": "max"});
+        normalize_thinking_with_caps(&mut req, "cn", &caps);
+        assert_eq!(req["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn unknown_model_with_max_fallback_never_hard_sends_max() {
+        let caps_with_def = ModelThinkingCaps {
+            default_effort: "high".into(),
+            invalid_fallback: "max".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let mut req1 = json!({"model": "future-unknown-y", "reasoning_effort": "banana"});
+        normalize_thinking_with_caps(&mut req1, "cn", &caps_with_def);
+        assert_eq!(req1["reasoning_effort"], "high");
+
+        let caps_no_def = ModelThinkingCaps {
+            invalid_fallback: "max".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let mut req2 = json!({"model": "future-unknown-z", "reasoning_effort": "banana"});
+        normalize_thinking_with_caps(&mut req2, "cn", &caps_no_def);
+        assert!(req2.get("reasoning_effort").is_none());
     }
 }

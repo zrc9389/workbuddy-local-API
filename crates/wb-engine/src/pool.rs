@@ -130,12 +130,22 @@ pub struct RequestProfile {
     pub global: bool,
     pub now: DateTime<Utc>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConcurrencyStrategy {
+    #[default]
+    Spread,
+    Sticky,
+}
+
 #[derive(Debug)]
 pub struct AccountPool {
     pub accounts: HashMap<String, AccountRuntime>,
     pub sticky: HashMap<String, (String, DateTime<Utc>)>,
     /// 粘性会话有效时长（小时），范围 0..=24，0 表示禁用粘性会话。
     pub sticky_ttl_hours: u32,
+    /// 同会话并发分散策略：`Spread` 优先打散到空闲账号（默认），`Sticky` 优先叠加原粘性号至 3 并发。
+    pub concurrency_strategy: ConcurrencyStrategy,
     pub free_probe_at: HashMap<String, DateTime<Utc>>,
     /// 条件探索时间戳：key = "{realm}\x1f{model}"，对齐 Go pick.go exploreLast。
     pub explore_last: HashMap<String, DateTime<Utc>>,
@@ -147,6 +157,7 @@ impl Default for AccountPool {
             accounts: HashMap::new(),
             sticky: HashMap::new(),
             sticky_ttl_hours: 12,
+            concurrency_strategy: ConcurrencyStrategy::Spread,
             free_probe_at: HashMap::new(),
             explore_last: HashMap::new(),
             cost_explore_events: 0,
@@ -154,6 +165,10 @@ impl Default for AccountPool {
     }
 }
 impl AccountPool {
+    pub fn set_concurrency_strategy(&mut self, strategy: ConcurrencyStrategy) {
+        self.concurrency_strategy = strategy;
+    }
+
     pub fn set_sticky_ttl_hours(&mut self, hours: u32) {
         let clamped = hours.min(24);
         self.sticky_ttl_hours = clamped;
@@ -232,17 +247,26 @@ impl AccountPool {
         }
         if let Some(sess_key) = session {
             if let Some(uid) = self.sticky_uid(sess_key, req.now).map(str::to_owned) {
-                if self
-                    .accounts
-                    .get(&uid)
-                    .is_some_and(|a| a.eligible_for_model_realm(req.global, model, realm, req.now))
-                {
-                    if let Some(entry) = self.sticky.get_mut(sess_key) {
-                        entry.1 = req.now;
+                if let Some(sticky_acc) = self.accounts.get(&uid) {
+                    if sticky_acc.eligible_for_model_realm(req.global, model, realm, req.now) {
+                        let sticky_conc = sticky_acc.concurrency;
+                        let should_spread = self.concurrency_strategy
+                            == ConcurrencyStrategy::Spread
+                            && sticky_conc > 0
+                            && self.accounts.iter().any(|(other_uid, a)| {
+                                other_uid != &uid
+                                    && a.eligible_for_model_realm(req.global, model, realm, req.now)
+                                    && a.concurrency < sticky_conc
+                            });
+                        if !should_spread {
+                            if let Some(entry) = self.sticky.get_mut(sess_key) {
+                                entry.1 = req.now;
+                            }
+                            return Some(uid);
+                        }
                     }
-                    return Some(uid);
                 }
-                // Busy spillover or realm mismatch is temporary; the original binding is deliberately retained.
+                // Busy spillover, spread dispersion, or realm mismatch is temporary; the original binding is deliberately retained.
             }
         }
         let mut candidates: Vec<_> = self
@@ -761,5 +785,97 @@ mod tests {
             "cn",
         );
         assert!(fallback.is_none(), "CoolSoft with credits==0 and !free_tier must not be selected");
+    }
+
+    #[test]
+    fn spread_strategy_disperses_same_session_concurrent_requests_then_stacks() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        assert_eq!(p.concurrency_strategy, ConcurrencyStrategy::Spread);
+        for id in ["a1", "a2", "a3", "a4"] {
+            let mut a = acct(id);
+            a.realm = "cn".into();
+            p.accounts.insert(id.into(), a);
+        }
+        p.sticky.insert("sess".into(), ("a1".into(), t0));
+
+        // Serial request (concurrency == 0) always reuses sticky account a1
+        let serial = p.choose_for_model(
+            Some("sess"),
+            RequestProfile { bytes: 100, global: false, now: t0 },
+            "cn:kimi-k3.2-flash",
+            "cn",
+        );
+        assert_eq!(serial.as_deref(), Some("a1"));
+
+        // 4 concurrent requests on same session spread across all 4 accounts (1 each)
+        let mut picked = Vec::new();
+        for _ in 0..4 {
+            let uid = p
+                .choose_for_model(
+                    Some("sess"),
+                    RequestProfile { bytes: 100, global: false, now: t0 },
+                    "cn:kimi-k3.2-flash",
+                    "cn",
+                )
+                .unwrap();
+            p.accounts.get_mut(&uid).unwrap().concurrency += 1;
+            picked.push(uid);
+        }
+        picked.sort();
+        assert_eq!(picked, vec!["a1", "a2", "a3", "a4"]);
+        assert_eq!(p.sticky_uid("sess", t0), Some("a1"));
+
+        // 2-account pool with 4 concurrent requests stacks evenly 2:2
+        let mut p2 = AccountPool::default();
+        for id in ["x1", "x2"] {
+            let mut a = acct(id);
+            a.realm = "cn".into();
+            p2.accounts.insert(id.into(), a);
+        }
+        p2.sticky.insert("sess".into(), ("x1".into(), t0));
+        for _ in 0..4 {
+            let uid = p2
+                .choose_for_model(
+                    Some("sess"),
+                    RequestProfile { bytes: 100, global: false, now: t0 },
+                    "cn:kimi-k3.2-flash",
+                    "cn",
+                )
+                .unwrap();
+            p2.accounts.get_mut(&uid).unwrap().concurrency += 1;
+        }
+        assert_eq!(p2.accounts["x1"].concurrency, 2);
+        assert_eq!(p2.accounts["x2"].concurrency, 2);
+        assert_eq!(p2.sticky_uid("sess", t0), Some("x1"));
+    }
+
+    #[test]
+    fn sticky_strategy_stacks_same_session_up_to_3_before_spillover() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        p.set_concurrency_strategy(ConcurrencyStrategy::Sticky);
+        for id in ["s1", "s2"] {
+            let mut a = acct(id);
+            a.realm = "cn".into();
+            p.accounts.insert(id.into(), a);
+        }
+        p.sticky.insert("sess".into(), ("s1".into(), t0));
+
+        let mut picked = Vec::new();
+        for _ in 0..4 {
+            let uid = p
+                .choose_for_model(
+                    Some("sess"),
+                    RequestProfile { bytes: 100, global: false, now: t0 },
+                    "cn:kimi-k3.2-flash",
+                    "cn",
+                )
+                .unwrap();
+            p.accounts.get_mut(&uid).unwrap().concurrency += 1;
+            picked.push(uid);
+        }
+        assert_eq!(picked, vec!["s1", "s1", "s1", "s2"]);
+        assert_eq!(p.sticky_uid("sess", t0), Some("s1"));
     }
 }

@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r10';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r11';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -192,11 +192,15 @@
     settingsTab: 'basic',
     settingsDirty: false,
     settingsBaseline: null,
+    nodeBindNodeId: null,
+    nodeBindTargetUid: '',
+    nodeBindFilter: 'free',
     lockSearchInputs: false,
     verTimer: null,
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
       maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
+      concurrencyStrategy: 'spread',
       autoFailoverRetries: 2, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
       soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
       autoEndpointUrl: '',
@@ -677,6 +681,7 @@
         state.settings.minDiskFreeGb = st.minDiskFreeGb ?? state.settings.minDiskFreeGb;
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
+        if (st.concurrencyStrategy != null) state.settings.concurrencyStrategy = String(st.concurrencyStrategy).toLowerCase() === 'sticky' ? 'sticky' : 'spread';
         if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
         if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
         if (st.invalidThinkingFallback != null) state.settings.invalidThinkingFallback = normThinkFallback(st.invalidThinkingFallback);
@@ -908,6 +913,7 @@
     const queueTimeoutSec = (!Number.isFinite(rawQ) || rawQ <= 0 || rawQ > 3600) ? 0 : Math.max(5, Math.round(rawQ));
     const rawSticky = Number(s.stickySessionHours);
     const stickySessionHours = Number.isFinite(rawSticky) ? Math.min(24, Math.max(0, Math.round(rawSticky))) : 12;
+    const concurrencyStrategy = String(s.concurrencyStrategy || '').trim().toLowerCase() === 'sticky' ? 'sticky' : 'spread';
     const rawRetry = Number(s.autoFailoverRetries);
     const autoFailoverRetries = Number.isFinite(rawRetry) ? Math.min(3, Math.max(0, Math.round(rawRetry))) : 2;
     const rawFailCd = Number(s.consecutiveFailThreshold);
@@ -925,6 +931,7 @@
       minDiskFreeGb,
       queueTimeoutSec,
       stickySessionHours,
+      concurrencyStrategy,
       autoFailoverRetries,
       consecutiveFailThreshold,
       invalidThinkingFallback,
@@ -959,6 +966,7 @@
       minDiskFreeGb: readNum('s-disk', state.settings.minDiskFreeGb),
       queueTimeoutSec: readNum('s-queue', state.settings.queueTimeoutSec),
       stickySessionHours: readNum('s-sticky', state.settings.stickySessionHours),
+      concurrencyStrategy: String(state.settings.concurrencyStrategy || '').trim().toLowerCase() === 'sticky' ? 'sticky' : 'spread',
       autoFailoverRetries: readNum('s-retry', state.settings.autoFailoverRetries),
       consecutiveFailThreshold: readNum('s-fail-cd', state.settings.consecutiveFailThreshold),
       invalidThinkingFallback: (() => {
@@ -4528,7 +4536,7 @@
       const tiles = [
         { id: 's-body', key: 'maxBodyMb', label: '请求体上限', tip: '单次推理请求允许的最大 HTTP 请求体体积，拉至最右端表示不限制。', unit: 'MB', min: 1, max: 128, step: 1, noInf: false },
         { id: 's-con', key: 'maxConcurrent', label: '最大并发流', tip: '网关同时转发至上游的流式推理连接上限，防止瞬时高并发触发限流。', unit: '个', min: 1, max: 64, step: 1, noInf: false },
-        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当日志所在磁盘可用空间低于该值时，系统自动删除早期非置顶日志并回收空间，防止写满系统盘。', unit: 'GB', min: 0.5, max: 50, step: 0.5, noInf: true },
+        { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当磁盘可用空间低于该值时，系统自动清理早期非置顶日志，并拒绝超过 256 KB 的大请求落盘（小请求仍走内存不受影响）。', unit: 'GB', min: 0.5, max: 50, step: 0.5, noInf: true },
         { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '当并发已满或临时无空闲账号时，新请求在队列中等待的最大秒数。', unit: '秒', min: 5, max: 120, step: 1, noInf: false },
         { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
         { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true },
@@ -4559,7 +4567,16 @@
           </div>
           <div class="set-grid">
             <section class="panel set-card stagger" style="--i:2">
-              <div class="set-card-head"><div><h3>路由与自愈策略</h3></div></div>
+              <div class="set-card-head set-card-head-wrap">
+                <div><h3>路由与自愈策略</h3></div>
+                <div class="set-head-ctrl">
+                  <span class="tip-label muted" style="font-size:12px" data-tip="均衡优先（默认）：串行多轮对话仍走粘性复用缓存；同会话同时并发时优先打散到空闲账号（一账号一并发），全忙后再叠至 3 并发。缓存优先：同会话并发优先叠加到原粘性账号直至 3 并发满再溢出。">并发策略</span>
+                  <div class="seg seg-sm" id="s-conc-seg">
+                    <button type="button" class="${s.concurrencyStrategy !== 'sticky' ? 'on' : ''}" data-conc-strategy="spread">均衡</button>
+                    <button type="button" class="${s.concurrencyStrategy === 'sticky' ? 'on' : ''}" data-conc-strategy="sticky">缓存</button>
+                  </div>
+                </div>
+              </div>
               <div style="display:grid;gap:8px">
                 <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div><button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button></div>
                 <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
@@ -4711,7 +4728,7 @@
       void host.offsetWidth;
       host.classList.add(dir === 'right' ? 'slide-from-right' : 'slide-from-left');
     }
-    requestAnimationFrame(() => positionSubnav(root));
+    requestAnimationFrame(() => { positionSubnav(root); positionSegments(root); });
   }
 
   const PLUGIN_CAP_CATALOG = [
@@ -6826,8 +6843,12 @@
         thChips.push(String(e).toLowerCase());
       });
     }
+    const thDef = String(m.thinking_default || '').trim().toLowerCase();
     const effortsHtml = thChips.length
-      ? `<div class="effort-chips">${thChips.map(code => `<span class="effort-chip">${esc(code)}</span>`).join('')}</div>`
+      ? `<div class="effort-chips">${thChips.map(code => {
+          const isDef = thDef && (code === thDef || (thDef === 'none' && code === 'off'));
+          return `<span class="effort-chip${isDef ? ' is-default' : ''}">${esc(code)}</span>`;
+        }).join('')}</div>`
       : '<b class="muted">—</b>';
     openDrawer(m.name, `
       <div class="drawer-stats">
@@ -6907,23 +6928,80 @@
           }))
           .filter(x => Number.isFinite(x.val))
       : [];
+    const fmtSampleTime = t => {
+      if (!t) return '';
+      const dt = new Date(t);
+      if (isNaN(dt.getTime())) return '';
+      return new Date(dt.getTime() + 8 * 3600000).toISOString().slice(5, 16).replace('T', ' ');
+    };
     const hist = rawHist.length >= 2
       ? rawHist.map(x => x.val)
       : (ping !== null && Number.isFinite(Number(ping)) ? [Number(ping)] : []);
     const lbls = rawHist.length >= 2
       ? rawHist.map((x, k) => {
-          if (k === rawHist.length - 1) return '最新';
-          if (x.time) {
-            const dt = new Date(x.time);
-            if (!isNaN(dt.getTime())) {
-              return new Date(dt.getTime() + 8 * 3600000).toISOString().slice(11, 16);
-            }
-          }
+          const ts = fmtSampleTime(x.time);
+          if (k === rawHist.length - 1) return ts ? `${ts} · 最新` : '最新';
+          if (ts) return ts;
           return `#${k + 1}`;
         })
-      : ['最新'];
+      : [rawHist[0]?.time ? `${fmtSampleTime(rawHist[0].time)} · 最新` : '最新'];
     const protoText = String(protocol || 'PROXY').toUpperCase();
-    const accOptions = state.accounts.map(a => `<option value="${esc(a.uid)}" ${bound && bound.uid === a.uid ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
+    const curKey = nodeId || name;
+    const isSameNode = state.nodeBindNodeId === curKey;
+    const otherAccounts = state.accounts.filter(a => !bound || a.uid !== bound.uid);
+    const freeAccounts = otherAccounts.filter(a => !a.nodeId && !a.node);
+    const busyAccounts = otherAccounts.filter(a => a.nodeId || a.node);
+    if (!isSameNode) {
+      state.nodeBindNodeId = curKey;
+      state.nodeBindTargetUid = '';
+      state.nodeBindFilter = freeAccounts.length > 0 ? 'free' : 'all';
+    } else if (state.nodeBindTargetUid && !otherAccounts.some(a => a.uid === state.nodeBindTargetUid)) {
+      state.nodeBindTargetUid = '';
+    }
+    const showFilter = freeAccounts.length > 0 && busyAccounts.length > 0;
+    const effFilter = showFilter ? state.nodeBindFilter : (freeAccounts.length > 0 ? 'free' : 'all');
+    const poolAccounts = (effFilter === 'free' ? freeAccounts : otherAccounts).slice().sort((x, y) => {
+      const xf = (!x.nodeId && !x.node) ? 0 : 1;
+      const yf = (!y.nodeId && !y.node) ? 0 : 1;
+      if (xf !== yf) return xf - yf;
+      const xh = accountPillMeta(x).healthy ? 0 : 1;
+      const yh = accountPillMeta(y).healthy ? 0 : 1;
+      if (xh !== yh) return xh - yh;
+      return String(x.name || '').localeCompare(String(y.name || ''));
+    });
+    const selAcc = state.nodeBindTargetUid ? otherAccounts.find(a => a.uid === state.nodeBindTargetUid) : null;
+    const selMoving = !!(selAcc && (selAcc.nodeId || selAcc.node));
+    const curBindHtml = bound ? (() => {
+      const pm = accountPillMeta(bound);
+      const realmTag = String(bound.realm || 'CN').toUpperCase().includes('GLOBAL') ? 'GLOBAL' : 'CN';
+      return `<div class="nb-current">
+        <div class="nb-cur-main">
+          <span class="rt-acc-dot ${safeTone(pm.tone)}" title="${esc(pm.text)}"></span>
+          <div class="nb-cur-copy">
+            <div class="nb-cur-name"><b>${esc(bound.name)}</b><span class="count-chip">${realmTag}</span></div>
+            <div class="nb-cur-meta mono">余额 ${esc(fmtAccCredit(bound))} · ${esc(pm.text)}</div>
+          </div>
+        </div>
+        <div class="nb-cur-acts">
+          <button type="button" class="btn btn-sm" data-acc-detail="${bound.i}">详情</button>
+          <button type="button" class="btn btn-sm btn-danger" data-action="unbind-node-acc" data-acc-uid="${esc(bound.uid)}" data-node-idx="${idx}">解绑</button>
+        </div>
+      </div>`;
+    })() : `<div class="nb-current is-empty">当前出口空闲，点选下方账号即可建立 1:1 独占绑定</div>`;
+    const tilesHtml = poolAccounts.length
+      ? poolAccounts.map(a => {
+          const pm = accountPillMeta(a);
+          const isFree = !a.nodeId && !a.node;
+          const isSel = state.nodeBindTargetUid === a.uid;
+          return `<button type="button" class="nb-acc-tile${isSel ? ' is-selected' : ''}" data-nb-pick="${esc(a.uid)}" data-nb-moving="${isFree ? '0' : '1'}" data-nb-from="${esc(a.node || '')}" data-nb-name="${esc(a.name)}">
+            <div class="nb-acc-top">
+              <div class="nb-acc-id"><span class="rt-acc-dot ${safeTone(pm.tone)}"></span><b>${esc(a.name)}</b></div>
+              <span class="nb-acc-credit mono">${esc(fmtAccCredit(a))}</span>
+            </div>
+            <div class="nb-acc-sub">${isFree ? '空闲未绑' : `现绑：${esc(a.node || '其他节点')}`}</div>
+          </button>`;
+        }).join('')
+      : `<div class="nb-empty">${effFilter === 'free' ? '暂无未绑定账号，可切换「全部」迁移绑定' : '暂无可绑定账号'}</div>`;
     openDrawer(name, `
       <div class="drawer-stats">
         <div class="d-stat"><span>状态</span><b>${ping === null ? '超时' : bound ? '已占用' : '空闲'}</b></div>
@@ -6938,15 +7016,21 @@
           : '<div class="muted" style="padding:26px 0;text-align:center;font-size:12px">暂无多点历史采样</div>'}
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>绑定关系</span></div>
-        <div class="kv-row">
-          <span>绑定账号</span>
-          <b class="${bound ? 'green' : 'muted'}">${bound ? esc(bound.name) : '未绑定（空闲可用）'}</b>
-        </div>
-        <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
-          <select id="node-bind-acc" class="d-select" style="flex:1">${accOptions}</select>
-          <button type="button" class="btn btn-sm" data-action="bind-node-to-acc" data-node-id="${esc(nodeId || '')}">绑定</button>
-          ${bound ? `<button type="button" class="btn btn-sm btn-danger" data-action="unbind-node-acc" data-acc-uid="${esc(bound.uid)}">解绑</button>` : ''}
+        <div class="d-card-head"><span>绑定关系</span><span class="mono muted" style="font-weight:500">${bound ? '已占用' : `空闲 · ${freeAccounts.length} 个未绑账号`}</span></div>
+        ${curBindHtml}
+        <div class="nb-picker">
+          <div class="nb-picker-bar">
+            <span>${bound ? '更换绑定账号' : '选择绑定账号'}</span>
+            ${showFilter ? `<div class="nb-filter-pills">
+              <button type="button" class="nb-pill-btn${effFilter === 'free' ? ' on' : ''}" data-nb-filter="free" data-node-idx="${idx}">未绑定 ${freeAccounts.length}</button>
+              <button type="button" class="nb-pill-btn${effFilter === 'all' ? ' on' : ''}" data-nb-filter="all" data-node-idx="${idx}">全部 ${otherAccounts.length}</button>
+            </div>` : ''}
+          </div>
+          <div class="nb-acc-grid">${tilesHtml}</div>
+          <div class="nb-action-bar">
+            <span class="nb-action-hint" id="nb-action-hint">${selAcc ? (selMoving ? `将从「${esc(selAcc.node || '原节点')}」迁移至当前出口` : `已选「${esc(selAcc.name)}」`) : '点选上方账号后执行绑定'}</span>
+            <button type="button" class="btn-primary btn-sm" id="nb-bind-btn" data-action="bind-node-to-acc" data-node-id="${esc(nodeId || '')}"${selAcc ? '' : ' disabled'}>${selMoving ? '切换绑定至此出口' : '绑定至当前出口'}</button>
+          </div>
         </div>
       </div>
     `, {
@@ -8046,6 +8130,47 @@
       }).catch(err => sonner(err.message || '插件操作失败', 'error')).finally(() => { if (pAct.isConnected) pAct.disabled = false; });
       return;
     }
+    const concBtn = e.target.closest('[data-conc-strategy]');
+    if (concBtn) {
+      const next = concBtn.dataset.concStrategy === 'sticky' ? 'sticky' : 'spread';
+      if (state.settings.concurrencyStrategy === next) return;
+      state.settings.concurrencyStrategy = next;
+      const seg = $('s-conc-seg');
+      if (seg) {
+        seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.concStrategy === next));
+        positionSegments(seg.parentElement);
+      }
+      syncSettingsDirtyUi();
+      return;
+    }
+    const nbFlt = e.target.closest('[data-nb-filter]');
+    if (nbFlt) {
+      state.nodeBindFilter = nbFlt.dataset.nbFilter === 'all' ? 'all' : 'free';
+      openNodeDrawer(+nbFlt.dataset.nodeIdx, true);
+      return;
+    }
+    const nbPick = e.target.closest('[data-nb-pick]');
+    if (nbPick) {
+      const uid = nbPick.dataset.nbPick || '';
+      state.nodeBindTargetUid = uid;
+      const host = $('drawer');
+      if (host) {
+        host.querySelectorAll('.nb-acc-tile').forEach(el => el.classList.toggle('is-selected', el.dataset.nbPick === uid));
+      }
+      const moving = nbPick.dataset.nbMoving === '1';
+      const hint = $('nb-action-hint');
+      const btn = $('nb-bind-btn');
+      if (hint) {
+        hint.textContent = moving
+          ? `将从「${nbPick.dataset.nbFrom || '原节点'}」迁移至当前出口`
+          : `已选「${nbPick.dataset.nbName || ''}」`;
+      }
+      if (btn) {
+        btn.disabled = !uid;
+        btn.textContent = moving ? '切换绑定至此出口' : '绑定至当前出口';
+      }
+      return;
+    }
     const swToggle = e.target.closest('[data-toggle-setting]');
     if (swToggle) {
       const k = swToggle.dataset.toggleSetting;
@@ -8213,11 +8338,12 @@
       }
       else if (act === 'bind-node-to-acc') {
         const nid = actEl.dataset.nodeId;
-        const uid = $('node-bind-acc')?.value || '';
+        const uid = state.nodeBindTargetUid || '';
         const acc = state.accounts.find(x => x.uid === uid);
         if (!nid || !acc || !window.WB_BRIDGE?.isLive) return;
         window.WB_BRIDGE.bindAccount(uid, nid, true, acc.revision).then(() => {
           burstSparks(e.clientX, e.clientY);
+          state.nodeBindTargetUid = '';
           hydrateFromRust().then(() => {
             const nextIdx = ALL_NODES.findIndex(x => x[3] === nid);
             if ($('drawer').open && nextIdx >= 0) openNodeDrawer(nextIdx, true);
@@ -8227,11 +8353,18 @@
       }
       else if (act === 'unbind-node-acc') {
         const uid = actEl.dataset.accUid;
+        const idx = +actEl.dataset.nodeIdx;
         const acc = state.accounts.find(x => x.uid === uid);
+        const nid = acc?.nodeId || ALL_NODES[idx]?.[3] || '';
         if (!acc || !window.WB_BRIDGE?.isLive) return;
         window.WB_BRIDGE.bindAccount(uid, null, false, acc.revision).then(() => {
           burstSparks(e.clientX, e.clientY);
-          hydrateFromRust().then(() => { if ($('drawer').open) closeDrawer(); });
+          state.nodeBindTargetUid = '';
+          hydrateFromRust().then(() => {
+            const nextIdx = nid ? ALL_NODES.findIndex(x => x[3] === nid) : idx;
+            if ($('drawer').open && nextIdx >= 0) openNodeDrawer(nextIdx, true);
+            else if ($('drawer').open) closeDrawer();
+          });
           sonner(`已解除「${acc.name}」绑定`);
         }).catch(err => sonner(err.message || '解绑失败', 'error'));
       }
@@ -9310,6 +9443,7 @@
         const defaults = {
           threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
           maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
+          concurrencyStrategy: 'spread',
           autoFailoverRetries: 2, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
           soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
         };
@@ -9610,16 +9744,12 @@
       authErr = err;
     });
 
-    // 0 -> 4 依次翻转；倒数第三个（lastIdx - 2）翻转后延迟 0.25s 再翻倒数第二个（lastIdx - 1）
+    // 0 -> 4 匀速依次翻转（55ms 间隔）
     for (let k = 0; k < lastIdx; k++) {
       if (token !== loginAnimToken) return;
       slots[k].classList.add('flipping', 'lit');
       setTimeout(() => slots[k]?.classList.remove('flipping'), 320);
-      if (k < lastIdx - 1) {
-        await sleep(k === lastIdx - 2 ? 250 : 55);
-      } else {
-        await sleep(55);
-      }
+      await sleep(55);
     }
     if (token !== loginAnimToken) return;
 
@@ -9871,6 +10001,7 @@
         state.settings.minDiskFreeGb = st.minDiskFreeGb ?? state.settings.minDiskFreeGb;
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
+        if (st.concurrencyStrategy != null) state.settings.concurrencyStrategy = String(st.concurrencyStrategy).toLowerCase() === 'sticky' ? 'sticky' : 'spread';
         if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
         if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
         if (st.invalidThinkingFallback != null) state.settings.invalidThinkingFallback = normThinkFallback(st.invalidThinkingFallback);
