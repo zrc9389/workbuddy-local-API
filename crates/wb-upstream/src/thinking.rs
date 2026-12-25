@@ -33,6 +33,135 @@ pub struct ModelThinkingCaps {
     pub single_effort: String,
     /// 运行期触发 `11150`/`11133` 自愈降级时置为 `true`，直接剥离全部思考控制字段。
     pub force_strip_thinking: bool,
+    /// 非关闭非法思考值的兜底策略（`auto` / `low` / `medium` / `high` / `xhigh` / `max`；空或非法按 `max`）。
+    pub invalid_fallback: String,
+}
+
+/// 归一化「兜底思考程度」设置项。
+pub fn normalize_invalid_thinking_fallback(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "default" => "auto",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        _ => "max",
+    }
+}
+
+/// 面向控制台展示的单模型思考能力解析快照（与运行时裁剪共用同一套优先级规则）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ResolvedThinkingInfo {
+    pub supports_reasoning: bool,
+    pub can_disable_thinking: bool,
+    pub supported_efforts: Vec<String>,
+    pub default_effort: String,
+    /// `"remote"` | `"whitelist"` | `"unknown"`
+    pub source: &'static str,
+}
+
+/// 解析模型最终展示与生效的思考能力（与 `normalize_thinking_with_caps` 保持完全同源）。
+pub fn resolved_model_thinking_info(
+    realm: &str,
+    model: &str,
+    caps: &ModelThinkingCaps,
+) -> ResolvedThinkingInfo {
+    let (_, bare) = split_realm_prefix(model);
+    let is_non_reasoning = caps.supports_reasoning == Some(false)
+        || (caps.supports_reasoning.is_none() && is_known_non_reasoning_model(realm, bare));
+    if is_non_reasoning {
+        return ResolvedThinkingInfo {
+            supports_reasoning: false,
+            can_disable_thinking: false,
+            supported_efforts: Vec::new(),
+            default_effort: String::new(),
+            source: if caps.supports_reasoning.is_some() {
+                "remote"
+            } else {
+                "whitelist"
+            },
+        };
+    }
+
+    let mut supported: Vec<String> = Vec::new();
+    let mut default_effort = String::new();
+    let mut can_disable_from_efforts = false;
+    let source: &'static str;
+
+    if !caps.supported_efforts.is_empty() {
+        source = "remote";
+        let mut seen = HashSet::new();
+        for s in &caps.supported_efforts {
+            if let Some(c) = canonical_effort_value(s) {
+                if c == "none" {
+                    can_disable_from_efforts = true;
+                } else if seen.insert(c) {
+                    supported.push(c.to_string());
+                }
+            }
+        }
+    } else if !caps.single_effort.trim().is_empty() {
+        source = "remote";
+        if let Some(c) = canonical_effort_value(&caps.single_effort) {
+            if c == "none" {
+                can_disable_from_efforts = true;
+            } else {
+                supported.push(c.to_string());
+                default_effort = c.to_string();
+            }
+        }
+    } else if let Some((list, def)) = static_effort_cap(realm, bare) {
+        source = "whitelist";
+        let mut seen = HashSet::new();
+        for &s in list {
+            if s == "none" {
+                can_disable_from_efforts = true;
+            } else if seen.insert(s) {
+                supported.push(s.to_string());
+            }
+        }
+        if !def.is_empty() {
+            default_effort = def.to_string();
+        }
+    } else {
+        source = "unknown";
+    }
+
+    supported.sort_by_key(|e| effort_rank(e).unwrap_or(99));
+
+    if let Some(d) = canonical_effort_value(&caps.default_effort) {
+        if d != "none" {
+            if supported.is_empty() || supported.iter().any(|e| e == d) {
+                default_effort = d.to_string();
+            } else {
+                let refs: Vec<&str> = supported.iter().map(String::as_str).collect();
+                default_effort = choose_reasoning_effort(d, &refs);
+            }
+        }
+    }
+
+    let eff_can_disable = caps
+        .can_disable_thinking
+        .or_else(|| static_can_disable_thinking(realm, bare));
+    let can_disable_thinking = match eff_can_disable {
+        Some(true) => true,
+        Some(false) => can_disable_from_efforts,
+        None => {
+            if can_disable_from_efforts {
+                true
+            } else {
+                !caps.only_reasoning && !supported.is_empty()
+            }
+        }
+    };
+
+    ResolvedThinkingInfo {
+        supports_reasoning: true,
+        can_disable_thinking,
+        supported_efforts: supported,
+        default_effort,
+        source,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,16 +210,21 @@ pub fn static_effort_cap(realm: &str, model: &str) -> Option<(&'static [&'static
         return Some(cap);
     }
     let cap: (&'static [&'static str], &'static str) = match key.as_str() {
-        "deepseek-v4-flash" | "deepseek-v4-pro" | "glm-5.2" => (&["high", "xhigh"], "high"),
+        "deepseek-v4-flash" | "deepseek-v4-pro" | "qwen4-max" => (&["low", "high", "xhigh"], "high"),
+        "glm-5.2" => (&["high", "xhigh"], "high"),
         "deepseek-v4.1-flash" | "glm-5.4" | "glm-5.3" | "glm-5.3-flash" | "kimi-k3.1-pro"
-        | "kimi-k3-1" | "kimi-k2.8-preview" => (&["low", "high", "max"], "high"),
+        | "kimi-k3-1" => (&["low", "high", "max"], "high"),
+        "kimi-k2.8-preview" => (&["low", "medium", "high"], "high"),
         "glm-5.1" | "glm-5v-turbo" | "kimi-k2.7" | "kimi-k2.6" | "minimax-m3" => {
             (&["medium"], "")
         }
-        "minimax-m4" | "step-5" => (&["low", "medium", "high", "xhigh", "max"], "high"),
+        "kimi-k3.2-flash" | "minimax-m4" | "minimax-m4-highspeed" | "step-5" => {
+            (&["low", "medium", "high", "xhigh", "max"], "high")
+        }
         "minimax-m3.1-flash" | "space-bunny" => {
             (&["low", "medium", "high", "xhigh", "max"], "max")
         }
+        "mimo-v2.6-pro" => (&["high"], "high"),
         "hy4flash" | "hy4flash-free" | "hy4-preview" | "hy4-preview-x" | "hy4-preview-exp"
         | "hy4-preview-ctrl" | "hy4ctrl" | "hy4std" | "hy4dev1128a-exp1" | "hy4dev1128b-exp3"
         | "hy4dev1130a-exp2" | "hy4dev1130b-exp4" => (&["high"], "high"),
@@ -142,7 +276,10 @@ pub fn static_can_disable_thinking(realm: &str, bare: &str) -> Option<bool> {
     let key = bare.trim().to_ascii_lowercase();
     let _ = realm;
     if key.starts_with("deepseek-v4")
-        || matches!(key.as_str(), "glm-5.3" | "glm-5.3-flash" | "glm-5.4")
+        || matches!(
+            key.as_str(),
+            "glm-5.4" | "glm-5.2" | "kimi-k2.8-preview" | "kimi-k3-1"
+        )
     {
         return Some(true);
     }
@@ -151,6 +288,19 @@ pub fn static_can_disable_thinking(realm: &str, bare: &str) -> Option<bool> {
         || key.starts_with("hy4")
         || key.starts_with("hy3")
         || key.starts_with("deepseek-r1")
+        || matches!(
+            key.as_str(),
+            "glm-5.3"
+                | "glm-5.3-flash"
+                | "kimi-k3.1-pro"
+                | "kimi-k3.2-flash"
+                | "minimax-m4"
+                | "minimax-m4-highspeed"
+                | "minimax-m3.1-flash"
+                | "step-5"
+                | "qwen4-max"
+                | "space-bunny"
+        )
     {
         return Some(false);
     }
@@ -828,7 +978,12 @@ pub fn normalize_thinking_with_caps(
 
     // 分支 A：明确关闭意图（`off` / `none` / `disabled` / `0` / `false`）
     if is_off_intent {
-        if effective_can_disable == Some(false) || caps.only_reasoning {
+        let cannot_disable = match effective_can_disable {
+            Some(true) => false,
+            Some(false) => true,
+            None => caps.only_reasoning,
+        };
+        if cannot_disable {
             // 明确不支持 off 的思考模型：删除关闭开关，降级到白名单最低可用思考档
             obj.remove("enable_thinking");
             obj.remove("thinking");
@@ -877,9 +1032,14 @@ pub fn normalize_thinking_with_caps(
         // 分支 B1：已知白名单模型
         match intent {
             ThinkingIntent::InvalidNonClosing => {
-                // 非关闭非法脏值 → 先归 max，再按模型+域白名单封顶
-                let eff = choose_reasoning_effort("max", &supported_refs);
-                obj.insert("reasoning_effort".into(), Value::String(eff));
+                // 非关闭非法脏值 → 按设置中的兜底思考程度处理（auto 移除，其他按白名单向上取档/封顶）
+                let fb = normalize_invalid_thinking_fallback(&caps.invalid_fallback);
+                if fb == "auto" {
+                    obj.remove("reasoning_effort");
+                } else {
+                    let eff = choose_reasoning_effort(fb, &supported_refs);
+                    obj.insert("reasoning_effort".into(), Value::String(eff));
+                }
             }
             ThinkingIntent::Effort(e) => {
                 let eff = choose_reasoning_effort(e, &supported_refs);
@@ -914,6 +1074,11 @@ pub fn normalize_thinking_with_caps(
         // 分支 B2：完全未知盲盒新模型（保守防报错策略，绝不盲发 low/xhigh/max）
         match intent {
             ThinkingIntent::Unset | ThinkingIntent::Auto | ThinkingIntent::Off => {
+                obj.remove("reasoning_effort");
+            }
+            ThinkingIntent::InvalidNonClosing
+                if normalize_invalid_thinking_fallback(&caps.invalid_fallback) == "auto" =>
+            {
                 obj.remove("reasoning_effort");
             }
             ThinkingIntent::Effort(_) | ThinkingIntent::InvalidNonClosing => {
@@ -1282,5 +1447,104 @@ mod tests {
         assert!(ds_off.get("enable_thinking").is_none());
         assert_eq!(ds_off["thinking"]["type"], "disabled");
         assert!(ds_off["thinking"].get("budget_tokens").is_none());
+    }
+
+    #[test]
+    fn configurable_invalid_fallback_and_can_disable_precedence() {
+        // 1. invalid_fallback controls garbage values on whitelisted models
+        let cases = [
+            ("auto", Some("high")),   // DeepSeek auto backfills model default ("high")
+            ("low", Some("low")),
+            ("medium", Some("high")), // deepseek-v4.1-flash supports [low, high, max] -> round up to high
+            ("high", Some("high")),
+            ("xhigh", Some("max")),   // round up to max
+            ("max", Some("max")),
+            ("weird", Some("max")),   // unknown fallback normalizes to max
+        ];
+        for (fb, want) in cases {
+            let caps = ModelThinkingCaps {
+                invalid_fallback: fb.into(),
+                ..ModelThinkingCaps::default()
+            };
+            let mut body = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "banana"});
+            normalize_thinking_with_caps(&mut body, "cn", &caps);
+            assert_eq!(
+                body.get("reasoning_effort").and_then(Value::as_str),
+                want,
+                "fallback={fb}"
+            );
+        }
+
+        // Non-DeepSeek model with invalid_fallback="auto" omits reasoning_effort
+        let caps_auto = ModelThinkingCaps {
+            invalid_fallback: "auto".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let mut glm_auto = json!({"model": "glm-5.4", "reasoning_effort": "banana"});
+        normalize_thinking_with_caps(&mut glm_auto, "cn", &caps_auto);
+        assert!(glm_auto.get("reasoning_effort").is_none());
+
+        // 2. Unknown model with invalid_fallback="auto" omits effort even if default_effort is set
+        let caps_unknown_auto = ModelThinkingCaps {
+            default_effort: "high".into(),
+            invalid_fallback: "auto".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let mut unknown = json!({"model": "future-unknown-x", "reasoning_effort": "banana"});
+        normalize_thinking_with_caps(&mut unknown, "cn", &caps_unknown_auto);
+        assert!(unknown.get("reasoning_effort").is_none());
+
+        // 3. only_reasoning=true must NOT override explicit can_disable_thinking=Some(true)
+        let caps_toggle = ModelThinkingCaps {
+            supports_reasoning: Some(true),
+            only_reasoning: true,
+            can_disable_thinking: Some(true),
+            supported_efforts: vec!["low".into(), "high".into(), "max".into()],
+            default_effort: "high".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let mut ds_body = json!({"model": "deepseek-v4.1-flash", "reasoning_effort": "off"});
+        normalize_thinking_with_caps(&mut ds_body, "cn", &caps_toggle);
+        assert_eq!(ds_body["thinking"]["type"], "disabled");
+        assert!(ds_body.get("reasoning_effort").is_none());
+
+        let mut glm_body = json!({"model": "glm-5.4", "reasoning_effort": "off"});
+        normalize_thinking_with_caps(&mut glm_body, "cn", &caps_toggle);
+        assert!(glm_body.get("reasoning_effort").is_none());
+
+        // 4. resolved_model_thinking_info matches runtime rules
+        let info_remote = resolved_model_thinking_info("cn", "deepseek-v4.1-flash", &caps_toggle);
+        assert!(info_remote.supports_reasoning);
+        assert!(info_remote.can_disable_thinking);
+        assert_eq!(info_remote.supported_efforts, vec!["low", "high", "max"]);
+        assert_eq!(info_remote.default_effort, "high");
+        assert_eq!(info_remote.source, "remote");
+
+        let info_non = resolved_model_thinking_info("cn", "hy4-preview-f", &ModelThinkingCaps::default());
+        assert!(!info_non.supports_reasoning);
+        assert!(!info_non.can_disable_thinking);
+        assert!(info_non.supported_efforts.is_empty());
+        assert_eq!(info_non.source, "whitelist");
+
+        let info_wl = resolved_model_thinking_info("cn", "kimi-k3.2-flash", &ModelThinkingCaps::default());
+        assert!(info_wl.supports_reasoning);
+        assert!(!info_wl.can_disable_thinking);
+        assert_eq!(info_wl.supported_efforts, vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(info_wl.default_effort, "high");
+        assert_eq!(info_wl.source, "whitelist");
+
+        // kimi-k3-1 with remote default_effort "medium" outside [low, high, max] snaps up to "high"
+        let caps_k31 = ModelThinkingCaps {
+            supports_reasoning: Some(true),
+            only_reasoning: true,
+            can_disable_thinking: Some(true),
+            supported_efforts: vec!["max".into(), "low".into(), "high".into()],
+            default_effort: "medium".into(),
+            ..ModelThinkingCaps::default()
+        };
+        let info_k31 = resolved_model_thinking_info("cn", "kimi-k3-1", &caps_k31);
+        assert!(info_k31.can_disable_thinking);
+        assert_eq!(info_k31.supported_efforts, vec!["low", "high", "max"]);
+        assert_eq!(info_k31.default_effort, "high");
     }
 }

@@ -787,7 +787,9 @@ async fn handle_inference(
     // 按最终 (realm_key, bare_model) 严格同域提取输出上限与思考能力快照（绝不跨域回落污染档位白名单）
     let (catalog_max_out, mut thinking_caps) = {
         let rt = state.runtime.read();
-        rt.data
+        let invalid_fallback = rt.data.settings.invalid_thinking_fallback.clone();
+        let (max_out, mut caps) = rt
+            .data
             .models
             .iter()
             .find(|m| {
@@ -805,10 +807,13 @@ async fn handle_inference(
                         default_effort: m.default_effort.clone(),
                         single_effort: m.single_effort.clone(),
                         force_strip_thinking: false,
+                        invalid_fallback: String::new(),
                     },
                 )
             })
-            .unwrap_or_else(|| (None, ModelThinkingCaps::default()))
+            .unwrap_or_else(|| (None, ModelThinkingCaps::default()));
+        caps.invalid_fallback = invalid_fallback;
+        (max_out, caps)
     };
     if state
         .thinking_strip_cache
@@ -1732,10 +1737,12 @@ async fn handle_inference(
 
             let done_now = Utc::now();
             if client_alive && (!saw_finish || encoder.finished) && mid_stream_err.is_none() {
-                mid_stream_err = Some((
-                    Some(502),
-                    "upstream ended without a valid terminal event".into(),
-                ));
+                let reason = if encoder.finished {
+                    "upstream emitted mid-stream error frame"
+                } else {
+                    "upstream ended without a valid terminal event"
+                };
+                mid_stream_err = Some((Some(502), reason.into()));
             }
             if client_alive && mid_stream_err.is_none() {
                 // Validate the entire terminal batch and persist before exposing the response ID as complete.
@@ -1804,6 +1811,38 @@ async fn handle_inference(
                 } else {
                     record_gateway_failure(
                         &state_bg, &acc.uid, &canon_bg, done_now, st_opt, &err_msg,
+                    );
+                }
+                let mid_status = st_opt.unwrap_or(502);
+                let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+                let err_short = upstream_error_for_log(&err_msg);
+                tracing::warn!(
+                    protocol = %protocol.display_name(),
+                    account_ref = %observation_ref("acct_", Some(acc.uid.as_str())),
+                    model = %canon_bg,
+                    status = ?st_opt,
+                    elapsed_ms,
+                    error = %err_short,
+                    "upstream stream interrupted mid-stream"
+                );
+                {
+                    let mut rt = state_bg.runtime.write();
+                    let prefix = format!("流式输出中途中断 · {}", acc.name);
+                    rt.push_log_throttled(
+                        "网关",
+                        format!("流式输出中途中断 · HTTP {mid_status} · {} · {canon_bg}", acc.name),
+                        "异常",
+                        "s1",
+                        format!("已发首帧后上游断流（{err_short}）。"),
+                        vec![
+                            ("状态码".into(), mid_status.to_string()),
+                            ("账号".into(), acc.name.clone()),
+                            ("模型".into(), canon_bg.clone()),
+                            ("耗时".into(), format!("{elapsed_ms} ms")),
+                        ],
+                        &prefix,
+                        60,
+                        done_now,
                     );
                 }
                 let ev = RoutingEvent {

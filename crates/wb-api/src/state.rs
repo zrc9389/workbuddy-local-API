@@ -1320,6 +1320,11 @@ pub struct SettingsRecord {
         default = "default_consecutive_fail_threshold"
     )]
     pub consecutive_fail_threshold: u32,
+    #[serde(
+        rename = "invalidThinkingFallback",
+        default = "default_invalid_thinking_fallback"
+    )]
+    pub invalid_thinking_fallback: String,
     #[serde(rename = "autoRepairContext", default = "default_true")]
     pub auto_repair_context: bool,
     #[serde(rename = "starvedRescue", default = "default_true")]
@@ -1351,6 +1356,7 @@ impl SettingsRecord {
             sticky_session_hours: app.sticky_session_hours.min(24),
             auto_failover_retries: 2,
             consecutive_fail_threshold: default_consecutive_fail_threshold(),
+            invalid_thinking_fallback: default_invalid_thinking_fallback(),
             auto_repair_context: true,
             starved_rescue: true,
             log_retention_days: ((app.retention_window_hours / 24).clamp(1, 7))
@@ -1386,6 +1392,10 @@ fn default_auto_failover_retries() -> u8 {
 
 fn default_consecutive_fail_threshold() -> u32 {
     5
+}
+
+fn default_invalid_thinking_fallback() -> String {
+    "max".into()
 }
 
 fn default_true() -> bool {

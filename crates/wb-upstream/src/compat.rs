@@ -1652,10 +1652,14 @@ mod tests {
         normalize_thinking_and_effort(&mut gl_max, "global", &[], "");
         assert_eq!(gl_max["reasoning_effort"], "high");
 
-        // CN deepseek-v4-pro: [high, xhigh]
+        // CN deepseek-v4-pro: [low, high, xhigh] (aligned with live Tencent /v3/config)
         let mut pro_low = json!({"model": "deepseek-v4-pro", "reasoning_effort": "low"});
         normalize_thinking_and_effort(&mut pro_low, "cn", &[], "");
-        assert_eq!(pro_low["reasoning_effort"], "high");
+        assert_eq!(pro_low["reasoning_effort"], "low");
+
+        let mut pro_med = json!({"model": "deepseek-v4-pro", "reasoning_effort": "medium"});
+        normalize_thinking_and_effort(&mut pro_med, "cn", &[], "");
+        assert_eq!(pro_med["reasoning_effort"], "high");
 
         let mut pro_max = json!({"model": "deepseek-v4-pro", "reasoning_effort": "max"});
         normalize_thinking_and_effort(&mut pro_max, "cn", &[], "");

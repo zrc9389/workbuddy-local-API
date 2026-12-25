@@ -3848,15 +3848,47 @@ fn summarize_task_error(err: &wb_upstream::LiveClientError) -> String {
     }
 }
 
+fn enrich_models_for_api(models: &[crate::state::ManagedModel]) -> Vec<Value> {
+    models
+        .iter()
+        .map(|m| {
+            let mut val = serde_json::to_value(m).unwrap_or_else(|_| json!({}));
+            let caps = wb_upstream::ModelThinkingCaps {
+                supports_reasoning: m.supports_reasoning,
+                only_reasoning: m.only_reasoning,
+                can_disable_thinking: m.can_disable_thinking,
+                supported_efforts: m.supported_efforts.clone(),
+                default_effort: m.default_effort.clone(),
+                single_effort: m.single_effort.clone(),
+                force_strip_thinking: false,
+                invalid_fallback: String::new(),
+            };
+            let info = wb_upstream::resolved_model_thinking_info(&m.realm, &m.id, &caps);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("thinking_supported".into(), json!(info.supports_reasoning));
+                obj.insert(
+                    "thinking_can_disable".into(),
+                    json!(info.can_disable_thinking),
+                );
+                obj.insert("thinking_efforts".into(), json!(info.supported_efforts));
+                obj.insert("thinking_default".into(), json!(info.default_effort));
+                obj.insert("thinking_source".into(), json!(info.source));
+            }
+            val
+        })
+        .collect()
+}
+
 async fn get_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_session(&state, &headers) {
         return e;
     }
     let mut rt = state.runtime.write();
     rt.sort_models_by_usage();
+    let models = enrich_models_for_api(&rt.data.models);
     Json(json!({
         "revision": rt.data.revision,
-        "models": rt.data.models,
+        "models": models,
         "refreshed_at": rt.data.models_refreshed_at,
         "refresh_available_at": rt.data.models_refresh_available_at
     }))
@@ -3868,9 +3900,10 @@ async fn get_model_policy(State(state): State<Arc<AppState>>, headers: HeaderMap
         return e;
     }
     let rt = state.runtime.read();
+    let models = enrich_models_for_api(&rt.data.models);
     Json(json!({
         "revision": rt.data.revision,
-        "models": rt.data.models
+        "models": models
     }))
     .into_response()
 }
@@ -3930,10 +3963,11 @@ async fn update_model_policy(
         rt.data.models.clone()
     };
     let rev = state.persist_runtime().unwrap_or(1);
+    let models_json = enrich_models_for_api(&models);
     Json(json!({
         "ok": true,
         "revision": rev,
-        "models": models
+        "models": models_json
     }))
     .into_response()
 }
@@ -4674,6 +4708,8 @@ struct UpdateSettingsReq {
     auto_failover_retries: Option<i64>,
     #[serde(rename = "consecutiveFailThreshold")]
     consecutive_fail_threshold: Option<i64>,
+    #[serde(rename = "invalidThinkingFallback")]
+    invalid_thinking_fallback: Option<String>,
     #[serde(rename = "autoRepairContext")]
     auto_repair_context: Option<bool>,
     #[serde(rename = "starvedRescue")]
@@ -4821,6 +4857,13 @@ async fn update_settings(
                 if s.consecutive_fail_threshold != nv {
                     s.consecutive_fail_threshold = nv;
                     changed_labels.push(format!("连败冷却阈值 {nv}次"));
+                }
+            }
+            if let Some(ref v) = body.invalid_thinking_fallback {
+                let nv = wb_upstream::normalize_invalid_thinking_fallback(v).to_string();
+                if s.invalid_thinking_fallback != nv {
+                    s.invalid_thinking_fallback = nv.clone();
+                    changed_labels.push(format!("兜底思考程度 {nv}"));
                 }
             }
             // 限流软冷却与上下文工具链自愈属于基础保护，始终强制开启，忽略外部关闭请求
@@ -6301,5 +6344,69 @@ mod security_boundary_tests {
         }
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn enrich_models_and_invalid_thinking_fallback_setting() {
+        let m_ds = crate::state::ManagedModel {
+            id: "deepseek-v4.1-flash".into(),
+            name: "DeepSeek-V4.1-Flash".into(),
+            realm: "CN".into(),
+            tier: "high".into(),
+            ctx: "1M".into(),
+            out: "393K".into(),
+            ttft: 1000,
+            color: "#fb923c".into(),
+            trend: Vec::new(),
+            synced: "12:00".into(),
+            request_count: 1,
+            hourly_ttft_24h: Vec::new(),
+            disabled: false,
+            context_length_override: None,
+            supported_efforts: vec!["low".into(), "high".into(), "max".into()],
+            default_effort: "high".into(),
+            supports_reasoning: Some(true),
+            only_reasoning: true,
+            can_disable_thinking: Some(true),
+            single_effort: String::new(),
+            last_seen_at: None,
+            missing_since: None,
+        };
+        let m_non = crate::state::ManagedModel {
+            id: "hy4-preview-f".into(),
+            name: "Hy4-Preview-F".into(),
+            realm: "CN".into(),
+            tier: "Auto".into(),
+            ctx: String::new(),
+            out: String::new(),
+            ttft: 0,
+            color: "#b4b4bc".into(),
+            trend: Vec::new(),
+            synced: "12:00".into(),
+            request_count: 0,
+            hourly_ttft_24h: Vec::new(),
+            disabled: false,
+            context_length_override: None,
+            supported_efforts: Vec::new(),
+            default_effort: String::new(),
+            supports_reasoning: None,
+            only_reasoning: false,
+            can_disable_thinking: None,
+            single_effort: String::new(),
+            last_seen_at: None,
+            missing_since: None,
+        };
+        let out = enrich_models_for_api(&[m_ds, m_non]);
+        assert_eq!(out[0]["thinking_supported"], true);
+        assert_eq!(out[0]["thinking_can_disable"], true);
+        assert_eq!(out[0]["thinking_efforts"], json!(["low", "high", "max"]));
+        assert_eq!(out[0]["thinking_default"], "high");
+        assert_eq!(out[0]["thinking_source"], "remote");
+        assert_eq!(out[1]["thinking_supported"], false);
+        assert_eq!(out[1]["thinking_can_disable"], false);
+        assert_eq!(out[1]["thinking_source"], "whitelist");
+
+        let s = crate::state::SettingsRecord::from_app(wb_domain::config::AppConfig::default(), 1);
+        assert_eq!(s.invalid_thinking_fallback, "max");
     }
 }

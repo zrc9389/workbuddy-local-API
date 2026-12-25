@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r3';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r4';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -192,7 +192,7 @@
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
       maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
-      autoFailoverRetries: 2, consecutiveFailThreshold: 5, logRetentionDays: 1, lockSearchInputs: false,
+      autoFailoverRetries: 2, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
       soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
       autoEndpointUrl: '',
       endpoint: '',
@@ -564,6 +564,11 @@
             hourly_ttft_24h: Array.isArray(m.hourly_ttft_24h) ? m.hourly_ttft_24h : [],
             synced: m.synced || '',
             request_count: Number(m.request_count || 0),
+            thinking_supported: m.thinking_supported,
+            thinking_can_disable: !!m.thinking_can_disable,
+            thinking_efforts: Array.isArray(m.thinking_efforts) ? m.thinking_efforts : [],
+            thinking_default: m.thinking_default || '',
+            thinking_source: m.thinking_source || '',
             missing_since: m.missing_since || null,
             last_seen_at: m.last_seen_at || null
           });
@@ -666,6 +671,7 @@
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
         if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
         if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
+        if (st.invalidThinkingFallback != null) state.settings.invalidThinkingFallback = normThinkFallback(st.invalidThinkingFallback);
         if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));
         if (typeof st.lockSearchInputs === 'boolean') {
           state.settings.lockSearchInputs = st.lockSearchInputs;
@@ -898,6 +904,7 @@
     const autoFailoverRetries = Number.isFinite(rawRetry) ? Math.min(3, Math.max(0, Math.round(rawRetry))) : 2;
     const rawFailCd = Number(s.consecutiveFailThreshold);
     const consecutiveFailThreshold = Number.isFinite(rawFailCd) ? Math.min(10, Math.max(3, Math.round(rawFailCd))) : 5;
+    const invalidThinkingFallback = normThinkFallback(s.invalidThinkingFallback);
     const rawRetDays = Number(s.logRetentionDays);
     const logRetentionDays = Number.isFinite(rawRetDays) ? Math.min(7, Math.max(1, Math.round(rawRetDays))) : 1;
     return {
@@ -912,6 +919,7 @@
       stickySessionHours,
       autoFailoverRetries,
       consecutiveFailThreshold,
+      invalidThinkingFallback,
       logRetentionDays,
       lockSearchInputs: !!s.lockSearchInputs,
       soft_cooldown: true,
@@ -945,6 +953,14 @@
       stickySessionHours: readNum('s-sticky', state.settings.stickySessionHours),
       autoFailoverRetries: readNum('s-retry', state.settings.autoFailoverRetries),
       consecutiveFailThreshold: readNum('s-fail-cd', state.settings.consecutiveFailThreshold),
+      invalidThinkingFallback: (() => {
+        const rng = $('s-think-fb-rng');
+        if (rng) {
+          const st = THINK_FALLBACK_STOPS[Math.min(THINK_FALLBACK_STOPS.length - 1, Math.max(0, Math.round(Number(rng.value) || 0)))];
+          if (st) return st.key;
+        }
+        return normThinkFallback(state.settings.invalidThinkingFallback);
+      })(),
       logRetentionDays: readNum('s-log-days', state.settings.logRetentionDays),
       lockSearchInputs: !!state.settings.lockSearchInputs,
       soft_cooldown: true,
@@ -4434,6 +4450,55 @@
 
   const INF_SVG = '<svg class="inf-svg" viewBox="0 0 46 22" aria-label="无限"><path d="M13 5C8 5 5 8 5 11C5 14 8 17 13 17C19 17 25 5 33 5C38 5 41 8 41 11C41 14 38 17 33 17C27 17 21 5 13 5Z"/></svg>';
 
+  const THINK_FALLBACK_STOPS = [
+    { key: 'auto', zh: '默认', en: 'Auto', color: 'var(--muted)', bars: 0 },
+    { key: 'low', zh: '低', en: 'Low', color: 'var(--sky)', bars: 1 },
+    { key: 'medium', zh: '中', en: 'Medium', color: 'var(--accent)', bars: 2 },
+    { key: 'high', zh: '高', en: 'High', color: 'var(--ink)', bars: 3 },
+    { key: 'xhigh', zh: '超高', en: 'XHigh', color: 'var(--warn)', bars: 4 },
+    { key: 'max', zh: '最高', en: 'Max', color: 'var(--primary-bg)', bars: 5 }
+  ];
+  const EFFORT_ZH = {
+    off: '不思考', none: '不思考', minimal: '极低', low: '低',
+    medium: '中', high: '高', xhigh: '超高', max: '最高'
+  };
+  const normThinkFallback = raw => {
+    const k = String(raw || '').trim().toLowerCase();
+    if (k === 'default') return 'auto';
+    return THINK_FALLBACK_STOPS.some(s => s.key === k) ? k : 'max';
+  };
+  function syncThinkFallbackUi(idx, animate = false) {
+    const safeIdx = Math.min(THINK_FALLBACK_STOPS.length - 1, Math.max(0, Math.round(Number(idx) || 0)));
+    const stop = THINK_FALLBACK_STOPS[safeIdx];
+    state.settings.invalidThinkingFallback = stop.key;
+    const rng = $('s-think-fb-rng');
+    if (rng) {
+      rng.value = String(safeIdx);
+      rng.style.setProperty('--pct', ((safeIdx / (THINK_FALLBACK_STOPS.length - 1)) * 100).toFixed(1) + '%');
+      rng.style.setProperty('--sl-col', stop.color);
+    }
+    const disp = $('s-think-fb-disp');
+    if (disp) {
+      disp.textContent = stop.zh;
+      disp.style.color = stop.color === 'var(--primary-bg)' ? 'var(--ink)' : stop.color;
+      if (animate) {
+        disp.classList.remove('is-pop');
+        void disp.offsetWidth;
+        disp.classList.add('is-pop');
+      }
+    }
+    const wire = $('s-think-fb-wire');
+    if (wire) wire.textContent = stop.en;
+    document.querySelectorAll('.think-bar').forEach((bar, i) => {
+      const on = i < stop.bars;
+      bar.classList.toggle('is-on', on);
+      bar.style.setProperty('--bar-col', stop.color);
+    });
+    document.querySelectorAll('[data-action="set-think-fb"]').forEach(btn => {
+      btn.classList.toggle('on', Number(btn.dataset.val) === safeIdx);
+    });
+  }
+
   function renderSettings(dir = '') {
     const s = state.settings;
     const hideSearch = !!state.settings.lockSearchInputs;
@@ -4494,14 +4559,39 @@
               </div>
             </section>
           </div>
-          <section class="panel set-card stagger" style="--i:2">
-            <div class="set-card-head"><div><h3>路由与自愈策略</h3></div></div>
-            <div class="set-switches-grid">
-              <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div><button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button></div>
-              <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
-              <div class="toggle-row"><div><b style="font-size:14px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
-            </div>
-          </section>
+          <div class="set-grid">
+            <section class="panel set-card stagger" style="--i:2">
+              <div class="set-card-head"><div><h3>路由与自愈策略</h3></div></div>
+              <div style="display:grid;gap:8px">
+                <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="导入新账号时自动绑定延迟最低的空闲可用节点（1:1 独占，跳过超时与已占用节点）；节点不足时保持未绑定冷却状态，不重复分配。">自动分配节点</b></div><button type="button" role="switch" aria-checked="${!!s.autoAssignNode}" class="switch-ui" data-toggle-setting="autoAssignNode"><i></i></button></div>
+                <div class="toggle-row"><div><b class="tip-label" style="font-size:14px" data-tip="当思考链耗尽输出预算导致正文为空时，自动关闭思考模式并触发一次单次救援重试。非必要请勿开启">思考链截断救援</b></div><button type="button" role="switch" aria-checked="${s.starvedRescue !== false}" class="switch-ui" data-toggle-setting="starvedRescue"><i></i></button></div>
+                <div class="toggle-row"><div><b style="font-size:14px">运行日志记录</b></div><button type="button" role="switch" aria-checked="${s.logging_enabled !== false}" class="switch-ui" data-toggle-setting="logging_enabled"><i></i></button></div>
+              </div>
+            </section>
+            ${(() => {
+              const fbKey = normThinkFallback(s.invalidThinkingFallback);
+              const fbIdx = Math.max(0, THINK_FALLBACK_STOPS.findIndex(x => x.key === fbKey));
+              const fb = THINK_FALLBACK_STOPS[fbIdx];
+              const fbPct = ((fbIdx / (THINK_FALLBACK_STOPS.length - 1)) * 100).toFixed(1);
+              return `
+            <section class="panel set-card think-fb-card stagger" style="--i:3">
+              <div class="set-card-head">
+                <div><h3><span class="tip-label" data-tip="当客户端传入无法识别的非关闭思考参数时，按此兜底档位向模型白名单向上取最接近支持档；设为「默认」时交由上游默认处理。">兜底思考程度</span></h3></div>
+                <span class="think-wire-badge" id="s-think-fb-wire">${esc(fb.en)}</span>
+              </div>
+              <div class="think-fb-hero">
+                <span class="think-fb-val" id="s-think-fb-disp" style="color:${fb.color === 'var(--primary-bg)' ? 'var(--ink)' : fb.color}">${esc(fb.zh)}</span>
+                <div class="think-bars" aria-hidden="true">${[0, 1, 2, 3, 4].map(i => `<span class="think-bar${i < fb.bars ? ' is-on' : ''}" style="--bar-col:${fb.color}"></span>`).join('')}</div>
+              </div>
+              <div class="think-fb-slider-wrap">
+                <input class="range-slider" id="s-think-fb-rng" style="--pct:${fbPct}%;--sl-col:${fb.color}" type="range" min="0" max="5" step="1" value="${fbIdx}" data-think-fb-range="1" aria-label="兜底思考程度">
+                <div class="think-fb-stops">
+                  ${THINK_FALLBACK_STOPS.map((st, idx) => `<button type="button" class="think-stop-btn${idx === fbIdx ? ' on' : ''}" data-action="set-think-fb" data-val="${idx}">${esc(st.zh)}</button>`).join('')}
+                </div>
+              </div>
+            </section>`;
+            })()}
+          </div>
           <div class="limit-tile-grid">
             ${tiles.map((c, idx) => {
               const raw = Number(s[c.key]);
@@ -6697,12 +6787,44 @@
     const lbls = hasHourly
       ? hourly.map(h => `${String(h.hour ?? 0).padStart(2, '0')}:00`)
       : vals.map((_, k) => k === vals.length - 1 ? '最新' : `T-${vals.length - 1 - k}`);
+    const thSup = m.thinking_supported !== false;
+    const thCanOff = !!m.thinking_can_disable;
+    const thEfforts = Array.isArray(m.thinking_efforts) ? m.thinking_efforts.filter(Boolean) : [];
+    const thDef = String(m.thinking_default || '');
+    const thSrcMap = { remote: '腾讯上游目录', whitelist: '静态白名单兜底', unknown: '未声明' };
+    const thSrcText = thSrcMap[m.thinking_source] || '未声明';
+    const thPill = !thSup ? pill('非思考模型', 's4') : (thCanOff ? pill('支持不思考', 's0') : pill('强制思考', 's5'));
+    const thTiles = [];
+    if (thSup && thCanOff && !thEfforts.includes('none')) {
+      thTiles.push({ key: 'off', zh: '不思考', code: 'off', isOff: true, isDefault: false });
+    }
+    thEfforts.forEach(e => {
+      const k = String(e).toLowerCase();
+      thTiles.push({ key: k, zh: EFFORT_ZH[k] || k, code: k, isOff: k === 'none', isDefault: thDef.toLowerCase() === k });
+    });
+    const tn = thTiles.length;
+    const thCols = tn <= 1 ? 'cols-1' : (tn === 2 || tn === 4) ? 'cols-2' : (tn === 3 || tn === 6) ? 'cols-3' : tn === 5 ? 'cols-5' : 'cols-4';
+    const thBodyHtml = !thSup
+      ? '<div class="d-notice">该模型不支持思考模式，网关会自动剥离请求中的思考参数。</div>'
+      : tn === 0
+        ? '<div class="d-notice">上游未声明固定思考档位，网关按保守兼容模式处理。</div>'
+        : `<div class="effort-tile-grid ${thCols}">${thTiles.map(t => `
+            <div class="effort-tile${t.isOff ? ' is-off' : ''}${t.isDefault ? ' is-default' : ''}">
+              ${t.isDefault ? '<span class="effort-tile-def">默认</span>' : ''}
+              <span class="effort-tile-zh">${esc(t.zh)}</span>
+              <span class="effort-tile-code">${esc(t.code)}</span>
+            </div>`).join('')}</div>`;
     openDrawer(m.name, `
       <div class="drawer-stats">
         <div class="d-stat"><span>上下文</span><b>${esc(m.ctx && m.ctx !== '0' ? m.ctx : '—')}</b></div>
         <div class="d-stat"><span>最大输出</span><b>${esc(m.out && m.out !== '0' ? m.out : '—')}</b></div>
         <div class="d-stat"><span>调用次数</span><b>${fmt(m.request_count)} 次</b></div>
         <div class="d-stat"><span>TTFT</span><b class="green">${m.ttft ? m.ttft + 'ms' : '—'}</b></div>
+      </div>
+      <div class="d-card">
+        <div class="d-card-head"><span>思考能力与合法档位</span>${thPill}</div>
+        ${thBodyHtml}
+        <div class="effort-meta-foot"><span>能力来源：${esc(thSrcText)}</span><span>${!thSup ? '自动剥离思考参数' : (thCanOff ? '允许关闭思考' : '不可关闭思考')}</span></div>
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>24 小时首字延迟趋势（ms）</span><span class="mono muted">${hasHourly ? '按小时汇总' : '持久化延迟'}</span></div>
@@ -7136,7 +7258,7 @@
           btn.classList.remove('just-activated');
           void btn.offsetWidth;
           btn.classList.add('just-activated');
-          setTimeout(() => btn.classList.remove('just-activated'), 520);
+          setTimeout(() => btn.classList.remove('just-activated'), 850);
         }
       });
       requestAnimationFrame(() => syncNavSlider(triggerAnim && !needRebuild));
@@ -8488,6 +8610,10 @@
         actEl.setAttribute('aria-checked', String(state.settings.lockSearchInputs));
         syncSettingsDirtyUi();
       }
+      else if (act === 'set-think-fb') {
+        syncThinkFallbackUi(actEl.dataset.val, true);
+        syncSettingsDirtyUi();
+      }
       else if (act === 'save-all-settings') {
         const norm = computeSettingsFormNormalized();
         Object.assign(state.settings, norm);
@@ -8925,6 +9051,12 @@
   }
 
   document.addEventListener('input', e => {
+    const tfb = e.target.closest('[data-think-fb-range]');
+    if (tfb) {
+      syncThinkFallbackUi(tfb.value, true);
+      syncSettingsDirtyUi();
+      return;
+    }
     const rng = e.target.closest('[data-limit-range]');
     if (rng) {
       const id = rng.dataset.limitRange, inp = $(id);
@@ -9113,7 +9245,7 @@
         const defaults = {
           threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
           maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
-          autoFailoverRetries: 2, consecutiveFailThreshold: 5, logRetentionDays: 1, lockSearchInputs: false,
+          autoFailoverRetries: 2, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
           soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
         };
         const commitLocal = () => {
@@ -9197,18 +9329,38 @@
   $('toggle-pwd').innerHTML = icon('eye', 16);
 
   let foldSettleTimer = null;
+  let foldRafId = null;
   $('fold-menu').onclick = () => {
     document.body.classList.add('is-folding');
     document.body.classList.toggle('fold');
     persistPreferences();
+    if (foldRafId) { cancelAnimationFrame(foldRafId); foldRafId = null; }
+    const startTs = performance.now();
+    const track = () => {
+      const menu = $('menu'), slider = $('nav-slider');
+      const active = menu?.querySelector('.navitem.active');
+      if (menu && slider && active) {
+        const top = active.getBoundingClientRect().top - menu.getBoundingClientRect().top + menu.scrollTop;
+        slider.style.height = active.offsetHeight + 'px';
+        slider.style.transform = `translateY(${top.toFixed(1)}px)`;
+        slider.style.opacity = '1';
+      }
+      if (performance.now() - startTs < 320) {
+        foldRafId = requestAnimationFrame(track);
+      } else {
+        foldRafId = null;
+      }
+    };
+    foldRafId = requestAnimationFrame(track);
     clearTimeout(foldSettleTimer);
     foldSettleTimer = setTimeout(() => {
+      if (foldRafId) { cancelAnimationFrame(foldRafId); foldRafId = null; }
       syncNavSlider(false);
       document.body.classList.remove('is-folding');
       if (state.page === 'overview') syncSvgViewBox();
       positionSegments();
       positionSubnav();
-    }, 310);
+    }, 330);
   };
   $('open-menu').onclick = () => document.body.classList.toggle('menu-open');
   $('veil').onclick = () => document.body.classList.remove('menu-open');
@@ -9583,6 +9735,11 @@
             trend: Array.isArray(m.trend) && m.trend.length ? m.trend : [m.ttft || 0],
             synced: m.synced || '', request_count: Number(m.request_count || 0),
             hourly_ttft_24h: Array.isArray(m.hourly_ttft_24h) ? m.hourly_ttft_24h : [],
+            thinking_supported: m.thinking_supported,
+            thinking_can_disable: !!m.thinking_can_disable,
+            thinking_efforts: Array.isArray(m.thinking_efforts) ? m.thinking_efforts : [],
+            thinking_default: m.thinking_default || '',
+            thinking_source: m.thinking_source || '',
             missing_since: m.missing_since || null,
             last_seen_at: m.last_seen_at || null
           });
@@ -9613,6 +9770,7 @@
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
         if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
         if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
+        if (st.invalidThinkingFallback != null) state.settings.invalidThinkingFallback = normThinkFallback(st.invalidThinkingFallback);
         if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));
         if (typeof st.lockSearchInputs === 'boolean') {
           state.settings.lockSearchInputs = st.lockSearchInputs;
