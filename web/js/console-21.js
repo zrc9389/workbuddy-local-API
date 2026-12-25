@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r2';
+  const CLIENT_WEB_REV = '4.0.0-beta.5-r3';
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
@@ -4027,16 +4027,35 @@
     }
   }
 
+  function resolveUsageTimeLabels(range, len) {
+    if (!len || len <= 0) return { hourLabels: [], axisLabels: [] };
+    const is6 = range === '6H';
+    const set = USAGE_SETS[range] || USAGE_SETS['24H'] || {};
+    const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
+    const hourLabels = (Array.isArray(set.hour_labels) && set.hour_labels.length === len)
+      ? set.hour_labels
+      : Array.from({ length: len }, (_, i) => `${String((curH + 24 - ((len - 1 - i) % 24)) % 24).padStart(2, '0')}:00`);
+    let axisLabels;
+    if (is6 || len <= 6) {
+      axisLabels = hourLabels;
+    } else if (Array.isArray(set.labels) && set.labels.length === 6 && set.labels[5] === hourLabels[len - 1]) {
+      axisLabels = set.labels;
+    } else {
+      const idxs = len === 24
+        ? [0, 5, 9, 14, 18, 23]
+        : Array.from({ length: 6 }, (_, k) => Math.round(k * (len - 1) / 5));
+      axisLabels = idxs.map(i => hourLabels[i]);
+    }
+    return { hourLabels, axisLabels };
+  }
+
   function renderUsage(inPlace = false) {
     const set = USAGE_SETS[state.usageRange] || USAGE_SETS['24H'];
     const safeReq = Math.max(1, set.req || 0);
     const succRate = set.req > 0 ? (set.ok / safeReq * 100) : 0;
     const is24 = state.usageRange === '24H';
     const tokSeries = Array.isArray(set.token_trend) && set.token_trend.length ? set.token_trend : (set.trend || []);
-    const tLabels = tokSeries.map((_, i) => (Array.isArray(set.hour_labels) && set.hour_labels[i]) ? set.hour_labels[i] : (is24 ? `${String(i).padStart(2, '0')}:00` : (set.labels?.[i] || `T-${tokSeries.length - 1 - i}`)));
-    const axisLabels = is24
-      ? (Array.isArray(set.labels) && set.labels.length === 6 ? set.labels : ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00'])
-      : (Array.isArray(set.labels) && set.labels.length ? set.labels : tLabels);
+    const { hourLabels: tLabels, axisLabels } = resolveUsageTimeLabels(state.usageRange, tokSeries.length);
     const allModels = Array.isArray(set.models) ? set.models.slice() : [];
     const top5Models = allModels.slice().sort((a, b) => (b.req || 0) - (a.req || 0)).slice(0, 5);
     const sortKey = state.usageSort === 'req' ? 'req' : 'tokens';
@@ -6714,11 +6733,7 @@
     const vals = is6
       ? (Array.isArray(m.hourly_6h) && m.hourly_6h.length ? m.hourly_6h : Array(6).fill(0))
       : (Array.isArray(m.hourly_24h) && m.hourly_24h.length ? m.hourly_24h : Array(24).fill(0));
-    const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
-    const lbls = is6
-      ? Array.from({ length: vals.length }, (_, i) => `${String((curH + 24 - (vals.length - 1 - i)) % 24).padStart(2, '0')}:00`)
-      : Array.from({ length: vals.length }, (_, i) => `${String(i).padStart(2, '0')}:00`);
-    const axisLabels = is6 ? lbls : ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00'];
+    const { hourLabels: lbls, axisLabels } = resolveUsageTimeLabels(useRange, vals.length);
     const totalCalls = vals.reduce((s, v) => s + Number(v || 0), 0);
     openDrawer(`${m.name} · 调用时间`, `
       <div class="drawer-stats">
@@ -7516,11 +7531,7 @@
       const vals = is6
         ? (Array.isArray(m.hourly_6h) && m.hourly_6h.length ? m.hourly_6h : Array(6).fill(0))
         : (Array.isArray(m.hourly_24h) && m.hourly_24h.length ? m.hourly_24h : Array(24).fill(0));
-      const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
-      const lbls = is6
-        ? Array.from({ length: vals.length }, (_, i) => `${String((curH + 24 - (vals.length - 1 - i)) % 24).padStart(2, '0')}:00`)
-        : Array.from({ length: vals.length }, (_, i) => `${String(i).padStart(2, '0')}:00`);
-      const axisLabels = is6 ? lbls : ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00'];
+      const { hourLabels: lbls, axisLabels } = resolveUsageTimeLabels(rng, vals.length);
       const totalCalls = vals.reduce((s, v) => s + Number(v || 0), 0);
       if ($('usage-m-win')) $('usage-m-win').textContent = is6 ? '6 小时' : '24 小时';
       if ($('usage-m-calls')) $('usage-m-calls').textContent = `${fmt(totalCalls)} 次`;

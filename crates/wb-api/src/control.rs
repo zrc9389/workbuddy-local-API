@@ -4411,8 +4411,10 @@ pub(crate) fn build_usage_view(data: &crate::state::PersistedRuntime, range: &st
         // 滚动 24 小时时间序：最右点永远对应当前小时 now_h
         let ordered_h: Vec<usize> = (0..24).rev().map(|off| (now_h + 24 - off) % 24).collect();
         let h_lbls: Vec<String> = ordered_h.iter().map(|h| format!("{h:02}:00")).collect();
-        let lbls: Vec<String> = (0..6)
-            .map(|g| format!("{:02}:00", ordered_h[g * 4]))
+        // 6 个均匀分布的坐标标签，首尾严格对齐 ordered_h[0] 与 ordered_h[23]（当前小时）
+        let lbls: Vec<String> = [0usize, 5, 9, 14, 18, 23]
+            .iter()
+            .map(|&idx| format!("{:02}:00", ordered_h[idx]))
             .collect();
         let tr: Vec<u64> = ordered_h
             .iter()
@@ -5927,10 +5929,14 @@ mod zip_tests {
         }));
         let hl = view["hour_labels"].as_array().unwrap();
         assert_eq!(hl.len(), 24);
-        assert_eq!(
-            hl[23].as_str().unwrap(),
-            format!("{:02}:00", now_cst.hour())
-        );
+        let cur_h_lbl = format!("{:02}:00", now_cst.hour());
+        let first_h_lbl = format!("{:02}:00", (now_cst.hour() + 1) % 24);
+        assert_eq!(hl[0].as_str().unwrap(), first_h_lbl);
+        assert_eq!(hl[23].as_str().unwrap(), cur_h_lbl);
+        let lbls = view["labels"].as_array().unwrap();
+        assert_eq!(lbls.len(), 6);
+        assert_eq!(lbls[0].as_str().unwrap(), first_h_lbl);
+        assert_eq!(lbls[5].as_str().unwrap(), cur_h_lbl);
     }
 
     #[test]
