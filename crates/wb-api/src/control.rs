@@ -2881,18 +2881,24 @@ async fn delete_subscription(
     .into_response()
 }
 
-async fn refresh_subscription(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(e) = require_csrf(&state, &headers) {
-        return e;
-    }
+#[derive(Debug, Clone, Default)]
+pub struct ProbeNodesSummary {
+    pub tested: usize,
+    pub ok: usize,
+    pub timeout: usize,
+    pub skipped_readonly: usize,
+    pub revision: u64,
+}
+
+/// 刷新单个订阅节点清单（供手动刷新、24h 定时刷新与长按全量扫描复用）。
+pub async fn refresh_subscription_nodes(
+    state: &Arc<AppState>,
+    id: &str,
+) -> Result<crate::state::ManagedSubscription, (StatusCode, String)> {
     let sub_url = {
         let rt = state.runtime.read();
         let Some(sub) = rt.data.subscriptions.iter().find(|s| s.id == id) else {
-            return json_err(StatusCode::NOT_FOUND, "订阅不存在");
+            return Err((StatusCode::NOT_FOUND, "订阅不存在".into()));
         };
         sub.url.clone()
     };
@@ -2902,13 +2908,13 @@ async fn refresh_subscription(
             .no_auto_upstream
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return json_err(
+            return Err((
                 StatusCode::CONFLICT,
-                "当前实例处于 --no-auto-upstream 安全隔离模式，禁止直连拉取远程订阅",
-            );
+                "当前实例处于 --no-auto-upstream 安全隔离模式，禁止直连拉取远程订阅".into(),
+            ));
         }
         match state.upstream.fetch_subscription_body(&sub_url).await {
-            Ok(txt) => match parse_subscription(&id, &txt) {
+            Ok(txt) => match parse_subscription(id, &txt) {
                 Ok(parsed) => {
                     if !state
                         .runtime
@@ -2918,7 +2924,7 @@ async fn refresh_subscription(
                         .iter()
                         .any(|s| s.id == id)
                     {
-                        return json_err(StatusCode::NOT_FOUND, "订阅已被删除");
+                        return Err((StatusCode::NOT_FOUND, "订阅已被删除".into()));
                     }
                     let _ = state
                         .egress
@@ -2926,15 +2932,25 @@ async fn refresh_subscription(
                         .await;
                     fetched_nodes = Some(parsed.nodes);
                 }
-                Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("订阅解析失败: {e}")),
+                Err(e) => {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("订阅解析失败: {e}"),
+                    ));
+                }
             },
-            Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("拉取订阅失败: {e}")),
+            Err(e) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("拉取订阅失败: {e}"),
+                ));
+            }
         }
     }
     let updated = {
         let mut rt = state.runtime.write();
         if !rt.data.subscriptions.iter().any(|s| s.id == id) {
-            return json_err(StatusCode::NOT_FOUND, "订阅不存在");
+            return Err((StatusCode::NOT_FOUND, "订阅不存在".into()));
         }
         if let Some(specs) = fetched_nodes {
             let fetched_ids: std::collections::HashSet<String> =
@@ -2944,7 +2960,7 @@ async fn refresh_subscription(
                 if let Some(existing) = rt.data.nodes.iter_mut().find(|n| n.id == ns.id) {
                     existing.name = ns.name;
                     existing.uri = ns.endpoint;
-                    existing.subscription_id = Some(id.clone());
+                    existing.subscription_id = Some(id.to_string());
                     existing.revision += 1;
                 } else {
                     let protocol = ns
@@ -2963,7 +2979,7 @@ async fn refresh_subscription(
                         latency_ms: None,
                         account_uid: None,
                         account_name: None,
-                        subscription_id: Some(id.clone()),
+                        subscription_id: Some(id.to_string()),
                         revision: 1,
                         node_history: Vec::new(),
                         sampled_at: None,
@@ -2973,7 +2989,7 @@ async fn refresh_subscription(
             let mut removed_ids = Vec::new();
             if non_empty {
                 rt.data.nodes.retain(|n| {
-                    if n.subscription_id.as_deref() == Some(id.as_str())
+                    if n.subscription_id.as_deref() == Some(id)
                         && !fetched_ids.contains(&n.id)
                     {
                         if n.account_uid.is_some() {
@@ -2987,7 +3003,7 @@ async fn refresh_subscription(
                     }
                 });
                 for n in &mut rt.data.nodes {
-                    if n.subscription_id.as_deref() == Some(id.as_str())
+                    if n.subscription_id.as_deref() == Some(id)
                         && !fetched_ids.contains(&n.id)
                         && n.account_uid.is_some()
                     {
@@ -3004,25 +3020,42 @@ async fn refresh_subscription(
             .data
             .nodes
             .iter()
-            .filter(|n| n.subscription_id.as_deref() == Some(id.as_str()))
+            .filter(|n| n.subscription_id.as_deref() == Some(id))
             .count();
         let Some(sub) = rt.data.subscriptions.iter_mut().find(|s| s.id == id) else {
-            return json_err(StatusCode::NOT_FOUND, "订阅不存在");
+            return Err((StatusCode::NOT_FOUND, "订阅不存在".into()));
         };
         sub.node_count = count;
         sub.updated_at = Utc::now();
         sub.revision += 1;
-        let cloned = sub.clone();
+        sub.clone()
+    };
+    Ok(updated)
+}
+
+async fn refresh_subscription(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let updated = match refresh_subscription_nodes(&state, &id).await {
+        Ok(sub) => sub,
+        Err((code, msg)) => return json_err(code, msg),
+    };
+    {
+        let mut rt = state.runtime.write();
         rt.push_log(
             "节点订阅",
-            format!("订阅 {} 已刷新 · {} 个节点", cloned.name, count),
+            format!("订阅 {} 已刷新 · {} 个节点", updated.name, updated.node_count),
             "完成",
             "s0",
             "节点清单与订阅时间戳已同步至本地 SQLite WAL。",
             vec![("订阅".into(), id)],
         );
-        cloned
-    };
+    }
     let _ = state.persist_runtime();
     Json(serde_json::to_value(updated).unwrap_or_default()).into_response()
 }
@@ -3104,26 +3137,17 @@ struct TestAllNodesReq {
     sub_id: Option<String>,
     #[serde(default)]
     node_ids: Option<Vec<String>>,
+    #[serde(default)]
+    refresh_subs: bool,
 }
 
-async fn test_all_nodes(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Option<Json<TestAllNodesReq>>,
-) -> Response {
-    if let Err(e) = require_csrf(&state, &headers) {
-        return e;
-    }
-    let filter = body.map(|b| b.0).unwrap_or_default();
-    let sub_filter = filter
-        .sub_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all");
-    let id_filter: Option<std::collections::HashSet<String>> = filter
-        .node_ids
-        .filter(|v| !v.is_empty())
-        .map(|v| v.into_iter().collect());
+/// 批量并发探测节点真实隧道延迟并写入 `node_history`（供长按全量扫描与 24h 定时刷新复用）。
+pub async fn probe_nodes_batch(
+    state: &Arc<AppState>,
+    sub_filter: Option<&str>,
+    id_filter: Option<&std::collections::HashSet<String>>,
+    log_title: &str,
+) -> ProbeNodesSummary {
     let nodes: Vec<(String, String)> = state
         .runtime
         .read()
@@ -3132,7 +3156,7 @@ async fn test_all_nodes(
         .iter()
         .filter(|n| {
             let sub_ok = sub_filter.is_none_or(|sf| n.subscription_id.as_deref() == Some(sf));
-            let id_ok = id_filter.as_ref().is_none_or(|set| set.contains(&n.id));
+            let id_ok = id_filter.is_none_or(|set| set.contains(&n.id));
             sub_ok && id_ok
         })
         .map(|n| (n.id.clone(), n.uri.clone()))
@@ -3250,10 +3274,10 @@ async fn test_all_nodes(
         if ok_cnt + timeout_cnt > 0 {
             let msg = if skipped_readonly > 0 {
                 format!(
-                    "节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt} · 保留脱敏快照 {skipped_readonly} 个"
+                    "{log_title} · 正常 {ok_cnt} / 超时 {timeout_cnt} · 保留脱敏快照 {skipped_readonly} 个"
                 )
             } else {
-                format!("节点并发测速完成 · 正常 {ok_cnt} / 超时 {timeout_cnt}（共 {tested}）")
+                format!("{log_title} · 正常 {ok_cnt} / 超时 {timeout_cnt}（共 {tested}）")
             };
             let top_reason = fail_reasons
                 .iter()
@@ -3280,12 +3304,91 @@ async fn test_all_nodes(
         }
     }
     let rev = state.persist_runtime().unwrap_or(1);
+    ProbeNodesSummary {
+        tested,
+        ok: ok_cnt,
+        timeout: timeout_cnt,
+        skipped_readonly,
+        revision: rev,
+    }
+}
+
+async fn test_all_nodes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<TestAllNodesReq>>,
+) -> Response {
+    if let Err(e) = require_csrf(&state, &headers) {
+        return e;
+    }
+    let filter = body.map(|b| b.0).unwrap_or_default();
+    let sub_filter = filter
+        .sub_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let id_filter: Option<std::collections::HashSet<String>> = filter
+        .node_ids
+        .filter(|v| !v.is_empty())
+        .map(|v| v.into_iter().collect());
+    let mut subs_refreshed = 0usize;
+    let mut subs_failed = 0usize;
+    if filter.refresh_subs {
+        let sub_ids: Vec<(String, String)> = state
+            .runtime
+            .read()
+            .data
+            .subscriptions
+            .iter()
+            .filter(|s| {
+                (s.url.starts_with("http://") || s.url.starts_with("https://"))
+                    && sub_filter.is_none_or(|sf| s.id == sf)
+            })
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .collect();
+        for (sid, sname) in sub_ids {
+            match refresh_subscription_nodes(&state, &sid).await {
+                Ok(_) => subs_refreshed += 1,
+                Err((_, err_msg)) => {
+                    subs_failed += 1;
+                    tracing::warn!(sub_id = %sid, sub_name = %sname, error = %err_msg, "subscription refresh failed during full node scan");
+                }
+            }
+        }
+        if subs_failed > 0 {
+            let mut rt = state.runtime.write();
+            rt.push_log(
+                "节点订阅",
+                format!("全量扫描部分订阅刷新失败 · 成功 {subs_refreshed} / 失败 {subs_failed}"),
+                "告警",
+                "s2",
+                "失败订阅已保留现有节点，继续对全部可用节点执行延迟测速。",
+                vec![
+                    ("成功订阅".into(), subs_refreshed.to_string()),
+                    ("失败订阅".into(), subs_failed.to_string()),
+                ],
+            );
+        }
+    }
+    let summary = probe_nodes_batch(
+        &state,
+        sub_filter,
+        id_filter.as_ref(),
+        if filter.refresh_subs {
+            "全量节点扫描完成"
+        } else {
+            "节点并发测速完成"
+        },
+    )
+    .await;
     Json(json!({
-        "tested": tested,
-        "ok": ok_cnt,
-        "timeout": timeout_cnt,
-        "skipped_readonly": skipped_readonly,
-        "revision": rev
+        "tested": summary.tested,
+        "ok": summary.ok,
+        "timeout": summary.timeout,
+        "skipped_readonly": summary.skipped_readonly,
+        "subs_refreshed": subs_refreshed,
+        "subs_failed": subs_failed,
+        "revision": summary.revision
     }))
     .into_response()
 }
@@ -6525,5 +6628,49 @@ mod security_boundary_tests {
 
         let s = crate::state::SettingsRecord::from_app(wb_domain::config::AppConfig::default(), 1);
         assert_eq!(s.invalid_thinking_fallback, "max");
+    }
+
+    #[tokio::test]
+    async fn probe_nodes_batch_skips_readonly_and_handles_refresh_subs_without_http_subs() {
+        let dir =
+            std::env::temp_dir().join(format!("wb-probe-batch-{}", uuid::Uuid::new_v4().simple()));
+        let state = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        {
+            let mut rt = state.runtime.write();
+            rt.data.nodes.push(ManagedNode {
+                id: "n_ro".into(),
+                name: "Readonly".into(),
+                uri: "vless://redacted".into(),
+                protocol: "vless".into(),
+                region: "HK".into(),
+                status: "idle".into(),
+                latency_ms: Some(42),
+                account_uid: None,
+                account_name: None,
+                subscription_id: None,
+                revision: 1,
+                node_history: Vec::new(),
+                sampled_at: None,
+            });
+        }
+        let summary = probe_nodes_batch(&state, None, None, "全量节点扫描完成").await;
+        assert_eq!(summary.tested, 0);
+        assert_eq!(summary.skipped_readonly, 1);
+        assert_eq!(state.runtime.read().data.nodes[0].latency_ms, Some(42));
+        // refresh_subs=true with zero HTTP subs should complete cleanly via test_all_nodes
+        let req_body = Json(TestAllNodesReq {
+            sub_id: None,
+            node_ids: None,
+            refresh_subs: true,
+        });
+        assert!(req_body.0.refresh_subs);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

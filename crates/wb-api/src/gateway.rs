@@ -869,10 +869,10 @@ async fn handle_inference(
                     failover_from = Some(acc.name.clone());
                     {
                         let mut rt = state.runtime.write();
-                        let prefix = format!("出口排队超时切换 · {}", acc.name);
+                        let prefix = format!("出口排队超时切换 · {} →", acc.name);
                         rt.push_log_throttled(
                             "网关",
-                            format!("{prefix} → {} · {canon_model_key}", next_acc.name),
+                            format!("{prefix} {} · {canon_model_key}", next_acc.name),
                             "告警",
                             "s2",
                             "首跳出口节点排队超时，已自动切换至备用健康账号。",
@@ -882,7 +882,7 @@ async fn handle_inference(
                                 ("模型".into(), canon_model_key.clone()),
                             ],
                             &prefix,
-                            60,
+                            300,
                             Utc::now(),
                         );
                     }
@@ -1321,10 +1321,10 @@ async fn handle_inference(
                         );
                         {
                             let mut rt = state.runtime.write();
-                            let prefix = format!("节点瞬断同号重试 · {}", active_acc.name);
+                            let prefix = format!("节点瞬断同号重试 · {} ·", active_acc.name);
                             rt.push_log_throttled(
                                 "网关",
-                                format!("{prefix} · {canon_model_key}"),
+                                format!("节点瞬断同号重试 · {} · {canon_model_key}", active_acc.name),
                                 "告警",
                                 "s2",
                                 format!(
@@ -1336,7 +1336,7 @@ async fn handle_inference(
                                     ("模型".into(), canon_model_key.clone()),
                                 ],
                                 &prefix,
-                                120,
+                                300,
                                 err_now,
                             );
                         }
@@ -1397,12 +1397,14 @@ async fn handle_inference(
                             );
                             {
                                 let mut rt = state.runtime.write();
-                                let prefix =
-                                    format!("请求故障切换 · {} → {}", prev_acc.name, next_acc.name);
+                                let prefix = format!("请求故障切换 · {} →", prev_acc.name);
                                 let err_short = upstream_error_for_log(&err_str);
                                 rt.push_log_throttled(
                                     "网关",
-                                    format!("{prefix} · {canon_model_key}"),
+                                    format!(
+                                        "请求故障切换 · {} → {} · {canon_model_key}",
+                                        prev_acc.name, next_acc.name
+                                    ),
                                     "告警",
                                     "s2",
                                     format!(
@@ -1415,7 +1417,7 @@ async fn handle_inference(
                                         ("模型".into(), canon_model_key.clone()),
                                     ],
                                     &prefix,
-                                    60,
+                                    300,
                                     err_now,
                                 );
                             }
@@ -2290,10 +2292,10 @@ async fn handle_inference(
                         );
                         {
                             let mut rt = state.runtime.write();
-                            let prefix = format!("节点瞬断同号重试 · {}", active_acc.name);
+                            let prefix = format!("节点瞬断同号重试 · {} ·", active_acc.name);
                             rt.push_log_throttled(
                                 "网关",
-                                format!("{prefix} · {canon_model_key}"),
+                                format!("节点瞬断同号重试 · {} · {canon_model_key}", active_acc.name),
                                 "告警",
                                 "s2",
                                 format!(
@@ -2305,7 +2307,7 @@ async fn handle_inference(
                                     ("模型".into(), canon_model_key.clone()),
                                 ],
                                 &prefix,
-                                120,
+                                300,
                                 err_now,
                             );
                         }
@@ -2360,12 +2362,14 @@ async fn handle_inference(
                             );
                             {
                                 let mut rt = state.runtime.write();
-                                let prefix =
-                                    format!("请求故障切换 · {} → {}", prev_acc.name, next_acc.name);
+                                let prefix = format!("请求故障切换 · {} →", prev_acc.name);
                                 let err_short = upstream_error_for_log(&err_str);
                                 rt.push_log_throttled(
                                     "网关",
-                                    format!("{prefix} · {canon_model_key}"),
+                                    format!(
+                                        "请求故障切换 · {} → {} · {canon_model_key}",
+                                        prev_acc.name, next_acc.name
+                                    ),
                                     "告警",
                                     "s2",
                                     format!(
@@ -2378,7 +2382,7 @@ async fn handle_inference(
                                         ("模型".into(), canon_model_key.clone()),
                                     ],
                                     &prefix,
-                                    60,
+                                    300,
                                     err_now,
                                 );
                             }

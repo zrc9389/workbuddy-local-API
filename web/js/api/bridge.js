@@ -351,6 +351,7 @@
       const payload = {};
       if (opts.subId && opts.subId !== 'all') payload.sub_id = opts.subId;
       if (Array.isArray(opts.nodeIds) && opts.nodeIds.length) payload.node_ids = opts.nodeIds;
+      if (opts.refreshSubs) payload.refresh_subs = true;
       return api('/panel/api/egress/test', { method: 'POST', body: payload, timeoutMs: 120000 });
     },
     async runTask(taskKey, opts = {}) {

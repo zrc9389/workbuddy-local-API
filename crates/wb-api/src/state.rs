@@ -2038,7 +2038,20 @@ impl ControlRuntime {
         detail: impl Into<String>,
         extra: Vec<(String, String)>,
     ) {
-        let now = Utc::now();
+        self.push_log_at(category, msg, status, tone, detail, extra, Utc::now());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_log_at(
+        &mut self,
+        category: &str,
+        msg: impl Into<String>,
+        status: &str,
+        tone: &str,
+        detail: impl Into<String>,
+        extra: Vec<(String, String)>,
+        now: DateTime<Utc>,
+    ) {
         let tone = normalize_log_tone(tone);
         if !self.data.settings.logging_enabled && tone != "s1" {
             return;
@@ -2072,8 +2085,9 @@ impl ControlRuntime {
         self.upsert_log(entry, now);
     }
 
-    /// 节流写入高信号运维日志：在 `window_secs` 内若已存在同分类且同 `dedup_prefix` 前缀的记录则跳过，
-    /// 直接复用 `self.data.logs` 前 40 条，零额外内存表且重启后依然有效。
+    /// 节流合并高信号运维日志：在 `window_secs` 内若已存在同分类且同 `dedup_prefix` 前缀的记录，
+    /// 原地更新时间戳与正文并递增 `×N` / `合并次数` 计数；直接复用 `self.data.logs` 前 40 条，
+    /// 零额外内存表且重启后依然有效。
     #[allow(clippy::too_many_arguments)]
     pub fn push_log_throttled(
         &mut self,
@@ -2092,16 +2106,48 @@ impl ControlRuntime {
         }
         let norm_cat = canonical_log_category(category);
         if !dedup_prefix.is_empty() && window_secs > 0 {
-            let dup = self.data.logs.iter().take(40).any(|e| {
+            if let Some(dup) = self.data.logs.iter_mut().take(40).find(|e| {
                 e.category == norm_cat
                     && e.msg.starts_with(dedup_prefix)
                     && (now - e.created_at).num_seconds() < window_secs
-            });
-            if dup {
+            }) {
+                let cur_count = dup
+                    .extra
+                    .iter()
+                    .find(|(k, _)| k == "合并次数")
+                    .and_then(|(_, v)| v.trim_end_matches('次').trim().parse::<u64>().ok())
+                    .unwrap_or(1);
+                let new_count = cur_count.saturating_add(1);
+                let tone = normalize_log_tone(tone);
+                let (norm_status, level) = canonical_log_meta(tone);
+                let clean_msg = sanitize_log_text(&msg.into());
+                let clean_detail = sanitize_log_text(&detail.into());
+                let final_status = if status.trim().is_empty() {
+                    norm_status.to_string()
+                } else {
+                    status.trim().chars().take(64).collect()
+                };
+                let merged_msg = format!("{clean_msg} ×{new_count}");
+                dup.time = cst_now_dt(now).format("%m-%d %H:%M:%S").to_string();
+                dup.created_at = now;
+                dup.msg = merged_msg.clone();
+                dup.message = merged_msg;
+                dup.detail = clean_detail;
+                dup.status = final_status;
+                dup.level = level.into();
+                dup.tone = tone.to_string();
+                let mut merged_extra: Vec<(String, String)> = extra
+                    .into_iter()
+                    .filter(|(k, _)| k != "合并次数")
+                    .collect();
+                merged_extra.push(("合并次数".into(), format!("{new_count} 次")));
+                dup.extra = merged_extra;
+                self.sort_logs(now);
+                self.mark_hot_dirty();
                 return;
             }
         }
-        self.push_log(category, msg, status, tone, detail, extra);
+        self.push_log_at(category, msg, status, tone, detail, extra, now);
     }
 
     pub fn upsert_log(&mut self, entry: LogEntry, now: DateTime<Utc>) {
@@ -6560,5 +6606,85 @@ mod state_tests {
         assert!(reopened.store.get(RUNTIME_HOT_KV_KEY).unwrap().is_some());
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_log_throttled_merges_in_place_with_counter_and_resets_after_window() {
+        let now = Utc::now();
+        let hot_dirty = Arc::new(AtomicBool::new(false));
+        let mut rt = ControlRuntime {
+            data: PersistedRuntime::default_with_config(AppConfig::default(), 27864),
+            pool: AccountPool::default(),
+            restrict_gate: RestrictGate::default(),
+            waf_gate: WafIpGate::default(),
+            starved_rescue: StarvedRescue::default(),
+            refresh_queue: RefreshQueue::default(),
+            daily_plan: None,
+            deletion_plans: HashMap::new(),
+            oauth_sessions: HashMap::new(),
+            host_history: HostHistory::default(),
+            recent_req_timestamps: VecDeque::new(),
+            last_cst_day: cst_date(now),
+            active_streams: 0,
+            routes: LiveRoutes::default(),
+            log_seq: 1,
+            local_node_proxies: HashMap::new(),
+            hot_dirty_flag: Some(hot_dirty.clone()),
+        };
+        rt.data.logs.clear();
+
+        let prefix = "请求故障切换 · ****6547 →";
+        for (idx, target) in ["67911220", "70403782", "56664019"].iter().enumerate() {
+            hot_dirty.store(false, Ordering::Release);
+            rt.push_log_throttled(
+                "网关",
+                format!("请求故障切换 · ****6547 → {target} · cn:kimi-k3.2-flash"),
+                "告警",
+                "s2",
+                "原账号异常（HTTP 502）：upstream transport error",
+                vec![("原账号".into(), "****6547".into()), ("目标账号".into(), (*target).into())],
+                prefix,
+                300,
+                now + chrono::Duration::seconds(idx as i64 * 10),
+            );
+        }
+        assert_eq!(rt.data.logs.len(), 1);
+        let merged = &rt.data.logs[0];
+        assert!(merged.msg.starts_with(prefix));
+        assert!(merged.msg.ends_with("×3"), "unexpected msg: {}", merged.msg);
+        assert!(merged
+            .extra
+            .iter()
+            .any(|(k, v)| k == "合并次数" && v == "3 次"));
+        assert!(hot_dirty.load(Ordering::Acquire));
+
+        // Different source account must not collide with ****6547.
+        rt.push_log_throttled(
+            "网关",
+            "请求故障切换 · ****5764 → 70403782 · cn:kimi-k3.2-flash",
+            "告警",
+            "s2",
+            "原账号异常（HTTP 502）：upstream transport error",
+            vec![("原账号".into(), "****5764".into())],
+            "请求故障切换 · ****5764 →",
+            300,
+            now + chrono::Duration::seconds(25),
+        );
+        assert_eq!(rt.data.logs.len(), 2);
+
+        // After window expires (last merged at now+20s, so now+321s is 301s later), start fresh entry.
+        rt.push_log_throttled(
+            "网关",
+            "请求故障切换 · ****6547 → 44234892 · cn:kimi-k3.2-flash",
+            "告警",
+            "s2",
+            "原账号异常（HTTP 502）：upstream transport error",
+            vec![("原账号".into(), "****6547".into())],
+            prefix,
+            300,
+            now + chrono::Duration::seconds(321),
+        );
+        assert_eq!(rt.data.logs.len(), 3);
+        assert!(!rt.data.logs[0].msg.contains('×'));
     }
 }

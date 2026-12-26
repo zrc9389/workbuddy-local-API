@@ -9510,14 +9510,15 @@
         }).catch(err => failHold(err.message || '全量巡检触发失败'));
       } else if (act === 'scan-nodes') {
         if (!window.WB_BRIDGE?.isLive) { failHold('未连接实时核心'); return; }
-        const curSub = state.nodeSub && state.nodeSub !== 'all' ? state.nodeSub : undefined;
-        window.WB_BRIDGE.testAllNodes({ subId: curSub }).then(res => {
+        window.WB_BRIDGE.testAllNodes({ refreshSubs: true }).then(res => {
           hydrateFromRust({ rerender: false }).then(() => {
             if (state.page === 'exit') renderExit(true, true);
             markHoldDone(act, 'view-exit', seq);
           });
           const extra = res.skipped_readonly ? ` · 保留脱敏快照 ${res.skipped_readonly}` : '';
-          sonner(`探测完成 · 正常 ${res.ok ?? 0} / 超时 ${res.timeout ?? 0}${extra}`);
+          const subTxt = res.subs_refreshed ? `刷新 ${res.subs_refreshed} 个订阅 · ` : '';
+          const subFailTxt = res.subs_failed ? `（${res.subs_failed} 个订阅拉取失败）` : '';
+          sonner(`${subTxt}探测完成 · 正常 ${res.ok ?? 0} / 超时 ${res.timeout ?? 0}${extra}${subFailTxt}`);
         }).catch(err => failHold(err.message || '节点延迟扫描失败'));
       } else if (act === 'pull-models') {
         if (!window.WB_BRIDGE?.isLive) { failHold('未连接实时核心'); return; }

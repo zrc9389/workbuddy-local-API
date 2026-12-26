@@ -565,6 +565,7 @@ async fn async_main() -> ExitCode {
             std::collections::HashMap::new();
         let mut sub_retry_after: std::collections::HashMap<String, chrono::DateTime<Utc>> =
             std::collections::HashMap::new();
+        let mut last_auto_node_probe: chrono::DateTime<Utc> = Utc::now();
         ticker.tick().await;
         loop {
             ticker.tick().await;
@@ -809,158 +810,64 @@ async fn async_main() -> ExitCode {
                     }
                 }
 
-                // 0.5 Periodic Subscription Auto-Refresh (honoring settings.refreshHours, with 15m failure backoff)
-                let due_sub: Option<(String, String, String)> = {
+                // 0.5 Periodic Subscription Auto-Refresh + Full-Node Latency Probe
+                // (honoring settings.refreshHours, with 15m failure backoff per subscription)
+                let (interval_secs, has_http_subs, due_subs): (i64, bool, Vec<(String, String)>) = {
                     let rt = worker_state.runtime.read();
                     let interval_secs =
                         (rt.data.settings.refresh_hours.clamp(1, 8760) as i64) * 3600;
-                    rt.data
+                    let has_http = rt.data.subscriptions.iter().any(|s| {
+                        s.url.starts_with("http://") || s.url.starts_with("https://")
+                    });
+                    let due = rt
+                        .data
                         .subscriptions
                         .iter()
-                        .find(|s| {
+                        .filter(|s| {
                             (s.url.starts_with("http://") || s.url.starts_with("https://"))
                                 && (now - s.updated_at).num_seconds() >= interval_secs
                                 && sub_retry_after.get(&s.id).is_none_or(|until| *until <= now)
                         })
-                        .map(|s| (s.id.clone(), s.name.clone(), s.url.clone()))
+                        .map(|s| (s.id.clone(), s.name.clone()))
+                        .collect();
+                    (interval_secs, has_http, due)
                 };
-                if let Some((sub_id, sub_name, sub_url)) = due_sub {
-                    match worker_state
-                        .upstream
-                        .fetch_subscription_body(&sub_url)
-                        .await
-                    {
-                        Ok(txt) => match wb_egress::parse_subscription(&sub_id, &txt) {
-                            Ok(parsed) => {
-                                sub_retry_after.remove(&sub_id);
-                                if !worker_state
-                                    .runtime
-                                    .read()
-                                    .data
-                                    .subscriptions
-                                    .iter()
-                                    .any(|s| s.id == sub_id)
-                                {
-                                    continue;
-                                }
-                                let mut removed_ids = Vec::new();
-                                let updated_specs: Option<Vec<wb_egress::NodeSpec>> = {
-                                    let mut rt = worker_state.runtime.write();
-                                    if !rt.data.subscriptions.iter().any(|s| s.id == sub_id) {
-                                        None
-                                    } else {
-                                        let parsed_specs = parsed.nodes.clone();
-                                        let fetched_ids: std::collections::HashSet<String> =
-                                            parsed.nodes.iter().map(|ns| ns.id.clone()).collect();
-                                        let non_empty = !fetched_ids.is_empty();
-                                        for ns in parsed.nodes {
-                                            if let Some(existing) =
-                                                rt.data.nodes.iter_mut().find(|n| n.id == ns.id)
-                                            {
-                                                existing.name = ns.name;
-                                                existing.uri = ns.endpoint;
-                                                existing.subscription_id = Some(sub_id.clone());
-                                            } else {
-                                                let protocol = ns
-                                                    .endpoint
-                                                    .split("://")
-                                                    .next()
-                                                    .unwrap_or("direct")
-                                                    .to_ascii_lowercase();
-                                                rt.data.nodes.push(wb_api::state::ManagedNode {
-                                                    id: ns.id,
-                                                    name: ns.name,
-                                                    uri: ns.endpoint,
-                                                    protocol,
-                                                    region: "订阅".into(),
-                                                    status: "idle".into(),
-                                                    latency_ms: None,
-                                                    account_uid: None,
-                                                    account_name: None,
-                                                    subscription_id: Some(sub_id.clone()),
-                                                    revision: 1,
-                                                    node_history: Vec::new(),
-                                                    sampled_at: None,
-                                                });
-                                            }
-                                        }
-                                        if non_empty {
-                                            rt.data.nodes.retain(|n| {
-                                                if n.subscription_id.as_deref()
-                                                    == Some(sub_id.as_str())
-                                                    && !fetched_ids.contains(&n.id)
-                                                {
-                                                    if n.account_uid.is_some() {
-                                                        true
-                                                    } else {
-                                                        removed_ids.push(n.id.clone());
-                                                        false
-                                                    }
-                                                } else {
-                                                    true
-                                                }
-                                            });
-                                            for n in &mut rt.data.nodes {
-                                                if n.subscription_id.as_deref()
-                                                    == Some(sub_id.as_str())
-                                                    && !fetched_ids.contains(&n.id)
-                                                    && n.account_uid.is_some()
-                                                {
-                                                    n.subscription_id = None;
-                                                    n.revision += 1;
-                                                }
-                                            }
-                                        }
-                                        Some(parsed_specs)
-                                    }
-                                };
-                                let Some(specs_to_upsert) = updated_specs else {
-                                    continue;
-                                };
-                                if !specs_to_upsert.is_empty() {
-                                    let _ = worker_state
-                                        .egress
-                                        .upsert_nodes_force(specs_to_upsert, true)
-                                        .await;
-                                }
-                                if !removed_ids.is_empty() {
-                                    worker_state.egress.remove_nodes(&removed_ids);
-                                }
-                                let mut rt = worker_state.runtime.write();
-                                let count = rt
-                                    .data
-                                    .nodes
-                                    .iter()
-                                    .filter(|n| {
-                                        n.subscription_id.as_deref() == Some(sub_id.as_str())
-                                    })
-                                    .count();
-                                if let Some(sub) =
-                                    rt.data.subscriptions.iter_mut().find(|s| s.id == sub_id)
-                                {
-                                    sub.node_count = count;
-                                    sub.updated_at = now;
-                                    sub.revision += 1;
-                                }
-                                rt.push_log(
-                                    "节点订阅",
-                                    format!("订阅 {sub_name} 定时刷新完成 · {count} 个节点"),
-                                    "完成",
-                                    "s0",
-                                    "已按设置周期自动拉取并增量同步节点清单。",
-                                    vec![("订阅".into(), sub_id)],
-                                );
-                                drop(rt);
-                                let _ = worker_state.persist_runtime();
-                            }
-                            Err(_) => {
-                                sub_retry_after.insert(sub_id, now + chrono::Duration::minutes(15));
-                            }
-                        },
+                let mut refreshed_any = 0usize;
+                for (sub_id, sub_name) in due_subs {
+                    match wb_api::control::refresh_subscription_nodes(&worker_state, &sub_id).await {
+                        Ok(sub) => {
+                            sub_retry_after.remove(&sub_id);
+                            refreshed_any += 1;
+                            let mut rt = worker_state.runtime.write();
+                            rt.push_log(
+                                "节点订阅",
+                                format!("订阅 {sub_name} 定时刷新完成 · {} 个节点", sub.node_count),
+                                "完成",
+                                "s0",
+                                "已按设置周期自动拉取并增量同步节点清单。",
+                                vec![("订阅".into(), sub_id)],
+                            );
+                            drop(rt);
+                            let _ = worker_state.persist_runtime();
+                        }
                         Err(_) => {
                             sub_retry_after.insert(sub_id, now + chrono::Duration::minutes(15));
                         }
                     }
+                }
+                let need_node_probe = refreshed_any > 0
+                    || (!has_http_subs
+                        && (now - last_auto_node_probe).num_seconds() >= interval_secs
+                        && !worker_state.runtime.read().data.nodes.is_empty());
+                if need_node_probe {
+                    let _ = wb_api::control::probe_nodes_batch(
+                        &worker_state,
+                        None,
+                        None,
+                        "定时刷新全量节点测速",
+                    )
+                    .await;
+                    last_auto_node_probe = Utc::now();
                 }
 
                 // 1. Staggered automatic task dispatcher (persisted 40~80s random cross-account gap + 15~30s per-account mutex gap)
