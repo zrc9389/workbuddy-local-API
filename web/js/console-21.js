@@ -12,7 +12,7 @@
       const v = src ? new URL(src, location.href).searchParams.get('v') : '';
       if (v && v.trim()) return v.trim();
     } catch {}
-    return '4.0.0-beta.5-r18';
+    return '4.0.0-beta.5-r19';
   })();
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
@@ -207,7 +207,7 @@
     verTimer: null,
     settings: {
       threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
-      maxBodyMb: 16, maxConcurrent: 4, minDiskFreeGb: 1, queueTimeoutSec: 60, stickySessionHours: 12,
+      maxBodyMb: 32, maxConcurrent: 16, minDiskFreeGb: 1, queueTimeoutSec: 30, stickySessionHours: 12,
       concurrencyStrategy: 'spread',
       autoFailoverRetries: 2, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
       soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
@@ -219,6 +219,7 @@
       tlsConfirm: false,
       devices: []
     },
+    requestStats24h: null,
     rtPlaying: true,
     rtMode: 'normal',
     rtActiveCount: 0,
@@ -281,8 +282,8 @@
     const prefix = String(m?.realm || 'CN').toUpperCase() === 'GLOBAL' ? 'global' : 'cn';
     return `${prefix}:${base}`;
   };
-  const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${modelKey(m)}:${m.name}:${m.request_count}:${m.ttft}:${m.synced}:${m.missing_since || ''}:${m.thinking_supported !== false ? 1 : 0}:${m.thinking_can_disable ? 1 : 0}:${(m.thinking_efforts || []).join('/')}:${m.thinking_default || ''}`).join(',')}`;
-  const computeLogSig = () => `${state.logFilter}|${state.logPage}|${LOGS.length}|${LOGS.map(l => `${l.id}:${l.tone}:${l.pinned}:${l.type}:${l.msg}`).join('|')}`;
+  const computeModelSig = () => `${state.modelRealm}|${MODELS.map(m => `${modelKey(m)}:${m.name}:${m.disabled ? 1 : 0}:${m.ctx || ''}:${m.request_count}:${m.ttft}:${m.synced}:${m.missing_since || ''}:${m.thinking_supported !== false ? 1 : 0}:${m.thinking_can_disable ? 1 : 0}:${(m.thinking_efforts || []).join('/')}:${m.thinking_default || ''}`).join(',')}`;
+  const computeLogSig = () => `${state.logFilter}|${state.logPage}|${LOGS.length}|${LOGS.map(l => `${l.id}:${l.time}:${l.status}:${l.tone}:${l.pinned}:${l.type}:${l.msg}:${Array.isArray(l.extra) ? l.extra.map(x => x.join('=')).join(',') : ''}`).join('|')}`;
 
   function buildAccountHeatmapHtml(a, withDelay = false) {
     const curH = new Date(Date.now() + 8 * 3600000).getUTCHours();
@@ -341,10 +342,20 @@
     if (a.systemDisabled || a.s === 9) return { text: '系统停用', tone: 's4', tip: a.disabledReason || '系统自动停用', healthy: false };
     if (a.disabled || a.s === 4) return { text: '已停用', tone: 's4', tip: '', healthy: false };
     if (a.importCooldown || a.s === 7) return { text: '冷却', tone: 's5', tip: '未绑定节点', healthy: false };
-    const lowQ = isAccLowQuota(a);
-    if (lowQ && !a.forceEnabled) return { text: '低额保护', tone: 's6', tip: '余额低于低额保护阈值', healthy: false };
     if (a.s === 6) return { text: '节点超时', tone: 's7', tip: '绑定节点测速超时', healthy: false };
     if (a.s === 2) return { text: '限流冷却', tone: 's2', tip: '账号级临时限流冷却中', healthy: false };
+    const lowQ = isAccLowQuota(a);
+    if (lowQ && !a.forceEnabled) {
+      return {
+        text: '低额保护',
+        tone: 's6',
+        tip: a.hardCooldown ? '402 余额耗尽，冷却至次日 04:00' : '余额低于低额保护阈值',
+        healthy: false
+      };
+    }
+    if (a.hardCooldown || a.cooldownRemainingSec > 0) {
+      return { text: '低额冷却', tone: 's6', tip: '402 余额耗尽，冷却至次日 04:00', healthy: false };
+    }
     if (lowQ && a.forceEnabled) return { text: '强行启用', tone: 's0', tip: '低额保护下人工强行放行', healthy: true };
     if (a.s === 3) return { text: '执行中', tone: 's3', tip: '', healthy: true };
     return { text: '正常', tone: 's0', tip: '', healthy: true };
@@ -381,12 +392,34 @@
   }
 
   function getOverview24hStats() {
+    const ls = state.requestStats24h;
+    if (ls && typeof ls === 'object' && ls.req != null) {
+      const req = Number(ls.req || 0);
+      const ok = Number(ls.ok || 0);
+      const fail = Number(ls.fail ?? Math.max(0, req - ok));
+      const rate = req > 0 ? (ok / req) * 100 : 0;
+      return {
+        req,
+        ok,
+        fail,
+        rate,
+        trend: Array.isArray(ls.trend) ? ls.trend : [],
+        rate_trend: Array.isArray(ls.rate_trend) ? ls.rate_trend : []
+      };
+    }
     const u24 = USAGE_SETS['24H'] || {};
     const req = Number(u24.req || 0);
     const ok = Number(u24.ok || 0);
     const fail = Number(u24.fail || 0);
     const rate = req > 0 ? (ok / req) * 100 : 0;
-    return { req, ok, fail, rate };
+    return {
+      req,
+      ok,
+      fail,
+      rate,
+      trend: Array.isArray(u24.trend) ? u24.trend : [],
+      rate_trend: Array.isArray(u24.rate_trend) ? u24.rate_trend : []
+    };
   }
 
   function buildAccountPackageExpirySeries(idx) {
@@ -564,6 +597,7 @@
             cooldownUntil: a.cooldown_until || null,
             cooldownUntilCst: a.cooldown_until_cst || '',
             cooldownRemainingSec: Number(a.cooldown_remaining_sec || 0),
+            hardCooldown: !!a.hard_cooldown,
             modelCooldowns: Array.isArray(a.model_cooldowns) ? a.model_cooldowns : []
           };
         });
@@ -585,6 +619,8 @@
             hourly_ttft_24h: Array.isArray(m.hourly_ttft_24h) ? m.hourly_ttft_24h : [],
             synced: m.synced || '',
             request_count: Number(m.request_count || 0),
+            disabled: !!m.disabled,
+            context_length_override: m.context_length_override || null,
             thinking_supported: m.thinking_supported,
             thinking_can_disable: !!m.thinking_can_disable,
             thinking_efforts: Array.isArray(m.thinking_efforts) ? m.thinking_efforts : [],
@@ -673,6 +709,15 @@
       if (ov.usage && ov.usage['24H'] && ov.usage['6H']) {
         USAGE_SETS['24H'] = ov.usage['24H'];
         USAGE_SETS['6H'] = ov.usage['6H'];
+      }
+      if (ov.request_stats_24h && typeof ov.request_stats_24h === 'object') {
+        state.requestStats24h = ov.request_stats_24h;
+      } else if (ov.requests_24h != null) {
+        state.requestStats24h = {
+          req: Number(ov.requests_24h || 0),
+          ok: Number(ov.success_24h || 0),
+          fail: Math.max(0, Number(ov.requests_24h || 0) - Number(ov.success_24h || 0))
+        };
       }
 
       const routingSrc = snap.routing || ov.routing;
@@ -1886,11 +1931,12 @@
     const ak = rtKeySafe(a.uid || a.name);
     const hasIdx = a.i != null && a.i >= 0;
     const topStyle = slotIdx != null ? ` style="top:${slotIdx * RT_SLOT_PITCH}px"` : '';
+    const pm = accountPillMeta(a);
     return `
       <div class="rt-node rt-acc${hasIdx ? ' clickable' : ''}" id="rt-a-${ak}" data-rt-acc-key="${esc(a.uid || a.name)}"${hasIdx ? ` data-acc-detail="${a.i}"` : ''} data-rt-slot="${slotIdx ?? ''}"${topStyle} tabindex="0">
         <span class="port port-l" id="port-a-in-${ak}"></span>
         <div class="rt-acc-left">
-          <i class="rt-acc-dot s${a.s ?? 0}"></i>
+          <i class="rt-acc-dot ${safeTone(pm.tone)}" title="${esc(pm.text)}"></i>
           <div class="rt-acc-copy"><b>${esc(a.name || a.uid)}</b></div>
         </div>
         <div class="rt-acc-right">
@@ -1904,7 +1950,11 @@
     if (!el || !meta) return;
     if (kind === 'acc') {
       const dot = el.querySelector('.rt-acc-dot');
-      if (dot) dot.className = `rt-acc-dot s${meta.s ?? 0}`;
+      if (dot) {
+        const pm = accountPillMeta(meta);
+        dot.className = `rt-acc-dot ${safeTone(pm.tone)}`;
+        dot.title = pm.text;
+      }
       const pingEl = el.querySelector('.rt-acc-ping');
       if (pingEl) {
         pingEl.style.color = latencyColor(meta.ping ?? null);
@@ -2513,7 +2563,7 @@
     if (!isDispatch && !isAttemptFail) {
       state.rtCache.unshift(row);
       if (state.rtCache.length > MAX_RT_CACHE_ROWS) state.rtCache.length = MAX_RT_CACHE_ROWS;
-      state.rtCacheSig = state.rtCache.map(r => `${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
+      state.rtCacheSig = state.rtCache.map(r => `${r.key}:${r.time}:${r.model}:${r.account}:${r.status}:${r.ttft}`).join('|');
     }
     clearTimeout(rtIdleTimer);
     rtIdleTimer = setTimeout(() => {
@@ -2670,12 +2720,16 @@
     const maxB = Math.max(1, ...buckets.map(b => b[1] || 0));
     const availPct = state.accounts.length ? Math.round((t.available / state.accounts.length) * 100) : 0;
     const ov24 = getOverview24hStats();
-    const reqSpark = Array.isArray(USAGE_SETS['24H']?.trend) && USAGE_SETS['24H'].trend.length >= 2
-      ? USAGE_SETS['24H'].trend.slice(-24)
-      : [ov24.req || 0];
-    const rateSpark = Array.isArray(USAGE_SETS['24H']?.rate_trend) && USAGE_SETS['24H'].rate_trend.length >= 2
-      ? USAGE_SETS['24H'].rate_trend.slice(-24)
-      : [ov24.rate || 0];
+    const reqSpark = ov24.trend.length >= 2
+      ? ov24.trend.slice(-24)
+      : (Array.isArray(USAGE_SETS['24H']?.trend) && USAGE_SETS['24H'].trend.length >= 2
+        ? USAGE_SETS['24H'].trend.slice(-24)
+        : [ov24.req || 0]);
+    const rateSpark = ov24.rate_trend.length >= 2
+      ? ov24.rate_trend.slice(-24)
+      : (Array.isArray(USAGE_SETS['24H']?.rate_trend) && USAGE_SETS['24H'].rate_trend.length >= 2
+        ? USAGE_SETS['24H'].rate_trend.slice(-24)
+        : [ov24.rate || 0]);
     const rateColor = ov24.rate >= 95 ? '#3fb97a' : ov24.rate >= 80 ? '#d99b38' : '#d65a62';
     const ovSrcConfirmed = state.accounts.filter(a => a.credit !== null && a.credit !== undefined && !isAccEstimated(a)).length;
     const ovSrcPending = Math.max(0, state.accounts.length - ovSrcConfirmed);
@@ -3465,11 +3519,11 @@
       if (qActions) {
         const holdingNow = !!qActions.querySelector('.holding, .is-busy, .done, [data-holding="1"], .is-holding');
         if (!holdingNow) {
-          const nextActHtml = buildTaskLiveActionsHtml(t, i, liveInfo.showLive);
+          const nextActHtml = buildTaskLiveActionsHtml(t, i, liveInfo.canManualRun);
           if (qActions.dataset.actSig !== nextActHtml) {
             qActions.dataset.actSig = nextActHtml;
             qActions.innerHTML = nextActHtml;
-            if (liveInfo.showLive && typeof syncHoldBtnUi === 'function') syncHoldBtnUi(`run-task:${i}`);
+            if (liveInfo.canManualRun && typeof syncHoldBtnUi === 'function') syncHoldBtnUi(`run-task:${i}`);
           }
         }
       }
@@ -3543,8 +3597,8 @@
     const atPoint = inOff && !!(t.sys_lit || t.rec_lit);
     const allDone = t.display_state === 'done'
       || t.display_state === 'skipped'
-      || t.display_state === 'disabled'
-      || t.display_state === 'paused';
+      || t.display_state === 'disabled';
+    const isPaused = t.display_state === 'paused';
     const desc = !inOff
       ? '非官方执行窗'
       : t.display_state === 'done'
@@ -3553,20 +3607,21 @@
           ? '今日已跳过'
           : t.display_state === 'disabled'
             ? '全部停用'
-            : t.display_state === 'paused'
+            : isPaused
               ? '任务已暂停'
               : (t.rec_lit && !t.sys_lit)
                 ? '回收窗已点亮'
                 : t.sys_lit
                   ? '执行窗已点亮'
-                  : '未到时间窗';
-    const showLive = atPoint && !allDone;
+                  : '未到自动窗';
+    const showLive = atPoint && !allDone && !isPaused;
+    const canManualRun = inOff && !allDone;
     const dotCls = `task-pulse-dot${showLive ? ((t.rec_lit && !t.sys_lit) ? ' is-rec' : '') : ' idle'}`;
-    return { desc, showLive, dotCls };
+    return { desc, showLive, canManualRun, dotCls };
   }
 
-  function buildTaskLiveActionsHtml(t, i, showLive) {
-    if (!showLive || t.key === 'token') return '';
+  function buildTaskLiveActionsHtml(t, i, canManualRun) {
+    if (!canManualRun || t.key === 'token') return '';
     const retryBtn = (t.failed?.length || 0) > 0
       ? `<button type="button" class="task-quick-btn warn" data-quick-retry="${i}">${icon('reset', 12)}重试 ${t.failed.length}</button>`
       : '';
@@ -3613,7 +3668,7 @@
           const liveAccHtml = liveInfo.showLive
             ? `${liveInfo.desc} · <b class="fade-trunc">${esc(nowAcc?.name || '—')}</b>`
             : liveInfo.desc;
-          const liveActHtml = buildTaskLiveActionsHtml(t, i, liveInfo.showLive);
+          const liveActHtml = buildTaskLiveActionsHtml(t, i, liveInfo.canManualRun);
           const { segs, metaTags } = buildTaskSegsAndMeta(t);
           return `
             <div class="task-row-unit stagger" data-task-unit="${i}" style="--i:${i + 2}">
@@ -3698,7 +3753,7 @@
       const modelCdChip = mcCnt > 0 && a.s !== 1 && a.s !== 8
         ? `<button type="button" class="pill s2" data-acc-detail="${a.i}" title="${mcCnt} 个模型限流中，点击查看恢复时间">限流 ${mcCnt}</button>`
         : '';
-      const showLowForceBtn = lowQ && !a.disabled && !a.importCooldown && a.s !== 1 && a.s !== 8 && a.s !== 9;
+      const showLowForceBtn = lowQ && !a.disabled && !a.importCooldown && a.s !== 1 && a.s !== 2 && a.s !== 6 && a.s !== 8 && a.s !== 9 && !a.hardCooldown && !(a.cooldownRemainingSec > 0);
       const forceBtnHtml = showLowForceBtn
         ? `<button type="button" class="btn btn-sm${a.forceEnabled ? '' : ' btn-primary'}" data-action="force-enable-account" data-acc-id="${a.i}" data-enable="${a.forceEnabled ? '0' : '1'}">${a.forceEnabled ? '关闭' : '启用'}</button>`
         : '';
@@ -3876,6 +3931,7 @@
             <div class="model-mark" style="color:${safeColor(m.color)}">${esc((m.name || m.id || 'M')[0])}</div>
             <div style="min-width:0"><h3 class="fade-trunc" style="font-size:16px;font-weight:600">${esc(m.name)}</h3></div>
           </div>
+          ${m.disabled ? pill('已禁用', 's4') : ''}
         </div>
         <div class="model-specs">
           <div class="spec-box"><span>上下文</span><b>${esc(m.ctx && m.ctx !== '0' ? m.ctx : '—')}</b></div>
@@ -4252,9 +4308,9 @@
   function renderLogs(listOnly = false, silent = false, animKind = '') {
     lastLogSig = computeLogSig();
     const shown = LOGS.map((e, idx) => ({ e, idx })).filter(({ e }) => {
-      // 置顶日志独立于分类之外，不归属正常/告警/异常任意子筛选
+      // 置顶日志独立于分类之外，不归属正常/告警/异常任意子筛选；非置顶 s0/s3/s4/s5 均属 INFO（正常）
       if (state.logFilter !== 'all' && e.pinned) return false;
-      if (state.logFilter === 'ok' && e.tone !== 's0') return false;
+      if (state.logFilter === 'ok' && (e.tone === 's1' || e.tone === 's2')) return false;
       if (state.logFilter === 'warn' && e.tone !== 's2') return false;
       if (state.logFilter === 'err' && e.tone !== 's1') return false;
       return true;
@@ -5954,7 +6010,7 @@
     const low = t.toLowerCase();
     if (low === 'feat' || low === 'feature' || low === 'add' || t === '新增') return { cls: 'new', label: '新增' };
     if (low === 'perf' || low === 'opt' || low === 'optimize' || t === '优化') return { cls: 'opt', label: '优化' };
-    if (low === 'fix' || low === 'bug' || low === 'bugfix' || t.includes('BUG')) return { cls: 'bug', label: 'BUG 修复' };
+    if (low === 'fix' || low === 'bug' || low === 'bugfix' || t.includes('BUG') || t.includes('修复')) return { cls: 'bug', label: t === 'fix' || t === 'bug' || t === 'bugfix' ? 'BUG 修复' : t };
     return { cls: 'opt', label: t || '更新' };
   }
 
@@ -6508,7 +6564,7 @@
     const nodeIdx = ALL_NODES.findIndex(([nm, , , nid]) => (a.nodeId && nid === a.nodeId) || nm === a.node);
     const hm = buildAccountHeatmapHtml(a, false);
     const lowQ = isAccLowQuota(a);
-    const showForceBtn = lowQ && !a.disabled && !a.importCooldown && a.s !== 1 && a.s !== 8 && a.s !== 9;
+    const showForceBtn = lowQ && !a.disabled && !a.importCooldown && a.s !== 1 && a.s !== 2 && a.s !== 6 && a.s !== 8 && a.s !== 9 && !a.hardCooldown && !(a.cooldownRemainingSec > 0);
     const curRng = state.accDrawerRange === '30D' ? '30D' : '7D';
     const trend = buildAccountCreditTrend(a, curRng);
     const cdState = formatCooldownState(a);
@@ -6517,7 +6573,7 @@
         <div class="d-stat"><span>剩余积分</span><b class="${lowQ ? 'amber' : ''}">${fmtAccCredit(a)}</b></div>
         <div class="d-stat"><span>今日奖励</span><b class="green">${a.bonus ? '+' + a.bonus : '—'}</b></div>
         <div class="d-stat"><span>出口延迟</span><b style="color:${a.nodeId ? latencyColor(a.ping) : 'var(--muted)'}">${a.nodeId ? (a.ping === null ? '超时' : a.ping + 'ms') : '—'}</b></div>
-        <div class="d-stat"><span>24h 成功率</span><b>${succRate}</b></div>
+        <div class="d-stat"><span>累计成功率</span><b>${succRate}</b></div>
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>24 小时请求成功方块进度条</span><span class="mono muted" style="font-weight:500">${a.ok} 成功 · ${a.bad} 失败</span></div>
@@ -6575,9 +6631,9 @@
   function renderAccAddStageContent() {
     const tab = state.accAddTab || 'oauth';
     const freeNodes = ALL_NODES.filter(([_n, p, _u, id]) => p !== null && !state.accounts.some(a => a.nodeId === id));
-    const nodePool = (freeNodes.length ? freeNodes : ALL_NODES).slice(0, 24);
-    if (!state.oauthNodeId && nodePool.length) {
-      state.oauthNodeId = nodePool[0][3] || '';
+    const nodePool = freeNodes.slice(0, 24);
+    if (!nodePool.some(([_n, _p, _u, id]) => id === state.oauthNodeId)) {
+      state.oauthNodeId = nodePool.length ? (nodePool[0][3] || '') : '';
     }
     const nodeChips = nodePool.map(([n, p, _u, id]) => {
       const active = state.oauthNodeId === id;
@@ -6585,7 +6641,7 @@
         <span>${esc(n)}</span>
         <b class="mono" style="font-size:11px;flex:none;color:${latencyColor(p)}">${p === null ? '超时' : p + 'ms'}</b>
       </button>`;
-    }).join('') || '<div class="muted" style="grid-column:1/-1;font-size:12px">暂无可选节点，将使用默认出口</div>';
+    }).join('') || '<div class="muted" style="grid-column:1/-1;font-size:12px">暂无可用空闲节点，请先在「账号出口」刷新或释放空闲节点后再授权</div>';
     if (tab === 'oauth') {
       const isGlobal = state.oauthRealm === 'global';
       return `<div class="d-card" style="display:grid;gap:14px">
@@ -6703,7 +6759,7 @@
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>可选空闲节点（按延迟升序）</span><span class="count-chip">${candidates.length} 可用</span></div>
-        ${a.nodeId ? `<button type="button" class="d-option" data-action="unbind-account-node" data-acc-id="${idx}"><span style="display:flex;align-items:center;gap:9px">${icon('close', 14)}<b>解除绑定（切回默认出口）</b></span><span class="muted" style="font-size:12px">解绑</span></button>` : ''}
+        ${a.nodeId ? `<button type="button" class="d-option" data-action="unbind-account-node" data-acc-id="${idx}"><span style="display:flex;align-items:center;gap:9px">${icon('close', 14)}<b>解除绑定（进入未绑定冷却）</b></span><span class="muted" style="font-size:12px">解绑</span></button>` : ''}
         ${candidates.map((n, k) => `
           <button type="button" class="d-option" data-apply-node="${idx}:${n.j}">
             <span style="display:flex;align-items:center;gap:9px">${icon('node', 15)}<span><b>${esc(n.name)}</b>${k === 0 ? ' <span class="vtag feat">推荐最低延迟</span>' : ''}</span></span>
@@ -6851,7 +6907,7 @@
       replace,
       foot: t.key === 'token' ? '' : (() => {
         const liveStrip = getTaskLiveStripState(t);
-        if (!liveStrip.showLive) return '';
+        if (!liveStrip.canManualRun) return '';
         return `
         ${t.failed?.length ? `<button class="btn btn-sm" data-retry-task="${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}>仅重试失败 (${t.failed.length})</button>` : ''}
         <button type="button" class="hold-btn hold-btn-sm" data-hold-action="run-task:${i}"${t.in_off_window ? '' : ` disabled title="${esc(offTitle)}"`}><svg class="hold-ring" viewBox="0 0 18 18"><circle class="bg" cx="9" cy="9" r="6.5"/><circle class="fg" cx="9" cy="9" r="6.5"/></svg><span>长按执行</span></button>
@@ -6870,7 +6926,7 @@
     openTaskDrawer(taskIdx, focusAccIdx, null, replace);
   }
 
-  function openModelDrawer(id, realm = null) {
+  function openModelDrawer(id, realm = null, replace = false) {
     const m = MODELS.find(x => x.id === id && (!realm || String(x.realm || 'CN').toUpperCase() === String(realm).toUpperCase()))
       || MODELS.find(x => x.id === id);
     if (!m) return;
@@ -6928,17 +6984,32 @@
       </div>
     `, {
       avatar: esc((m.name || 'M')[0]),
-      pill: pill(m.realm, 's5')
+      pill: m.disabled ? pill('已禁用', 's4') : pill(m.realm, 's5'),
+      replace,
+      foot: `<div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px">
+        <span class="muted" style="font-size:12px">${m.disabled ? '当前模型已禁用，网关将拒绝路由请求' : '当前模型处于可用状态'}</span>
+        <button type="button" class="btn btn-sm${m.disabled ? ' btn-primary' : ' btn-danger'}" data-action="toggle-model-disabled" data-model-id="${esc(m.id)}" data-model-realm="${esc(m.realm || 'CN')}" data-disabled="${m.disabled ? '0' : '1'}">${m.disabled ? '启用模型' : '禁用模型'}</button>
+      </div>`
     });
   }
 
   function openUsageModelDrawer(id, range = null) {
     const useRange = range || state.usageRange || '24H';
-    const set = USAGE_SETS[useRange] || USAGE_SETS['24H'];
-    const m = (set.models || []).find(x => x.id === id)
-      || (USAGE_SETS['24H']?.models || []).find(x => x.id === id)
-      || { id, name: id, req: 0, tokens_raw: 0, points: 0, color: '#3fb97a', hourly_24h: [], hourly_6h: [] };
     const is6 = useRange === '6H';
+    const set = USAGE_SETS[useRange] || USAGE_SETS['24H'];
+    const exact = (set.models || []).find(x => x.id === id);
+    const ref24 = (USAGE_SETS['24H']?.models || []).find(x => x.id === id);
+    const m = exact || {
+      id,
+      name: ref24?.name || id,
+      req: 0,
+      tokens_raw: 0,
+      points: 0,
+      points_estimated: false,
+      color: ref24?.color || '#3fb97a',
+      hourly_24h: is6 ? [] : (Array.isArray(ref24?.hourly_24h) ? ref24.hourly_24h : []),
+      hourly_6h: Array(6).fill(0)
+    };
     const vals = is6
       ? (Array.isArray(m.hourly_6h) && m.hourly_6h.length ? m.hourly_6h : Array(6).fill(0))
       : (Array.isArray(m.hourly_24h) && m.hourly_24h.length ? m.hourly_24h : Array(24).fill(0));
@@ -7810,11 +7881,21 @@
       if (!box || !seg) { openUsageModelDrawer(mid, rng); return; }
       seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.usageMrange === uMRng.dataset.usageMrange));
       positionSegments(seg.parentElement);
-      const set = USAGE_SETS[rng] || USAGE_SETS['24H'];
-      const m = (set.models || []).find(x => x.id === mid)
-        || (USAGE_SETS['24H']?.models || []).find(x => x.id === mid)
-        || { id: mid, name: mid, req: 0, tokens_raw: 0, points: 0, color: '#3fb97a', hourly_24h: [], hourly_6h: [] };
       const is6 = rng === '6H';
+      const set = USAGE_SETS[rng] || USAGE_SETS['24H'];
+      const exact = (set.models || []).find(x => x.id === mid);
+      const ref24 = (USAGE_SETS['24H']?.models || []).find(x => x.id === mid);
+      const m = exact || {
+        id: mid,
+        name: ref24?.name || mid,
+        req: 0,
+        tokens_raw: 0,
+        points: 0,
+        points_estimated: false,
+        color: ref24?.color || '#3fb97a',
+        hourly_24h: is6 ? [] : (Array.isArray(ref24?.hourly_24h) ? ref24.hourly_24h : []),
+        hourly_6h: Array(6).fill(0)
+      };
       const vals = is6
         ? (Array.isArray(m.hourly_6h) && m.hourly_6h.length ? m.hourly_6h : Array(6).fill(0))
         : (Array.isArray(m.hourly_24h) && m.hourly_24h.length ? m.hourly_24h : Array(24).fill(0));
@@ -8037,6 +8118,14 @@
       window.WB_BRIDGE.trustPlugin(pid, { enable: true, expectedRevision: state.pluginsRevision })
         .then(res => { applyPluginsSnapshot(res); sonner('已信任并启用插件'); })
         .catch(err => {
+          if (err?.data?.latest?.plugins) {
+            applyPluginsSnapshot(err.data.latest);
+          } else {
+            if (err?.data?.revision != null) state.pluginsRevision = Number(err.data.revision);
+            if (err?.status === 409 || err?.status >= 500) {
+              window.WB_BRIDGE.getPlugins().then(applyPluginsSnapshot).catch(() => {});
+            }
+          }
           if (pTrust.isConnected) {
             delete pTrust.dataset.busy;
             pTrust.disabled = false;
@@ -8060,6 +8149,14 @@
       window.WB_BRIDGE.updatePlugin(pid, { enabled: nextEnabled }, state.pluginsRevision)
         .then(res => { applyPluginsSnapshot(res); sonner(prevEnabled ? '已停用插件' : '已启用插件'); })
         .catch(err => {
+          if (err?.data?.latest?.plugins) {
+            applyPluginsSnapshot(err.data.latest);
+          } else {
+            if (err?.data?.revision != null) state.pluginsRevision = Number(err.data.revision);
+            if (err?.status === 409 || err?.status >= 500) {
+              window.WB_BRIDGE.getPlugins().then(applyPluginsSnapshot).catch(() => {});
+            }
+          }
           if (pTog.isConnected) {
             pTog.setAttribute('aria-checked', String(prevEnabled));
             pTog.classList.remove('is-pending');
@@ -8322,12 +8419,31 @@
       }
       else if (act === 'refresh-points') {
         sonarPing(e.clientX, e.clientY);
+        state.creditHistory['30D'] = [];
         if (window.WB_BRIDGE?.isLive) {
           window.WB_BRIDGE.refreshSnapshot().then(() => hydrateFromRust({ rerender: false })).then(() => {
             if (state.page === 'pie') renderPoints(false);
           }).catch(() => {});
         }
         morphActionBtn(actEl, '已刷新积分构成');
+      }
+      else if (act === 'toggle-model-disabled') {
+        const mid = actEl.dataset.modelId;
+        const realm = actEl.dataset.modelRealm || 'CN';
+        const nextDis = actEl.dataset.disabled === '1';
+        if (!mid || !window.WB_BRIDGE?.isLive) return;
+        actEl.disabled = true;
+        window.WB_BRIDGE.updateModelPolicy({ id: mid, realm, disabled: nextDis })
+          .then(() => hydrateFromRust({ rerender: false }))
+          .then(() => {
+            if (state.page === 'box') renderModels(true, true);
+            if ($('drawer')?.open) openModelDrawer(mid, realm, true);
+            sonner(nextDis ? `已禁用模型「${mid}」` : `已启用模型「${mid}」`);
+          })
+          .catch(err => {
+            actEl.disabled = false;
+            sonner(err.message || '更新模型策略失败', 'error');
+          });
       }
       else if (act === 'refresh-exit' || act === 'refresh-usage' || act === 'refresh-logs') {
         sonarPing(e.clientX, e.clientY);
@@ -8421,6 +8537,7 @@
         const uid = state.nodeBindTargetUid || '';
         const acc = state.accounts.find(x => x.uid === uid);
         if (!nid || !acc || !window.WB_BRIDGE?.isLive) return;
+        const prevOwner = state.accounts.find(x => x.nodeId === nid && x.uid !== uid);
         window.WB_BRIDGE.bindAccount(uid, nid, true, acc.revision).then(() => {
           burstSparks(e.clientX, e.clientY);
           state.nodeBindTargetUid = '';
@@ -8428,7 +8545,9 @@
             const nextIdx = ALL_NODES.findIndex(x => x[3] === nid);
             if ($('drawer').open && nextIdx >= 0) openNodeDrawer(nextIdx, true);
           });
-          sonner(`已绑定账号「${acc.name}」`);
+          sonner(prevOwner
+            ? `已绑定账号「${acc.name}」（原账号「${prevOwner.name}」已释放为未绑定）`
+            : `已绑定账号「${acc.name}」`);
         }).catch(err => sonner(err.message || '节点绑定失败', 'error'));
       }
       else if (act === 'unbind-node-acc') {
@@ -8861,7 +8980,7 @@
         const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = `workbuddy-console-${new Date().toISOString().slice(0, 10)}.log`;
+        a.download = `workbuddy-console-${new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)}.log`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 1500);
         burstSparks(e.clientX, e.clientY);
@@ -9302,6 +9421,7 @@
     const disp = $(id + '-disp');
     const rng = $(id + '-rng');
     if (!tile || !disp) return;
+    if (String(rawVal ?? '').trim() === '') return;
     const noInf = tile.dataset.noInf === '1';
     const num = Number(rawVal);
     const minVal = Number(tile.dataset.min || 1);
@@ -9971,6 +10091,15 @@
         USAGE_SETS['24H'] = ov.usage['24H'];
         USAGE_SETS['6H'] = ov.usage['6H'];
       }
+      if (ov.request_stats_24h && typeof ov.request_stats_24h === 'object') {
+        state.requestStats24h = ov.request_stats_24h;
+      } else if (ov.requests_24h != null) {
+        state.requestStats24h = {
+          req: Number(ov.requests_24h || 0),
+          ok: Number(ov.success_24h || 0),
+          fail: Math.max(0, Number(ov.requests_24h || 0) - Number(ov.success_24h || 0))
+        };
+      }
       if (Array.isArray(ov.accounts)) {
         PACKAGES.length = 0;
         state.accounts = ov.accounts.map((a, idx) => {
@@ -9998,6 +10127,7 @@
             cooldownUntil: a.cooldown_until || null,
             cooldownUntilCst: a.cooldown_until_cst || '',
             cooldownRemainingSec: Number(a.cooldown_remaining_sec || 0),
+            hardCooldown: !!a.hard_cooldown,
             modelCooldowns: Array.isArray(a.model_cooldowns) ? a.model_cooldowns : []
           };
         });
@@ -10071,6 +10201,8 @@
             ctx: m.ctx || '—', out: m.out || '—', ttft: m.ttft || 0, color: m.color || '#6b9bd2',
             trend: Array.isArray(m.trend) && m.trend.length ? m.trend : [m.ttft || 0],
             synced: m.synced || '', request_count: Number(m.request_count || 0),
+            disabled: !!m.disabled,
+            context_length_override: m.context_length_override || null,
             hourly_ttft_24h: Array.isArray(m.hourly_ttft_24h) ? m.hourly_ttft_24h : [],
             thinking_supported: m.thinking_supported,
             thinking_can_disable: !!m.thinking_can_disable,
@@ -10209,9 +10341,11 @@
         setTxtDiff('ov-req-num', fmt(ov24.req), ov24.req);
         const reqSparkEl = $('ov-req-spark');
         if (reqSparkEl) {
-          const reqVals = Array.isArray(USAGE_SETS['24H']?.trend) && USAGE_SETS['24H'].trend.length >= 2
-            ? USAGE_SETS['24H'].trend.slice(-24)
-            : [ov24.req || 0];
+          const reqVals = ov24.trend.length >= 2
+            ? ov24.trend.slice(-24)
+            : (Array.isArray(USAGE_SETS['24H']?.trend) && USAGE_SETS['24H'].trend.length >= 2
+              ? USAGE_SETS['24H'].trend.slice(-24)
+              : [ov24.req || 0]);
           const nextReqSig = reqVals.join(',');
           if (reqSparkEl.dataset.sig !== nextReqSig) {
             reqSparkEl.dataset.sig = nextReqSig;
@@ -10221,9 +10355,11 @@
         setTxtDiff('ov-rate-num', ov24.rate.toFixed(1), ov24.rate.toFixed(1));
         const rateSparkEl = $('ov-rate-spark');
         if (rateSparkEl) {
-          const rateVals = Array.isArray(USAGE_SETS['24H']?.rate_trend) && USAGE_SETS['24H'].rate_trend.length >= 2
-            ? USAGE_SETS['24H'].rate_trend.slice(-24)
-            : [ov24.rate || 0];
+          const rateVals = ov24.rate_trend.length >= 2
+            ? ov24.rate_trend.slice(-24)
+            : (Array.isArray(USAGE_SETS['24H']?.rate_trend) && USAGE_SETS['24H'].rate_trend.length >= 2
+              ? USAGE_SETS['24H'].rate_trend.slice(-24)
+              : [ov24.rate || 0]);
           const rateColor = ov24.rate >= 95 ? '#3fb97a' : ov24.rate >= 80 ? '#d99b38' : '#d65a62';
           const nextRateSig = `${rateVals.join(',')}:${rateColor}`;
           if (rateSparkEl.dataset.sig !== nextRateSig) {
@@ -10300,7 +10436,7 @@
         if (computeLogSig() !== lastLogSig) {
           renderLogs(true, true);
         }
-      } else if (state.page === 'settings' && !isTyping && !state.settingsDirty && (snap.settings || snap.pairing)) {
+      } else if (state.page === 'settings' && !isTyping && !state.settingsDirty && !state.settings.endpointEditing && !state.settings.tlsConfirm && (snap.settings || snap.pairing)) {
         const nextSetSig = JSON.stringify({
           s: state.settingsBaseline,
           spki: state.settings.spki,

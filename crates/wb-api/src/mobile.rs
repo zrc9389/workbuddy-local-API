@@ -904,12 +904,16 @@ async fn mobile_tasks_pause(
     let now = Utc::now();
     let paused = {
         let mut rt = state.runtime.write();
+        let was_paused = rt.data.tasks_paused;
         let next = body
             .and_then(|b| b.0.paused)
-            .unwrap_or(!rt.data.tasks_paused);
+            .unwrap_or(!was_paused);
         rt.data.tasks_paused = next;
         rt.data.settings.daily_tasks = !next;
         rt.data.settings.revision = rt.data.settings.revision.saturating_add(1);
+        if was_paused && !next {
+            rt.reschedule_missed_on_resume(now);
+        }
         rt.evaluate_task_windows(now);
         rt.upsert_daily_task_pinned_log(now);
         next
@@ -1188,6 +1192,11 @@ async fn mobile_revoke_device(
     }
     let _ = state.mobile_revoke_tx.send(id.clone());
     let _ = state.persist_devices();
+    {
+        let mut rt = state.runtime.write();
+        rt.data.pairing_config.revision = rt.data.pairing_config.revision.saturating_add(1);
+    }
+    let _ = state.persist_runtime();
     Ok(Json(json!({ "ok": true, "revoked": id })))
 }
 
@@ -1201,6 +1210,12 @@ async fn mobile_revoke_all_devices(
         let _ = state.mobile_revoke_tx.send(id.clone());
     }
     let _ = state.persist_devices();
+    if !ids.is_empty() {
+        let mut rt = state.runtime.write();
+        rt.data.pairing_config.revision = rt.data.pairing_config.revision.saturating_add(1);
+        drop(rt);
+        let _ = state.persist_runtime();
+    }
     Ok(Json(json!({ "ok": true, "revoked_count": ids.len() })))
 }
 

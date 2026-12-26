@@ -698,8 +698,8 @@ svg.fx-svg-redraw {
 .rt-acc-dot.s3 { background: var(--exec); }
 .rt-acc-dot.s4 { background: var(--muted); }
 .rt-acc-dot.s5 { background: var(--sky); }
-.rt-acc-dot.s6 { background: #e06c75; }
-.rt-acc-dot.s7 { background: var(--sky); }
+.rt-acc-dot.s6 { background: var(--warn); }
+.rt-acc-dot.s7 { background: #e06c75; }
 .rt-acc-dot.s8 { background: var(--err); }
 .rt-acc-copy { min-width: 0; flex: 1; overflow: hidden; }
 .rt-acc-copy b { display: block; font: 500 12px var(--mono); line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

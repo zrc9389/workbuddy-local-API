@@ -371,6 +371,13 @@
     async refreshModels() {
       return api('/panel/api/models/refresh', { method: 'POST', body: {}, timeoutMs: 45000 });
     },
+    async updateModelPolicy({ id, realm, disabled, contextLength }) {
+      const body = { id };
+      if (realm != null) body.realm = realm;
+      if (typeof disabled === 'boolean') body.disabled = disabled;
+      if (contextLength != null) body.context_length = Number(contextLength);
+      return api('/panel/api/model_policy', { method: 'POST', body });
+    },
     async saveSettings(patch) {
       const res = await api('/panel/api/settings', {
         method: 'PATCH',

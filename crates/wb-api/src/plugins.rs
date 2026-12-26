@@ -147,14 +147,19 @@ fn find_exclusive_conflict(
         return None;
     }
     for other in scanned {
-        if other.id == target_id {
+        if other.id == target_id || other.error.is_some() {
             continue;
         }
         let other_group = other.exclusive_group.as_deref().map(str::trim).unwrap_or("");
         if other_group != group {
             continue;
         }
-        if records.get(&other.id).is_some_and(|r| r.enabled) {
+        let Some(cur_sha) = other.sha256.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if records.get(&other.id).is_some_and(|r| {
+            r.enabled && r.trusted_sha256.as_deref() == Some(cur_sha)
+        }) {
             return Some((other.id.clone(), other.name.clone()));
         }
     }
@@ -1738,16 +1743,21 @@ pub async fn trust_plugin(
     if enable {
         state.plugins.stop(&id);
         if let Err(e) = spawn_plugin_process(&state, &pkg, granted).await {
-            {
+            let rev = {
                 let mut rt = state.runtime.write();
                 if let Some(rec) = rt.data.plugin_records.get_mut(&id) {
                     rec.enabled = false;
                     rec.updated_at = Utc::now();
                     rt.data.plugins_revision += 1;
                 }
-            }
+                rt.data.plugins_revision
+            };
             let _ = state.persist_runtime();
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e, "revision": rev })),
+            )
+                .into_response();
         }
     } else {
         state.plugins.stop(&id);
@@ -1840,16 +1850,21 @@ pub async fn update_plugin(
     let _ = state.persist_runtime();
     if let (Some(pkg), Some(granted)) = (start_pkg, granted_opt) {
         if let Err(e) = spawn_plugin_process(&state, &pkg, granted).await {
-            {
+            let rev = {
                 let mut rt = state.runtime.write();
                 if let Some(rec) = rt.data.plugin_records.get_mut(&id) {
                     rec.enabled = false;
                     rec.updated_at = Utc::now();
                     rt.data.plugins_revision += 1;
                 }
-            }
+                rt.data.plugins_revision
+            };
             let _ = state.persist_runtime();
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e, "revision": rev })),
+            )
+                .into_response();
         }
     } else if req.enabled == Some(false) {
         state.plugins.stop(&id);

@@ -901,7 +901,12 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
         .collect();
     let available_accounts = accounts
         .iter()
-        .filter(|a| !a.disabled && (a.status == "healthy" || (a.force_enabled && a.status == "low_quota")))
+        .filter(|a| {
+            !a.disabled
+                && !a.hard_cooldown
+                && !a.cooldown_until.is_some_and(|u| now < u)
+                && (a.status == "healthy" || (a.force_enabled && a.status == "low_quota"))
+        })
         .count();
     let credits: f64 = accounts.iter().filter_map(|a| a.credits).sum();
     let credits_estimated = accounts
@@ -1377,13 +1382,23 @@ async fn force_enable_account(
             return conflict;
         }
         let acc = &rt.data.accounts[idx];
+        let now = Utc::now();
         if body.force_enabled {
             if acc.disabled
-                || matches!(acc.status.as_str(), "locked" | "banned" | "import_cooldown")
+                || matches!(
+                    acc.status.as_str(),
+                    "locked" | "banned" | "import_cooldown" | "cooldown" | "node_timeout"
+                )
             {
                 return json_err(
                     StatusCode::CONFLICT,
-                    "当前账号状态不允许强行启用，请先解除停用、补登或绑定出口节点",
+                    "当前账号状态不允许强行启用，请先解除停用、冷却、超时或绑定出口节点",
+                );
+            }
+            if acc.hard_cooldown || acc.cooldown_until.is_some_and(|u| now < u) {
+                return json_err(
+                    StatusCode::CONFLICT,
+                    "账号处于冷却保护期（含 402 余额耗尽硬冷却），到期前不允许强行启用",
                 );
             }
             let low_balance =
@@ -1620,7 +1635,12 @@ async fn bind_account(
                 if n.account_uid.as_deref() == Some(uid.as_str()) {
                     n.account_uid = None;
                     n.account_name = None;
-                    n.status = "idle".into();
+                    n.status = if n.latency_ms.is_some() {
+                        "idle"
+                    } else {
+                        "timeout"
+                    }
+                    .into();
                 }
             }
             let mut displaced_owner: Option<String> = None;
@@ -1698,7 +1718,12 @@ async fn bind_account(
                 if n.account_uid.as_deref() == Some(uid.as_str()) {
                     n.account_uid = None;
                     n.account_name = None;
-                    n.status = "idle".into();
+                    n.status = if n.latency_ms.is_some() {
+                        "idle"
+                    } else {
+                        "timeout"
+                    }
+                    .into();
                 }
             }
             let acc_name = rt.data.accounts[acc_idx].name.clone();
@@ -1716,7 +1741,7 @@ async fn bind_account(
                 format!("账号 {acc_name} 已解除出口节点绑定"),
                 "完成",
                 "s0",
-                "已释放独占节点占用并切回默认出口策略。",
+                "已释放独占节点占用；节点池非空时账号将进入未绑定冷却，直至重新绑定出口。",
                 vec![(
                     "账号".into(),
                     crate::gateway::observation_ref("acct_", Some(uid.as_str())),
@@ -1934,6 +1959,7 @@ pub(crate) async fn import_accounts_core(
             .as_deref()
         {
             Some("global") | Some("intl") | Some("international") => AccountRealm::Global,
+            Some("enterprise") => AccountRealm::Enterprise,
             _ => AccountRealm::CnPersonal,
         };
         let jwt_candidates = item
@@ -5677,17 +5703,19 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let account_count = rt.data.accounts.len();
     let sub_count = rt.data.subscriptions.len();
     let model_count = rt.data.models.len();
-    let changelog = build_changelog_json(&state.started_at.format("%Y-%m-%d").to_string());
+    let started_cst = crate::state::cst_now_dt(state.started_at);
+    let now_cst = crate::state::cst_now_dt(Utc::now());
+    let changelog = build_changelog_json(&started_cst.format("%Y-%m-%d").to_string());
     let platform = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
     let proxy_engine = format!("BuiltInRustProxyCore · {node_count} 节点");
-    let build_date = state.started_at.format("%Y.%m.%d").to_string();
+    let build_date = started_cst.format("%Y.%m.%d").to_string();
     Json(json!({
         "version": "V4.0.0-beta.5",
         "build": format!("Build {build_date}"),
         "build_date": build_date,
         "commit": if state.binary_sha256.len() >= 12 { &state.binary_sha256[..12] } else { "local" },
-        "built_at": state.started_at.format("%Y-%m-%d").to_string(),
-        "last_checked": Utc::now().format("%m-%d %H:%M").to_string(),
+        "built_at": started_cst.format("%Y-%m-%d").to_string(),
+        "last_checked": now_cst.format("%m-%d %H:%M").to_string(),
         "sha256": state.binary_sha256,
         "binary_sha256": state.binary_sha256,
         "platform": platform,
@@ -6813,6 +6841,61 @@ mod security_boundary_tests {
             assert_eq!(cn_uids, vec!["u_fast", "u_slow", "u_unprobed", "u_low_forced"]);
             assert_eq!(gl_uids, vec!["u_gl"]);
         }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_preserves_enterprise_realm_and_available_excludes_hard_cooldown() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-r19-contract-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        let res = import_accounts_core(
+            &state,
+            vec![ImportAccountItem {
+                uid: "ent-user-01".into(),
+                name: Some("Ent01".into()),
+                phone: None,
+                mobile: None,
+                email: None,
+                username: None,
+                nickname: None,
+                realm: Some("enterprise".into()),
+                access_token: Some("tok-ent".into()),
+                refresh_token: None,
+                domain: Some("ent.example.com".into()),
+                enterprise_id: Some("ent-1".into()),
+                credits: Some(500.0),
+                restore_deleted: None,
+            }],
+        )
+        .await;
+        assert_eq!(res["imported"].as_array().map(|a| a.len()), Some(1));
+        {
+            let mut rt = state.runtime.write();
+            let acc = rt
+                .data
+                .accounts
+                .iter_mut()
+                .find(|a| a.uid == "ent-user-01")
+                .unwrap();
+            assert_eq!(acc.realm, AccountRealm::Enterprise);
+            // Simulate 402 hard cooldown while force_enabled=true -> must NOT count as available
+            acc.status = "low_quota".into();
+            acc.force_enabled = true;
+            acc.hard_cooldown = true;
+            acc.cooldown_until = Some(Utc::now() + chrono::Duration::hours(4));
+        }
+        let ov = build_overview_json(&state);
+        assert_eq!(ov["available_accounts"].as_u64(), Some(0));
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
