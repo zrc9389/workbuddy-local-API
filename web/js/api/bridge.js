@@ -1,5 +1,5 @@
 /**
- * WorkBuddy V4.0.0-beta.5 — 控制台 HTTP/SSE API 桥接层（CSRF + 乐观锁修订号管理）。
+ * WorkBuddy V4.0.0 — 控制台 HTTP/SSE API 桥接层（CSRF + 乐观锁修订号管理）。
  */
 (() => {
   'use strict';

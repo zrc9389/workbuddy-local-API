@@ -2654,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "wb-api"
-version = "4.0.0-beta.5"
+version = "4.0.0"
 dependencies = [
  "axum",
  "base64",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "wb-app"
-version = "4.0.0-beta.5"
+version = "4.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -2716,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "wb-domain"
-version = "4.0.0-beta.5"
+version = "4.0.0"
 dependencies = [
  "chrono",
  "rand 0.9.5",
@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "wb-egress"
-version = "4.0.0-beta.5"
+version = "4.0.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "wb-engine"
-version = "4.0.0-beta.5"
+version = "4.0.0"
 dependencies = [
  "chrono",
  "rand 0.9.5",
@@ -2756,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "wb-proxy-core"
-version = "4.0.0-beta.5"
+version = "4.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "wb-storage"
-version = "4.0.0-beta.5"
+version = "4.0.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2806,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "wb-upstream"
-version = "4.0.0-beta.5"
+version = "4.0.0"
 dependencies = [
  "aho-corasick",
  "async-trait",

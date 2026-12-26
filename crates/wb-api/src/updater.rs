@@ -927,6 +927,12 @@ async fn http_download_to_file(
                     hasher.update(&buf[..n]);
                 }
             }
+            if written == 0 {
+                return Err(UpdateError::new(
+                    "download_failed",
+                    "empty update binary",
+                ));
+            }
             file.sync_all()
                 .map_err(|_| UpdateError::new("disk_error", "flush update file failed"))?;
             let sum: String = hasher
@@ -1292,6 +1298,122 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&exe).unwrap(), payload);
         assert_eq!(fs::read(dir.join("wb-app.bak")).unwrap(), b"old-4.0.0");
+
+        let _ = srv.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn beta_to_stable_v4_0_0_upgrade_is_accepted_and_non_destructive() {
+        use tokio::net::TcpListener;
+
+        let payload = b"ELF-mock-workbuddy-4.0.0-stable-binary";
+        let payload_sha: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let asset_name = format!(
+            "wb-app-{}-{}{}",
+            canonical_os(),
+            canonical_arch(),
+            if canonical_os() == "windows" {
+                ".exe"
+            } else {
+                ""
+            }
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let dl_url = format!("{origin}/download/{asset_name}");
+        let sum_url = format!("{origin}/download/SHA256SUMS.txt");
+        let sum_body = format!("{payload_sha}  {asset_name}\n");
+        let rel_json = serde_json::json!({
+            "tag_name": "V4.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": dl_url,
+                    "size": payload.len()
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": sum_url,
+                    "size": sum_body.len()
+                }
+            ]
+        })
+        .to_string();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /repos/") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        rel_json.len(),
+                        rel_json
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if req.starts_with("GET /download/SHA256SUMS.txt") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sum_body.len(),
+                        sum_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(payload).await;
+                }
+            }
+        });
+
+        let cfg = UpdateConfig {
+            github_owner: "zrc9389".into(),
+            github_repo: "workbuddy-local-API".into(),
+            channel: "stable".into(),
+        };
+        let chk = check_github_release(&cfg, "V4.0.0-beta.5", Some(&origin))
+            .await
+            .unwrap();
+        assert!(chk.has_update);
+        assert_eq!(chk.latest_version, "V4.0.0");
+        let art = chk.artifact.expect("verified artifact");
+        assert!(art.verified);
+        assert_eq!(art.sha256, payload_sha);
+
+        let dir = std::env::temp_dir().join(format!("wb-upd-stable-{}", uuid::Uuid::new_v4()));
+        let bin_dir = dir.join("bin");
+        let plugin_dir = dir.join("data/plugins/keep-me");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let exe = bin_dir.join("wb-app");
+        let db = dir.join("data/state.db");
+        let plug = plugin_dir.join("plugin.json");
+        fs::write(&exe, b"old-beta5").unwrap();
+        fs::write(&db, b"sqlite-sentinel").unwrap();
+        fs::write(&plug, b"{\"id\":\"keep-me\"}").unwrap();
+
+        download_and_install_artifact(&art, &exe, Some(&origin))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), payload);
+        assert_eq!(fs::read(bin_dir.join("wb-app.bak")).unwrap(), b"old-beta5");
+        assert_eq!(fs::read(&db).unwrap(), b"sqlite-sentinel");
+        assert_eq!(fs::read(&plug).unwrap(), b"{\"id\":\"keep-me\"}");
 
         let _ = srv.await;
         let _ = fs::remove_dir_all(&dir);

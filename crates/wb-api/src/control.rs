@@ -1,4 +1,4 @@
-//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.0-beta.5）。
+//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.0）。
 
 use std::{
     collections::HashMap,
@@ -485,7 +485,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
     let snap = state.sysmon.sample(Utc::now().timestamp());
     Json(json!({
         "ok": true,
-        "version": "V4.0.0-beta.5",
+        "version": "V4.0.0",
         "rss_bytes": snap.memory_rss_bytes,
         "disk_guard_ok": snap.disk_guard_ok,
         "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
@@ -5521,22 +5521,18 @@ async fn revoke_device(
 pub(crate) fn build_changelog_json(current_date: &str) -> Value {
     json!([
         {
-            "ver": "V4.0.0-beta.5",
+            "ver": "V4.0.0",
             "date": current_date,
-            "badge": "开发中",
-            "tone": "s5",
+            "badge": "正式版",
+            "tone": "s0",
             "items": [
-                ["修复", "r13 全量前后端一致性对齐与无抖动重构：「路由与自愈策略」改为 Grid 叠层 + 分段标签（0px 抖动，移除并发策略小字）；∞ 滑块改用独立哨兵值杜绝把后端大上限抹成 0；修复改密输错原密码触发 401 退登、出口抽屉误判未绑定账号与 GLOBAL 域、设置页 2s 轮询未刷新 DOM、导入丢失 domain/enterprise_id、移动端设置未递增 settings.revision、后台与网关令牌并发刷新竞态、402 硬冷却退化为 CoolSoft 及热路径磁盘检查重复扫描 /proc。"],
-                ["优化", "r12 「路由与自愈策略」卡片新增翻页（第 2 页为「并发策略」双卡对比：均衡优先 / 缓存优先，说明精简直观）；修复请求体上限/最大并发流/排队超时拉至 ∞ 未保存为后端 0（无限）的错位；将全局并发信号量排队提前到大请求落盘之前，避免排队请求堆积临时磁盘；修正排队超时提示说明。"],
-                ["优化", "r11 调整磁盘最低预留门禁为仅拦截超过 256 KB 的大请求落盘（小请求全程走内存不受影响）；新增「并发策略」紧凑分段切换（均衡优先默认 / 缓存优先）；取消登录页倒数第二格缓冲冷却；模型默认思考档位改为低饱和柔白标记；出口延迟采样补全日期并重做绑定关系选择面板；加固 max 兜底在仅支持 high 或 none 时的安全回退。"],
-                ["安全加固", "全面封堵安全隐患：SPAKE2 配对窗口新增不可重置尝试上限防 PIN 爆破；插件宿主禁止 data/ 入口绕过指纹并隔离公网/动作响应 CSP 与 Content-Type 防同源 XSS；代理内核增加 DNS Rebinding / SSRF 解析后 IP 校验；Clash YAML 增加嵌套深度上限防栈溢出；移除失败日志中的系统提示词前缀并补齐诊断 Token 全量脱敏。"],
-                ["稳定与一致性", "修复首帧 SSE 错误绕过自愈与非流式状态码丢失、Anthropic 交错工具块撕裂、ChatSse 双缺续帧串扰、Spool 长流占配额与 Windows 句柄泄漏、VACUUM 期间概览锁序死锁、import_cooldown 泄漏路由池及手动/自动任务重入竞争；SQLite 与数据目录收紧为 0600/0700。"],
-                ["前端修复", "锁屏立即关闭顶层抽屉/CmdK 与 SSE 轮询；补齐服务端文本/颜色转义防 DOM 注入；修复低额/超时状态色降级、删号粒子竞态、插件原位刷新、嵌套 tiles 筛选、checkbox 布尔序列化与窄屏拓扑裁剪；升级资源版本至 beta.5-r10。"],
-                ["新增", "系统设置新增「兜底思考程度」滑块（auto/low/medium/high/xhigh/max，默认 max），支持热更新与持久化；同步校准 23 个 CN 模型静态白名单，并修复 only_reasoning 覆盖 canDisableThinking=true 导致无法关闭思考的问题。"],
-                ["新增", "模型查看元数据新增紧凑英文思考档位方块（含 off），同步完善腾讯上游拉取时的思考能力覆写与非思考模型清理；「持久化延迟」替换为按 24h 活跃小时加权的「平均延迟」。"],
-                ["新增", "补齐流式输出中途断流（mid_stream_err）告警与面板节流日志，区分上游错误帧与提前 EOF 便于排查 502 断流根因；扩展插件声明式表单支持 text/password/span-2 瓦片布局。"],
-                ["优化", "消除侧边栏收缩/展开时高亮底块的闪烁（rAF 逐帧贴合 + 图标居中）；完善侧栏逐图标微动效（概览四块依次抬起、模型查看正方体 360° 旋转、积分用量三柱依次抬起等）；补全 Cookie 自动登录时的垂直开合闸门展示动画。"],
-                ["BUG 修复", "修复积分用量主图 24H 坐标右端停在 13:00 及单模型抽屉硬编码 00:00–20:00 导致与滚动 24 小时数据错位的问题，统一首尾对齐当前 CST 小时。"]
+                ["核心架构", "单二进制极致轻量运行时：mimalloc v3 低延迟回收与阻塞线程堆清理、SQLite WAL 冷热键分离（冷态配置与 20s 热态监控独立落盘）、凭据写穿缓存与异步清理，常规常驻内存收敛至 8–12 MB。"],
+                ["性能与并发", "OpenAI 大请求零整包 DOM 流式快路径、并发信号量先于磁盘落盘排队、>256 KB 落盘磁盘预留保护；EgressGuard 空闲节点零等待直放并支持首跳排队超时自动切换。"],
+                ["网关与模型", "完整兼容 /v1/models、/v1/chat/completions、/v1/responses 与 /v1/messages；新增兜底思考程度滑块与合法档位方块、模型禁用策略开关；模型目录拉取改为按双域选低延迟健康已绑账号，首号成功即停。"],
+                ["代理内核", "内置纯 Rust 多协议单出口代理内核（VLESS/REALITY、Hysteria2 含 pinSHA256 严格证书钉扎与 mport 竞速、Trojan、SS/SS2022、VMess、SOCKS5、HTTP）；订阅周期刷新联动全量节点测速并保留超时历史轨迹。"],
+                ["安全与插件", "加固 SPAKE2 防 PIN 爆破、插件整包指纹与 CSP/Content-Type 隔离、DNS Rebinding/SSRF 校验、登录可信代理限流、数据目录 0600/0700 权限与全链路日志脱敏；内置 dev-monitor 与 gdrive-backup 官方轻量插件。"],
+                ["控制台修复", "补全 Cookie 自动登录闸门动画、侧栏折叠无闪烁贴合与逐图标微动效、固定 8 槽实时路由舞台与原地粒子消散；全面对齐概览 24h 逻辑请求口径、账号状态色与 402 硬冷却保护、6H/24H 用量、置顶每日汇总、插件修订回读、CST 时区与移动端恢复重排。"],
+                ["更新保护", "加固自更新空包校验、启动路径缓存（防原地 exec 重启回旧版 .bak）与 systemd RestartForceExitStatus=75；升级仅原子替换单个 wb-app 二进制并轮转 .bak，绝不触碰 data/plugins/ 与用户数据。"]
             ]
         },
         {
@@ -5710,7 +5706,7 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let proxy_engine = format!("BuiltInRustProxyCore · {node_count} 节点");
     let build_date = started_cst.format("%Y.%m.%d").to_string();
     Json(json!({
-        "version": "V4.0.0-beta.5",
+        "version": "V4.0.0",
         "build": format!("Build {build_date}"),
         "build_date": build_date,
         "commit": if state.binary_sha256.len() >= 12 { &state.binary_sha256[..12] } else { "local" },
@@ -5771,7 +5767,7 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 async fn check_version_inner(state: Arc<AppState>) -> Response {
     use sha2::{Digest, Sha256};
     use wb_storage::Repository;
-    const CURRENT_VER: &str = "V4.0.0-beta.5";
+    const CURRENT_VER: &str = "V4.0.0";
 
     let disk_sha = tokio::task::spawn_blocking(|| {
         std::env::current_exe()
@@ -6216,7 +6212,7 @@ mod zip_tests {
         let cl = build_changelog_json("2026-12-20");
         let arr = cl.as_array().unwrap();
         assert_eq!(arr.len(), 14);
-        assert_eq!(arr[0]["ver"], "V4.0.0-beta.5");
+        assert_eq!(arr[0]["ver"], "V4.0.0");
         assert_eq!(arr[1]["ver"], "V4.0.0-beta.4");
         assert_eq!(arr[2]["ver"], "V4.0.0-beta.3");
         assert_eq!(arr[6]["ver"], "v3.2.1");
