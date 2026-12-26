@@ -446,7 +446,7 @@ pub async fn handle_anthropic_messages(
     handle_inference(state, req, GatewayProtocol::Anthropic).await
 }
 
-/// 标准 OpenAI/Claude 本地模型目录端点（零上游调用、仅回环免密，对齐 Go v3.2.2 `GET /v1/models`）。
+/// 标准 OpenAI/Claude 本地模型目录端点（零上游调用、免密只读，访问范围由 `--listen` 监听地址或前置反向代理控制，对齐 Go v3.2.2 `GET /v1/models`）。
 pub async fn handle_list_models(State(state): State<Arc<AppState>>) -> Response {
     let rt = state.runtime.read();
     let created = state.started_at.timestamp();
@@ -4520,7 +4520,7 @@ pub(crate) fn mutate_upstream_body_value(
     normalize_tool_choice(v);
     // 上游 role 白名单不含 developer（会返回 HTTP 400 code 11128），统一归一为 system
     normalize_upstream_messages(v);
-    // 工具调用配对三步自愈（受 settings.autoRepairContext 控制）
+    // 工具调用配对三步自愈（生产推理路径强制常驻开启，auto_repair_context 参数仅保留供单元测试覆写）
     if auto_repair_context {
         repair_tool_pairing(v);
     }

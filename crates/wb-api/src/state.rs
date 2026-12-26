@@ -1945,7 +1945,7 @@ pub struct ControlRuntime {
     pub active_streams: usize,
     pub routes: LiveRoutes,
     pub log_seq: u64,
-    /// 多协议代理内核（mihomo）为 vless/vmess/trojan/ss/hysteria2 节点映射的本地混合代理地址（`node_id -> http://127.0.0.1:<port>`）
+    /// 可选的节点本地代理覆写映射（`node_id -> 代理 URI`，主要用于测试或外部本地代理注入；生产默认由内置 `wb-proxy-core` 进程内直拨节点 URI）
     pub local_node_proxies: HashMap<String, String>,
     pub hot_dirty_flag: Option<Arc<AtomicBool>>,
 }
@@ -3122,7 +3122,7 @@ impl ControlRuntime {
             }
             let low_balance =
                 threshold > 0.0 && acc.credits_known && acc.credits.is_some_and(|c| c < threshold);
-            // 对齐原版 Go v3.2.2：节点池非空且账号未单独绑定出口节点时，置入无到期时间的 import_cooldown（蓝色「冷却」）
+            // 对齐原版 Go v3.2.2：节点池非空且账号未单独绑定出口节点时，置入无到期时间的 import_cooldown（前端账号表按 s5 蓝色「冷却」展示，后端 canonical_status_tone 归入 s2）
             if !acc.disabled && !matches!(acc.status.as_str(), "locked" | "banned") {
                 if has_nodes && direct_unbound.contains(&acc.uid) {
                     if acc.status != "import_cooldown" {

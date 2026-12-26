@@ -316,9 +316,13 @@ mod integration_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
 
-        // Verify official-window guard: outside 06:00-23:30 CST, activity returns 409 CONFLICT
-        let act_open = crate::state::task_official_window_open("activity", chrono::Utc::now());
-        if !act_open {
+        // activity 现为全天官方窗（00:00-24:00 CST）；验证 night 任务（23:00-08:00 CST）在窗外返回 409 CONFLICT
+        assert!(crate::state::task_official_window_open(
+            "activity",
+            chrono::Utc::now()
+        ));
+        let night_open = crate::state::task_official_window_open("night", chrono::Utc::now());
+        if !night_open {
             let blocked = app
                 .clone()
                 .oneshot(
@@ -328,7 +332,7 @@ mod integration_tests {
                         .header(header::COOKIE, &cookie)
                         .header("X-CSRF-Token", &csrf)
                         .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(json!({"task": "activity"}).to_string()))
+                        .body(Body::from(json!({"task": "night"}).to_string()))
                         .unwrap(),
                 )
                 .await

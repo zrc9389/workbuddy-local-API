@@ -4,9 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Reads and validates the first complete SSE data frame, including the JSON error envelope.
-/// The caller supplies an already bounded/timeout-limited read operation; this helper enforces
-/// the protocol-level first-frame checks and never treats an error JSON object as success.
+/// Validates a parsed first SSE data frame, rejecting invalid JSON or any non-empty/truthy JSON `error` envelope.
 pub fn precheck_first_frame(frame: &SseEvent) -> Result<(), SseError> {
     let value: Value =
         serde_json::from_str(&frame.data).map_err(|_| SseError::InvalidFirstFrame)?;
@@ -19,6 +17,7 @@ pub fn precheck_first_frame(frame: &SseEvent) -> Result<(), SseError> {
     Ok(())
 }
 
+/// Reads the first SSE frame within `timeout_after` via `read_first` and validates it with `precheck_first_frame`.
 pub async fn precheck_stream<F, Fut>(
     read_first: F,
     timeout_after: Duration,

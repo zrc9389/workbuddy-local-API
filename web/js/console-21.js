@@ -12,7 +12,7 @@
       const v = src ? new URL(src, location.href).searchParams.get('v') : '';
       if (v && v.trim()) return v.trim();
     } catch {}
-    return '4.0.0-beta.5-r17';
+    return '4.0.0-beta.5-r18';
   })();
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
@@ -1510,7 +1510,7 @@
   }
 
   /* ========================================================================
-     4. REAL-TIME SSE ROUTING TOPOLOGY (IDLE GATEWAY ONLY / LIVE EXPAND)
+     4. REAL-TIME SSE ROUTING TOPOLOGY (IDLE ALL-HIDDEN / LIVE FIXED-SLOT EXPAND)
      ======================================================================== */
   const MAX_RT_COL_ITEMS = 8;
   const MAX_RT_CACHE_ROWS = 4;
@@ -1789,7 +1789,7 @@
     };
   }
 
-  // 仅从实际正在执行或近 2 分钟内活跃的实时路由事件提取模型与账号（去重、最新在前、上限 8 项，无调用时清空）
+  // 仅从近 20 秒内真实活跃（live=true）的实时路由事件提取模型与账号（去重、最新在前、上限 8 项，无调用时清空）
   function syncRoutingEntitiesFromEvents(events, animate = false) {
     if (!Array.isArray(events)) return;
     const liveEvs = filterFreshLiveRoutingEvents(events, state.rtActiveCount);
@@ -2522,7 +2522,7 @@
 
     if (state.page !== 'overview' || state.ovTab !== 'core') return;
     syncRoutingIdleState();
-    // 与 state.rtCache 严格同口径（排除 attempt_fail），防止 3s 轮询覆盖闪烁
+    // 与 state.rtCache 严格同口径（排除 attempt_fail），防止 2s 轮询覆盖闪烁
     if (!isDispatch && !isAttemptFail) pushRoutingFeedRowAnimated(row);
 
     state.rtModelMeta.set(targetModel.id, targetModel);
@@ -7091,7 +7091,6 @@
           </div>
           <div class="nb-acc-grid">${tilesHtml}</div>
           <div class="nb-action-bar">
-            <span class="nb-action-hint" id="nb-action-hint">${selAcc ? (selMoving ? `将从「${esc(selAcc.node || '原节点')}」迁移至当前出口` : `已选「${esc(selAcc.name)}」`) : '点选上方账号后执行绑定'}</span>
             <button type="button" class="btn-primary btn-sm" id="nb-bind-btn" data-action="bind-node-to-acc" data-node-id="${esc(nodeId || '')}"${selAcc ? '' : ' disabled'}>${selMoving ? '切换绑定至此出口' : '绑定至当前出口'}</button>
           </div>
         </div>
@@ -8245,13 +8244,7 @@
         host.querySelectorAll('.nb-acc-tile').forEach(el => el.classList.toggle('is-selected', el.dataset.nbPick === uid));
       }
       const moving = nbPick.dataset.nbMoving === '1';
-      const hint = $('nb-action-hint');
       const btn = $('nb-bind-btn');
-      if (hint) {
-        hint.textContent = moving
-          ? `将从「${nbPick.dataset.nbFrom || '原节点'}」迁移至当前出口`
-          : `已选「${nbPick.dataset.nbName || ''}」`;
-      }
       if (btn) {
         btn.disabled = !uid;
         btn.textContent = moving ? '切换绑定至此出口' : '绑定至当前出口';
@@ -10013,7 +10006,7 @@
         applyRoutingSnapshot(ov.routing, state.page === 'overview' && state.ovTab === 'core');
       }
 
-      // Tasks (always synced every 3s for real-time lighting & rotation)
+      // Tasks (always synced every 2s for real-time lighting & rotation)
       if (Array.isArray(snap.maintenance?.tasks)) {
         const uidToIdx = new Map(state.accounts.map((a, idx) => [a.uid, idx]));
         TASKS.length = 0;

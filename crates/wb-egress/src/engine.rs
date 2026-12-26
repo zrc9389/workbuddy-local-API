@@ -104,7 +104,7 @@ impl InProcessEgress {
         Ok(())
     }
 
-    /// Replace the catalog. `force=false` rejects an existing ID with changed data.
+    /// Upsert nodes into the catalog while keeping untouched IDs. `force=false` rejects an existing ID with changed data.
     pub async fn upsert_nodes_force(&self, nodes: Vec<NodeSpec>, force: bool) -> Result<()> {
         let _update = self.0.update_lock.lock();
         let mut old = (**self.0.nodes.read()).clone();

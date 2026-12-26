@@ -1,8 +1,9 @@
-//! Real async HTTP/1.1 + TLS 1.2/1.3 WorkBuddy upstream client.
+//! Real async HTTP/1.1 & HTTP/2 + BoringSSL (with `tokio-rustls` fallback) WorkBuddy upstream client.
 //!
-//! Uses `tokio-rustls` with system CA roots, optional HTTP CONNECT / SOCKS5 proxy dialing,
-//! exact raw header-order serialization (`WireRequest`), chunked transfer decoding, and
-//! incremental SSE (`SseDecoder` -> `CanonicalEvent`) streaming.
+//! Uses `Chrome133TlsEngine` (Node v22.21.1 / Chrome 133 BoringSSL) with `tokio-rustls` fallback,
+//! Fail-Closed multi-protocol proxy dialing via `wb_proxy_core` (VLESS/REALITY, Hysteria2, Trojan,
+//! SS, VMess, SOCKS5, HTTP/HTTPS), exact raw header-order serialization (`WireRequest`), chunked
+//! transfer decoding, and incremental SSE (`SseDecoder` -> `CanonicalEvent`) streaming.
 
 use parking_lot::RwLock;
 use std::{collections::HashMap, fs::File, io::BufReader, pin::Pin, sync::Arc, time::Duration};
@@ -3987,7 +3988,7 @@ fn require_proxy_if_remote(url: &Url, proxy: Option<&str>) -> Result<(), LiveCli
         return Ok(());
     }
     Err(LiveClientError::Transport(
-        "upstream proxy required: direct VPS connection to remote upstream is strictly prohibited (bind a proxy node or enable mihomo)".into(),
+        "upstream proxy required: direct VPS connection to remote upstream is strictly prohibited (bind a proxy node)".into(),
     ))
 }
 

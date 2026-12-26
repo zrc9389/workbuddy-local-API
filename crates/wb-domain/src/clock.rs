@@ -68,7 +68,7 @@ pub fn next_cst_4am(now: DateTime<Utc>) -> DateTime<Utc> {
         cst_instant(today + Duration::days(1), 4)
     }
 }
-/// Night work from 23:00 through 07:59 belongs to the preceding CST calendar date.
+/// Night work from 23:00 through 07:59 shares the starting CST calendar date (00:00–07:59 maps to the preceding CST date).
 pub fn cst_night_session_key(now: DateTime<Utc>) -> NaiveDate {
     let local =
         now.with_timezone(&FixedOffset::east_opt(CST_OFFSET_SECONDS).expect("valid CST offset"));

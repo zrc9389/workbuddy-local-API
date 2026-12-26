@@ -52,7 +52,7 @@ impl StatsTracker {
         }
     }
 
-    /// Compute byte deltas since the previous snapshot and their average rate.
+    /// Compute elapsed duration and byte deltas since the previous snapshot (callers divide by elapsed duration for average rate).
     pub fn rate_since_last_snapshot(&self) -> (Duration, EgressStatsSnapshot) {
         let now = std::time::Instant::now();
         let current = self.snapshot();

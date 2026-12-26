@@ -46,7 +46,8 @@ use crate::{
     },
 };
 
-/// 实时路由活跃事件保留窗口（秒）：无活跃流且超过该时间未调用时视为空闲，拓扑区实时清空；缓存区保留最近记录。
+/// 实时路由活跃条数上限、缓存表行数上限与活跃保留窗口（秒）：
+/// 无活跃流且超过 `LIVE_ROUTE_TTL_SECS` 未调用时视为空闲，拓扑区实时清空；缓存区保留最近记录。
 const MAX_CACHED_LIVE_ROUTES: usize = 8;
 const MAX_ROUTING_CACHE_ROWS: usize = 6;
 const LIVE_ROUTE_TTL_SECS: i64 = 20;
@@ -210,7 +211,7 @@ pub fn build_main_router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn(meter_http_bytes_middleware))
 }
 
-/// 仅对真实推理网关入口计入进程网络速率，排除控制台轮询/SSE心跳/静态资源。
+/// 仅对真实推理网关入口及公网插件桥接路径（`/plugins/*`）计入进程网络速率，排除控制台轮询/SSE心跳/静态资源。
 fn should_meter_gateway_path(path: &str) -> bool {
     matches!(
         path,
@@ -238,7 +239,7 @@ mod meter_tests {
     }
 }
 
-/// 进程级 HTTP 字节计量中间件：按流式块精确累加本进程推理网关入站（RX）与出站（TX）字节，不缓冲 SSE/流式正文。
+/// 进程级 HTTP 字节计量中间件：按流式块精确累加本进程推理网关及 `/plugins/*` 公网桥接的入站（RX）与出站（TX）字节，不缓冲 SSE/流式正文。
 pub(crate) async fn meter_http_bytes_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -2890,7 +2891,7 @@ pub struct ProbeNodesSummary {
     pub revision: u64,
 }
 
-/// 刷新单个订阅节点清单（供手动刷新、24h 定时刷新与长按全量扫描复用）。
+/// 刷新单个订阅节点清单（供手动刷新、按 `settings.refresh_hours` 周期定时刷新与长按全量扫描复用）。
 pub async fn refresh_subscription_nodes(
     state: &Arc<AppState>,
     id: &str,
@@ -3141,7 +3142,7 @@ struct TestAllNodesReq {
     refresh_subs: bool,
 }
 
-/// 批量并发探测节点真实隧道延迟并写入 `node_history`（供长按全量扫描与 24h 定时刷新复用）。
+/// 批量并发探测节点真实隧道延迟并写入 `node_history`（供长按全量扫描与按 `settings.refresh_hours` 周期定时刷新复用）。
 pub async fn probe_nodes_batch(
     state: &Arc<AppState>,
     sub_filter: Option<&str>,
@@ -4140,6 +4141,95 @@ async fn update_model_policy(
     .into_response()
 }
 
+/// 为 `refresh_models` 按 CN / GLOBAL 双域筛选并排序候选账号：
+/// - 跳过停用、锁定、封禁、导入冷却、限流/硬冷却、节点超时及未强启的低额保护账号；
+/// - 节点池非空时，要求账号已绑定有效且未超时的节点（或配置了直连代理）且可解析出出口；
+/// - 域内优先选择健康且已测得最低延迟的账号，失败时再按序兜底，保证首号成功即停。
+fn select_model_refresh_candidates(
+    rt: &crate::state::ControlRuntime,
+    now: chrono::DateTime<Utc>,
+) -> (
+    Vec<(ManagedAccount, Option<String>)>,
+    Vec<(ManagedAccount, Option<String>)>,
+    Option<String>,
+) {
+    let ep = rt.data.settings.app.upstream_endpoint.clone();
+    let has_nodes = !rt.data.nodes.is_empty();
+    let node_map: HashMap<&str, &ManagedNode> =
+        rt.data.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let is_global_acc = |a: &ManagedAccount| {
+        let base = a.upstream_base(ep.as_deref()).to_ascii_lowercase();
+        if base.contains("workbuddy.ai") {
+            true
+        } else if base.contains("workbuddy.cn") {
+            false
+        } else {
+            a.realm == AccountRealm::Global
+        }
+    };
+
+    let mut cn: Vec<((u8, u8, u64, u32, String), ManagedAccount, Option<String>)> = Vec::new();
+    let mut gl: Vec<((u8, u8, u64, u32, String), ManagedAccount, Option<String>)> = Vec::new();
+
+    for acc in &rt.data.accounts {
+        if acc.disabled
+            || matches!(
+                acc.status.as_str(),
+                "locked" | "banned" | "import_cooldown" | "cooldown" | "node_timeout"
+            )
+            || acc.hard_cooldown
+            || acc.cooldown_until.is_some_and(|u| now < u)
+            || (acc.status == "low_quota" && !acc.force_enabled)
+        {
+            continue;
+        }
+        let bound_node = acc
+            .node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|nid| !nid.is_empty())
+            .and_then(|nid| node_map.get(nid).copied());
+        let has_direct_proxy = acc
+            .proxy_url
+            .as_deref()
+            .is_some_and(crate::state::ControlRuntime::is_usable_proxy_uri);
+        if let Some(node) = bound_node {
+            if node.status == "timeout" || (node.sampled_at.is_some() && node.latency_ms.is_none())
+            {
+                continue;
+            }
+        }
+        let eff_proxy = rt.resolve_account_proxy(acc);
+        if has_nodes && ((bound_node.is_none() && !has_direct_proxy) || eff_proxy.is_none()) {
+            continue;
+        }
+
+        let status_tier: u8 = if acc.status == "low_quota" { 1 } else { 0 };
+        let latency = bound_node.and_then(|n| n.latency_ms).or(acc.latency_ms);
+        let latency_tier: u8 = if latency.is_some() { 0 } else { 1 };
+        let sort_key = (
+            status_tier,
+            latency_tier,
+            latency.unwrap_or(u64::MAX),
+            acc.consecutive_fails,
+            acc.uid.clone(),
+        );
+        if is_global_acc(acc) {
+            gl.push((sort_key, acc.clone(), eff_proxy));
+        } else {
+            cn.push((sort_key, acc.clone(), eff_proxy));
+        }
+    }
+
+    cn.sort_by(|a, b| a.0.cmp(&b.0));
+    gl.sort_by(|a, b| a.0.cmp(&b.0));
+    (
+        cn.into_iter().map(|(_, a, p)| (a, p)).collect(),
+        gl.into_iter().map(|(_, a, p)| (a, p)).collect(),
+        ep,
+    )
+}
+
 async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = require_csrf(&state, &headers) {
         return e;
@@ -4173,43 +4263,10 @@ async fn refresh_models(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         .no_auto_upstream
         .load(std::sync::atomic::Ordering::Relaxed)
     {
-        // CN / Global 双域按实际生效上游域名分桶（避免 realm 标错导致拿国际头打国内接口）
+        // CN / Global 双域按实际生效上游域名分桶，过滤不可用/未绑节点账号并优先低延迟健康号
         let (cn_cands, global_cands, override_ep) = {
             let rt = state.runtime.read();
-            let ep = rt.data.settings.app.upstream_endpoint.clone();
-            let is_global_acc = |a: &ManagedAccount| {
-                let base = a.upstream_base(ep.as_deref()).to_ascii_lowercase();
-                if base.contains("workbuddy.ai") {
-                    true
-                } else if base.contains("workbuddy.cn") {
-                    false
-                } else {
-                    a.realm == AccountRealm::Global
-                }
-            };
-            let cn: Vec<_> = rt
-                .data
-                .accounts
-                .iter()
-                .filter(|a| {
-                    !a.disabled
-                        && !matches!(a.status.as_str(), "locked" | "banned" | "import_cooldown")
-                        && !is_global_acc(a)
-                })
-                .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
-                .collect();
-            let gl: Vec<_> = rt
-                .data
-                .accounts
-                .iter()
-                .filter(|a| {
-                    !a.disabled
-                        && !matches!(a.status.as_str(), "locked" | "banned" | "import_cooldown")
-                        && is_global_acc(a)
-                })
-                .map(|a| (a.clone(), rt.resolve_account_proxy(a)))
-                .collect();
-            (cn, gl, ep)
+            select_model_refresh_candidates(&rt, now)
         };
         let fetch_realm = |is_global_realm: bool, cands: Vec<(ManagedAccount, Option<String>)>| {
             let st = state.clone();
@@ -6670,6 +6727,92 @@ mod security_boundary_tests {
             refresh_subs: true,
         });
         assert!(req_body.0.refresh_subs);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_model_refresh_candidates_filters_and_orders_by_health_and_latency() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-model-cands-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = AppState::open(
+            dir.clone(),
+            None,
+            wb_domain::config::AppConfig::default(),
+            27864,
+        )
+        .unwrap();
+        let now = Utc::now();
+        {
+            let mut rt = state.runtime.write();
+            let mk_node = |id: &str, status: &str, lat: Option<u64>, sampled: bool| ManagedNode {
+                id: id.into(),
+                name: id.into(),
+                uri: "http://127.0.0.1:18080".into(),
+                protocol: "http".into(),
+                region: "HK".into(),
+                status: status.into(),
+                latency_ms: lat,
+                account_uid: None,
+                account_name: None,
+                subscription_id: None,
+                revision: 1,
+                node_history: Vec::new(),
+                sampled_at: sampled.then_some(now),
+            };
+            rt.data.nodes = vec![
+                mk_node("n_slow", "idle", Some(240), true),
+                mk_node("n_fast", "idle", Some(45), true),
+                mk_node("n_unprobed", "idle", None, false),
+                mk_node("n_timeout", "timeout", None, true),
+                mk_node("n_gl", "idle", Some(80), true),
+            ];
+            let mk_acc = |uid: &str, realm: AccountRealm, status: &str, nid: Option<&str>| {
+                let mut a = ManagedAccount::new(uid.into(), uid.into(), realm, status);
+                a.node_id = nid.map(str::to_string);
+                a
+            };
+            let acc_unbound = mk_acc("u_unbound", AccountRealm::CnPersonal, "healthy", None);
+            let mut acc_disabled =
+                mk_acc("u_disabled", AccountRealm::CnPersonal, "healthy", Some("n_fast"));
+            acc_disabled.disabled = true;
+            let acc_cd = mk_acc("u_cd", AccountRealm::CnPersonal, "cooldown", Some("n_fast"));
+            let mut acc_cd_until =
+                mk_acc("u_cd_until", AccountRealm::CnPersonal, "healthy", Some("n_fast"));
+            acc_cd_until.cooldown_until = Some(now + chrono::Duration::seconds(60));
+            let acc_timeout =
+                mk_acc("u_timeout", AccountRealm::CnPersonal, "healthy", Some("n_timeout"));
+            let acc_low = mk_acc("u_low", AccountRealm::CnPersonal, "low_quota", Some("n_fast"));
+            let acc_slow = mk_acc("u_slow", AccountRealm::CnPersonal, "healthy", Some("n_slow"));
+            let acc_fast = mk_acc("u_fast", AccountRealm::CnPersonal, "healthy", Some("n_fast"));
+            let acc_unprobed =
+                mk_acc("u_unprobed", AccountRealm::CnPersonal, "healthy", Some("n_unprobed"));
+            let mut acc_low_forced =
+                mk_acc("u_low_forced", AccountRealm::CnPersonal, "low_quota", Some("n_fast"));
+            acc_low_forced.force_enabled = true;
+            let acc_gl = mk_acc("u_gl", AccountRealm::Global, "healthy", Some("n_gl"));
+
+            rt.data.accounts = vec![
+                acc_unbound,
+                acc_disabled,
+                acc_cd,
+                acc_cd_until,
+                acc_timeout,
+                acc_low,
+                acc_low_forced,
+                acc_unprobed,
+                acc_slow,
+                acc_fast,
+                acc_gl,
+            ];
+            let (cn, gl, _) = select_model_refresh_candidates(&rt, now);
+            let cn_uids: Vec<&str> = cn.iter().map(|(a, _)| a.uid.as_str()).collect();
+            let gl_uids: Vec<&str> = gl.iter().map(|(a, _)| a.uid.as_str()).collect();
+            assert_eq!(cn_uids, vec!["u_fast", "u_slow", "u_unprobed", "u_low_forced"]);
+            assert_eq!(gl_uids, vec!["u_gl"]);
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
