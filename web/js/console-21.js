@@ -6982,13 +6982,17 @@
       if (isNaN(dt.getTime())) return '';
       return new Date(dt.getTime() + 8 * 3600000).toISOString().slice(5, 16).replace('T', ' ');
     };
+    const isTimeoutNow = ping === null;
     const hist = rawHist.length >= 2
       ? rawHist.map(x => x.val)
-      : (ping !== null && Number.isFinite(Number(ping)) ? [Number(ping)] : []);
+      : (!isTimeoutNow && Number.isFinite(Number(ping)) ? [Number(ping)] : []);
     const lbls = rawHist.length >= 2
       ? rawHist.map((x, k) => {
           const ts = fmtSampleTime(x.time);
-          if (k === rawHist.length - 1) return ts ? `${ts} · 最新` : '最新';
+          if (k === rawHist.length - 1) {
+            const tag = isTimeoutNow ? '最后成功' : '最新';
+            return ts ? `${ts} · ${tag}` : tag;
+          }
           if (ts) return ts;
           return `#${k + 1}`;
         })
@@ -7059,10 +7063,13 @@
         <div class="d-stat"><span>采样次数</span><b>${hist.length}</b></div>
       </div>
       <div class="d-card">
-        <div class="d-card-head"><span>延迟采样记录</span><button type="button" class="btn btn-sm" data-action="test-node" data-node-idx="${idx}">${icon('reset', 13)}测速</button></div>
+        <div class="d-card-head">
+          <span>延迟采样记录${isTimeoutNow && hist.length >= 2 ? '<small class="muted" style="font-weight:400;margin-left:8px">当前已超时 · 以下为历史成功采样</small>' : ''}</span>
+          <button type="button" class="btn btn-sm" data-action="test-node" data-node-idx="${idx}">${icon('reset', 13)}测速</button>
+        </div>
         ${hist.length >= 2
-          ? interactiveLineChart({ values: hist, labels: lbls, color: latencyColor(ping), unit: ' ms', w: 460, h: 142 })
-          : '<div class="muted" style="padding:26px 0;text-align:center;font-size:12px">暂无多点历史采样</div>'}
+          ? interactiveLineChart({ values: hist, labels: lbls, color: isTimeoutNow ? 'var(--muted)' : latencyColor(ping), unit: ' ms', w: 460, h: 142 })
+          : `<div class="muted" style="padding:26px 0;text-align:center;font-size:12px">${isTimeoutNow ? (rawHist.length === 1 ? `当前测速超时 · 最后成功 ${esc(fmtSampleTime(rawHist[0].time) || '历史')} (${rawHist[0].val} ms)` : '当前测速超时，暂无历史成功采样') : '暂无多点历史采样'}</div>`}
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>绑定关系</span><span class="mono muted" style="font-weight:500">${bound ? '已占用' : `空闲 · ${freeAccounts.length} 个未绑账号`}</span></div>

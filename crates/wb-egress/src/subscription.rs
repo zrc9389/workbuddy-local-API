@@ -725,6 +725,9 @@ fn build_node_from_yaml(provider: &str, m: &HashMap<String, YamlVal>) -> Option<
             let obfs = ystr(m, "obfs");
             let obfs_pass = ystr(m, "obfs-password");
             let mport = ystr(m, "mport").or_else(|| ystr(m, "ports"));
+            let pin = ystr(m, "fingerprint")
+                .or_else(|| ystr(m, "pinSHA256"))
+                .or_else(|| ystr(m, "pin_sha256"));
             {
                 let mut qp = url.query_pairs_mut();
                 if let Some(v) = sni {
@@ -741,6 +744,9 @@ fn build_node_from_yaml(provider: &str, m: &HashMap<String, YamlVal>) -> Option<
                 }
                 if let Some(v) = mport {
                     qp.append_pair("mport", v);
+                }
+                if let Some(v) = pin {
+                    qp.append_pair("pinSHA256", v);
                 }
             }
             url.to_string()

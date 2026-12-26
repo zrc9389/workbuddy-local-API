@@ -16,7 +16,7 @@ use tokio::net::lookup_host;
 use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
-use crate::tls::build_tls_client_config;
+use crate::tls::build_tls_client_config_with_pin;
 use crate::vendor::async_stream::{AsyncPing, AsyncStream};
 use crate::vendor::salamander::{Salamander, Secret};
 
@@ -167,7 +167,14 @@ pub async fn dial_hysteria2(
         ));
     }
 
-    let tls_cfg = build_tls_client_config(&[b"h3"], insecure)?;
+    let pin_sha256 = query
+        .get("pinsha256")
+        .or_else(|| query.get("pin_sha256"))
+        .or_else(|| query.get("fingerprint"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let tls_cfg = build_tls_client_config_with_pin(&[b"h3"], insecure, pin_sha256)?;
     let quic_tls = QuicClientConfig::try_from(tls_cfg)
         .map_err(|e| io::Error::other(format!("hy2 quic tls config: {e}")))?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
