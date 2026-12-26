@@ -6,7 +6,14 @@
 (() => {
   'use strict';
 
-  const CLIENT_WEB_REV = '4.0.0-beta.5-r13';
+  const CLIENT_WEB_REV = (() => {
+    try {
+      const src = document.currentScript?.src || '';
+      const v = src ? new URL(src, location.href).searchParams.get('v') : '';
+      if (v && v.trim()) return v.trim();
+    } catch {}
+    return '4.0.0-beta.5-r17';
+  })();
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
     const rev = String(serverRev || '').trim();
