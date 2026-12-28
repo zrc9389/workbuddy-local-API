@@ -39,8 +39,9 @@ pub use fingerprint::{
 pub use jsonscan::{JsonFrame, JsonScanner, ScanError, Span, copy_span};
 pub use live_client::{
     ChatSessionMeta, CreditPackage as UpstreamCreditPackage, DEFAULT_CN_BASE, DEFAULT_GLOBAL_BASE,
-    HarnessStepTracker, LiveClientError, LiveTaskResult, LiveUpstreamClient, OAuthAccountResult,
-    OAuthStartResult, OAuthTokenResult, TokenResponse, UpstreamModel, UserResource,
+    HarnessStepTracker, LiveClientError, LiveTaskResult, LiveUpstreamClient,
+    NightChatModelCandidate, OAuthAccountResult, OAuthStartResult, OAuthTokenResult,
+    TokenResponse, UpstreamModel, UserResource, select_night_chat_choice,
 };
 pub use payload::{
     DeidentificationRule, PayloadPolicy, SessionKey, derive_session_key, normalize_payload,

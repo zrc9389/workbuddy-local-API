@@ -1,4 +1,4 @@
-# WorkBuddy V4.0.0
+# WorkBuddy V4.0.1
 
 轻量、高性能的 **Rust 2024 / Tokio / Axum 0.8** 单二进制推理网关与运维控制台，配合无构建依赖的原生深色 Web 面板，一站式管理多账号池、单出口代理、模型策略、每日任务与插件生态。
 
@@ -14,6 +14,13 @@
 
 *(以上截图均来自本地脱敏演示环境)*
 
+## V4.0.1 更新摘要
+
+- **429 业务码细分与防雪崩**：完整接入腾讯 WorkBuddy 429 业务码分类，`6020/6021/6022/11134` 上游排队不再冻结账号；支持可配置的 **`6020` 有界退避等待（`0–60s`，默认 `20s`，等待时释放出口并发许可）** 与三档模式（`先等后切` / `仅同号等待` / `直接换号`），故障切换重试放宽至 `0–8 次`，中间排队重试不虚增报错率。
+- **动态发包间隔与抖动**：`EgressGuard` 同号最小间隔（默认 `250ms`）与随机抖动上限（默认 `150ms`）支持 `0–2000ms` 热更新滑块，`acquire_timeout` 自适应缩放（`15–60s`）。
+- **传输层与凭据加固**：修复纯 Rust WebSocket Pong/Close 刷新隐患，脱敏错误日志幂等保留 `(code=6020)` 与传输子类别，修复令牌轮换后 `creds.save` 吞错隐患（失败重试 + 脱敏告警）。
+- **新功能与界面修复**：账号详情新增「账号总计存活」与「当前凭证存活」；夜猫子对话支持随机 CN 启用模型与合法思考档位（失败自动回退 `glm-5.2`）；修复版本变更记录切换残影及设置滑块 `min=0` 显示 Bug。
+
 ## 核心亮点
 
 - **极致轻量与低延迟**：单二进制部署，`mimalloc v3` 主动内存回收、SQLite WAL 冷热键分离与凭据写穿缓存，常规常驻内存约 **8–12 MB**；大请求走零整包 DOM 流式快路径，空闲出口节点零等待直放。
@@ -27,7 +34,7 @@
 ### 从发布包运行（Linux x86_64）
 
 ```bash
-unzip WorkBuddy-V4.0.0.zip -d /opt/workbuddy-v4
+unzip WorkBuddy-V4.0.1.zip -d /opt/workbuddy-v4
 cd /opt/workbuddy-v4
 chmod +x wb-app
 ./wb-app \
@@ -62,7 +69,7 @@ cargo build --release -p wb-app
 
 - **Linux `systemd`**：模板位于 `deployment/linux/workbuddy-v4.service`，已配置 `WB_EXIT_ON_RESTART=1` 与 `RestartForceExitStatus=75`，确保控制台一键「更新并重启」可靠拉起新进程。
 - **HTTPS 反代（Nginx）**：建议监听 `127.0.0.1` 并由 Nginx 提供 HTTPS，开启 `gzip_proxied any;`，对 `/panel/api/events/routing` 关闭 `proxy_buffering`；同时配置 `WB_TRUSTED_PROXIES=127.0.0.1,::1` 与 `WB_COOKIE_SECURE=1`。
-- **升级说明**：`V4.0.0-beta.*` 用户可直接在「版本管理 → 检查更新」热更新至 `V4.0.0`；应用内自更新仅原子替换 `wb-app` 并保留 `.bak` 回滚副本，不会触碰 `data/plugins/` 或 `state.db`。
+- **升级说明**：`V4.0.0` 及 `V4.0.0-beta.*` 用户可直接在「版本管理 → 检查更新」热更新至 `V4.0.1`；应用内自更新仅原子替换 `wb-app` 并保留 `.bak` 回滚副本，不会触碰 `data/plugins/` 或 `state.db`。
 
 ## 主要接口
 

@@ -77,6 +77,8 @@ pub struct WsClientStream {
     read_plain: BytesMut,
     write_buf: BytesMut,
     eof: bool,
+    close_code: Option<u16>,
+    close_sent: bool,
 }
 
 impl WsClientStream {
@@ -146,6 +148,8 @@ impl WsClientStream {
             read_plain: BytesMut::with_capacity(8192),
             write_buf: BytesMut::with_capacity(8192),
             eof: false,
+            close_code: None,
+            close_sent: false,
         }))
     }
 
@@ -210,6 +214,24 @@ impl WsClientStream {
                     self.read_plain.extend_from_slice(&payload);
                 }
                 0x08 => {
+                    if payload.len() >= 2 {
+                        self.close_code = Some(u16::from_be_bytes([payload[0], payload[1]]));
+                    }
+                    if !self.close_sent && self.write_buf.len() < 4096 {
+                        let code_bytes = self
+                            .close_code
+                            .unwrap_or(1000)
+                            .to_be_bytes();
+                        let mut cm = [0u8; 4];
+                        rand::rng().fill_bytes(&mut cm);
+                        self.write_buf.extend_from_slice(&[0x88, 0x80 | 2]);
+                        self.write_buf.extend_from_slice(&cm);
+                        self.write_buf.extend_from_slice(&[
+                            code_bytes[0] ^ cm[0],
+                            code_bytes[1] ^ cm[1],
+                        ]);
+                        self.close_sent = true;
+                    }
                     self.eof = true;
                     return Ok(());
                 }
@@ -230,6 +252,21 @@ impl WsClientStream {
             }
         }
     }
+    fn flush_pending_writes(&mut self, cx: &mut Context<'_>) {
+        let mut wrote = false;
+        while !self.write_buf.is_empty() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf) {
+                Poll::Ready(Ok(w)) if w > 0 => {
+                    self.write_buf.advance(w);
+                    wrote = true;
+                }
+                _ => break,
+            }
+        }
+        if wrote {
+            let _ = Pin::new(&mut self.inner).poll_flush(cx);
+        }
+    }
 }
 
 impl AsyncRead for WsClientStream {
@@ -240,12 +277,23 @@ impl AsyncRead for WsClientStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
+            if !this.write_buf.is_empty() {
+                this.flush_pending_writes(cx);
+            }
             if !this.read_plain.is_empty() {
                 let n = buf.remaining().min(this.read_plain.len());
                 buf.put_slice(&this.read_plain.split_to(n));
                 return Poll::Ready(Ok(()));
             }
             if this.eof {
+                if let Some(code) = this.close_code {
+                    if !matches!(code, 1000 | 1005) {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("ws close code={code}"),
+                        )));
+                    }
+                }
                 return Poll::Ready(Ok(()));
             }
             let mut tmp = [0u8; 4096];
@@ -269,11 +317,8 @@ impl AsyncRead for WsClientStream {
                     if let Err(e) = this.decode_frames() {
                         return Poll::Ready(Err(e));
                     }
-                    while !this.write_buf.is_empty() {
-                        match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
-                            Poll::Ready(Ok(w)) if w > 0 => this.write_buf.advance(w),
-                            _ => break,
-                        }
+                    if !this.write_buf.is_empty() {
+                        this.flush_pending_writes(cx);
                     }
                 }
             }
@@ -368,3 +413,127 @@ impl AsyncPing for WsClientStream {
 }
 
 impl AsyncStream for WsClientStream {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct MockState {
+        written: Vec<u8>,
+        flushes: usize,
+    }
+
+    struct MockStream {
+        read_data: BytesMut,
+        state: Arc<Mutex<MockState>>,
+    }
+
+    impl AsyncRead for MockStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.read_data.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            let n = buf.remaining().min(this.read_data.len());
+            buf.put_slice(&this.read_data.split_to(n));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for MockStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.state.lock().unwrap().written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.state.lock().unwrap().flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncPing for MockStream {
+        fn supports_ping(&self) -> bool {
+            false
+        }
+        fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+            Poll::Ready(Ok(false))
+        }
+    }
+
+    impl AsyncStream for MockStream {}
+
+    fn make_ws(bytes: Vec<u8>) -> (WsClientStream, Arc<Mutex<MockState>>) {
+        let state = Arc::new(Mutex::new(MockState {
+            written: Vec::new(),
+            flushes: 0,
+        }));
+        let inner = Box::new(MockStream {
+            read_data: BytesMut::from(bytes.as_slice()),
+            state: state.clone(),
+        });
+        (
+            WsClientStream {
+                inner,
+                read_raw: BytesMut::new(),
+                read_plain: BytesMut::new(),
+                write_buf: BytesMut::new(),
+                eof: false,
+                close_code: None,
+                close_sent: false,
+            },
+            state,
+        )
+    }
+
+    #[tokio::test]
+    async fn ping_frame_replies_masked_pong_and_flushes_during_read() {
+        let wire = vec![0x89, 0x02, b'h', b'i', 0x82, 0x02, b'o', b'k'];
+        let (mut ws, state) = make_ws(wire);
+        let mut out = [0u8; 8];
+        let n = ws.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"ok");
+        let st = state.lock().unwrap();
+        assert!(st.flushes >= 1, "expected poll_flush after Pong");
+        assert_eq!(st.written.len(), 8);
+        assert_eq!(st.written[0], 0x8a);
+        assert_eq!(st.written[1], 0x82);
+    }
+
+    #[tokio::test]
+    async fn abnormal_close_drains_payload_echoes_close_and_surfaces_code() {
+        let wire = vec![0x82, 0x02, b'a', b'b', 0x88, 0x02, 0x03, 0xf3]; // 1011
+        let (mut ws, state) = make_ws(wire);
+        let mut out = [0u8; 8];
+        let n = ws.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"ab");
+        let err = ws.read(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(err.to_string(), "ws close code=1011");
+        let st = state.lock().unwrap();
+        assert!(st.flushes >= 1);
+        assert_eq!(st.written[0], 0x88);
+        assert_eq!(st.written[1], 0x82);
+    }
+
+    #[tokio::test]
+    async fn normal_close_1000_returns_clean_eof() {
+        let wire = vec![0x82, 0x02, b'x', b'y', 0x88, 0x02, 0x03, 0xe8]; // 1000
+        let (mut ws, _state) = make_ws(wire);
+        let mut out = [0u8; 8];
+        let n = ws.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"xy");
+        assert_eq!(ws.read(&mut out).await.unwrap(), 0);
+    }
+}

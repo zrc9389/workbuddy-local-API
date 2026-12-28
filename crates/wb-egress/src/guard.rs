@@ -58,12 +58,16 @@ struct GuardState {
 
 struct GuardInner {
     config: GuardConfig,
+    jitter_min_ms: Arc<AtomicU64>,
+    jitter_extra_max_ms: Arc<AtomicU64>,
     state: Mutex<GuardState>,
     notify: Notify,
 }
 
 struct GuardPool {
     config: GuardConfig,
+    jitter_min_ms: Arc<AtomicU64>,
+    jitter_extra_max_ms: Arc<AtomicU64>,
     by_key: Mutex<HashMap<String, Arc<GuardInner>>>,
 }
 
@@ -78,10 +82,33 @@ impl Default for EgressGuard {
 
 impl EgressGuard {
     pub fn new(config: GuardConfig) -> Self {
+        let min_ms = config.same_uid_jitter_min.as_millis().min(u64::MAX as u128) as u64;
+        let extra_ms = config
+            .same_uid_jitter_extra_max
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
         Self(Arc::new(GuardPool {
             config,
+            jitter_min_ms: Arc::new(AtomicU64::new(min_ms)),
+            jitter_extra_max_ms: Arc::new(AtomicU64::new(extra_ms)),
             by_key: Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub fn set_same_uid_jitter(&self, min: Duration, extra_max: Duration) {
+        let min_ms = min.as_millis().min(u64::MAX as u128) as u64;
+        let extra_ms = extra_max.as_millis().min(u64::MAX as u128) as u64;
+        self.0.jitter_min_ms.store(min_ms, Ordering::Relaxed);
+        self.0
+            .jitter_extra_max_ms
+            .store(extra_ms, Ordering::Relaxed);
+    }
+
+    pub fn same_uid_jitter(&self) -> (Duration, Duration) {
+        (
+            Duration::from_millis(self.0.jitter_min_ms.load(Ordering::Relaxed)),
+            Duration::from_millis(self.0.jitter_extra_max_ms.load(Ordering::Relaxed)),
+        )
     }
 
     fn inner_for(&self, egress_key: &str) -> Arc<GuardInner> {
@@ -108,6 +135,8 @@ impl EgressGuard {
             .or_insert_with(|| {
                 Arc::new(GuardInner {
                     config: self.0.config.clone(),
+                    jitter_min_ms: self.0.jitter_min_ms.clone(),
+                    jitter_extra_max_ms: self.0.jitter_extra_max_ms.clone(),
                     state: Mutex::new(GuardState::default()),
                     notify: Notify::new(),
                 })
@@ -132,7 +161,15 @@ impl EgressGuard {
             return Err(EgressError::EgressGuardTimeout);
         }
         let id = NEXT_WAITER_ID.fetch_add(1, Ordering::Relaxed);
-        let deadline = tokio::time::Instant::now() + inner.config.acquire_timeout;
+        let min_now = Duration::from_millis(inner.jitter_min_ms.load(Ordering::Relaxed));
+        let extra_now = Duration::from_millis(inner.jitter_extra_max_ms.load(Ordering::Relaxed));
+        let eff_acquire_timeout = inner.config.acquire_timeout.max(
+            min_now
+                .saturating_add(extra_now)
+                .saturating_mul(6)
+                .min(Duration::from_secs(60)),
+        );
+        let deadline = tokio::time::Instant::now() + eff_acquire_timeout;
         let mut queued = false;
         {
             let mut state = inner.state.lock();
@@ -191,13 +228,12 @@ impl EgressGuard {
             uid,
             held: true,
         };
-        if inner.config.same_uid_jitter_min.is_zero()
-            && inner.config.same_uid_jitter_extra_max.is_zero()
-        {
+        let min = Duration::from_millis(inner.jitter_min_ms.load(Ordering::Relaxed));
+        let extra_max = Duration::from_millis(inner.jitter_extra_max_ms.load(Ordering::Relaxed));
+        if min.is_zero() && extra_max.is_zero() {
             return Ok(permit);
         }
-        let min = inner.config.same_uid_jitter_min;
-        let max_extra_micros = inner.config.same_uid_jitter_extra_max.as_micros();
+        let max_extra_micros = extra_max.as_micros();
         let extra = if max_extra_micros == 0 {
             Duration::ZERO
         } else {

@@ -272,6 +272,51 @@ pub fn format_model_display_name(id: &str, raw_name: &str) -> String {
 }
 
 /// 规范化账号展示名称：剥离国际区号前缀（如 +852/+86/+81/0086 等），完整保留星号脱敏主体。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct JwtTimestamps {
+    pub auth_time: Option<DateTime<Utc>>,
+    pub issued_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Decodes `auth_time`, `iat`, and `exp` from a JWT payload without verifying signatures
+/// or ever exposing raw token material. Bounds values to `2020-01-01..=2100-01-01`.
+pub fn decode_jwt_timestamps(token: &str) -> JwtTimestamps {
+    use base64::Engine as _;
+    let mut parts = token.trim().split('.');
+    let _hdr = match parts.next() {
+        Some(h) if !h.is_empty() => h,
+        _ => return JwtTimestamps::default(),
+    };
+    let payload_b64 = match parts.next() {
+        Some(p) if !p.is_empty() => p.trim_end_matches('='),
+        _ => return JwtTimestamps::default(),
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64) else {
+        return JwtTimestamps::default();
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return JwtTimestamps::default();
+    };
+    let parse_ts = |key: &str| -> Option<DateTime<Utc>> {
+        let secs = v.get(key).and_then(|x| {
+            x.as_i64()
+                .or_else(|| x.as_u64().and_then(|u| i64::try_from(u).ok()))
+                .or_else(|| x.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+        })?;
+        // 2020-01-01 ..= 2100-01-01
+        if !(1_577_836_800..=4_102_444_800).contains(&secs) {
+            return None;
+        }
+        DateTime::from_timestamp(secs, 0)
+    };
+    JwtTimestamps {
+        auth_time: parse_ts("auth_time"),
+        issued_at: parse_ts("iat"),
+        expires_at: parse_ts("exp"),
+    }
+}
+
 pub fn normalize_account_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -759,6 +804,10 @@ pub struct ManagedAccount {
     pub last_seen: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_created_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_created_at: Option<DateTime<Utc>>,
     pub latency_ms: Option<u64>,
     pub source: String,
     #[serde(default)]
@@ -822,6 +871,8 @@ impl ManagedAccount {
             failed: 0,
             last_seen: "未调用".to_string(),
             last_seen_at: None,
+            account_created_at: None,
+            credential_created_at: None,
             latency_ms: None,
             source: "待校准".to_string(),
             proxy_url: None,
@@ -1330,6 +1381,26 @@ pub struct SettingsRecord {
     )]
     pub auto_failover_retries: u8,
     #[serde(
+        rename = "queueBusyWaitSec",
+        default = "default_queue_busy_wait_sec"
+    )]
+    pub queue_busy_wait_sec: u64,
+    #[serde(
+        rename = "queueBusyMode",
+        default = "default_queue_busy_mode"
+    )]
+    pub queue_busy_mode: String,
+    #[serde(
+        rename = "egressJitterMinMs",
+        default = "default_egress_jitter_min_ms"
+    )]
+    pub egress_jitter_min_ms: u64,
+    #[serde(
+        rename = "egressJitterExtraMaxMs",
+        default = "default_egress_jitter_extra_max_ms"
+    )]
+    pub egress_jitter_extra_max_ms: u64,
+    #[serde(
         rename = "consecutiveFailThreshold",
         default = "default_consecutive_fail_threshold"
     )]
@@ -1378,6 +1449,10 @@ impl SettingsRecord {
             sticky_session_hours: app.sticky_session_hours.min(24),
             concurrency_strategy: default_concurrency_strategy(),
             auto_failover_retries: 2,
+            queue_busy_wait_sec: default_queue_busy_wait_sec(),
+            queue_busy_mode: default_queue_busy_mode(),
+            egress_jitter_min_ms: default_egress_jitter_min_ms(),
+            egress_jitter_extra_max_ms: default_egress_jitter_extra_max_ms(),
             consecutive_fail_threshold: default_consecutive_fail_threshold(),
             invalid_thinking_fallback: default_invalid_thinking_fallback(),
             auto_repair_context: true,
@@ -1423,6 +1498,52 @@ fn default_log_retention_days() -> u32 {
 
 fn default_auto_failover_retries() -> u8 {
     2
+}
+
+fn default_queue_busy_wait_sec() -> u64 {
+    20
+}
+
+pub(crate) fn default_queue_busy_mode() -> String {
+    "wait_then_switch".into()
+}
+
+pub(crate) fn normalize_queue_busy_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "wait_only" => "wait_only",
+        "switch_only" => "switch_only",
+        _ => "wait_then_switch",
+    }
+}
+
+fn default_egress_jitter_min_ms() -> u64 {
+    250
+}
+
+fn default_egress_jitter_extra_max_ms() -> u64 {
+    150
+}
+
+pub fn build_night_chat_candidates(
+    models: &[ManagedModel],
+) -> Vec<wb_upstream::NightChatModelCandidate> {
+    models
+        .iter()
+        .filter(|m| !m.disabled && !m.realm.eq_ignore_ascii_case("Global"))
+        .map(|m| {
+            let (efforts, _) = wb_upstream::effort_listing(
+                "cn",
+                &m.id,
+                &m.supported_efforts,
+                &m.default_effort,
+            );
+            wb_upstream::NightChatModelCandidate {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                efforts,
+            }
+        })
+        .collect()
 }
 
 fn default_consecutive_fail_threshold() -> u32 {
@@ -4124,7 +4245,37 @@ impl AppState {
                     expires_at: tr.expires_at,
                     device_profile,
                 };
-                let _ = self.creds.save(&new_cred);
+                if let Err(first_err) = self.creds.save(&new_cred) {
+                    if let Err(retry_err) = self.creds.save(&new_cred) {
+                        let account_ref = crate::gateway::observation_ref("acct_", Some(uid));
+                        tracing::error!(
+                            account_ref = %account_ref,
+                            first_error = %first_err,
+                            retry_error = %retry_err,
+                            "failed to persist rotated credentials after token refresh"
+                        );
+                        let mut rt = self.runtime.write();
+                        let acc_name = rt
+                            .data
+                            .accounts
+                            .iter()
+                            .find(|a| a.uid == uid)
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| account_ref.clone());
+                        let prefix = format!("凭据落盘失败 · {acc_name}");
+                        rt.push_log_throttled(
+                            "账号",
+                            prefix.clone(),
+                            "异常",
+                            "s1",
+                            "令牌已在上游轮换，但写入凭据文件连续两次失败；请检查磁盘空间或权限，避免重启后退回旧 refresh_token。",
+                            vec![("账号".into(), acc_name)],
+                            &prefix,
+                            60,
+                            Utc::now(),
+                        );
+                    }
+                }
                 Ok(Some(new_cred))
             }
             Ok(_) => Err(RefreshTokenError::Transient("刷新接口返回空 access_token".into())),
@@ -4259,6 +4410,12 @@ impl AppState {
             (persisted.settings.min_disk_free_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0).round()
                 as u64;
         sysmon.set_min_disk_free_bytes(min_disk_bytes);
+        egress_guard.set_same_uid_jitter(
+            std::time::Duration::from_millis(persisted.settings.egress_jitter_min_ms.min(2000)),
+            std::time::Duration::from_millis(
+                persisted.settings.egress_jitter_extra_max_ms.min(2000),
+            ),
+        );
         persisted.tasks_paused = !persisted.settings.daily_tasks;
         // 限流软冷却与上下文工具链自愈属于基础安全机制，始终强制开启
         persisted.settings.soft_cooldown = true;
@@ -6686,5 +6843,25 @@ mod state_tests {
         );
         assert_eq!(rt.data.logs.len(), 3);
         assert!(!rt.data.logs[0].msg.contains('×'));
+    }
+
+    #[test]
+    fn decode_jwt_timestamps_extracts_auth_time_iat_exp_safely() {
+        use base64::Engine as _;
+        let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256"}"#);
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            br#"{"auth_time":1797908366,"iat":1797948003,"exp":1800367203,"sub":"u1"}"#,
+        );
+        let tok = format!("{hdr}.{body}.sig");
+        let ts = decode_jwt_timestamps(&tok);
+        assert_eq!(ts.auth_time.map(|d| d.timestamp()), Some(1797908366));
+        assert_eq!(ts.issued_at.map(|d| d.timestamp()), Some(1797948003));
+        assert_eq!(ts.expires_at.map(|d| d.timestamp()), Some(1800367203));
+        assert_eq!(decode_jwt_timestamps("not-a-jwt"), JwtTimestamps::default());
+        let bad_ts_body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"auth_time":123}"#);
+        assert_eq!(
+            decode_jwt_timestamps(&format!("{hdr}.{bad_ts_body}.sig")).auth_time,
+            None
+        );
     }
 }

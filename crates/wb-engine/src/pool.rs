@@ -1,6 +1,6 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutingStatus {
@@ -150,6 +150,8 @@ pub struct AccountPool {
     /// 条件探索时间戳：key = "{realm}\x1f{model}"，对齐 Go pick.go exploreLast。
     pub explore_last: HashMap<String, DateTime<Utc>>,
     pub cost_explore_events: u64,
+    /// 最近 10s 内触发 429 / 容量排队的去重账号记录（key = lower(model)），防雪崩扇出。
+    pub model_burst_429: HashMap<String, VecDeque<(DateTime<Utc>, String)>>,
 }
 impl Default for AccountPool {
     fn default() -> Self {
@@ -161,6 +163,7 @@ impl Default for AccountPool {
             free_probe_at: HashMap::new(),
             explore_last: HashMap::new(),
             cost_explore_events: 0,
+            model_burst_429: HashMap::new(),
         }
     }
 }
@@ -226,9 +229,59 @@ impl AccountPool {
             return;
         }
         if let Some(acc) = self.accounts.get_mut(uid) {
-            acc.model_cooldowns
-                .insert(model.to_ascii_lowercase(), now + duration);
+            let key = model.to_ascii_lowercase();
+            let until = now + duration;
+            let entry = acc.model_cooldowns.entry(key).or_insert(until);
+            if until > *entry {
+                *entry = until;
+            }
         }
+    }
+
+    /// 记录 10s 滚动窗口内某模型遇到的 429 / UpstreamBusy（按账号去重）；
+    /// 当不同账号数 >= 3 时判定为模型级/上游级拥塞，立即触发换号熔断刹车。
+    pub fn note_model_429_burst(&mut self, model: &str, uid: &str, now: DateTime<Utc>) -> bool {
+        if model.is_empty() || uid.is_empty() {
+            return false;
+        }
+        let key = model.to_ascii_lowercase();
+        let cutoff = now - Duration::seconds(10);
+        if self.model_burst_429.len() >= 128 && !self.model_burst_429.contains_key(&key) {
+            self.model_burst_429.retain(|_, q| {
+                while q.front().is_some_and(|(t, _)| *t < cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if self.model_burst_429.len() >= 128 {
+                if let Some(oldest) = self.model_burst_429.keys().next().cloned() {
+                    self.model_burst_429.remove(&oldest);
+                }
+            }
+        }
+        let q = self.model_burst_429.entry(key).or_default();
+        while q.front().is_some_and(|(t, _)| *t < cutoff) {
+            q.pop_front();
+        }
+        if !q.iter().any(|(_, u)| u == uid) {
+            q.push_back((now, uid.to_string()));
+        }
+        q.len() >= 3
+    }
+
+    pub fn is_model_429_braked(&mut self, model: &str, now: DateTime<Utc>) -> bool {
+        if model.is_empty() {
+            return false;
+        }
+        let key = model.to_ascii_lowercase();
+        let cutoff = now - Duration::seconds(10);
+        let Some(q) = self.model_burst_429.get_mut(&key) else {
+            return false;
+        };
+        while q.front().is_some_and(|(t, _)| *t < cutoff) {
+            q.pop_front();
+        }
+        q.len() >= 3
     }
 
     pub fn choose(&mut self, session: Option<&str>, req: RequestProfile) -> Option<String> {
@@ -877,5 +930,25 @@ mod tests {
         }
         assert_eq!(picked, vec!["s1", "s1", "s1", "s2"]);
         assert_eq!(p.sticky_uid("sess", t0), Some("s1"));
+    }
+
+    #[test]
+    fn model_cooldown_never_shortens_and_burst_brake_trips_at_3_distinct_accounts() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        p.accounts.insert("a1".into(), acct("a1"));
+        p.note_model_cooldown("a1", "cn:kimi-k3.2-flash", Duration::minutes(5), t0);
+        p.note_model_cooldown("a1", "cn:kimi-k3.2-flash", Duration::seconds(30), t0);
+        assert_eq!(
+            p.accounts["a1"].model_cooldowns["cn:kimi-k3.2-flash"],
+            t0 + Duration::minutes(5)
+        );
+
+        assert!(!p.note_model_429_burst("cn:kimi-k3.2-flash", "u1", t0));
+        assert!(!p.note_model_429_burst("cn:kimi-k3.2-flash", "u1", t0 + Duration::seconds(1)));
+        assert!(!p.note_model_429_burst("cn:kimi-k3.2-flash", "u2", t0 + Duration::seconds(2)));
+        assert!(p.note_model_429_burst("cn:kimi-k3.2-flash", "u3", t0 + Duration::seconds(3)));
+        assert!(p.is_model_429_braked("cn:kimi-k3.2-flash", t0 + Duration::seconds(9)));
+        assert!(!p.is_model_429_braked("cn:kimi-k3.2-flash", t0 + Duration::seconds(14)));
     }
 }

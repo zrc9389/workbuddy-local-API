@@ -1,4 +1,4 @@
-//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.0）。
+//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.1）。
 
 use std::{
     collections::HashMap,
@@ -485,7 +485,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
     let snap = state.sysmon.sample(Utc::now().timestamp());
     Json(json!({
         "ok": true,
-        "version": "V4.0.0",
+        "version": "V4.0.1",
         "rss_bytes": snap.memory_rss_bytes,
         "disk_guard_ok": snap.disk_guard_ok,
         "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
@@ -882,6 +882,63 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
                             }
                         });
                     obj.insert("last_seen".into(), json!(fallback));
+                }
+                let cred_opt = state.creds.load(&acc.uid).ok().flatten();
+                let mut jwt_ts = cred_opt
+                    .as_ref()
+                    .map(|c| crate::state::decode_jwt_timestamps(&c.access_token))
+                    .unwrap_or_default();
+                if jwt_ts.auth_time.is_none() || jwt_ts.issued_at.is_none() {
+                    if let Some(rt_tok) = cred_opt.as_ref().and_then(|c| c.refresh_token.as_deref())
+                    {
+                        let rts = crate::state::decode_jwt_timestamps(rt_tok);
+                        jwt_ts.auth_time = jwt_ts.auth_time.or(rts.auth_time);
+                        jwt_ts.issued_at = jwt_ts.issued_at.or(rts.issued_at);
+                    }
+                }
+                let eff_cred_created = jwt_ts
+                    .auth_time
+                    .or(acc.credential_created_at)
+                    .or(jwt_ts.issued_at);
+                let eff_cred_expires = jwt_ts.expires_at.or_else(|| {
+                    cred_opt
+                        .as_ref()
+                        .and_then(|c| c.expires_at)
+                        .and_then(|s| chrono::DateTime::<Utc>::from_timestamp(s, 0))
+                });
+                let earliest_daily = acc
+                    .daily_credits
+                    .keys()
+                    .filter_map(|k| chrono::NaiveDate::parse_from_str(k, "%Y-%m-%d").ok())
+                    .min()
+                    .and_then(|d| {
+                        d.and_hms_opt(0, 0, 0).map(|naive| {
+                            chrono::DateTime::<Utc>::from_naive_utc_and_offset(
+                                naive - chrono::Duration::hours(8),
+                                Utc,
+                            )
+                        })
+                    });
+                let eff_account_created = [acc.account_created_at, eff_cred_created, earliest_daily]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                if let Some(dt) = eff_account_created {
+                    obj.insert("account_created_at".into(), json!(dt));
+                    obj.insert(
+                        "account_age_sec".into(),
+                        json!((now - dt).num_seconds().max(0)),
+                    );
+                }
+                if let Some(dt) = eff_cred_created {
+                    obj.insert("credential_created_at".into(), json!(dt));
+                    obj.insert(
+                        "credential_age_sec".into(),
+                        json!((now - dt).num_seconds().max(0)),
+                    );
+                }
+                if let Some(dt) = eff_cred_expires {
+                    obj.insert("credential_expires_at".into(), json!(dt));
                 }
                 let is_manual_dis = acc.disabled && (acc.manual_disabled || acc.disabled_reason.is_none());
                 if acc.node_id.is_none() && (acc.node_name.is_empty() || acc.node_name == "默认出口") {
@@ -1453,6 +1510,7 @@ struct UpdateAccountReq {
     disabled: Option<bool>,
     force_enabled: Option<bool>,
     notes: Option<String>,
+    account_created_at: Option<chrono::DateTime<Utc>>,
     expected_revision: Option<u64>,
 }
 
@@ -1493,6 +1551,9 @@ async fn update_account(
             }
             if let Some(notes) = body.notes {
                 acc.notes = notes;
+            }
+            if let Some(ts) = body.account_created_at {
+                acc.account_created_at = Some(ts);
             }
             if let Some(fe) = body.force_enabled {
                 if fe {
@@ -2062,6 +2123,20 @@ pub(crate) async fn import_accounts_core(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let mut saved_new_cred = false;
+        let imported_cred_born = {
+            let mut ts = trimmed_tok
+                .as_deref()
+                .map(crate::state::decode_jwt_timestamps)
+                .unwrap_or_default();
+            if ts.auth_time.is_none() && ts.issued_at.is_none() {
+                if let Some(rt_tok) = trimmed_refresh.as_deref() {
+                    let rts = crate::state::decode_jwt_timestamps(rt_tok);
+                    ts.auth_time = ts.auth_time.or(rts.auth_time);
+                    ts.issued_at = ts.issued_at.or(rts.issued_at);
+                }
+            }
+            ts.auth_time.or(ts.issued_at)
+        };
         if let Some(tok) = trimmed_tok {
             let cred = Credential {
                 uid: target_uid.clone(),
@@ -2123,6 +2198,12 @@ pub(crate) async fn import_accounts_core(
                 acc.device_profile = dp.clone();
                 acc.revision = acc.revision.saturating_add(1);
                 if has_new_token {
+                    let cred_born = imported_cred_born.unwrap_or_else(Utc::now);
+                    acc.account_created_at = match acc.account_created_at {
+                        Some(prev) if prev <= cred_born => Some(prev),
+                        _ => Some(cred_born),
+                    };
+                    acc.credential_created_at = Some(cred_born);
                     acc.status = "healthy".into();
                     acc.disabled = false;
                     acc.cooldown_until = None;
@@ -2165,6 +2246,9 @@ pub(crate) async fn import_accounts_core(
             overwritten.push((eff_uid, old_uid, snapshot_acc));
         } else {
             let mut acc = ManagedAccount::new(target_uid.clone(), clean_name, realm, "healthy");
+            let cred_born = imported_cred_born.unwrap_or_else(Utc::now);
+            acc.account_created_at = Some(cred_born);
+            acc.credential_created_at = Some(cred_born);
             acc.domain = item_domain;
             acc.enterprise_id = item_ent;
             acc.device_profile = dp.clone();
@@ -2504,6 +2588,15 @@ async fn oauth_poll(
             .upstream
             .register_device_profile(&acct.uid, dp.clone());
     }
+    let oauth_cred_born = {
+        let mut ts = crate::state::decode_jwt_timestamps(&tok.access_token);
+        if ts.auth_time.is_none() && ts.issued_at.is_none() && !tok.refresh_token.is_empty() {
+            let rts = crate::state::decode_jwt_timestamps(&tok.refresh_token);
+            ts.auth_time = ts.auth_time.or(rts.auth_time);
+            ts.issued_at = ts.issued_at.or(rts.issued_at);
+        }
+        ts.auth_time.or(ts.issued_at).unwrap_or_else(Utc::now)
+    };
     let cred = Credential {
         uid: acct.uid.clone(),
         access_token: tok.access_token,
@@ -2535,6 +2628,11 @@ async fn oauth_poll(
         let mut rt = state.runtime.write();
         rt.data.deleted_blacklist.remove(&acct.uid);
         if let Some(existing) = rt.data.accounts.iter_mut().find(|a| a.uid == acct.uid) {
+            existing.account_created_at = match existing.account_created_at {
+                Some(prev) if prev <= oauth_cred_born => Some(prev),
+                _ => Some(oauth_cred_born),
+            };
+            existing.credential_created_at = Some(oauth_cred_born);
             existing.disabled = false;
             existing.status = "healthy".into();
             existing.cooldown_until = None;
@@ -2564,6 +2662,8 @@ async fn oauth_poll(
             let eff_realm = crate::state::reconcile_account_realm(sess.realm, eff_dom.as_deref());
             let mut acc =
                 ManagedAccount::new(acct.uid.clone(), display_name.clone(), eff_realm, "healthy");
+            acc.account_created_at = Some(oauth_cred_born);
+            acc.credential_created_at = Some(oauth_cred_born);
             acc.domain = eff_dom;
             acc.enterprise_id = if acct.enterprise_id.is_empty() {
                 None
@@ -3754,9 +3854,19 @@ pub(crate) async fn run_maintenance_impl(
                         .await
                 }
                 TaskKind::Blackcat => {
+                    let candidates = {
+                        let rt = state.runtime.read();
+                        crate::state::build_night_chat_candidates(&rt.data.models)
+                    };
                     state
                         .upstream
-                        .run_night_chat_for(&base, &access_token, &acc.uid, proxy)
+                        .run_night_chat_with_models(
+                            &base,
+                            &access_token,
+                            &acc.uid,
+                            proxy,
+                            &candidates,
+                        )
                         .await
                 }
                 _ => continue,
@@ -4963,6 +5073,14 @@ struct UpdateSettingsReq {
     concurrency_strategy: Option<String>,
     #[serde(rename = "autoFailoverRetries")]
     auto_failover_retries: Option<i64>,
+    #[serde(rename = "queueBusyWaitSec")]
+    queue_busy_wait_sec: Option<i64>,
+    #[serde(rename = "queueBusyMode")]
+    queue_busy_mode: Option<String>,
+    #[serde(rename = "egressJitterMinMs")]
+    egress_jitter_min_ms: Option<i64>,
+    #[serde(rename = "egressJitterExtraMaxMs")]
+    egress_jitter_extra_max_ms: Option<i64>,
     #[serde(rename = "consecutiveFailThreshold")]
     consecutive_fail_threshold: Option<i64>,
     #[serde(rename = "invalidThinkingFallback")]
@@ -5117,10 +5235,43 @@ async fn update_settings(
                 }
             }
             if let Some(v) = body.auto_failover_retries {
-                let nv = v.clamp(0, 3) as u8;
+                let nv = v.clamp(0, 8) as u8;
                 if s.auto_failover_retries != nv {
                     s.auto_failover_retries = nv;
                     changed_labels.push(format!("故障切换重试 {nv}次"));
+                }
+            }
+            if let Some(v) = body.queue_busy_wait_sec {
+                let nv = v.clamp(0, 60) as u64;
+                if s.queue_busy_wait_sec != nv {
+                    s.queue_busy_wait_sec = nv;
+                    changed_labels.push(format!("排队等待预算 {nv}s"));
+                }
+            }
+            if let Some(ref v) = body.queue_busy_mode {
+                let nv = crate::state::normalize_queue_busy_mode(v);
+                if s.queue_busy_mode != nv {
+                    s.queue_busy_mode = nv.to_string();
+                    let label = match nv {
+                        "wait_only" => "仅同号等待",
+                        "switch_only" => "直接换号",
+                        _ => "先等后切",
+                    };
+                    changed_labels.push(format!("6020模式 {label}"));
+                }
+            }
+            if let Some(v) = body.egress_jitter_min_ms {
+                let nv = v.clamp(0, 2000) as u64;
+                if s.egress_jitter_min_ms != nv {
+                    s.egress_jitter_min_ms = nv;
+                    changed_labels.push(format!("最小发包间隔 {nv}ms"));
+                }
+            }
+            if let Some(v) = body.egress_jitter_extra_max_ms {
+                let nv = v.clamp(0, 2000) as u64;
+                if s.egress_jitter_extra_max_ms != nv {
+                    s.egress_jitter_extra_max_ms = nv;
+                    changed_labels.push(format!("随机抖动上限 {nv}ms"));
                 }
             }
             if let Some(v) = body.consecutive_fail_threshold {
@@ -5257,6 +5408,10 @@ async fn update_settings(
     if let Some(bytes) = hot_disk_bytes {
         state.sysmon.set_min_disk_free_bytes(bytes);
     }
+    state.egress_guard.set_same_uid_jitter(
+        std::time::Duration::from_millis(updated.egress_jitter_min_ms.min(2000)),
+        std::time::Duration::from_millis(updated.egress_jitter_extra_max_ms.min(2000)),
+    );
     let now_upd = Utc::now();
     let free_now = state.sysmon.disk_free_bytes();
     let pruned_logs = {
@@ -5521,8 +5676,25 @@ async fn revoke_device(
 pub(crate) fn build_changelog_json(current_date: &str) -> Value {
     json!([
         {
+            "ver": "V4.0.1",
+            "date": "2026-12-28",
+            "badge": "正式版",
+            "tone": "s0",
+            "items": [
+                ["BUG 修复", "接入 wb_domain::error::classify_error 与完整腾讯 WorkBuddy 429 业务码表，彻底修复「全池账号被 429 雪崩冻结 10 分钟」缺陷：6020/6021/6022/11134 容量排队绝不罚号且透传 429 + Retry-After；14003/6001/6002/6005/6006 仅冷却单模型 30s；6000/6003/6004/6007/6008/14024 仅冷却单模型 5m；10105 整号短冷 60s；14001/14012/14013/14014/14018/14019/14022/14023 归硬冷却；14015/14016/14017 归账号软冷却；未知 429 改为 60s 起步带抖动且同一冷却窗口内不叠加延长。"],
+                ["稳定与风控", "6020/6021/6022/11134 上游容量排队支持可配置有界退避等待（0–60s，默认 20s，等待期间释放出口并发许可）与三档处理模式（先等后切 / 仅同号等待 / 直接换号）；故障切换重试上限放宽至 0–8 次且同请求严格去重；冷却型 429 新增模型级熔断刹车（10s 内 ≥3 个不同账号即止损），6020 排队换号不受冷却熔断截胡且中间重试不再虚增请求数/报错率。"],
+                ["稳定与风控", "EgressGuard 同号最小发包间隔（默认 250ms）与额外随机抖动上限（默认 150ms）开放 0–2000ms 拖动滑块并支持热更新；acquire_timeout 随 (最小间隔 + 抖动) × 6 自适应缩放（15–60s）；max_attempts 纳入排队等待预算防止提前掐断 60s 等待。"],
+                ["BUG 修复", "加固纯 Rust WebSocket 客户端传输层（wb-proxy-core/ws.rs）：修复 poll_read 回复 Ping 的 Pong 帧未主动 flush 及 Pending 未续写隐患，补齐 Close 帧应答与非 1000/1005 关闭状态码透出，并将 ws close code 纳入首帧前瞬时重试；保留严格 HTTP 分帧校验。"],
+                ["可观测性", "细化上游传输层与 HTTP 错误脱敏分类（upstream_error_for_log 改为幂等且严防泄露响应体），修复最终报错日志二次脱敏丢失 (code=6020) 与传输细分类标签的问题；流式中途中断日志精准区分「上游真实 HTTP 502」与「传输断流合成 502」，并补充节点名称、原因与 TTFT。"],
+                ["BUG 修复", "修复 refresh_token_singleflight 静默吞掉 creds.save 落盘错误的问题：令牌在上游轮换后若写入失败立即重试一次，仍失败则输出脱敏 tracing::error 与面板告警，同时保留内存新 access_token 防止重交旧 refresh_token。"],
+                ["新增", "账号详情「状况信息」的「最近活跃」下方新增「账号总计存活」与「当前凭证存活」两项：持久化 account_created_at（重登/替换凭证永不覆写更早时间）与 credential_created_at，兼容自动读取 JWT auth_time/iat/exp 与历史 daily_credits 最早日期。"],
+                ["新增", "夜猫子对话（black_cat）不再写死 glm-5.2：每次对话从本地已同步的 CN 且未禁用模型中随机抽取模型，并仅从该模型合法思考档位（wb_upstream::effort_listing）中随机选取 reasoning_effort（非推理/单档不传），失败自动回退 glm-5.2，同时同步活跃上报与结果日志模型名。"],
+                ["界面修复", "修复版本变更记录切换版本后滑动出现长白色条痕与选项卡底部白线残影；修复设置页滑块 data-min=\"0\" 被误置为 1 的问题，并增加 wait_only+0s / switch_only+>0s 冲突提示与置灰联动。"]
+            ]
+        },
+        {
             "ver": "V4.0.0",
-            "date": current_date,
+            "date": "2026-12-26",
             "badge": "正式版",
             "tone": "s0",
             "items": [
@@ -5706,7 +5878,7 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let proxy_engine = format!("BuiltInRustProxyCore · {node_count} 节点");
     let build_date = started_cst.format("%Y.%m.%d").to_string();
     Json(json!({
-        "version": "V4.0.0",
+        "version": "V4.0.1",
         "build": format!("Build {build_date}"),
         "build_date": build_date,
         "commit": if state.binary_sha256.len() >= 12 { &state.binary_sha256[..12] } else { "local" },
@@ -5767,7 +5939,7 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 async fn check_version_inner(state: Arc<AppState>) -> Response {
     use sha2::{Digest, Sha256};
     use wb_storage::Repository;
-    const CURRENT_VER: &str = "V4.0.0";
+    const CURRENT_VER: &str = "V4.0.1";
 
     let disk_sha = tokio::task::spawn_blocking(|| {
         std::env::current_exe()
@@ -5807,7 +5979,7 @@ async fn check_version_inner(state: Arc<AppState>) -> Response {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "v4.0.1".to_string());
+                .unwrap_or_else(|| "v4.0.2".to_string());
             Some(crate::updater::UpdateArtifact {
                 current_version: CURRENT_VER.into(),
                 version: ver.clone(),
@@ -6211,12 +6383,13 @@ mod zip_tests {
     fn changelog_contains_complete_github_history() {
         let cl = build_changelog_json("2026-12-20");
         let arr = cl.as_array().unwrap();
-        assert_eq!(arr.len(), 14);
-        assert_eq!(arr[0]["ver"], "V4.0.0");
-        assert_eq!(arr[1]["ver"], "V4.0.0-beta.4");
-        assert_eq!(arr[2]["ver"], "V4.0.0-beta.3");
-        assert_eq!(arr[6]["ver"], "v3.2.1");
-        assert_eq!(arr[13]["ver"], "v3.0.1-preview");
+        assert_eq!(arr.len(), 15);
+        assert_eq!(arr[0]["ver"], "V4.0.1");
+        assert_eq!(arr[1]["ver"], "V4.0.0");
+        assert_eq!(arr[2]["ver"], "V4.0.0-beta.4");
+        assert_eq!(arr[3]["ver"], "V4.0.0-beta.3");
+        assert_eq!(arr[7]["ver"], "v3.2.1");
+        assert_eq!(arr[14]["ver"], "v3.0.1-preview");
     }
 
     #[test]

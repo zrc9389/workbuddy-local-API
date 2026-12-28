@@ -1,5 +1,5 @@
 /**
- * WorkBuddy V4.0.0 — 运维控制台主脚本（无构建依赖，原生 ESM/IIFE）。
+ * WorkBuddy V4.0.1 — 运维控制台主脚本（无构建依赖，原生 ESM/IIFE）。
  * 覆盖：登录门禁、运行概览与实时路由、每日任务排程、账号池与 2s 同步模型冷却、
  * 出口节点/订阅测速、模型目录、积分与 Token 用量、24h 日志、系统设置、移动端配对与版本管理。
  */
@@ -12,7 +12,7 @@
       const v = src ? new URL(src, location.href).searchParams.get('v') : '';
       if (v && v.trim()) return v.trim();
     } catch {}
-    return '4.0.0';
+    return '4.0.1-r2';
   })();
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
@@ -142,7 +142,7 @@
     accSort: 'id',
     accDir: 1,
     nodeSub: 'all',
-    selVer: 'V4.0.0',
+    selVer: 'V4.0.1',
     accAddTab: 'oauth',
     oauthLink: '',
     oauthSessionId: '',
@@ -209,7 +209,7 @@
       threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
       maxBodyMb: 32, maxConcurrent: 16, minDiskFreeGb: 1, queueTimeoutSec: 30, stickySessionHours: 12,
       concurrencyStrategy: 'spread',
-      autoFailoverRetries: 2, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
+      autoFailoverRetries: 2, queueBusyWaitSec: 20, queueBusyMode: 'wait_then_switch', egressJitterMinMs: 250, egressJitterExtraMaxMs: 150, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
       soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
       autoEndpointUrl: '',
       endpoint: '',
@@ -586,6 +586,11 @@
             bad: a.failed || 0,
             time: a.last_seen || '',
             lastSeenAt: a.last_seen_at || null,
+            accountCreatedAt: a.account_created_at || null,
+            credentialCreatedAt: a.credential_created_at || null,
+            credentialExpiresAt: a.credential_expires_at || null,
+            accountAgeSec: (a.account_age_sec === 0 || a.account_age_sec) ? Number(a.account_age_sec) : null,
+            credentialAgeSec: (a.credential_age_sec === 0 || a.credential_age_sec) ? Number(a.credential_age_sec) : null,
             ping: a.latency_ms,
             source: a.source || '',
             creditsEstimated: Boolean(a.credits_estimated || a.source === '估算'),
@@ -736,7 +741,11 @@
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
         if (st.concurrencyStrategy != null) state.settings.concurrencyStrategy = String(st.concurrencyStrategy).toLowerCase() === 'sticky' ? 'sticky' : 'spread';
-        if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
+        if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = Math.min(8, Math.max(0, Math.round(Number(st.autoFailoverRetries) || 0)));
+        if (st.queueBusyWaitSec != null) state.settings.queueBusyWaitSec = Math.min(60, Math.max(0, Math.round(Number(st.queueBusyWaitSec) || 0)));
+        if (st.queueBusyMode != null) state.settings.queueBusyMode = ['wait_only', 'switch_only'].includes(String(st.queueBusyMode).toLowerCase()) ? String(st.queueBusyMode).toLowerCase() : 'wait_then_switch';
+        if (st.egressJitterMinMs != null) state.settings.egressJitterMinMs = Math.min(2000, Math.max(0, Math.round(Number(st.egressJitterMinMs) || 0)));
+        if (st.egressJitterExtraMaxMs != null) state.settings.egressJitterExtraMaxMs = Math.min(2000, Math.max(0, Math.round(Number(st.egressJitterExtraMaxMs) || 0)));
         if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
         if (st.invalidThinkingFallback != null) state.settings.invalidThinkingFallback = normThinkFallback(st.invalidThinkingFallback);
         if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));
@@ -809,7 +818,7 @@
 
       const fmtVerLabel = v => {
         const s = String(v || '').trim();
-        if (!s) return 'V4.0.0';
+        if (!s) return 'V4.0.1';
         return /^[vV]/.test(s) ? s : `V${s}`;
       };
       if (snap.plugins && Array.isArray(snap.plugins.plugins)) {
@@ -969,7 +978,15 @@
     const stickySessionHours = Number.isFinite(rawSticky) ? Math.min(24, Math.max(0, Math.round(rawSticky))) : 12;
     const concurrencyStrategy = String(s.concurrencyStrategy || '').trim().toLowerCase() === 'sticky' ? 'sticky' : 'spread';
     const rawRetry = Number(s.autoFailoverRetries);
-    const autoFailoverRetries = Number.isFinite(rawRetry) ? Math.min(3, Math.max(0, Math.round(rawRetry))) : 2;
+    const autoFailoverRetries = Number.isFinite(rawRetry) ? Math.min(8, Math.max(0, Math.round(rawRetry))) : 2;
+    const rawBusyWait = Number(s.queueBusyWaitSec);
+    const queueBusyWaitSec = Number.isFinite(rawBusyWait) ? Math.min(60, Math.max(0, Math.round(rawBusyWait))) : 20;
+    const rawBusyMode = String(s.queueBusyMode || '').trim().toLowerCase();
+    const queueBusyMode = (rawBusyMode === 'wait_only' || rawBusyMode === 'switch_only') ? rawBusyMode : 'wait_then_switch';
+    const rawJitMin = Number(s.egressJitterMinMs);
+    const egressJitterMinMs = Number.isFinite(rawJitMin) ? Math.min(2000, Math.max(0, Math.round(rawJitMin))) : 250;
+    const rawJitMax = Number(s.egressJitterExtraMaxMs);
+    const egressJitterExtraMaxMs = Number.isFinite(rawJitMax) ? Math.min(2000, Math.max(0, Math.round(rawJitMax))) : 150;
     const rawFailCd = Number(s.consecutiveFailThreshold);
     const consecutiveFailThreshold = Number.isFinite(rawFailCd) ? Math.min(10, Math.max(3, Math.round(rawFailCd))) : 5;
     const invalidThinkingFallback = normThinkFallback(s.invalidThinkingFallback);
@@ -987,6 +1004,10 @@
       stickySessionHours,
       concurrencyStrategy,
       autoFailoverRetries,
+      queueBusyWaitSec,
+      queueBusyMode,
+      egressJitterMinMs,
+      egressJitterExtraMaxMs,
       consecutiveFailThreshold,
       invalidThinkingFallback,
       logRetentionDays,
@@ -1022,6 +1043,10 @@
       stickySessionHours: readNum('s-sticky', state.settings.stickySessionHours),
       concurrencyStrategy: String(state.settings.concurrencyStrategy || '').trim().toLowerCase() === 'sticky' ? 'sticky' : 'spread',
       autoFailoverRetries: readNum('s-retry', state.settings.autoFailoverRetries),
+      queueBusyWaitSec: readNum('s-busy-wait', state.settings.queueBusyWaitSec),
+      queueBusyMode: state.settings.queueBusyMode,
+      egressJitterMinMs: readNum('s-jitter-min', state.settings.egressJitterMinMs),
+      egressJitterExtraMaxMs: readNum('s-jitter-max', state.settings.egressJitterExtraMaxMs),
       consecutiveFailThreshold: readNum('s-fail-cd', state.settings.consecutiveFailThreshold),
       invalidThinkingFallback: (() => {
         const rng = $('s-think-fb-rng');
@@ -1040,7 +1065,28 @@
     });
   }
 
+  function syncBusyConflictUi() {
+    const note = $('s-busy-conflict-note');
+    const waitTile = document.querySelector('[data-limit-tile="s-busy-wait"]');
+    const waitInp = $('s-busy-wait');
+    const bm = ['wait_only', 'switch_only'].includes(String(state.settings.queueBusyMode || '').toLowerCase())
+      ? String(state.settings.queueBusyMode).toLowerCase()
+      : 'wait_then_switch';
+    const waitSec = waitInp && waitInp.value !== '' ? Number(waitInp.value) : Number(state.settings.queueBusyWaitSec);
+    const w = Number.isFinite(waitSec) ? waitSec : 20;
+    if (waitTile) waitTile.style.opacity = bm === 'switch_only' ? '0.52' : '';
+    if (!note) return;
+    if (bm === 'wait_only' && w <= 0) {
+      note.textContent = '冲突提示：当前为「仅同号等待」但等待预算为 0 秒，遇 6020 将直接返回 429。';
+    } else if (bm === 'switch_only' && w > 0) {
+      note.textContent = `提示：当前为「直接换号」，已跳过等待，「6020排队等待（${w} 秒）」不会生效。`;
+    } else {
+      note.textContent = '';
+    }
+  }
+
   function syncSettingsDirtyUi() {
+    syncBusyConflictUi();
     if (!state.settingsBaseline) captureSettingsBaseline();
     const cur = computeSettingsFormNormalized();
     const base = state.settingsBaseline;
@@ -4639,7 +4685,10 @@
         { id: 's-disk', key: 'minDiskFreeGb', label: '磁盘最低预留', tip: '当磁盘可用空间低于该值时，系统自动清理早期非置顶日志，并拒绝超过 256 KB 的大请求落盘（小请求仍走内存不受影响）。', unit: 'GB', min: 0.5, max: 50, inputMax: 512, step: 0.5, noInf: true },
         { id: 's-queue', key: 'queueTimeoutSec', label: '排队超时', tip: '仅在限制「最大并发流」且并发占满时生效，新请求排队等待的最大秒数（拉至最右端或输入 0 表示不限；最大并发流为不限时此项不触发）。', unit: '秒', min: 5, max: 120, inputMax: 3600, step: 1, noInf: false },
         { id: 's-sticky', key: 'stickySessionHours', label: '粘性会话时长', tip: '同一会话优先固定路由至同一账号的保持时长，设为 0 表示关闭粘性。', unit: '小时', min: 0, max: 24, step: 1, noInf: true },
-        { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限。', unit: '次', min: 0, max: 3, step: 1, noInf: true },
+        { id: 's-retry', key: 'autoFailoverRetries', label: '故障切换重试', tip: '上游返回可重试故障时，网关自动切换其他健康账号重试的次数上限（同请求去重不重复扫号）。', unit: '次', min: 0, max: 8, step: 1, noInf: true },
+        { id: 's-busy-wait', key: 'queueBusyWaitSec', label: '6020排队等待', tip: '遇到上游 6020/6021/6022 容量排队时，单次请求累计同号退避等待的最大秒数（0 表示不等待；等待期间释放出口许可避免卡住同节点，但仍占用「最大并发流」槽位）。', unit: '秒', min: 0, max: 60, step: 5, noInf: true },
+        { id: 's-jitter-min', key: 'egressJitterMinMs', label: '同号最小间隔', tip: '同一出口节点连续发包时的最小间隔（节点空闲首包始终 0 ms；设为 0 可关闭固定间隔）。', unit: 'ms', min: 0, max: 2000, step: 50, noInf: true },
+        { id: 's-jitter-max', key: 'egressJitterExtraMaxMs', label: '随机抖动上限', tip: '在最小间隔基础上追加的随机延迟上限（默认 150 ms，与 250 ms 合计 250~400 ms；设为 0 关闭随机抖动）。', unit: 'ms', min: 0, max: 2000, step: 50, noInf: true },
         { id: 's-fail-cd', key: 'consecutiveFailThreshold', label: '连败冷却阈值', tip: '单账号在同号重试仍失败后，连续失败达到该次数才进入 5 分钟临时冷却；调大可减少节点偶发丢包导致的频繁换号。', unit: '次', min: 3, max: 10, step: 1, noInf: true },
         { id: 's-log-days', key: 'logRetentionDays', label: '日志保存时间', tip: '非置顶运行日志的自动留存天数，超出或磁盘低于最低预留时自动清理早期日志。', unit: '天', min: 1, max: 7, step: 1, noInf: true }
       ];
@@ -4705,6 +4754,28 @@
             </section>`;
             })()}
           </div>
+          ${(() => {
+            const bm = ['wait_only', 'switch_only'].includes(String(s.queueBusyMode || '').toLowerCase()) ? String(s.queueBusyMode).toLowerCase() : 'wait_then_switch';
+            return `
+          <section class="panel set-card stagger" style="--i:4">
+            <div class="set-card-head"><div><h3 class="tip-label" data-tip="仅作用于上游 6020/6021/6022/11134 容量排队错误；排队绝不冷却账号。">6020 排队处理模式</h3></div></div>
+            <div class="conc-choice-grid cols-3" role="radiogroup" aria-label="6020 排队处理模式">
+              <button type="button" role="radio" aria-checked="${bm === 'wait_then_switch'}" class="conc-choice${bm === 'wait_then_switch' ? ' on' : ''}" data-busy-mode="wait_then_switch">
+                <div class="conc-choice-top"><b>先等后切</b><span class="conc-radio" aria-hidden="true"></span></div>
+                <div class="conc-choice-desc"><span>先同号按预算退避等待</span><span>超时再有限换号保缓存</span></div>
+              </button>
+              <button type="button" role="radio" aria-checked="${bm === 'wait_only'}" class="conc-choice${bm === 'wait_only' ? ' on' : ''}" data-busy-mode="wait_only">
+                <div class="conc-choice-top"><b>仅同号等待</b><span class="conc-radio" aria-hidden="true"></span></div>
+                <div class="conc-choice-desc"><span>绝不因排队切换账号</span><span>最省缓存且绝不扫池</span></div>
+              </button>
+              <button type="button" role="radio" aria-checked="${bm === 'switch_only'}" class="conc-choice${bm === 'switch_only' ? ' on' : ''}" data-busy-mode="switch_only">
+                <div class="conc-choice-top"><b>直接换号</b><span class="conc-radio" aria-hidden="true"></span></div>
+                <div class="conc-choice-desc"><span>跳过等待立即切换</span><span>易掉缓存且多撞上游</span></div>
+              </button>
+            </div>
+            <div class="tile-note" id="s-busy-conflict-note" style="margin-top:8px;min-height:1em;color:var(--s2)">${(() => { const w = Number.isFinite(Number(s.queueBusyWaitSec)) ? Number(s.queueBusyWaitSec) : 20; if (bm === 'wait_only' && w <= 0) return '冲突提示：当前为「仅同号等待」但等待预算为 0 秒，遇 6020 将直接返回 429。'; if (bm === 'switch_only' && w > 0) return `提示：当前为「直接换号」，已跳过等待，「6020排队等待（${w} 秒）」不会生效。`; return ''; })()}</div>
+          </section>`;
+          })()}
           <div class="limit-tile-grid">
             ${tiles.map((c, idx) => {
               const raw = Number(s[c.key]);
@@ -4719,7 +4790,7 @@
                 : (isInf ? infVal : Math.max(c.min, Math.min(c.max, inpVal)));
               const pct = (((rngVal - c.min) / Math.max(0.001, infVal - c.min)) * 100).toFixed(1);
               return `
-                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}${c.full ? ';grid-column:1/-1' : ''}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-input-max="${inpMax}" data-inf-val="${infVal}" data-no-inf="${c.noInf ? '1' : '0'}">
+                <article class="panel limit-tile stagger ${isInf ? 'unlimited' : ''}" style="--i:${idx + 2}${c.full ? ';grid-column:1/-1' : ''}${c.id === 's-busy-wait' && String(s.queueBusyMode || '').toLowerCase() === 'switch_only' ? ';opacity:0.52' : ''}" data-limit-tile="${c.id}" data-unit="${c.unit}" data-min="${c.min}" data-max="${c.max}" data-input-max="${inpMax}" data-inf-val="${infVal}" data-no-inf="${c.noInf ? '1' : '0'}">
                   <div class="limit-tile-top">
                     <div class="limit-tile-title"><span class="tip-label" data-tip="${c.tip}">${c.label}</span></div>
                   </div>
@@ -6014,6 +6085,25 @@
     return { cls: 'opt', label: t || '更新' };
   }
 
+  function formatDurationAlive(ageSec, isoStr) {
+    let sec = null;
+    if (isoStr) {
+      const t = Date.parse(isoStr);
+      if (Number.isFinite(t)) sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    }
+    if (sec === null && typeof ageSec === 'number' && Number.isFinite(ageSec) && ageSec >= 0) {
+      sec = Math.floor(ageSec);
+    }
+    if (sec === null) return '—';
+    if (sec < 60) return '不足 1 分钟';
+    const days = Math.floor(sec / 86400);
+    const hours = Math.floor((sec % 86400) / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    if (days > 0) return `${days} 天 ${hours} 小时`;
+    if (hours > 0) return `${hours} 小时 ${mins} 分钟`;
+    return `${mins} 分钟`;
+  }
+
   function renderVersionDetail(ver) {
     const vi = state.versionInfo || {};
     const releases = Array.isArray(vi.releases) && vi.releases.length ? vi.releases : [];
@@ -6038,7 +6128,7 @@
 
   function renderVersionActionBarHtml() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'V4.0.0';
+    const ver = vi.version || 'V4.0.1';
     const phase = state.verCheckPhase || 'idle';
     if (phase === 'updating' || phase === 'done' || phase === 'update-err') {
       const pct = Math.max(0, Math.min(100, Math.round(state.verUpdatePct || 0)));
@@ -6095,7 +6185,7 @@
 
   function renderVersion() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'V4.0.0';
+    const ver = vi.version || 'V4.0.1';
     const sha = vi.binary_sha256 || '';
     const releases = Array.isArray(vi.releases) ? vi.releases : [];
     const components = Array.isArray(vi.components) ? vi.components : [];
@@ -6175,24 +6265,25 @@
     `;
     const vTabs = $('ver-tabs');
     if (vTabs) {
-      let targetLeft = vTabs.scrollLeft;
+      let targetLeft = Math.round(vTabs.scrollLeft);
       let wheelRaf = null;
       const stepWheel = () => {
         if (!vTabs.isConnected || vTabs.offsetParent === null) { wheelRaf = null; return; }
         const diff = targetLeft - vTabs.scrollLeft;
-        if (Math.abs(diff) < 0.8) { vTabs.scrollLeft = targetLeft; wheelRaf = null; return; }
-        vTabs.scrollLeft += diff * 0.24;
+        if (Math.abs(diff) < 1) { vTabs.scrollLeft = Math.round(targetLeft); wheelRaf = null; return; }
+        vTabs.scrollLeft = Math.round(vTabs.scrollLeft + diff * 0.28);
         wheelRaf = requestAnimationFrame(stepWheel);
       };
+      vTabs._cancelWheel = () => { if (wheelRaf) { cancelAnimationFrame(wheelRaf); wheelRaf = null; } };
       vTabs.addEventListener('wheel', ev => {
         if (vTabs.scrollWidth > vTabs.clientWidth && Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
           ev.preventDefault();
           const maxLeft = Math.max(0, vTabs.scrollWidth - vTabs.clientWidth);
-          targetLeft = Math.max(0, Math.min(maxLeft, targetLeft + ev.deltaY * 0.9));
+          targetLeft = Math.round(Math.max(0, Math.min(maxLeft, targetLeft + ev.deltaY * 0.9)));
           if (!wheelRaf) wheelRaf = requestAnimationFrame(stepWheel);
         }
       }, { passive: false });
-      vTabs.addEventListener('scroll', () => { if (!wheelRaf) targetLeft = vTabs.scrollLeft; }, { passive: true });
+      vTabs.addEventListener('scroll', () => { if (!wheelRaf) targetLeft = Math.round(vTabs.scrollLeft); }, { passive: true });
     }
     const syncVerHeight = () => {
       const mainCard = document.querySelector('#view-version .ver-main-card');
@@ -6603,6 +6694,8 @@
         <div class="d-card-head"><span>状态信息</span><span class="mono muted">${esc(a.source)}</span></div>
         <div class="kv-row"><span>账号 UID</span><b class="mono">${esc(a.uid)}</b></div>
         <div class="kv-row"><span>最近活跃</span><b${a.lastSeenAt ? ` title="${esc(new Date(a.lastSeenAt).toLocaleString('zh-CN', { hour12: false }))}"` : ''}>${esc(a.time || '—')}</b></div>
+        <div class="kv-row"><span>账号总计存活</span><b class="mono"${a.accountCreatedAt ? ` title="起始记录：${esc(new Date(a.accountCreatedAt).toLocaleString('zh-CN', { hour12: false }))}（按该账号手机号首次记录累计）"` : ''}>${esc(formatDurationAlive(a.accountAgeSec, a.accountCreatedAt))}</b></div>
+        <div class="kv-row"><span>当前凭证存活</span><b class="mono"${a.credentialCreatedAt ? ` title="签发时间：${esc(new Date(a.credentialCreatedAt).toLocaleString('zh-CN', { hour12: false }))}${a.credentialExpiresAt ? ` · 到期：${esc(new Date(a.credentialExpiresAt).toLocaleString('zh-CN', { hour12: false }))}` : ''}"` : ''}>${esc(formatDurationAlive(a.credentialAgeSec, a.credentialCreatedAt))}</b></div>
         <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
           <div class="input-wrap" style="flex:1"><input id="acc-notes-input" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${esc(a.history || '')}" placeholder="添加账号备注"></div>
           <button type="button" class="btn btn-sm" data-action="save-acc-notes" data-acc-id="${a.i}">保存备注</button>
@@ -8326,6 +8419,20 @@
       syncSettingsDirtyUi();
       return;
     }
+    const busyBtn = e.target.closest('[data-busy-mode]');
+    if (busyBtn) {
+      const next = ['wait_only', 'switch_only'].includes(busyBtn.dataset.busyMode) ? busyBtn.dataset.busyMode : 'wait_then_switch';
+      if (state.settings.queueBusyMode === next) return;
+      state.settings.queueBusyMode = next;
+      document.querySelectorAll('[data-busy-mode]').forEach(b => {
+        const on = b.dataset.busyMode === next;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-checked', String(on));
+      });
+      syncBusyConflictUi();
+      syncSettingsDirtyUi();
+      return;
+    }
     const nbFlt = e.target.closest('[data-nb-filter]');
     if (nbFlt) {
       state.nodeBindFilter = nbFlt.dataset.nbFilter === 'all' ? 'all' : 'free';
@@ -8372,12 +8479,20 @@
       const tabs = $('ver-tabs'), box = $('ver-detail-box'), stage = $('ver-detail-stage');
       if (tabs && box && stage) {
         tabs.querySelectorAll('.ver-tab').forEach(b => b.classList.toggle('on', b.dataset.selVer === ver));
-        sv.scrollIntoView({ behavior: reducedMotion() ? 'instant' : 'smooth', inline: 'center', block: 'nearest' });
+        if (typeof tabs._cancelWheel === 'function') tabs._cancelWheel();
+        const maxLeft = Math.max(0, tabs.scrollWidth - tabs.clientWidth);
+        const goalLeft = Math.round(Math.max(0, Math.min(maxLeft, sv.offsetLeft - (tabs.clientWidth - sv.offsetWidth) / 2)));
+        tabs.scrollTo({ left: goalLeft, behavior: reducedMotion() ? 'auto' : 'smooth' });
         box.scrollTop = 0;
         stage.classList.remove('win-slide-right', 'win-slide-left');
         stage.innerHTML = renderVersionDetail(ver);
         void stage.offsetWidth;
-        if (!reducedMotion()) stage.classList.add(dirCls);
+        if (!reducedMotion()) {
+          stage.classList.add(dirCls);
+          stage.addEventListener('animationend', () => {
+            stage.classList.remove('win-slide-right', 'win-slide-left');
+          }, { once: true });
+        }
       } else renderVersion();
       return;
     }
@@ -9424,7 +9539,8 @@
     if (String(rawVal ?? '').trim() === '') return;
     const noInf = tile.dataset.noInf === '1';
     const num = Number(rawVal);
-    const minVal = Number(tile.dataset.min || 1);
+    const rawMin = Number(tile.dataset.min);
+    const minVal = (tile.dataset.min !== undefined && tile.dataset.min !== '' && Number.isFinite(rawMin)) ? rawMin : 1;
     const maxVal = Number(tile.dataset.max || 100);
     const inpMax = Number(tile.dataset.inputMax || maxVal);
     const infVal = Number(tile.dataset.infVal || maxVal);
@@ -9437,6 +9553,7 @@
         rng.style.setProperty('--pct', pct + '%');
       }
       disp.innerHTML = `${clamped} <small>${tile.dataset.unit}</small>`;
+      if (id === 's-busy-wait') syncBusyConflictUi();
       return;
     }
     const isInf = !isNaN(num) && num <= 0;
@@ -9663,7 +9780,7 @@
           threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
           maxBodyMb: 32, maxConcurrent: 16, minDiskFreeGb: 1, queueTimeoutSec: 30, stickySessionHours: 12,
           concurrencyStrategy: 'spread',
-          autoFailoverRetries: 2, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
+          autoFailoverRetries: 2, queueBusyWaitSec: 20, queueBusyMode: 'wait_then_switch', egressJitterMinMs: 250, egressJitterExtraMaxMs: 150, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
           soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
         };
         const commitLocal = () => {
@@ -10119,7 +10236,13 @@
             disabledReason: a.disabled_reason || '',
             disabled: !!a.disabled, forceEnabled: !!a.force_enabled,
             credit: a.credits, bonus: a.today_bonus || 0, ok: a.ok || 0, bad: a.failed || 0,
-            time: a.last_seen || '', lastSeenAt: a.last_seen_at || null, ping: a.latency_ms, source: a.source || '',
+            time: a.last_seen || '', lastSeenAt: a.last_seen_at || null,
+            accountCreatedAt: a.account_created_at || null,
+            credentialCreatedAt: a.credential_created_at || null,
+            credentialExpiresAt: a.credential_expires_at || null,
+            accountAgeSec: (a.account_age_sec === 0 || a.account_age_sec) ? Number(a.account_age_sec) : null,
+            credentialAgeSec: (a.credential_age_sec === 0 || a.credential_age_sec) ? Number(a.credential_age_sec) : null,
+            ping: a.latency_ms, source: a.source || '',
             creditsEstimated: Boolean(a.credits_estimated || a.source === '估算'),
             hist7, hist30,
             dailyCredits: (a.daily_credits && typeof a.daily_credits === 'object') ? a.daily_credits : {},
@@ -10238,7 +10361,11 @@
         state.settings.queueTimeoutSec = st.queueTimeoutSec ?? state.settings.queueTimeoutSec;
         state.settings.stickySessionHours = st.stickySessionHours ?? state.settings.stickySessionHours;
         if (st.concurrencyStrategy != null) state.settings.concurrencyStrategy = String(st.concurrencyStrategy).toLowerCase() === 'sticky' ? 'sticky' : 'spread';
-        if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = st.autoFailoverRetries;
+        if (st.autoFailoverRetries != null) state.settings.autoFailoverRetries = Math.min(8, Math.max(0, Math.round(Number(st.autoFailoverRetries) || 0)));
+        if (st.queueBusyWaitSec != null) state.settings.queueBusyWaitSec = Math.min(60, Math.max(0, Math.round(Number(st.queueBusyWaitSec) || 0)));
+        if (st.queueBusyMode != null) state.settings.queueBusyMode = ['wait_only', 'switch_only'].includes(String(st.queueBusyMode).toLowerCase()) ? String(st.queueBusyMode).toLowerCase() : 'wait_then_switch';
+        if (st.egressJitterMinMs != null) state.settings.egressJitterMinMs = Math.min(2000, Math.max(0, Math.round(Number(st.egressJitterMinMs) || 0)));
+        if (st.egressJitterExtraMaxMs != null) state.settings.egressJitterExtraMaxMs = Math.min(2000, Math.max(0, Math.round(Number(st.egressJitterExtraMaxMs) || 0)));
         if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
         if (st.invalidThinkingFallback != null) state.settings.invalidThinkingFallback = normThinkFallback(st.invalidThinkingFallback);
         if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));

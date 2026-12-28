@@ -69,10 +69,86 @@ pub fn observation_ref(prefix: &str, raw: Option<&str>) -> String {
     )
 }
 
+/// Maps a raw `transport: ...` error string to a fixed, non-sensitive diagnostic label.
+/// Never echoes response bodies, headers, URLs, prompts, or arbitrary upstream text.
+fn classify_transport_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower.split("ws close code=").nth(1) {
+        let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if code.len() == 4 {
+            if let Ok(n) = code.parse::<u16>() {
+                if (1000..=4999).contains(&n) {
+                    return format!("upstream transport error: ws close {n}");
+                }
+            }
+        }
+        return "upstream transport error: ws close".into();
+    }
+    if lower.contains("ws frame") || lower.contains("ws read buffer") || lower.contains("ws raw buffer") {
+        "upstream transport error: ws frame error".into()
+    } else if lower.contains("sse read timeout") || lower.contains("chunk crlf timeout") {
+        "upstream transport error: sse read timeout".into()
+    } else if lower.contains("unexpected eof in http sse body") {
+        "upstream transport error: sse unexpected eof".into()
+    } else if lower.contains("unexpected eof or missing crlf in chunk header") {
+        "upstream transport error: chunk header eof".into()
+    } else if lower.contains("invalid chunk")
+        || lower.contains("incomplete or invalid chunk trailers")
+        || lower.contains("chunk crlf")
+    {
+        "upstream transport error: chunk framing error".into()
+    } else if lower.contains("close_notify") {
+        "upstream transport error: tls unexpected eof".into()
+    } else if lower.contains("connection reset") {
+        "upstream transport error: connection reset".into()
+    } else if lower.contains("broken pipe") {
+        "upstream transport error: broken pipe".into()
+    } else if lower.contains("connection aborted") {
+        "upstream transport error: connection aborted".into()
+    } else if lower.contains("unexpected eof") {
+        "upstream transport error: unexpected eof".into()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "upstream transport error: timeout".into()
+    } else if lower.contains("tls") {
+        "upstream transport error: tls error".into()
+    } else {
+        "upstream transport error".into()
+    }
+}
+
 /// Reduces an upstream error to a fixed diagnostic category. Response bodies and
 /// raw status lines can echo prompts or account identifiers and must not enter
-/// operational or panel logs.
+/// operational or panel logs. Idempotent for already-redacted outputs.
 fn upstream_error_for_log(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("upstream transport error: ") {
+        let ok_static = matches!(
+            rest,
+            "ws close"
+                | "ws frame error"
+                | "sse read timeout"
+                | "sse unexpected eof"
+                | "chunk header eof"
+                | "chunk framing error"
+                | "tls unexpected eof"
+                | "connection reset"
+                | "broken pipe"
+                | "connection aborted"
+                | "unexpected eof"
+                | "timeout"
+                | "tls error"
+        );
+        let ok_ws_code = rest.strip_prefix("ws close ").is_some_and(|c| {
+            c.len() == 4
+                && c.bytes().all(|b| b.is_ascii_digit())
+                && c.parse::<u16>()
+                    .is_ok_and(|n| (1000..=4999).contains(&n))
+        });
+        return if ok_static || ok_ws_code {
+            raw.to_string()
+        } else {
+            "upstream transport error".into()
+        };
+    }
     if let Some(status) = raw
         .strip_prefix("HTTP ")
         .and_then(|rest| {
@@ -81,10 +157,20 @@ fn upstream_error_for_log(raw: &str) -> String {
         })
         .filter(|status| status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()))
     {
+        if let Some(code) = raw
+            .strip_prefix(&format!("HTTP {status} (code="))
+            .and_then(|s| s.strip_suffix(')'))
+            .filter(|c| !c.is_empty() && c.len() <= 10 && c.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return format!("HTTP {status} (code={code})");
+        }
+        if let Some(code) = wb_domain::error::extract_numeric_business_code(raw) {
+            return format!("HTTP {status} (code={code})");
+        }
         return format!("HTTP {status}");
     }
     if raw.starts_with("transport:") {
-        "upstream transport error".into()
+        classify_transport_error(raw)
     } else if raw.starts_with("protocol:") {
         "upstream protocol error".into()
     } else if raw.starts_with("JSON:") {
@@ -106,6 +192,58 @@ fn upstream_errors_are_redacted_before_logging() {
     assert_eq!(
         upstream_error_for_log("transport: server echoed private body"),
         "upstream transport error"
+    );
+    assert_eq!(
+        upstream_error_for_log("transport: SSE read: ws close code=1011"),
+        "upstream transport error: ws close 1011"
+    );
+    assert_eq!(
+        upstream_error_for_log("transport: SSE read: peer closed connection without sending TLS close_notify"),
+        "upstream transport error: tls unexpected eof"
+    );
+    assert_eq!(
+        upstream_error_for_log("transport: unexpected EOF in HTTP SSE body"),
+        "upstream transport error: sse unexpected eof"
+    );
+    assert_eq!(
+        upstream_error_for_log("transport: SSE read timeout"),
+        "upstream transport error: sse read timeout"
+    );
+    assert_eq!(
+        upstream_error_for_log("transport: SSE read: Connection reset by peer (os error 104)"),
+        "upstream transport error: connection reset"
+    );
+    assert_eq!(
+        upstream_error_for_log("transport: invalid chunk length"),
+        "upstream transport error: chunk framing error"
+    );
+    assert_eq!(
+        upstream_error_for_log("HTTP 429: {\"code\":6021,\"msg\":\"private text\"}"),
+        "HTTP 429 (code=6021)"
+    );
+    assert_eq!(
+        upstream_error_for_log("HTTP 429 (code=6020)"),
+        "HTTP 429 (code=6020)"
+    );
+    assert_eq!(
+        upstream_error_for_log("HTTP 429 (code=secret)"),
+        "HTTP 429"
+    );
+    assert_eq!(
+        upstream_error_for_log("upstream transport error: sse unexpected eof"),
+        "upstream transport error: sse unexpected eof"
+    );
+    assert_eq!(
+        upstream_error_for_log("upstream transport error: ws close 1011"),
+        "upstream transport error: ws close 1011"
+    );
+    assert_eq!(
+        upstream_error_for_log("upstream transport error: private leak"),
+        "upstream transport error"
+    );
+    assert_eq!(
+        upstream_error_for_log("HTTP 429: {\"msg\":\"private without code\"}"),
+        "HTTP 429"
     );
     assert_eq!(
         upstream_error_for_log("anything private"),
@@ -925,20 +1063,26 @@ async fn handle_inference(
                 "当前无可用健康账号（生产模式 fail-closed，不返回模拟结果）",
             );
         };
-        let (override_ep, sanitize_fp, max_failovers) = {
+        let (override_ep, sanitize_fp, max_failovers, queue_busy_wait_sec, queue_busy_mode) = {
             let rt = state.runtime.read();
             (
                 rt.data.settings.app.upstream_endpoint.clone(),
                 rt.data.settings.sanitize_fingerprints,
-                rt.data.settings.auto_failover_retries.min(3) as usize,
+                rt.data.settings.auto_failover_retries.min(8) as usize,
+                rt.data.settings.queue_busy_wait_sec.min(60),
+                crate::state::normalize_queue_busy_mode(&rt.data.settings.queue_busy_mode),
             )
         };
         let auto_repair_ctx = true;
+        let busy_budget_ms = queue_busy_wait_sec.saturating_mul(1000);
+        let mut busy_waited_ms = 0u64;
+        let mut busy_wait_retries = 0u32;
         let mut first_parsed = ingested.parsed_json.take();
         let mut active_acc = first_acc;
         let mut tried_uids: HashSet<String> = initial_tried_uids;
         tried_uids.insert(active_acc.uid.clone());
         let mut last_err: Option<(Option<u16>, String)> = None;
+        let mut last_retry_after_secs: Option<u64> = None;
         let mut ready_stream: Option<(
             crate::state::ManagedAccount,
             CanonicalEvent,
@@ -953,7 +1097,7 @@ async fn handle_inference(
         let mut same_acc_retry_used = false;
         let mut failover_count = 0usize;
         let mut dead_401_skips = 0usize;
-        let max_attempts = max_failovers * 2 + 12;
+        let max_attempts = max_failovers * 2 + (queue_busy_wait_sec as usize) + 24;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -1350,16 +1494,6 @@ async fn handle_inference(
                         );
                         continue;
                     }
-                    record_gateway_failure_with_opts(
-                        &state,
-                        &active_acc.uid,
-                        &canon_model_key,
-                        err_now,
-                        status_opt,
-                        &err_str,
-                        !transient_refresh_err,
-                        true,
-                    );
                     tracing::warn!(
                         protocol = %protocol.display_name(),
                         account_ref = %observation_ref("acct_", Some(active_acc.uid.as_str())),
@@ -1371,9 +1505,135 @@ async fn handle_inference(
                         "upstream streaming request failed"
                     );
                     last_err = Some((status_opt, upstream_error_for_log(&err_str)));
+                    last_retry_after_secs = wb_domain::error::extract_retry_after_secs(&err_str);
+                    let biz_code = wb_domain::error::extract_numeric_business_code(&err_str);
+                    let is_upstream_busy = matches!(
+                        wb_domain::error::classify_rate_limit_scope(
+                            status_opt.unwrap_or(0),
+                            biz_code.as_deref(),
+                            Some(&err_str),
+                        ),
+                        Some(wb_domain::error::RateLimitScope::UpstreamBusy)
+                    );
+                    if is_upstream_busy
+                        && queue_busy_mode != "switch_only"
+                        && busy_waited_ms < busy_budget_ms
+                    {
+                        let base_wait_ms = last_retry_after_secs
+                            .map(|s| s.clamp(1, 5) * 1000)
+                            .unwrap_or_else(|| (1000u64 << busy_wait_retries.min(2)).min(4000));
+                        let jitter_ms = (err_now.timestamp_subsec_nanos() % 451) as u64;
+                        let sleep_ms = base_wait_ms
+                            .saturating_add(jitter_ms)
+                            .min(busy_budget_ms.saturating_sub(busy_waited_ms));
+                        {
+                            let mut rt = state.runtime.write();
+                            let prefix = format!("上游排队退避等待 · {}", active_acc.name);
+                            rt.push_log_throttled(
+                                "网关",
+                                format!("{prefix} · {canon_model_key}"),
+                                "告警",
+                                "s2",
+                                format!(
+                                    "命中 {}，释放出口许可并同号等待 {}ms（累计 {}/{}ms）。",
+                                    upstream_error_for_log(&err_str),
+                                    sleep_ms,
+                                    busy_waited_ms.saturating_add(sleep_ms),
+                                    busy_budget_ms
+                                ),
+                                vec![
+                                    ("账号".into(), active_acc.name.clone()),
+                                    ("模型".into(), canon_model_key.clone()),
+                                ],
+                                &prefix,
+                                60,
+                                err_now,
+                            );
+                        }
+                        guard._egress_permit.take();
+                        emit_routing_release(
+                            &mut guard,
+                            protocol,
+                            &canon_model_key,
+                            &active_acc,
+                            false,
+                        );
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        busy_waited_ms = busy_waited_ms.saturating_add(sleep_ms);
+                        busy_wait_retries = busy_wait_retries.saturating_add(1);
+                        let key = guard.resolve_egress(&active_acc);
+                        match state.egress_guard.acquire_for(&key, &active_acc.uid).await {
+                            Ok(p) => {
+                                guard._egress_permit = Some(p);
+                                continue;
+                            }
+                            Err(_) => {
+                                record_gateway_failure_with_opts(
+                                    &state,
+                                    &active_acc.uid,
+                                    &canon_model_key,
+                                    Utc::now(),
+                                    status_opt,
+                                    &err_str,
+                                    !transient_refresh_err,
+                                    true,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    if !is_upstream_busy {
+                        record_gateway_failure_with_opts(
+                            &state,
+                            &active_acc.uid,
+                            &canon_model_key,
+                            err_now,
+                            status_opt,
+                            &err_str,
+                            !transient_refresh_err,
+                            true,
+                        );
+                    }
+                    if is_upstream_busy && queue_busy_mode == "wait_only" {
+                        record_gateway_failure_with_opts(
+                            &state,
+                            &active_acc.uid,
+                            &canon_model_key,
+                            err_now,
+                            status_opt,
+                            &err_str,
+                            !transient_refresh_err,
+                            true,
+                        );
+                        break;
+                    }
+                    let is_model_braked = !is_upstream_busy
+                        && status_opt == Some(429)
+                        && state
+                            .runtime
+                            .write()
+                            .pool
+                            .is_model_429_braked(&canon_model_key, err_now);
+                    if is_model_braked {
+                        let mut rt = state.runtime.write();
+                        let prefix = format!("模型级 429 拥塞熔断 · {canon_model_key}");
+                        rt.push_log_throttled(
+                            "网关",
+                            prefix.clone(),
+                            "告警",
+                            "s2",
+                            "10s 内至少 3 个账号同模型遇 429 限流，已暂停换号扇出以防全池雪崩。",
+                            vec![("模型".into(), canon_model_key.clone())],
+                            &prefix,
+                            30,
+                            err_now,
+                        );
+                        break;
+                    }
                     let retryable = is_failover_retryable(status_opt, &err_str);
                     let is_dead_401_skip = status_opt == Some(401) && dead_401_skips < 4;
-                    if (failover_count < max_failovers || is_dead_401_skip) && retryable {
+                    let max_fo_for_err = max_failovers;
+                    if (failover_count < max_fo_for_err || is_dead_401_skip) && retryable {
                         let prev_acc = active_acc.clone();
                         if let Some(next_acc) = try_switch_failover(
                             &state,
@@ -1432,6 +1692,18 @@ async fn handle_inference(
                             same_acc_retry_used = false;
                             continue;
                         }
+                    }
+                    if is_upstream_busy {
+                        record_gateway_failure_with_opts(
+                            &state,
+                            &active_acc.uid,
+                            &canon_model_key,
+                            err_now,
+                            status_opt,
+                            &err_str,
+                            !transient_refresh_err,
+                            true,
+                        );
                     }
                     break;
             }
@@ -1497,10 +1769,16 @@ async fn handle_inference(
                 Some(429) => StatusCode::TOO_MANY_REQUESTS,
                 _ => StatusCode::BAD_GATEWAY,
             };
-            return error_resp(
+            let retry_after_opt = if http_code == StatusCode::TOO_MANY_REQUESTS {
+                Some(last_retry_after_secs.unwrap_or(5).clamp(1, 60))
+            } else {
+                None
+            };
+            return error_resp_with_retry_after(
                 http_code,
                 "upstream_request_failed",
                 &format!("上游推理请求失败: {}", upstream_error_for_log(&err_msg)),
+                retry_after_opt,
             );
         };
 
@@ -1631,7 +1909,7 @@ async fn handle_inference(
                     Some(Err(e)) => {
                         let st = match &e {
                             LiveClientError::Status { status, .. } => Some(*status),
-                            _ => Some(502),
+                            _ => None,
                         };
                         mid_stream_err = Some((st, e.to_string()));
                         break;
@@ -1724,6 +2002,7 @@ async fn handle_inference(
                 tracing::warn!(
                     protocol = %protocol.display_name(),
                     account_ref = %observation_ref("acct_", Some(acc.uid.as_str())),
+                    node_ref = %observation_ref("node_", acc.node_id.as_deref()),
                     model = %canon_bg,
                     status = ?st_opt,
                     elapsed_ms,
@@ -1733,18 +2012,27 @@ async fn handle_inference(
                 {
                     let mut rt = state_bg.runtime.write();
                     let prefix = format!("流式输出中途中断 · {}", acc.name);
+                    let detail = if st_opt.is_none() {
+                        format!("已发首帧后传输层中断（网关标记 502，非上游返回 502；{err_short}）。")
+                    } else {
+                        format!("已发首帧后上游断流（HTTP {mid_status}；{err_short}）。")
+                    };
+                    let extra = vec![
+                        ("状态码".into(), mid_status.to_string()),
+                        ("账号".into(), acc.name.clone()),
+                        ("模型".into(), canon_bg.clone()),
+                        ("节点".into(), acc.node_name.clone()),
+                        ("原因".into(), err_short.clone()),
+                        ("耗时".into(), format!("{elapsed_ms} ms")),
+                        ("首帧".into(), format!("{ttft_ms} ms")),
+                    ];
                     rt.push_log_throttled(
                         "网关",
                         format!("流式输出中途中断 · HTTP {mid_status} · {} · {canon_bg}", acc.name),
                         "异常",
                         "s1",
-                        format!("已发首帧后上游断流（{err_short}）。"),
-                        vec![
-                            ("状态码".into(), mid_status.to_string()),
-                            ("账号".into(), acc.name.clone()),
-                            ("模型".into(), canon_bg.clone()),
-                            ("耗时".into(), format!("{elapsed_ms} ms")),
-                        ],
+                        detail,
+                        extra,
                         &prefix,
                         60,
                         done_now,
@@ -1840,22 +2128,35 @@ async fn handle_inference(
                 "当前无可用健康账号（生产模式 fail-closed，不返回模拟结果）",
             );
         };
-        let (override_ep, sanitize_fp, starved_rescue_on, max_failovers) = {
+        let (
+            override_ep,
+            sanitize_fp,
+            starved_rescue_on,
+            max_failovers,
+            queue_busy_wait_sec,
+            queue_busy_mode,
+        ) = {
             let rt = state.runtime.read();
             (
                 rt.data.settings.app.upstream_endpoint.clone(),
                 rt.data.settings.sanitize_fingerprints,
                 rt.data.settings.starved_rescue,
-                rt.data.settings.auto_failover_retries.min(3) as usize,
+                rt.data.settings.auto_failover_retries.min(8) as usize,
+                rt.data.settings.queue_busy_wait_sec.min(60),
+                crate::state::normalize_queue_busy_mode(&rt.data.settings.queue_busy_mode),
             )
         };
         let auto_repair_ctx = true;
+        let busy_budget_ms = queue_busy_wait_sec.saturating_mul(1000);
+        let mut busy_waited_ms = 0u64;
+        let mut busy_wait_retries = 0u32;
         let mut first_parsed = ingested.parsed_json.take();
         let mut active_acc = first_acc.clone();
         let mut tried_uids: HashSet<String> = initial_tried_uids;
         tried_uids.insert(active_acc.uid.clone());
         let mut final_events: Option<Vec<CanonicalEvent>> = None;
         let mut last_err: Option<(Option<u16>, String)> = None;
+        let mut last_retry_after_secs: Option<u64> = None;
         let conv_seed = session_hint.as_deref().unwrap_or(&req_id);
         let mut fallback_11128_used = false;
         let mut thinking_strip_retry_used = false;
@@ -1864,7 +2165,7 @@ async fn handle_inference(
         let mut dead_401_skips = 0usize;
         let mut starved_rescue_used = false;
         let mut same_acc_retry_used = false;
-        let max_attempts = max_failovers * 2 + 12;
+        let max_attempts = max_failovers * 2 + (queue_busy_wait_sec as usize) + 24;
 
         for attempt in 0..max_attempts {
             let failover_used = failover_count > 0;
@@ -2315,16 +2616,6 @@ async fn handle_inference(
                         emit_routing_release(&mut guard, protocol, &canon_model_key, &active_acc, false);
                         continue;
                     }
-                    record_gateway_failure_with_opts(
-                        &state,
-                        &active_acc.uid,
-                        &canon_model_key,
-                        err_now,
-                        status_opt,
-                        &err_str,
-                        !transient_refresh_err,
-                        true,
-                    );
                     tracing::warn!(
                         protocol = %protocol.display_name(),
                         account_ref = %observation_ref("acct_", Some(active_acc.uid.as_str())),
@@ -2336,9 +2627,135 @@ async fn handle_inference(
                         "upstream non-stream request failed"
                     );
                     last_err = Some((status_opt, upstream_error_for_log(&err_str)));
+                    last_retry_after_secs = wb_domain::error::extract_retry_after_secs(&err_str);
+                    let biz_code = wb_domain::error::extract_numeric_business_code(&err_str);
+                    let is_upstream_busy = matches!(
+                        wb_domain::error::classify_rate_limit_scope(
+                            status_opt.unwrap_or(0),
+                            biz_code.as_deref(),
+                            Some(&err_str),
+                        ),
+                        Some(wb_domain::error::RateLimitScope::UpstreamBusy)
+                    );
+                    if is_upstream_busy
+                        && queue_busy_mode != "switch_only"
+                        && busy_waited_ms < busy_budget_ms
+                    {
+                        let base_wait_ms = last_retry_after_secs
+                            .map(|s| s.clamp(1, 5) * 1000)
+                            .unwrap_or_else(|| (1000u64 << busy_wait_retries.min(2)).min(4000));
+                        let jitter_ms = (err_now.timestamp_subsec_nanos() % 451) as u64;
+                        let sleep_ms = base_wait_ms
+                            .saturating_add(jitter_ms)
+                            .min(busy_budget_ms.saturating_sub(busy_waited_ms));
+                        {
+                            let mut rt = state.runtime.write();
+                            let prefix = format!("上游排队退避等待 · {}", active_acc.name);
+                            rt.push_log_throttled(
+                                "网关",
+                                format!("{prefix} · {canon_model_key}"),
+                                "告警",
+                                "s2",
+                                format!(
+                                    "命中 {}，释放出口许可并同号等待 {}ms（累计 {}/{}ms）。",
+                                    upstream_error_for_log(&err_str),
+                                    sleep_ms,
+                                    busy_waited_ms.saturating_add(sleep_ms),
+                                    busy_budget_ms
+                                ),
+                                vec![
+                                    ("账号".into(), active_acc.name.clone()),
+                                    ("模型".into(), canon_model_key.clone()),
+                                ],
+                                &prefix,
+                                60,
+                                err_now,
+                            );
+                        }
+                        guard._egress_permit.take();
+                        emit_routing_release(
+                            &mut guard,
+                            protocol,
+                            &canon_model_key,
+                            &active_acc,
+                            false,
+                        );
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        busy_waited_ms = busy_waited_ms.saturating_add(sleep_ms);
+                        busy_wait_retries = busy_wait_retries.saturating_add(1);
+                        let key = guard.resolve_egress(&active_acc);
+                        match state.egress_guard.acquire_for(&key, &active_acc.uid).await {
+                            Ok(p) => {
+                                guard._egress_permit = Some(p);
+                                continue;
+                            }
+                            Err(_) => {
+                                record_gateway_failure_with_opts(
+                                    &state,
+                                    &active_acc.uid,
+                                    &canon_model_key,
+                                    Utc::now(),
+                                    status_opt,
+                                    &err_str,
+                                    !transient_refresh_err,
+                                    true,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    if !is_upstream_busy {
+                        record_gateway_failure_with_opts(
+                            &state,
+                            &active_acc.uid,
+                            &canon_model_key,
+                            err_now,
+                            status_opt,
+                            &err_str,
+                            !transient_refresh_err,
+                            true,
+                        );
+                    }
+                    if is_upstream_busy && queue_busy_mode == "wait_only" {
+                        record_gateway_failure_with_opts(
+                            &state,
+                            &active_acc.uid,
+                            &canon_model_key,
+                            err_now,
+                            status_opt,
+                            &err_str,
+                            !transient_refresh_err,
+                            true,
+                        );
+                        break;
+                    }
+                    let is_model_braked = !is_upstream_busy
+                        && status_opt == Some(429)
+                        && state
+                            .runtime
+                            .write()
+                            .pool
+                            .is_model_429_braked(&canon_model_key, err_now);
+                    if is_model_braked {
+                        let mut rt = state.runtime.write();
+                        let prefix = format!("模型级 429 拥塞熔断 · {canon_model_key}");
+                        rt.push_log_throttled(
+                            "网关",
+                            prefix.clone(),
+                            "告警",
+                            "s2",
+                            "10s 内至少 3 个账号同模型遇 429 限流，已暂停换号扇出以防全池雪崩。",
+                            vec![("模型".into(), canon_model_key.clone())],
+                            &prefix,
+                            30,
+                            err_now,
+                        );
+                        break;
+                    }
                     let retryable = is_failover_retryable(status_opt, &err_str);
                     let is_dead_401_skip = status_opt == Some(401) && dead_401_skips < 4;
-                    if (failover_count < max_failovers || is_dead_401_skip) && retryable {
+                    let max_fo_for_err = max_failovers;
+                    if (failover_count < max_fo_for_err || is_dead_401_skip) && retryable {
                         let prev_acc = active_acc.clone();
                         if let Some(next_acc) = try_switch_failover(
                             &state,
@@ -2397,6 +2814,18 @@ async fn handle_inference(
                             same_acc_retry_used = false;
                             continue;
                         }
+                    }
+                    if is_upstream_busy {
+                        record_gateway_failure_with_opts(
+                            &state,
+                            &active_acc.uid,
+                            &canon_model_key,
+                            err_now,
+                            status_opt,
+                            &err_str,
+                            !transient_refresh_err,
+                            true,
+                        );
                     }
                     break;
             }
@@ -2488,10 +2917,16 @@ async fn handle_inference(
                     Some(429) => StatusCode::TOO_MANY_REQUESTS,
                     _ => StatusCode::BAD_GATEWAY,
                 };
-                return error_resp(
+                let retry_after_opt = if http_code == StatusCode::TOO_MANY_REQUESTS {
+                    Some(last_retry_after_secs.unwrap_or(5).clamp(1, 60))
+                } else {
+                    None
+                };
+                return error_resp_with_retry_after(
                     http_code,
                     "upstream_request_failed",
                     &format!("上游推理请求失败: {}", upstream_error_for_log(&err_msg)),
+                    retry_after_opt,
                 );
             }
         }
@@ -4396,6 +4831,7 @@ fn is_transient_transport_retryable(status: Option<u16>, err_msg: &str) -> bool 
         || lower.contains("connection reset")
         || lower.contains("broken pipe")
         || lower.contains("unexpected eof")
+        || lower.contains("ws close code=")
         || lower.contains("read line:")
         || lower.contains("proxy dial")
         || lower.contains("timed out")
@@ -4908,31 +5344,57 @@ fn record_gateway_failure_with_opts(
         String,
         i64,
     )> = None;
-    let is_hard_credit = status == Some(402)
+    let biz_code = wb_domain::error::extract_numeric_business_code(err_msg);
+    let retry_after_secs = wb_domain::error::extract_retry_after_secs(err_msg);
+    let err_kind = wb_domain::error::classify_error(
+        status.unwrap_or(0),
+        biz_code.as_deref(),
+        Some(err_msg),
+        biz_code.is_some(),
+    );
+    let rate_scope = wb_domain::error::classify_rate_limit_scope(
+        status.unwrap_or(0),
+        biz_code.as_deref(),
+        Some(err_msg),
+    );
+    let is_upstream_busy = err_kind == wb_domain::ErrKind::UpstreamBusy;
+    let is_hard_credit = err_kind == wb_domain::ErrKind::HardCredit
         || lower_err.contains("insufficient_quota")
         || err_msg.contains("余额不足");
-    let is_model_busy_14003 = has_code_token(&lower_err, "14003") || lower_err.contains("model busy");
-    let is_model_blocked_11102 = has_code_token(&lower_err, "11102") || lower_err.contains("model_blocked");
-    let is_model_6004 = has_code_token(&lower_err, "6004") || lower_err.contains("model_rate_limit");
+    let is_model_blocked_11102 = has_code_token(&lower_err, "11102")
+        || has_code_token(&lower_err, "11158")
+        || lower_err.contains("model_blocked")
+        || lower_err.contains("service info not found");
+    let is_model_temp_rate = rate_scope == Some(wb_domain::RateLimitScope::ModelTempRate);
+    let is_model_window_rate = rate_scope == Some(wb_domain::RateLimitScope::ModelWindowRate);
+    let is_session_limit_10105 = rate_scope == Some(wb_domain::RateLimitScope::SessionLimit10105);
+    let is_generic_429 = rate_scope == Some(wb_domain::RateLimitScope::GenericAccount429);
     let is_session_dead = status == Some(401) || has_code_token(&lower_err, "12153");
+    let is_account_fault = err_kind == wb_domain::ErrKind::AccountFault;
     // 仅在非已知业务/配额/会话错误时，才将 HTTP 400 / 11115 视为纯客户端请求错误豁免惩罚
-    if !is_hard_credit
-        && !is_model_busy_14003
+    if !is_upstream_busy
+        && !is_hard_credit
+        && !is_model_temp_rate
+        && !is_model_window_rate
         && !is_model_blocked_11102
-        && !is_model_6004
+        && !is_session_limit_10105
+        && !is_generic_429
         && !is_session_dead
+        && !is_account_fault
         && (is_client_request_error(status, err_msg) || has_code_token(&lower_err, "11115"))
     {
         return;
     }
-    let is_waf_403 = status == Some(403);
-    let is_rate_429 = status == Some(429) && !is_model_6004 && !is_model_busy_14003;
-    let is_not_found_404 = status == Some(404);
+    let is_waf_403 = status == Some(403) && !is_upstream_busy && !is_model_blocked_11102 && !is_account_fault;
+    let is_not_found_404 = status == Some(404) && !is_model_blocked_11102;
+    let jitter_secs = (now.timestamp_subsec_nanos() % 15) as i64;
     let err_short = upstream_error_for_log(&err_msg);
 
     if let Some(acc) = rt.data.accounts.iter_mut().find(|a| a.uid == uid) {
         let acc_name = acc.name.clone();
-        acc.failed += 1;
+        if !is_upstream_busy {
+            acc.failed += 1;
+        }
         acc.last_seen_at = Some(now);
         acc.last_seen = crate::state::cst_now_dt(now)
             .format("%m-%d %H:%M")
@@ -4941,8 +5403,18 @@ fn record_gateway_failure_with_opts(
         if acc.disabled || matches!(acc.status.as_str(), "locked" | "banned" | "import_cooldown") {
             return;
         }
-        // 对齐 Go v3.2.2 error_policy.go 十路径状态机 + 可配置连败阈值（3~10次，默认5）
-        if is_hard_credit {
+        // 对齐腾讯 WorkBuddy 官方业务码表 + 可配置连败阈值（3~10次，默认5）
+        if is_upstream_busy {
+            pending_log = Some((
+                "网关",
+                format!("上游容量排队/过载 · {acc_name} · {canon_model}"),
+                "告警",
+                "s2",
+                format!("上游排队/容量满载（{err_short}），不冷却账号、不计连败。"),
+                format!("上游容量排队/过载 · {canon_model}"),
+                60,
+            ));
+        } else if is_hard_credit {
             acc.credits = Some(0.0);
             acc.credits_known = true;
             acc.hard_cooldown = true;
@@ -4961,7 +5433,7 @@ fn record_gateway_failure_with_opts(
                 format!("余额不足进入休眠 · {acc_name}"),
                 300,
             ));
-        } else if is_model_busy_14003 || is_model_blocked_11102 || is_model_6004 {
+        } else if is_model_temp_rate || is_model_window_rate || is_model_blocked_11102 {
             pending_log = Some((
                 "网关",
                 format!("模型级限流冷却 · {acc_name} · {canon_model}"),
@@ -4988,6 +5460,39 @@ fn record_gateway_failure_with_opts(
                     ));
                 }
             }
+        } else if is_account_fault {
+            if soft_cd && acc.cooldown_until.is_none_or(|prev| now >= prev) {
+                acc.cooldown_until = Some(now + chrono::Duration::seconds(60));
+                if acc.status != "low_quota" {
+                    acc.status = "cooldown".into();
+                }
+            }
+            pending_log = Some((
+                "账号",
+                format!("账号状态异常软冷却 · {acc_name}"),
+                "告警",
+                "s2",
+                format!("上游返回账号级限制/未激活/授权异常（{err_short}），已软冷却 60 秒（同窗口不叠加）。"),
+                format!("账号状态异常软冷却 · {acc_name}"),
+                120,
+            ));
+        } else if is_session_limit_10105 {
+            let cd_secs = 60 + jitter_secs;
+            if soft_cd && acc.cooldown_until.is_none_or(|prev| now >= prev) {
+                acc.cooldown_until = Some(now + chrono::Duration::seconds(cd_secs));
+                if acc.status != "low_quota" {
+                    acc.status = "cooldown".into();
+                }
+            }
+            pending_log = Some((
+                "网关",
+                format!("活跃会话达上限 · {acc_name}"),
+                "告警",
+                "s2",
+                format!("上游返回 10105（{err_short}），已短冷却 {cd_secs} 秒（同窗口不叠加）。"),
+                format!("活跃会话达上限 · {acc_name}"),
+                120,
+            ));
         } else if is_waf_403 {
             // WAF 403 仅施加 60s 软冷却，绝不永久禁用/隔离
             if soft_cd {
@@ -5008,12 +5513,12 @@ fn record_gateway_failure_with_opts(
                 format!("WAF 403 软冷却 · {acc_name}"),
                 120,
             ));
-        } else if is_rate_429 {
-            if soft_cd {
-                let until = now + chrono::Duration::minutes(10);
-                if acc.cooldown_until.is_none_or(|prev| until > prev) {
-                    acc.cooldown_until = Some(until);
-                }
+        } else if is_generic_429 {
+            let cd_secs = retry_after_secs
+                .map(|s| s.clamp(15, 300) as i64)
+                .unwrap_or(60 + jitter_secs);
+            if soft_cd && acc.cooldown_until.is_none_or(|prev| now >= prev) {
+                acc.cooldown_until = Some(now + chrono::Duration::seconds(cd_secs));
                 if acc.status != "low_quota" {
                     acc.status = "cooldown".into();
                 }
@@ -5023,7 +5528,7 @@ fn record_gateway_failure_with_opts(
                 format!("账号 429 软冷却 · {acc_name}"),
                 "告警",
                 "s2",
-                format!("上游返回 429，已冷却 10 分钟（{err_short}）。"),
+                format!("上游返回 429，已软冷却 {cd_secs} 秒（同窗口不叠加；{err_short}）。"),
                 format!("账号 429 软冷却 · {acc_name}"),
                 120,
             ));
@@ -5066,15 +5571,32 @@ fn record_gateway_failure_with_opts(
         let extra = vec![("模型".into(), canon_model.clone())];
         rt.push_log_throttled(cat, msg, st, tone, detail, extra, &prefix, win, now);
     }
-    if is_model_busy_14003 {
+    if is_upstream_busy {
+        rt.pool.note_model_429_burst(&canon_model, uid, now);
+    } else if is_model_temp_rate {
+        let secs = retry_after_secs
+            .map(|s| s.clamp(10, 300) as i64)
+            .unwrap_or(30 + jitter_secs.min(6));
         rt.pool
-            .note_model_cooldown(uid, &canon_model, chrono::Duration::seconds(90), now);
+            .note_model_cooldown(uid, &canon_model, chrono::Duration::seconds(secs), now);
+        rt.pool.note_model_429_burst(&canon_model, uid, now);
     } else if is_model_blocked_11102 {
         rt.pool
             .note_model_cooldown(uid, &canon_model, chrono::Duration::minutes(30), now);
-    } else if is_model_6004 || is_rate_429 {
+    } else if is_model_window_rate {
+        let secs = retry_after_secs
+            .map(|s| s.clamp(30, 7200) as i64)
+            .unwrap_or(300);
         rt.pool
-            .note_model_cooldown(uid, &canon_model, chrono::Duration::minutes(5), now);
+            .note_model_cooldown(uid, &canon_model, chrono::Duration::seconds(secs), now);
+        rt.pool.note_model_429_burst(&canon_model, uid, now);
+    } else if is_generic_429 {
+        let secs = retry_after_secs
+            .map(|s| s.clamp(15, 300) as i64)
+            .unwrap_or(60 + jitter_secs);
+        rt.pool
+            .note_model_cooldown(uid, &canon_model, chrono::Duration::seconds(secs), now);
+        rt.pool.note_model_429_burst(&canon_model, uid, now);
     }
     let is_restrict_11140 = has_code_token(&lower_err, "11140")
         || lower_err.contains("unusual activity")
@@ -5983,6 +6505,22 @@ fn error_resp(status: StatusCode, kind: &str, msg: &str) -> Response {
         })),
     )
         .into_response()
+}
+
+fn error_resp_with_retry_after(
+    status: StatusCode,
+    kind: &str,
+    msg: &str,
+    retry_after_secs: Option<u64>,
+) -> Response {
+    let mut resp = error_resp(status, kind, msg);
+    if let Some(secs) = retry_after_secs {
+        let clamped = secs.clamp(1, 600);
+        if let Ok(val) = axum::http::HeaderValue::from_str(&clamped.to_string()) {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, val);
+        }
+    }
+    resp
 }
 
 #[cfg(test)]
@@ -8243,6 +8781,135 @@ mod protocol_regression {
         drop(temp_guard);
         drop(state);
         drop(base);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v401_rate_limit_classification_and_avalanche_brake() {
+        let dir = std::env::temp_dir().join(format!("wb-v401-429-{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = wb_domain::config::AppConfig::default();
+        cfg.soft_cooldown = true;
+        let state = AppState::open(dir.clone(), None, cfg, 0).unwrap();
+        let now = Utc::now();
+        {
+            let mut rt = state.runtime.write();
+            rt.data.settings.soft_cooldown = true;
+            rt.data.settings.threshold = 50.0;
+            for uid in ["u_busy", "u_temp", "u_win", "u_10105", "u_gen", "u_fault", "u_hard"] {
+                let mut acc = crate::state::ManagedAccount::new(
+                    uid.into(),
+                    uid.into(),
+                    wb_domain::account::AccountRealm::CnPersonal,
+                    "healthy",
+                );
+                acc.node_id = Some("n1".into());
+                acc.credits = Some(500.0);
+                acc.credits_known = true;
+                rt.data.accounts.push(acc);
+            }
+            rt.sync_account_pool();
+        }
+
+        // 6021 queue full -> no cooldown, no failed bump
+        record_gateway_failure(
+            &state,
+            "u_busy",
+            "cn:kimi-k3.2-flash",
+            now,
+            Some(429),
+            "HTTP 429: {\"code\":6021,\"msg\":\"queue.full.title\"}",
+        );
+        {
+            let rt = state.runtime.read();
+            let a = rt.data.accounts.iter().find(|a| a.uid == "u_busy").unwrap();
+            assert_eq!(a.status, "healthy");
+            assert!(a.cooldown_until.is_none());
+            assert_eq!(a.failed, 0);
+        }
+
+        // 6001/14003 -> model-only short cooldown (<=36s)
+        record_gateway_failure(
+            &state,
+            "u_temp",
+            "cn:kimi-k3.2-flash",
+            now,
+            Some(429),
+            "HTTP 429: {\"code\":6001,\"msg\":\"tps limit\"}",
+        );
+        {
+            let rt = state.runtime.read();
+            let a = rt.data.accounts.iter().find(|a| a.uid == "u_temp").unwrap();
+            assert_eq!(a.status, "healthy");
+            assert!(a.cooldown_until.is_none());
+            let cd = rt.pool.accounts["u_temp"].model_cooldowns["cn:kimi-k3.2-flash"];
+            assert!(cd <= now + chrono::Duration::seconds(36));
+        }
+
+        // 14024 -> model-only window cooldown (5m)
+        record_gateway_failure(
+            &state,
+            "u_win",
+            "cn:kimi-k3.2-flash",
+            now,
+            Some(429),
+            "HTTP 429: {\"code\":14024,\"msg\":\"model pool limit\"}",
+        );
+        {
+            let mut rt = state.runtime.write();
+            let a = rt.data.accounts.iter().find(|a| a.uid == "u_win").unwrap();
+            assert_eq!(a.status, "healthy");
+            assert!(a.cooldown_until.is_none());
+            let cd = rt.pool.accounts["u_win"].model_cooldowns["cn:kimi-k3.2-flash"];
+            assert_eq!(cd, now + chrono::Duration::minutes(5));
+            // 3 distinct accounts (u_busy, u_temp, u_win) -> burst brake engaged!
+            assert!(rt.pool.is_model_429_braked("cn:kimi-k3.2-flash", now));
+        }
+
+        // 10105 -> 60s+jitter account cooldown, never extended within same open window
+        record_gateway_failure(
+            &state,
+            "u_10105",
+            "cn:kimi-k3.2-flash",
+            now,
+            Some(429),
+            "HTTP 429: {\"code\":10105}",
+        );
+        let first_10105 = state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_10105").unwrap().cooldown_until.unwrap();
+        assert!(first_10105 <= now + chrono::Duration::seconds(75));
+        record_gateway_failure(
+            &state,
+            "u_10105",
+            "cn:kimi-k3.2-flash",
+            now + chrono::Duration::seconds(20),
+            Some(429),
+            "HTTP 429: {\"code\":10105}",
+        );
+        let second_10105 = state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_10105").unwrap().cooldown_until.unwrap();
+        assert_eq!(first_10105, second_10105);
+
+        // Generic unknown 429 -> 60s+jitter (NOT 10 minutes), never extended within same open window
+        record_gateway_failure(&state, "u_gen", "cn:deepseek-v4.1-flash", now, Some(429), "HTTP 429");
+        let first_gen = state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_gen").unwrap().cooldown_until.unwrap();
+        assert!(first_gen <= now + chrono::Duration::seconds(75));
+        record_gateway_failure(&state, "u_gen", "cn:deepseek-v4.1-flash", now + chrono::Duration::seconds(15), Some(429), "HTTP 429");
+        assert_eq!(
+            state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_gen").unwrap().cooldown_until.unwrap(),
+            first_gen
+        );
+
+        // 14015 -> AccountFault soft cooldown (60s, not locked)
+        record_gateway_failure(&state, "u_fault", "cn:kimi-k3.2-flash", now, Some(429), "HTTP 429: {\"code\":14015}");
+        assert_eq!(
+            state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_fault").unwrap().status,
+            "cooldown"
+        );
+
+        // 14023 -> HardCredit hard cooldown
+        record_gateway_failure(&state, "u_hard", "cn:kimi-k3.2-flash", now, Some(429), "HTTP 429: {\"code\":14023}");
+        assert!(state.runtime.read().data.accounts.iter().find(|a| a.uid == "u_hard").unwrap().hard_cooldown);
+
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -2201,12 +2201,25 @@ impl LiveUpstreamClient {
     /// 夜猫子任务（1:1 对齐 Go `blackcat.go`）：先查询 `black_cat` 剩余差额，
     /// 已达标/已领取/缺失/未解锁时返回 `skipped: true`；未达标时按差额执行 `glm-5.2` 流式真对话并上报活跃事件链。
     /// 注：上游 `black_cat` 本身不直接发分，达标后由「成长任务」领奖，后置刷新仍会在 5 秒后校准余额。
+    /// 候选池项：供夜猫子任务随机抽取 CN 启用模型与其合法思考档位（空 `efforts` 表示不传 `reasoning_effort`）。
     pub async fn run_night_chat_for(
         &self,
         base: &str,
         token: &str,
         uid: &str,
         proxy: Option<&str>,
+    ) -> Result<LiveTaskResult, LiveClientError> {
+        self.run_night_chat_with_models(base, token, uid, proxy, &[])
+            .await
+    }
+
+    pub async fn run_night_chat_with_models(
+        &self,
+        base: &str,
+        token: &str,
+        uid: &str,
+        proxy: Option<&str>,
+        candidates: &[NightChatModelCandidate],
     ) -> Result<LiveTaskResult, LiveClientError> {
         let (status, raw) = self
             .send_billing_json(
@@ -2266,37 +2279,67 @@ impl LiveUpstreamClient {
             BlackcatNeed::Need(n) => n,
         };
 
-        let body = serde_json::to_vec(&serde_json::json!({
-            "model": "glm-5.2",
-            "stream": true,
-            "messages": [{"role": "user", "content": "1+1等于几？直接回答。"}]
-        }))?;
         let mut ok_cnt = 0usize;
+        let mut used_labels: Vec<String> = Vec::new();
         for i in 0..need {
-            let mut st = self
-                .chat_completions_stream_with_identity(
-                    base,
-                    token,
-                    uid,
-                    None,
-                    false,
-                    body.clone(),
-                    proxy,
-                )
-                .await?;
-            let mut saw_any = false;
-            while let Some(ev) = st.next().await {
-                ev?;
-                saw_any = true;
+            let (mut model_id, mut model_name, mut effort_opt) =
+                select_night_chat_choice(candidates);
+            let mut fell_back = false;
+            let run_once = |mid: &str, eff: Option<&str>| {
+                let mid_owned = mid.to_string();
+                let mut payload = serde_json::json!({
+                    "model": mid_owned,
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "1+1等于几？直接回答。"}]
+                });
+                if let Some(e) = eff {
+                    payload["reasoning_effort"] = serde_json::Value::String(e.to_string());
+                }
+                async move {
+                    let body = serde_json::to_vec(&payload)?;
+                    let mut st = self
+                        .chat_completions_stream_with_identity(
+                            base,
+                            token,
+                            uid,
+                            None,
+                            false,
+                            body,
+                            proxy,
+                        )
+                        .await?;
+                    let mut saw_any = false;
+                    while let Some(ev) = st.next().await {
+                        ev?;
+                        saw_any = true;
+                    }
+                    if !saw_any {
+                        return Err(LiveClientError::Transport(format!(
+                            "第 {} 次夜间对话（{mid_owned}）上游未返回有效流",
+                            i + 1
+                        )));
+                    }
+                    Ok(())
+                }
+            };
+            let res = run_once(&model_id, effort_opt.as_deref()).await;
+            if res.is_err() && model_id != "glm-5.2" {
+                run_once("glm-5.2", None).await?;
+                model_id = "glm-5.2".into();
+                model_name = "GLM-5.2".into();
+                effort_opt = None;
+                fell_back = true;
+            } else {
+                res?;
             }
-            if !saw_any {
-                return Err(LiveClientError::Transport(format!(
-                    "第 {} 次夜间对话上游未返回有效流",
-                    i + 1
-                )));
-            }
-            self.run_activity_report_for(base, token, uid, "glm-5.2", "GLM-5.2", proxy)
+            self.run_activity_report_for(base, token, uid, &model_id, &model_name, proxy)
                 .await?;
+            let label = match (effort_opt, fell_back) {
+                (_, true) => "glm-5.2(回退)".into(),
+                (Some(ref eff), false) => format!("{model_id}({eff})"),
+                (None, false) => model_id.clone(),
+            };
+            used_labels.push(label);
             ok_cnt += 1;
             if i + 1 < need {
                 tokio::time::sleep(Duration::from_secs(4)).await;
@@ -2308,7 +2351,10 @@ impl LiveUpstreamClient {
             already_done: false,
             skipped: false,
             credits_delta: 0,
-            message: format!("完成 {ok_cnt} 次 glm-5.2 夜间对话与活跃上报"),
+            message: format!(
+                "完成 {ok_cnt} 次夜间对话与活跃上报（{}）",
+                used_labels.join("、")
+            ),
             raw_status: 200,
             arrive_at: None,
             travel_outcome: None,
@@ -2541,7 +2587,7 @@ impl LiveUpstreamClient {
                 None => current.host_str().unwrap_or("").to_string(),
             };
             let req = format!(
-                "GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WorkBuddy/4.0.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+                "GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WorkBuddy/4.0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
             );
             timeout(Duration::from_secs(10), io.write_all(req.as_bytes()))
                 .await
@@ -5164,6 +5210,35 @@ mod tests {
     }
 
     #[test]
+    fn night_chat_choice_respects_legal_efforts_and_fallback() {
+        let (id, name, eff) = select_night_chat_choice(&[]);
+        assert_eq!(id, "glm-5.2");
+        assert_eq!(name, "GLM-5.2");
+        assert!(eff.is_none());
+
+        let cands = vec![
+            NightChatModelCandidate {
+                id: "m-multi".into(),
+                name: "Multi".into(),
+                efforts: vec!["low".into(), "high".into()],
+            },
+            NightChatModelCandidate {
+                id: "m-plain".into(),
+                name: "Plain".into(),
+                efforts: Vec::new(),
+            },
+        ];
+        for _ in 0..30 {
+            let (id, _, eff) = select_night_chat_choice(&cands);
+            match id.as_str() {
+                "m-multi" => assert!(matches!(eff.as_deref(), Some("low" | "high"))),
+                "m-plain" => assert!(eff.is_none()),
+                other => panic!("unexpected model id: {other}"),
+            }
+        }
+    }
+
+    #[test]
     fn blackcat_need_detects_missing_done_locked_and_remaining() {
         assert_eq!(
             parse_blackcat_need(&serde_json::json!({"data":{"tasks":[]}})),
@@ -5825,6 +5900,44 @@ enum BlackcatNeed {
     Need(usize),
 }
 
+#[derive(Debug, Clone)]
+pub struct NightChatModelCandidate {
+    pub id: String,
+    pub name: String,
+    pub efforts: Vec<String>,
+}
+
+pub fn select_night_chat_choice(
+    candidates: &[NightChatModelCandidate],
+) -> (String, String, Option<String>) {
+    let valid: Vec<&NightChatModelCandidate> = candidates
+        .iter()
+        .filter(|c| !c.id.trim().is_empty())
+        .collect();
+    if valid.is_empty() {
+        return ("glm-5.2".into(), "GLM-5.2".into(), None);
+    }
+    let rand_u64 = || -> u64 {
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])
+    };
+    let chosen = valid[(rand_u64() as usize) % valid.len()];
+    let effort_opt = if chosen.efforts.is_empty() {
+        None
+    } else {
+        let e = chosen.efforts[(rand_u64() as usize) % chosen.efforts.len()].clone();
+        if e.trim().is_empty() { None } else { Some(e) }
+    };
+    let name = if chosen.name.trim().is_empty() {
+        chosen.id.clone()
+    } else {
+        chosen.name.clone()
+    };
+    (chosen.id.clone(), name, effort_opt)
+}
+
 fn parse_blackcat_need(v: &Value) -> BlackcatNeed {
     let tasks = v
         .pointer("/data/tasks")
@@ -6088,5 +6201,22 @@ mod missing_tool_index_regressions {
         assert_eq!(cl, expected_len);
         assert_eq!(received, expected_body);
         assert_eq!(text, "ok");
+    }
+
+    #[tokio::test]
+    async fn chunked_sse_errors_on_eof_before_done() {
+        let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+        let wire = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+        let reader = TokioBufReader::new(std::io::Cursor::new(wire.into_bytes()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        stream_sse_from_socket(reader, true, None, Duration::from_secs(5), tx).await;
+        let mut saw_err = false;
+        while let Some(item) = rx.recv().await {
+            if let Err(LiveClientError::Transport(msg)) = item {
+                assert!(msg.contains("unexpected EOF"), "got: {msg}");
+                saw_err = true;
+            }
+        }
+        assert!(saw_err);
     }
 }

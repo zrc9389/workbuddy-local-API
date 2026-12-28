@@ -18,6 +18,9 @@ pub use credit::{
     AccountRuntimeStatus, CreditPackage, CreditState, DisplayStatus, LowBalanceAlert,
     RoutingStatus, calc_round_credits_gained, recompute_expiry,
 };
-pub use error::{ErrKind, classify_error};
+pub use error::{
+    ErrKind, RateLimitScope, classify_error, classify_rate_limit_scope,
+    extract_numeric_business_code, extract_retry_after_secs,
+};
 pub use model::{Binding, ModelPolicy, NodeSpec, Subscription};
 pub use task::{FailureKind, RefreshIntent, SkipReason, TaskKind, TravelOutcome};

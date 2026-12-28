@@ -110,3 +110,34 @@ proxies:
     assert_eq!(parsed_uri.nodes[0].name, "HK Node");
     assert!(!parsed_uri.nodes[0].endpoint.contains('#'));
 }
+
+#[tokio::test]
+async fn set_same_uid_jitter_updates_live() {
+    let guard = EgressGuard::new(GuardConfig {
+        same_uid_jitter_min: std::time::Duration::from_millis(250),
+        same_uid_jitter_extra_max: std::time::Duration::from_millis(150),
+        min_switch_gap: std::time::Duration::ZERO,
+        acquire_timeout: std::time::Duration::from_secs(2),
+    });
+    assert_eq!(
+        guard.same_uid_jitter(),
+        (
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(150),
+        )
+    );
+    guard.set_same_uid_jitter(std::time::Duration::ZERO, std::time::Duration::ZERO);
+    assert_eq!(
+        guard.same_uid_jitter(),
+        (std::time::Duration::ZERO, std::time::Duration::ZERO)
+    );
+    let p1 = guard.acquire_for("live-node", "uid-1").await.unwrap();
+    drop(p1);
+    let t0 = std::time::Instant::now();
+    let _p2 = guard.acquire_for("live-node", "uid-1").await.unwrap();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(50),
+        "zeroed live jitter should not wait, got {:?}",
+        t0.elapsed()
+    );
+}
