@@ -5673,7 +5673,7 @@ async fn revoke_device(
     Json(build_pairing_json(&state)).into_response()
 }
 
-pub(crate) fn build_changelog_json(current_date: &str) -> Value {
+pub(crate) fn build_changelog_json(_current_date: &str) -> Value {
     json!([
         {
             "ver": "V4.0.1",
@@ -5695,8 +5695,8 @@ pub(crate) fn build_changelog_json(current_date: &str) -> Value {
         {
             "ver": "V4.0.0",
             "date": "2026-12-26",
-            "badge": "正式版",
-            "tone": "s0",
+            "badge": "历史归档",
+            "tone": "s4",
             "items": [
                 ["核心架构", "单二进制极致轻量运行时：mimalloc v3 低延迟回收与阻塞线程堆清理、SQLite WAL 冷热键分离（冷态配置与 20s 热态监控独立落盘）、凭据写穿缓存与异步清理，常规常驻内存收敛至 8–12 MB。"],
                 ["性能与并发", "OpenAI 大请求零整包 DOM 流式快路径、并发信号量先于磁盘落盘排队、>256 KB 落盘磁盘预留保护；EgressGuard 空闲节点零等待直放并支持首跳排队超时自动切换。"],
