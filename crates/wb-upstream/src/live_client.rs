@@ -2587,7 +2587,7 @@ impl LiveUpstreamClient {
                 None => current.host_str().unwrap_or("").to_string(),
             };
             let req = format!(
-                "GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WorkBuddy/4.0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+                "GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WorkBuddy/4.0.2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
             );
             timeout(Duration::from_secs(10), io.write_all(req.as_bytes()))
                 .await

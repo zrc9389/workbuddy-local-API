@@ -1,5 +1,5 @@
 /**
- * WorkBuddy V4.0.1 — 运维控制台主脚本（无构建依赖，原生 ESM/IIFE）。
+ * WorkBuddy V4.0.2 — 运维控制台主脚本（无构建依赖，原生 ESM/IIFE）。
  * 覆盖：登录门禁、运行概览与实时路由、每日任务排程、账号池与 2s 同步模型冷却、
  * 出口节点/订阅测速、模型目录、积分与 Token 用量、24h 日志、系统设置、移动端配对与版本管理。
  */
@@ -12,7 +12,7 @@
       const v = src ? new URL(src, location.href).searchParams.get('v') : '';
       if (v && v.trim()) return v.trim();
     } catch {}
-    return '4.0.1-r2';
+    return '4.0.2';
   })();
   let staleReloadQueued = false;
   function checkStaleWebRev(serverRev) {
@@ -92,7 +92,7 @@
     `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${PATHS[name] || PATHS.box}"/></svg>`;
   const $ = id => document.getElementById(id);
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const safeTone = raw => /^s[0-7]$/.test(String(raw ?? '')) ? String(raw) : 's4';
+  const safeTone = raw => /^s[0-8]$/.test(String(raw ?? '')) ? String(raw) : 's4';
   const safePluginTone = raw => /^s[0-5]$/.test(String(raw ?? '')) ? String(raw) : 's4';
   const safeColor = (raw, fallback = '#6b9bd2') => {
     const s = String(raw ?? '').trim();
@@ -142,7 +142,7 @@
     accSort: 'id',
     accDir: 1,
     nodeSub: 'all',
-    selVer: 'V4.0.1',
+    selVer: 'V4.0.2',
     accAddTab: 'oauth',
     oauthLink: '',
     oauthSessionId: '',
@@ -198,6 +198,7 @@
     travelWinMode: 'auto',
     settingsTab: 'basic',
     routePolicyPage: 0,
+    demoteCardPage: 0,
     settingsDirty: false,
     settingsBaseline: null,
     nodeBindNodeId: null,
@@ -209,7 +210,7 @@
       threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
       maxBodyMb: 32, maxConcurrent: 16, minDiskFreeGb: 1, queueTimeoutSec: 30, stickySessionHours: 12,
       concurrencyStrategy: 'spread',
-      autoFailoverRetries: 2, queueBusyWaitSec: 20, queueBusyMode: 'wait_then_switch', egressJitterMinMs: 250, egressJitterExtraMaxMs: 150, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
+      autoFailoverRetries: 2, queueBusyWaitSec: 20, queueBusyMode: 'wait_then_switch', egressJitterMinMs: 250, egressJitterExtraMaxMs: 150, midStreamDemoteThreshold: 2, midStreamDemoteMins: 30, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
       soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true,
       autoEndpointUrl: '',
       endpoint: '',
@@ -270,7 +271,7 @@
   let lastPluginsSig = '';
   const computeAccSig = () => state.accounts.map(a => {
     const hSig = Array.isArray(a.hourly_24h) ? a.hourly_24h.map(b => `${b?.ok || 0}/${b?.failed || 0}`).join(',') : '';
-    const cdCnt = (a.cooldownRemainingSec > 0 ? 1 : 0) + ':' + (Array.isArray(a.modelCooldowns) ? a.modelCooldowns.length : 0);
+    const cdCnt = (a.cooldownRemainingSec > 0 ? 1 : 0) + ':' + (a.demotedRemainingSec > 0 ? 1 : 0) + ':' + (Array.isArray(a.modelCooldowns) ? a.modelCooldowns.length : 0);
     return `${a.uid}:${a.s}:${a.credit}:${a.ok}:${a.bad}:${a.time}:${a.ping}:${a.nodeId}:${a.bonus}:${cdCnt}:${hSig}`;
   }).join('|');
   const computeHostSig = () => `${state.host.cpu.join(',')}|${state.host.mem.join(',')}|${state.host.up.join(',')}|${state.host.down.join(',')}`;
@@ -331,34 +332,95 @@
     return 0;
   }
 
-  // 对齐原版 Go v3.2.2 账号主状态标签优先级与语义色；单模型限流绝不修改账号主状态（entry.go:141-143）
-  function accountPillMeta(a) {
-    if (!a) return { text: '正常', tone: 's0', tip: '', healthy: true };
+  // 多标签共存与优先级裁剪（最多 3 个标签）：
+  // 1) 封号 / 令牌隔离 / 删除挂起 / 停用 / 未绑节点冷却属于互斥终态，不堆叠降权/限流/低额等次级标签；
+  // 2) 运行态按重要性排序共存（低额冷却 > 限流冷却 > 节点超时 > 低额保护 > 降权 > 模型限流 > 强行启用 > 执行中 > 正常），超过 3 个取最重要前 3 个。
+  function accountPillList(a) {
+    if (!a) return [{ text: '正常', tone: 's0', tip: '', healthy: true }];
     const isBanned = !!a.banned || a.s === 8;
     const isLocked = a.s === 1;
-    if (isBanned) return { text: a.deletionPending ? '封号·删除挂起' : '封号', tone: 's1', tip: '上游封号，无法直接恢复', healthy: false };
-    if (isLocked) return { text: a.deletionPending ? '隔离·删除挂起' : '令牌隔离', tone: 's1', tip: '令牌失效，需重新授权', healthy: false };
-    if (a.deletionPending) return { text: '删除挂起', tone: 's1', tip: '正在等待清理完成', healthy: false };
-    if (a.systemDisabled || a.s === 9) return { text: '系统停用', tone: 's4', tip: a.disabledReason || '系统自动停用', healthy: false };
-    if (a.disabled || a.s === 4) return { text: '已停用', tone: 's4', tip: '', healthy: false };
-    if (a.importCooldown || a.s === 7) return { text: '冷却', tone: 's5', tip: '未绑定节点', healthy: false };
-    if (a.s === 6) return { text: '节点超时', tone: 's7', tip: '绑定节点测速超时', healthy: false };
-    if (a.s === 2) return { text: '限流冷却', tone: 's2', tip: '账号级临时限流冷却中', healthy: false };
+    if (isBanned) {
+      const out = [{ text: '封号', tone: 's1', tip: '上游封号，无法直接恢复', healthy: false }];
+      if (a.deletionPending) out.push({ text: '删除挂起', tone: 's1', tip: '正在等待清理完成', healthy: false });
+      return out;
+    }
+    if (isLocked) {
+      const out = [{ text: '令牌隔离', tone: 's1', tip: '令牌失效，需重新授权', healthy: false }];
+      if (a.deletionPending) out.push({ text: '删除挂起', tone: 's1', tip: '正在等待清理完成', healthy: false });
+      return out;
+    }
+    if (a.deletionPending) return [{ text: '删除挂起', tone: 's1', tip: '正在等待清理完成', healthy: false }];
+    if (a.systemDisabled || a.s === 9) return [{ text: '系统停用', tone: 's4', tip: a.disabledReason || '系统自动停用', healthy: false }];
+    if (a.disabled || a.s === 4) return [{ text: '已停用', tone: 's4', tip: '', healthy: false }];
+    if (a.importCooldown || a.s === 7) return [{ text: '冷却', tone: 's5', tip: '未绑定节点', healthy: false }];
+
+    const hardCd = !!a.hardCooldown;
+    const acctRateCd = a.s === 2 || (Number(a.cooldownRemainingSec || 0) > 0 && !hardCd);
+    const nodeTo = a.s === 6;
     const lowQ = isAccLowQuota(a);
-    if (lowQ && !a.forceEnabled) {
-      return {
-        text: '低额保护',
-        tone: 's6',
-        tip: a.hardCooldown ? '402 余额耗尽，冷却至次日 04:00' : '余额低于低额保护阈值',
-        healthy: false
-      };
+    const lowProtect = lowQ && !a.forceEnabled && !hardCd;
+    const isDemoted = !!a.demoted || Number(a.demotedRemainingSec || 0) > 0;
+    const mcCnt = Array.isArray(a.modelCooldowns) ? a.modelCooldowns.length : 0;
+    const forceOn = lowQ && !!a.forceEnabled && !hardCd;
+    const running = a.s === 3;
+    const healthy = !hardCd && !acctRateCd && !nodeTo && !lowProtect;
+
+    const tags = [];
+    if (hardCd) {
+      tags.push({ text: '低额冷却', tone: 's6', tip: '402 余额耗尽，冷却至次日 04:00', healthy });
     }
-    if (a.hardCooldown || a.cooldownRemainingSec > 0) {
-      return { text: '低额冷却', tone: 's6', tip: '402 余额耗尽，冷却至次日 04:00', healthy: false };
+    if (acctRateCd) {
+      const tip = a.cooldownUntilCst ? `账号级临时限流冷却中（恢复：${a.cooldownUntilCst}）` : '账号级临时限流冷却中';
+      tags.push({ text: '限流冷却', tone: 's2', tip, healthy });
     }
-    if (lowQ && a.forceEnabled) return { text: '强行启用', tone: 's0', tip: '低额保护下人工强行放行', healthy: true };
-    if (a.s === 3) return { text: '执行中', tone: 's3', tip: '', healthy: true };
-    return { text: '正常', tone: 's0', tip: '', healthy: true };
+    if (nodeTo) {
+      tags.push({ text: '节点超时', tone: 's7', tip: '绑定节点测速超时', healthy });
+    }
+    if (lowProtect) {
+      tags.push({ text: '低额保护', tone: 's6', tip: '余额低于低额保护阈值', healthy });
+    }
+    if (isDemoted) {
+      const rem = Number(a.demotedRemainingSec || 0) > 0 ? `，剩余 ${formatCooldownRemain(a.demotedRemainingSec)}` : '';
+      const exp = a.demotedUntilCst ? `（恢复：${a.demotedUntilCst}）` : '';
+      tags.push({ text: '降权', tone: 's8', tip: `流式中途断流触发降权（仅降权不冷却${rem}）${exp}`, healthy, clickable: true });
+    }
+    if (mcCnt > 0) {
+      tags.push({ text: `限流 ${mcCnt}`, tone: 's2', tip: `${mcCnt} 个模型限流中，点击查看恢复时间`, healthy, clickable: true });
+    }
+    if (forceOn) {
+      tags.push({ text: '强行启用', tone: 's0', tip: '低额保护下人工强行放行', healthy });
+    } else if (running) {
+      tags.push({ text: '执行中', tone: 's3', tip: '', healthy });
+    } else if (healthy) {
+      tags.push({ text: '正常', tone: 's0', tip: isDemoted ? '正常可用（当前处于断流降权）' : '', healthy });
+    }
+    if (!tags.length) {
+      tags.push({ text: '正常', tone: 's0', tip: '', healthy: true });
+    }
+    return tags.slice(0, 3);
+  }
+
+  function renderAccountPills(a, clickable = false) {
+    const list = accountPillList(a);
+    return list.map(t => {
+      if (clickable && t.clickable && a?.i != null) {
+        return `<button type="button" class="pill ${safeTone(t.tone)}" data-acc-detail="${a.i}"${t.tip ? ` title="${esc(t.tip)}"` : ''}>${esc(t.text)}</button>`;
+      }
+      return pill(t.text, t.tone, t.tip);
+    }).join('');
+  }
+
+  // 主状态摘要（兼容筛选、路由圆点、搜索与抽屉状态文字）
+  function accountPillMeta(a) {
+    const list = accountPillList(a);
+    const primary = list[0] || { text: '正常', tone: 's0', tip: '', healthy: true };
+    return {
+      text: primary.text,
+      allText: list.map(t => t.text).join(' · '),
+      tone: primary.tone,
+      tip: primary.tip,
+      healthy: Boolean(primary.healthy)
+    };
   }
 
   function isAccEstimated(a) {
@@ -602,6 +664,10 @@
             cooldownUntil: a.cooldown_until || null,
             cooldownUntilCst: a.cooldown_until_cst || '',
             cooldownRemainingSec: Number(a.cooldown_remaining_sec || 0),
+            demoted: !!a.demoted,
+            demotedUntil: a.demoted_until || null,
+            demotedUntilCst: a.demoted_until_cst || '',
+            demotedRemainingSec: Number(a.demoted_remaining_sec || 0),
             hardCooldown: !!a.hard_cooldown,
             modelCooldowns: Array.isArray(a.model_cooldowns) ? a.model_cooldowns : []
           };
@@ -746,6 +812,8 @@
         if (st.queueBusyMode != null) state.settings.queueBusyMode = ['wait_only', 'switch_only'].includes(String(st.queueBusyMode).toLowerCase()) ? String(st.queueBusyMode).toLowerCase() : 'wait_then_switch';
         if (st.egressJitterMinMs != null) state.settings.egressJitterMinMs = Math.min(2000, Math.max(0, Math.round(Number(st.egressJitterMinMs) || 0)));
         if (st.egressJitterExtraMaxMs != null) state.settings.egressJitterExtraMaxMs = Math.min(2000, Math.max(0, Math.round(Number(st.egressJitterExtraMaxMs) || 0)));
+        if (st.midStreamDemoteThreshold != null) state.settings.midStreamDemoteThreshold = Math.min(3, Math.max(1, Math.round(Number(st.midStreamDemoteThreshold) || 2)));
+        if (st.midStreamDemoteMins != null) state.settings.midStreamDemoteMins = Math.min(120, Math.max(5, Math.round(Number(st.midStreamDemoteMins) || 30)));
         if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
         if (st.invalidThinkingFallback != null) state.settings.invalidThinkingFallback = normThinkFallback(st.invalidThinkingFallback);
         if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));
@@ -818,7 +886,7 @@
 
       const fmtVerLabel = v => {
         const s = String(v || '').trim();
-        if (!s) return 'V4.0.1';
+        if (!s) return 'V4.0.2';
         return /^[vV]/.test(s) ? s : `V${s}`;
       };
       if (snap.plugins && Array.isArray(snap.plugins.plugins)) {
@@ -987,6 +1055,10 @@
     const egressJitterMinMs = Number.isFinite(rawJitMin) ? Math.min(2000, Math.max(0, Math.round(rawJitMin))) : 250;
     const rawJitMax = Number(s.egressJitterExtraMaxMs);
     const egressJitterExtraMaxMs = Number.isFinite(rawJitMax) ? Math.min(2000, Math.max(0, Math.round(rawJitMax))) : 150;
+    const rawDemoteThr = Number(s.midStreamDemoteThreshold);
+    const midStreamDemoteThreshold = Number.isFinite(rawDemoteThr) ? Math.min(3, Math.max(1, Math.round(rawDemoteThr))) : 2;
+    const rawDemoteMins = Number(s.midStreamDemoteMins);
+    const midStreamDemoteMins = Number.isFinite(rawDemoteMins) ? Math.min(120, Math.max(5, Math.round(rawDemoteMins))) : 30;
     const rawFailCd = Number(s.consecutiveFailThreshold);
     const consecutiveFailThreshold = Number.isFinite(rawFailCd) ? Math.min(10, Math.max(3, Math.round(rawFailCd))) : 5;
     const invalidThinkingFallback = normThinkFallback(s.invalidThinkingFallback);
@@ -1008,6 +1080,8 @@
       queueBusyMode,
       egressJitterMinMs,
       egressJitterExtraMaxMs,
+      midStreamDemoteThreshold,
+      midStreamDemoteMins,
       consecutiveFailThreshold,
       invalidThinkingFallback,
       logRetentionDays,
@@ -1047,6 +1121,8 @@
       queueBusyMode: state.settings.queueBusyMode,
       egressJitterMinMs: readNum('s-jitter-min', state.settings.egressJitterMinMs),
       egressJitterExtraMaxMs: readNum('s-jitter-max', state.settings.egressJitterExtraMaxMs),
+      midStreamDemoteThreshold: readNum('s-demote-cnt', state.settings.midStreamDemoteThreshold),
+      midStreamDemoteMins: readNum('s-demote-min', state.settings.midStreamDemoteMins),
       consecutiveFailThreshold: readNum('s-fail-cd', state.settings.consecutiveFailThreshold),
       invalidThinkingFallback: (() => {
         const rng = $('s-think-fb-rng');
@@ -3787,18 +3863,14 @@
         if (state.accFilter === 'issue' && pm.healthy) return false;
         if (state.accFilter === 'ok' && !pm.healthy) return false;
         const q = state.accQuery.trim().toLowerCase();
-        return !q || [a.name, a.node, a.uid, pm.text].join(' ').toLowerCase().includes(q);
+        return !q || [a.name, a.node, a.uid, pm.allText || pm.text].join(' ').toLowerCase().includes(q);
       })
       .sort((a, b) => state.accDir * (state.accSort === 'credit' ? (a.credit ?? -1) - (b.credit ?? -1) : a.i - b.i));
     const cardsHtml = list.map((a, idx) => {
       const hm = buildAccountHeatmapHtml(a, true);
       const pct = Math.min(100, Math.round((a.credit || 0) / 100));
       const lowQ = isAccLowQuota(a);
-      const pm = accountPillMeta(a);
-      const mcCnt = Array.isArray(a.modelCooldowns) ? a.modelCooldowns.length : 0;
-      const modelCdChip = mcCnt > 0 && a.s !== 1 && a.s !== 8
-        ? `<button type="button" class="pill s2" data-acc-detail="${a.i}" title="${mcCnt} 个模型限流中，点击查看恢复时间">限流 ${mcCnt}</button>`
-        : '';
+      const pillsHtml = renderAccountPills(a, true);
       const showLowForceBtn = lowQ && !a.disabled && !a.importCooldown && a.s !== 1 && a.s !== 2 && a.s !== 6 && a.s !== 8 && a.s !== 9 && !a.hardCooldown && !(a.cooldownRemainingSec > 0);
       const forceBtnHtml = showLowForceBtn
         ? `<button type="button" class="btn btn-sm${a.forceEnabled ? '' : ' btn-primary'}" data-action="force-enable-account" data-acc-id="${a.i}" data-enable="${a.forceEnabled ? '0' : '1'}">${a.forceEnabled ? '关闭' : '启用'}</button>`
@@ -3808,7 +3880,7 @@
         <article class="panel spotlight acc-card ${animCls} ${a.s === 4 ? 'is-off' : ''}" data-acc-card="${a.i}" data-status="${a.s}" style="--i:${idx}">
           <div class="acc-head">
             <button type="button" class="acc-name" data-acc-detail="${a.i}"><b class="fade-trunc">${esc(a.name)}</b></button>
-            <span data-acc-pill="${a.i}" style="display:inline-flex;align-items:center;gap:6px;flex:none">${modelCdChip}${pill(pm.text, pm.tone, pm.tip)}</span>
+            <span class="acc-pills" data-acc-pill="${a.i}">${pillsHtml}</span>
           </div>
           <div class="acc-counts">
             <span>成功 <b>${a.ok}</b> · 失败 <b class="${a.bad ? 'red' : ''}">${a.bad}</b></span>
@@ -4808,6 +4880,50 @@
                 </article>
               `;
             }).join('')}
+            ${(() => {
+              const dp = state.demoteCardPage === 1 ? 1 : 0;
+              const dCnt = Math.min(3, Math.max(1, Math.round(Number(s.midStreamDemoteThreshold ?? 2) || 2)));
+              const dMin = Math.min(120, Math.max(5, Math.round(Number(s.midStreamDemoteMins ?? 30) || 30)));
+              const cntPct = (((dCnt - 1) / 2) * 100).toFixed(1);
+              const minPct = (((dMin - 5) / 115) * 100).toFixed(1);
+              return `
+                <article class="panel limit-tile demote-tile stagger" style="--i:${tiles.length + 2}">
+                  <div class="demote-tile-head">
+                    <div class="limit-tile-title"><span class="tip-label" data-tip="15 分钟内首帧后传输断流累计达到设定次数后，自动解绑粘性会话并对账号按设定时长降权（仅降低优先级，绝不冷却账号，到期自动恢复）。">断流降权</span></div>
+                    <div class="seg rp-tabs" id="demote-card-seg" role="tablist" aria-label="断流降权参数切换">
+                      <button type="button" role="tab" aria-selected="${dp === 0}" class="${dp === 0 ? 'on' : ''}" data-demote-page-to="0">触发次数</button>
+                      <button type="button" role="tab" aria-selected="${dp === 1}" class="${dp === 1 ? 'on' : ''}" data-demote-page-to="1">降权时长</button>
+                    </div>
+                  </div>
+                  <div class="rp-stack" id="demote-card-stack">
+                    <div class="rp-pane is-prev-dir${dp === 0 ? ' on' : ''}" data-demote-pane="0" aria-hidden="${dp === 0 ? 'false' : 'true'}" data-limit-tile="s-demote-cnt" data-unit="次" data-min="1" data-max="3" data-input-max="3" data-inf-val="3" data-no-inf="1">
+                      <div class="limit-big-wrap">
+                        <div class="limit-big-val" id="s-demote-cnt-disp">${dCnt} <small>次</small></div>
+                        <div class="limit-num-box">
+                          <input id="s-demote-cnt" type="number" min="1" max="3" step="1" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${dCnt}" data-limit-input="s-demote-cnt" aria-label="断流触发次数">
+                        </div>
+                      </div>
+                      <div class="ruler-slider-wrap">
+                        <input class="range-slider" id="s-demote-cnt-rng" style="--pct:${cntPct}%" type="range" min="1" max="3" step="1" value="${dCnt}" data-limit-range="s-demote-cnt">
+                        <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(11)}</div>
+                      </div>
+                    </div>
+                    <div class="rp-pane${dp === 1 ? ' on' : ''}" data-demote-pane="1" aria-hidden="${dp === 1 ? 'false' : 'true'}" data-limit-tile="s-demote-min" data-unit="分钟" data-min="5" data-max="120" data-input-max="120" data-inf-val="120" data-no-inf="1">
+                      <div class="limit-big-wrap">
+                        <div class="limit-big-val" id="s-demote-min-disp">${dMin} <small>分钟</small></div>
+                        <div class="limit-num-box">
+                          <input id="s-demote-min" type="number" min="5" max="120" step="5" autocomplete="off" data-lpignore="true" data-1p-ignore="true" value="${dMin}" data-limit-input="s-demote-min" aria-label="降权持续时长">
+                        </div>
+                      </div>
+                      <div class="ruler-slider-wrap">
+                        <input class="range-slider" id="s-demote-min-rng" style="--pct:${minPct}%" type="range" min="5" max="120" step="5" value="${dMin}" data-limit-range="s-demote-min">
+                        <div class="ruler-ticks" aria-hidden="true">${'<span></span>'.repeat(11)}</div>
+                      </div>
+                    </div>
+                  </div>
+                </article>
+              `;
+            })()}
           </div>
           <section class="panel set-card stagger" style="--i:6">
             <div class="set-card-head"><div><h3>面板访问密钥修改</h3></div></div>
@@ -6128,7 +6244,7 @@
 
   function renderVersionActionBarHtml() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'V4.0.1';
+    const ver = vi.version || 'V4.0.2';
     const phase = state.verCheckPhase || 'idle';
     if (phase === 'updating' || phase === 'done' || phase === 'update-err') {
       const pct = Math.max(0, Math.min(100, Math.round(state.verUpdatePct || 0)));
@@ -6185,7 +6301,7 @@
 
   function renderVersion() {
     const vi = state.versionInfo || {};
-    const ver = vi.version || 'V4.0.1';
+    const ver = vi.version || 'V4.0.2';
     const sha = vi.binary_sha256 || '';
     const releases = Array.isArray(vi.releases) ? vi.releases : [];
     const components = Array.isArray(vi.components) ? vi.components : [];
@@ -6605,18 +6721,30 @@
 
   function formatCooldownState(a) {
     const hasGlobal = !!(a?.cooldownUntil && Number(a.cooldownRemainingSec || 0) > 0);
+    const hasDemote = !!(a?.demoted && Number(a.demotedRemainingSec || 0) > 0);
     const list = Array.isArray(a?.modelCooldowns)
       ? a.modelCooldowns.filter(x => x && x.model && Number(x.remaining_sec ?? 0) > 0)
       : [];
-    const totalCount = (hasGlobal ? 1 : 0) + list.length;
-    const summary = totalCount > 0 ? (list.length ? `${list.length} 个模型` : '全账号冷却') : '无冷却';
+    const totalCount = (hasGlobal ? 1 : 0) + (hasDemote ? 1 : 0) + list.length;
+    const summaryParts = [];
+    if (hasDemote) summaryParts.push('降权中');
+    if (hasGlobal) summaryParts.push('全账号冷却');
+    if (list.length) summaryParts.push(`${list.length} 个模型`);
+    const summary = summaryParts.length ? summaryParts.join(' · ') : '无冷却';
     if (!totalCount) {
       return {
         summary,
-        html: '<div class="muted" style="font-size:12px;padding:4px 0">暂无冷却中的模型</div>'
+        html: '<div class="muted" style="font-size:12px;padding:4px 0">暂无冷却或降权记录</div>'
       };
     }
     const rows = [];
+    if (hasDemote) {
+      const exp = a.demotedUntilCst || (a.demotedUntil ? String(a.demotedUntil).slice(5, 19).replace('T', ' ') : '—');
+      rows.push(`<div class="cd-row">
+        <span class="cd-model" style="color:#b392f0">断流降权（不冷却）</span>
+        <span class="cd-meta mono"><b class="cd-exp">${esc(exp)}</b><em class="cd-rem">${formatCooldownRemain(a.demotedRemainingSec)}</em></span>
+      </div>`);
+    }
     if (hasGlobal) {
       const exp = a.cooldownUntilCst || String(a.cooldownUntil).slice(5, 19).replace('T', ' ');
       rows.push(`<div class="cd-row is-global">
@@ -6709,7 +6837,7 @@
       _accUid: a.uid,
       replace,
       avatar: icon('people', 16),
-      pill: (() => { const pm = accountPillMeta(a); return pill(pm.text, pm.tone, pm.tip); })(),
+      pill: `<span class="acc-pills">${renderAccountPills(a, false)}</span>`,
       foot: `<div style="display:flex;gap:8px;width:100%;justify-content:space-between;flex-wrap:wrap">
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn btn-sm" data-action="refresh-account-credits" data-acc-id="${a.i}">${icon('reset', 13)}校准余额</button>
@@ -6848,7 +6976,7 @@
       <div class="d-card">
         <div class="d-card-head"><span>当前绑定节点</span>${a.ping === null ? pill('超时', 's1') : pill(a.ping + ' ms', a.ping >= 800 ? 's2' : 's0')}</div>
         <div class="kv-row"><span>节点名称</span><b>${esc(a.node || '未绑定')}</b></div>
-        <div class="kv-row"><span>账号状态</span><b>${esc(accountPillMeta(a).text)}</b></div>
+        <div class="kv-row"><span>账号状态</span><b>${esc(accountPillMeta(a).allText || accountPillMeta(a).text)}</b></div>
       </div>
       <div class="d-card">
         <div class="d-card-head"><span>可选空闲节点（按延迟升序）</span><span class="count-chip">${candidates.length} 可用</span></div>
@@ -8406,6 +8534,30 @@
       }
       return;
     }
+    const dpTo = e.target.closest('[data-demote-page-to]');
+    if (dpTo) {
+      const next = Number(dpTo.dataset.demotePageTo) === 1 ? 1 : 0;
+      if (state.demoteCardPage === next) return;
+      state.demoteCardPage = next;
+      const seg = $('demote-card-seg');
+      if (seg) {
+        seg.querySelectorAll('button').forEach(b => {
+          const on = Number(b.dataset.demotePageTo) === next;
+          b.classList.toggle('on', on);
+          b.setAttribute('aria-selected', String(on));
+        });
+        positionSegments(seg.parentElement);
+      }
+      const stack = $('demote-card-stack');
+      if (stack) {
+        stack.querySelectorAll('[data-demote-pane]').forEach(p => {
+          const on = Number(p.dataset.demotePane) === next;
+          p.classList.toggle('on', on);
+          p.setAttribute('aria-hidden', String(!on));
+        });
+      }
+      return;
+    }
     const concBtn = e.target.closest('[data-conc-strategy]');
     if (concBtn) {
       const next = concBtn.dataset.concStrategy === 'sticky' ? 'sticky' : 'spread';
@@ -9780,7 +9932,7 @@
           threshold: 100, refreshHours: 12, dailyTasks: true, autoAssignNode: false,
           maxBodyMb: 32, maxConcurrent: 16, minDiskFreeGb: 1, queueTimeoutSec: 30, stickySessionHours: 12,
           concurrencyStrategy: 'spread',
-          autoFailoverRetries: 2, queueBusyWaitSec: 20, queueBusyMode: 'wait_then_switch', egressJitterMinMs: 250, egressJitterExtraMaxMs: 150, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
+          autoFailoverRetries: 2, queueBusyWaitSec: 20, queueBusyMode: 'wait_then_switch', egressJitterMinMs: 250, egressJitterExtraMaxMs: 150, midStreamDemoteThreshold: 2, midStreamDemoteMins: 30, consecutiveFailThreshold: 5, invalidThinkingFallback: 'max', logRetentionDays: 1, lockSearchInputs: false,
           soft_cooldown: true, autoRepairContext: true, starvedRescue: true, logging_enabled: true
         };
         const commitLocal = () => {
@@ -10250,6 +10402,10 @@
             cooldownUntil: a.cooldown_until || null,
             cooldownUntilCst: a.cooldown_until_cst || '',
             cooldownRemainingSec: Number(a.cooldown_remaining_sec || 0),
+            demoted: !!a.demoted,
+            demotedUntil: a.demoted_until || null,
+            demotedUntilCst: a.demoted_until_cst || '',
+            demotedRemainingSec: Number(a.demoted_remaining_sec || 0),
             hardCooldown: !!a.hard_cooldown,
             modelCooldowns: Array.isArray(a.model_cooldowns) ? a.model_cooldowns : []
           };
@@ -10366,6 +10522,8 @@
         if (st.queueBusyMode != null) state.settings.queueBusyMode = ['wait_only', 'switch_only'].includes(String(st.queueBusyMode).toLowerCase()) ? String(st.queueBusyMode).toLowerCase() : 'wait_then_switch';
         if (st.egressJitterMinMs != null) state.settings.egressJitterMinMs = Math.min(2000, Math.max(0, Math.round(Number(st.egressJitterMinMs) || 0)));
         if (st.egressJitterExtraMaxMs != null) state.settings.egressJitterExtraMaxMs = Math.min(2000, Math.max(0, Math.round(Number(st.egressJitterExtraMaxMs) || 0)));
+        if (st.midStreamDemoteThreshold != null) state.settings.midStreamDemoteThreshold = Math.min(3, Math.max(1, Math.round(Number(st.midStreamDemoteThreshold) || 2)));
+        if (st.midStreamDemoteMins != null) state.settings.midStreamDemoteMins = Math.min(120, Math.max(5, Math.round(Number(st.midStreamDemoteMins) || 30)));
         if (st.consecutiveFailThreshold != null) state.settings.consecutiveFailThreshold = Math.min(10, Math.max(3, Math.round(Number(st.consecutiveFailThreshold) || 5)));
         if (st.invalidThinkingFallback != null) state.settings.invalidThinkingFallback = normThinkFallback(st.invalidThinkingFallback);
         if (st.logRetentionDays != null) state.settings.logRetentionDays = Math.min(7, Math.max(1, Math.round(Number(st.logRetentionDays) || 1)));

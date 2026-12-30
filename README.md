@@ -1,4 +1,4 @@
-# WorkBuddy V4.0.1
+# WorkBuddy V4.0.2
 
 轻量、高性能的 **Rust 2024 / Tokio / Axum 0.8** 单二进制推理网关与运维控制台，配合无构建依赖的原生深色 Web 面板，一站式管理多账号池、单出口代理、模型策略、每日任务与插件生态。
 
@@ -13,6 +13,12 @@
 | ![模型查看](docs/assets/models.png) | ![系统设置](docs/assets/settings.png) |
 
 *(以上截图均来自本地脱敏演示环境)*
+
+## V4.0.2 更新摘要
+
+- **首帧后断流「仅降权不冷却」**：15 分钟滑动窗口内累计首帧后传输断流达到阈值（设置页可配 `1–3 次`，默认 `2 次`）自动解绑该号全部粘性会话并按设定时长降权（`5–120 分钟`，默认 `30 分钟`，到期自动恢复）；调度优先选未降权账号，全部占满时仍可兜底服务，绝不冷却账号。
+- **多标签智能共存与「降权」标签**：账号池新增紫色 `降权` 标签并支持最多 3 个标签共存，按优先级取最重要前 3 个（`低额冷却 > 限流冷却 > 节点超时 > 低额保护 > 降权 > 限流 N > 强行启用 > 执行中 > 正常`）；`封号`、`令牌隔离`、`已停用`、`系统停用`、`删除挂起`、`未绑冷却` 等终态互斥不堆叠无关标签。
+- **设置页交互与版本状态对齐**：新增 `断流降权` 同卡分段切换卡片（`触发次数` / `降权时长`），底部拖动条与同排滑块卡片像素级对齐；归档 `V4.0.0` 为历史归档状态。
 
 ## V4.0.1 更新摘要
 
@@ -34,7 +40,7 @@
 ### 从发布包运行（Linux x86_64）
 
 ```bash
-unzip WorkBuddy-V4.0.1.zip -d /opt/workbuddy-v4
+unzip WorkBuddy-V4.0.2.zip -d /opt/workbuddy-v4
 cd /opt/workbuddy-v4
 chmod +x wb-app
 ./wb-app \
@@ -69,7 +75,7 @@ cargo build --release -p wb-app
 
 - **Linux `systemd`**：模板位于 `deployment/linux/workbuddy-v4.service`，已配置 `WB_EXIT_ON_RESTART=1` 与 `RestartForceExitStatus=75`，确保控制台一键「更新并重启」可靠拉起新进程。
 - **HTTPS 反代（Nginx）**：建议监听 `127.0.0.1` 并由 Nginx 提供 HTTPS，开启 `gzip_proxied any;`，对 `/panel/api/events/routing` 关闭 `proxy_buffering`；同时配置 `WB_TRUSTED_PROXIES=127.0.0.1,::1` 与 `WB_COOKIE_SECURE=1`。
-- **升级说明**：`V4.0.0` 及 `V4.0.0-beta.*` 用户可直接在「版本管理 → 检查更新」热更新至 `V4.0.1`；应用内自更新仅原子替换 `wb-app` 并保留 `.bak` 回滚副本，不会触碰 `data/plugins/` 或 `state.db`。
+- **升级说明**：`V4.0.1`、`V4.0.0` 及 `V4.0.0-beta.*` 用户可直接在「版本管理 → 检查更新」热更新至 `V4.0.2`；应用内自更新仅原子替换 `wb-app` 并保留 `.bak` 回滚副本，不会触碰 `data/plugins/` 或 `state.db`。
 
 ## 主要接口
 

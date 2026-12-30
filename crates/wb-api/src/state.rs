@@ -832,6 +832,8 @@ pub struct ManagedAccount {
     pub credit_state: CreditState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demoted_until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub consecutive_fails: u32,
     #[serde(default)]
@@ -892,6 +894,7 @@ impl ManagedAccount {
             packages: Vec::new(),
             credit_state: CreditState::default(),
             cooldown_until: None,
+            demoted_until: None,
             consecutive_fails: 0,
             session_dead_streak: 0,
             hard_cooldown: false,
@@ -1401,6 +1404,16 @@ pub struct SettingsRecord {
     )]
     pub egress_jitter_extra_max_ms: u64,
     #[serde(
+        rename = "midStreamDemoteThreshold",
+        default = "default_mid_stream_demote_threshold"
+    )]
+    pub mid_stream_demote_threshold: u32,
+    #[serde(
+        rename = "midStreamDemoteMins",
+        default = "default_mid_stream_demote_mins"
+    )]
+    pub mid_stream_demote_mins: u32,
+    #[serde(
         rename = "consecutiveFailThreshold",
         default = "default_consecutive_fail_threshold"
     )]
@@ -1453,6 +1466,8 @@ impl SettingsRecord {
             queue_busy_mode: default_queue_busy_mode(),
             egress_jitter_min_ms: default_egress_jitter_min_ms(),
             egress_jitter_extra_max_ms: default_egress_jitter_extra_max_ms(),
+            mid_stream_demote_threshold: default_mid_stream_demote_threshold(),
+            mid_stream_demote_mins: default_mid_stream_demote_mins(),
             consecutive_fail_threshold: default_consecutive_fail_threshold(),
             invalid_thinking_fallback: default_invalid_thinking_fallback(),
             auto_repair_context: true,
@@ -1522,6 +1537,14 @@ fn default_egress_jitter_min_ms() -> u64 {
 
 fn default_egress_jitter_extra_max_ms() -> u64 {
     150
+}
+
+fn default_mid_stream_demote_threshold() -> u32 {
+    2
+}
+
+fn default_mid_stream_demote_mins() -> u32 {
+    30
 }
 
 pub fn build_night_chat_candidates(
@@ -1764,6 +1787,8 @@ pub struct AccountHotStats {
     pub last_seen_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demoted_until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub hard_cooldown: bool,
     #[serde(default)]
@@ -1805,6 +1830,7 @@ impl AccountHotStats {
             last_seen: a.last_seen.clone(),
             last_seen_at: a.last_seen_at,
             cooldown_until: a.cooldown_until,
+            demoted_until: a.demoted_until,
             hard_cooldown: a.hard_cooldown,
             consecutive_fails: a.consecutive_fails,
             session_dead_streak: a.session_dead_streak,
@@ -1835,6 +1861,7 @@ impl AccountHotStats {
         a.last_seen = self.last_seen.clone();
         a.last_seen_at = self.last_seen_at;
         a.cooldown_until = self.cooldown_until;
+        a.demoted_until = self.demoted_until;
         a.hard_cooldown = self.hard_cooldown;
         a.consecutive_fails = self.consecutive_fails;
         a.session_dead_streak = self.session_dead_streak;
@@ -3219,6 +3246,7 @@ impl ControlRuntime {
             HashSet::new()
         };
         let mut active_uids = HashSet::with_capacity(self.data.accounts.len());
+        let mut recovered_demoted: Vec<(String, String)> = Vec::new();
         let threshold = self.data.settings.threshold;
         for acc in &mut self.data.accounts {
             active_uids.insert(acc.uid.clone());
@@ -3237,6 +3265,10 @@ impl ControlRuntime {
             } else if acc.status == "healthy" && acc.cooldown_until.is_some() {
                 acc.cooldown_until = None;
                 acc.hard_cooldown = false;
+            }
+            if acc.demoted_until.is_some_and(|u| now >= u) {
+                acc.demoted_until = None;
+                recovered_demoted.push((acc.uid.clone(), acc.name.clone()));
             }
             if acc.source == "估算" {
                 acc.credits_estimated = true;
@@ -3350,6 +3382,7 @@ impl ControlRuntime {
                     current_weight: 0.0,
                     model_costs: HashMap::new(),
                     model_cooldowns: HashMap::new(),
+                    demoted_until: acc.demoted_until.filter(|u| now < *u),
                 });
             entry.routing = routing;
             entry.display = display;
@@ -3366,10 +3399,29 @@ impl ControlRuntime {
             entry.hourly_24h = hourly;
             entry.today_bonus = acc.today_bonus.round() as i64;
             entry.model_cooldowns.retain(|_, until| now < *until);
+            entry.demoted_until = acc.demoted_until.filter(|u| now < *u);
         }
         self.pool
             .accounts
             .retain(|uid, _| active_uids.contains(uid));
+        for (uid, acc_name) in recovered_demoted {
+            tracing::info!(
+                account_ref = %crate::gateway::observation_ref("acct_", Some(uid.as_str())),
+                "account mid-stream demotion expired and recovered"
+            );
+            let prefix = format!("断流降权已恢复 · {acc_name}");
+            self.push_log_throttled(
+                "账号",
+                prefix.clone(),
+                "完成",
+                "s0",
+                "账号断流降权时长已到期，已自动恢复正常调度权重。",
+                vec![("账号".into(), acc_name)],
+                &prefix,
+                60,
+                now,
+            );
+        }
         let ttl_h = self.pool.sticky_ttl_hours;
         if ttl_h == 0 {
             self.pool.sticky.clear();
@@ -5908,6 +5960,18 @@ mod state_tests {
         let cds = &rt.pool.accounts.get("u_cd").unwrap().model_cooldowns;
         assert!(!cds.contains_key("expired-model"));
         assert!(cds.contains_key("active-model"));
+
+        // Expired mid-stream demotion clears automatically and writes a recovery log
+        rt.data.accounts[0].demoted_until = Some(Utc::now() - chrono::Duration::seconds(3));
+        rt.sync_account_pool();
+        assert!(rt.data.accounts[0].demoted_until.is_none());
+        assert!(
+            rt.data
+                .logs
+                .iter()
+                .any(|l| l.msg.starts_with("断流降权已恢复 · 冷却号")),
+            "expected demotion recovery log to be recorded"
+        );
     }
 
     #[test]

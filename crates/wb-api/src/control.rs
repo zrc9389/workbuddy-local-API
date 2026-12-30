@@ -1,4 +1,4 @@
-//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.1）。
+//! HTTP 控制面、鉴权、推理网关路由与静态控制台托管（WorkBuddy V4.0.2）。
 
 use std::{
     collections::HashMap,
@@ -485,7 +485,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
     let snap = state.sysmon.sample(Utc::now().timestamp());
     Json(json!({
         "ok": true,
-        "version": "V4.0.1",
+        "version": "V4.0.2",
         "rss_bytes": snap.memory_rss_bytes,
         "disk_guard_ok": snap.disk_guard_ok,
         "uptime_seconds": (Utc::now() - state.started_at).num_seconds().max(0),
@@ -851,6 +851,20 @@ pub(crate) fn build_overview_json(state: &AppState) -> Value {
                     );
                 } else {
                     obj.insert("cooldown_remaining_sec".into(), json!(0));
+                }
+                if let Some(until) = acc.demoted_until.filter(|u| *u > now) {
+                    obj.insert("demoted".into(), json!(true));
+                    obj.insert(
+                        "demoted_until_cst".into(),
+                        json!(crate::state::cst_now_dt(until).format("%m-%d %H:%M:%S").to_string()),
+                    );
+                    obj.insert(
+                        "demoted_remaining_sec".into(),
+                        json!((until - now).num_seconds().max(0)),
+                    );
+                } else {
+                    obj.insert("demoted".into(), json!(false));
+                    obj.insert("demoted_remaining_sec".into(), json!(0));
                 }
                 obj.insert(
                     "model_cooldowns".into(),
@@ -5081,6 +5095,10 @@ struct UpdateSettingsReq {
     egress_jitter_min_ms: Option<i64>,
     #[serde(rename = "egressJitterExtraMaxMs")]
     egress_jitter_extra_max_ms: Option<i64>,
+    #[serde(rename = "midStreamDemoteThreshold")]
+    mid_stream_demote_threshold: Option<i64>,
+    #[serde(rename = "midStreamDemoteMins")]
+    mid_stream_demote_mins: Option<i64>,
     #[serde(rename = "consecutiveFailThreshold")]
     consecutive_fail_threshold: Option<i64>,
     #[serde(rename = "invalidThinkingFallback")]
@@ -5272,6 +5290,20 @@ async fn update_settings(
                 if s.egress_jitter_extra_max_ms != nv {
                     s.egress_jitter_extra_max_ms = nv;
                     changed_labels.push(format!("随机抖动上限 {nv}ms"));
+                }
+            }
+            if let Some(v) = body.mid_stream_demote_threshold {
+                let nv = v.clamp(1, 3) as u32;
+                if s.mid_stream_demote_threshold != nv {
+                    s.mid_stream_demote_threshold = nv;
+                    changed_labels.push(format!("断流解绑阈值 {nv}次"));
+                }
+            }
+            if let Some(v) = body.mid_stream_demote_mins {
+                let nv = v.clamp(5, 120) as u32;
+                if s.mid_stream_demote_mins != nv {
+                    s.mid_stream_demote_mins = nv;
+                    changed_labels.push(format!("断流降权时长 {nv}分钟"));
                 }
             }
             if let Some(v) = body.consecutive_fail_threshold {
@@ -5676,10 +5708,22 @@ async fn revoke_device(
 pub(crate) fn build_changelog_json(_current_date: &str) -> Value {
     json!([
         {
-            "ver": "V4.0.1",
-            "date": "2026-12-28",
+            "ver": "V4.0.2",
+            "date": "2026-12-30",
             "badge": "正式版",
             "tone": "s0",
+            "items": [
+                ["新增", "新增首帧后传输断流「仅降权、绝不冷却」机制：首帧后传输中断不再触发账号冷却或连败计数；15 分钟滑动窗口内累计断流达到阈值（1–3 次，默认 2 次）自动解绑该号全部粘性会话并按设定时长降权（5–120 分钟，默认 30 分钟，到期自动恢复），触发与恢复均同时写入面板运维日志与系统日志（含断流次数、解绑粘性数、降权时长与恢复时间）；调度优先选非降权账号，全部占满时降权号仍可兜底服务。"],
+                ["新增", "设置页新增「断流降权」同卡分段切换卡片（在单张滑块卡片内平滑切换「触发次数 1–3 次」与「降权时长 5–120 分钟」，与同排滑块卡片底部拖动条对齐），保存即持久化并热生效。"],
+                ["优化", "账号池新增「降权」（紫色 s8）标签并升级为多标签智能共存机制：最多展示 3 个最重要标签（按 低额冷却 > 限流冷却 > 节点超时 > 低额保护 > 降权 > 限流 N > 强行启用 > 执行中 > 正常 裁剪），封号 / 令牌隔离 / 删除挂起 / 已停用 / 系统停用 / 未绑冷却等终态互斥不堆叠无关次级标签；账号详情同步展示断流降权剩余倒计时。"],
+                ["优化", "版本变更记录将 V4.0.1 与 V4.0.0 归档为「历史归档」，V4.0.2 定版为「正式版」。"]
+            ]
+        },
+        {
+            "ver": "V4.0.1",
+            "date": "2026-12-28",
+            "badge": "历史归档",
+            "tone": "s4",
             "items": [
                 ["BUG 修复", "接入 wb_domain::error::classify_error 与完整腾讯 WorkBuddy 429 业务码表，彻底修复「全池账号被 429 雪崩冻结 10 分钟」缺陷：6020/6021/6022/11134 容量排队绝不罚号且透传 429 + Retry-After；14003/6001/6002/6005/6006 仅冷却单模型 30s；6000/6003/6004/6007/6008/14024 仅冷却单模型 5m；10105 整号短冷 60s；14001/14012/14013/14014/14018/14019/14022/14023 归硬冷却；14015/14016/14017 归账号软冷却；未知 429 改为 60s 起步带抖动且同一冷却窗口内不叠加延长。"],
                 ["稳定与风控", "6020/6021/6022/11134 上游容量排队支持可配置有界退避等待（0–60s，默认 20s，等待期间释放出口并发许可）与三档处理模式（先等后切 / 仅同号等待 / 直接换号）；故障切换重试上限放宽至 0–8 次且同请求严格去重；冷却型 429 新增模型级熔断刹车（10s 内 ≥3 个不同账号即止损），6020 排队换号不受冷却熔断截胡且中间重试不再虚增请求数/报错率。"],
@@ -5878,7 +5922,7 @@ async fn get_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let proxy_engine = format!("BuiltInRustProxyCore · {node_count} 节点");
     let build_date = started_cst.format("%Y.%m.%d").to_string();
     Json(json!({
-        "version": "V4.0.1",
+        "version": "V4.0.2",
         "build": format!("Build {build_date}"),
         "build_date": build_date,
         "commit": if state.binary_sha256.len() >= 12 { &state.binary_sha256[..12] } else { "local" },
@@ -5939,7 +5983,7 @@ async fn check_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 async fn check_version_inner(state: Arc<AppState>) -> Response {
     use sha2::{Digest, Sha256};
     use wb_storage::Repository;
-    const CURRENT_VER: &str = "V4.0.1";
+    const CURRENT_VER: &str = "V4.0.2";
 
     let disk_sha = tokio::task::spawn_blocking(|| {
         std::env::current_exe()
@@ -5979,7 +6023,7 @@ async fn check_version_inner(state: Arc<AppState>) -> Response {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "v4.0.2".to_string());
+                .unwrap_or_else(|| "v4.0.3".to_string());
             Some(crate::updater::UpdateArtifact {
                 current_version: CURRENT_VER.into(),
                 version: ver.clone(),
@@ -6383,13 +6427,14 @@ mod zip_tests {
     fn changelog_contains_complete_github_history() {
         let cl = build_changelog_json("2026-12-20");
         let arr = cl.as_array().unwrap();
-        assert_eq!(arr.len(), 15);
-        assert_eq!(arr[0]["ver"], "V4.0.1");
-        assert_eq!(arr[1]["ver"], "V4.0.0");
-        assert_eq!(arr[2]["ver"], "V4.0.0-beta.4");
-        assert_eq!(arr[3]["ver"], "V4.0.0-beta.3");
-        assert_eq!(arr[7]["ver"], "v3.2.1");
-        assert_eq!(arr[14]["ver"], "v3.0.1-preview");
+        assert_eq!(arr.len(), 16);
+        assert_eq!(arr[0]["ver"], "V4.0.2");
+        assert_eq!(arr[1]["ver"], "V4.0.1");
+        assert_eq!(arr[2]["ver"], "V4.0.0");
+        assert_eq!(arr[3]["ver"], "V4.0.0-beta.4");
+        assert_eq!(arr[4]["ver"], "V4.0.0-beta.3");
+        assert_eq!(arr[8]["ver"], "v3.2.1");
+        assert_eq!(arr[15]["ver"], "v3.0.1-preview");
     }
 
     #[test]

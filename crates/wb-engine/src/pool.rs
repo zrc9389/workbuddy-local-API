@@ -60,8 +60,14 @@ pub struct AccountRuntime {
     /// 模型级 6004 限流冷却（豁免同账号其他模型，对齐 Go healthyForModel）。
     #[serde(default)]
     pub model_cooldowns: HashMap<String, DateTime<Utc>>,
+    /// 首帧后断流降权截止时刻（仅降低调度优先级，绝不冷却账号）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demoted_until: Option<DateTime<Utc>>,
 }
 impl AccountRuntime {
+    pub fn is_demoted(&self, now: DateTime<Utc>) -> bool {
+        self.demoted_until.is_some_and(|u| now < u)
+    }
     pub fn eligible(&self, global: bool) -> bool {
         matches!(self.routing, RoutingStatus::Healthy)
             && self.concurrency < 3
@@ -119,6 +125,9 @@ impl AccountRuntime {
     pub fn prune_expired_model_state(&mut self, now: DateTime<Utc>) {
         self.model_cooldowns.retain(|_, until| now < *until);
         self.model_costs.retain(|_, obs| now < obs.expires_at);
+        if self.demoted_until.is_some_and(|u| now >= u) {
+            self.demoted_until = None;
+        }
     }
     pub fn latency_factor(&self) -> f64 {
         (3000.0 / self.peak_ewma_ms.max(3000.0)).clamp(0.3, 1.0)
@@ -152,6 +161,8 @@ pub struct AccountPool {
     pub cost_explore_events: u64,
     /// 最近 10s 内触发 429 / 容量排队的去重账号记录（key = lower(model)），防雪崩扇出。
     pub model_burst_429: HashMap<String, VecDeque<(DateTime<Utc>, String)>>,
+    /// 最近 15 分钟内首帧后传输断流时间戳（key = uid），达阈值后解绑粘性并降权（不冷却）。
+    pub mid_stream_drops: HashMap<String, VecDeque<DateTime<Utc>>>,
 }
 impl Default for AccountPool {
     fn default() -> Self {
@@ -164,6 +175,7 @@ impl Default for AccountPool {
             explore_last: HashMap::new(),
             cost_explore_events: 0,
             model_burst_429: HashMap::new(),
+            mid_stream_drops: HashMap::new(),
         }
     }
 }
@@ -284,6 +296,48 @@ impl AccountPool {
         q.len() >= 3
     }
 
+    /// 记录首帧后传输断流（15 分钟滑动窗口）：累计达到 `threshold`（1..=3）次后
+    /// 解绑该账号全部粘性会话并设置 `demoted_until` 降权（绝不进入冷却）。
+    /// 返回 `(当前窗口累计次数, 触发的降权截止时间, 解绑粘性会话数)`。
+    pub fn note_mid_stream_drop(
+        &mut self,
+        uid: &str,
+        now: DateTime<Utc>,
+        threshold: u32,
+        demote_mins: u32,
+    ) -> (usize, Option<DateTime<Utc>>, usize) {
+        let cutoff = now - Duration::minutes(15);
+        if self.mid_stream_drops.len() >= 128 && !self.mid_stream_drops.contains_key(uid) {
+            self.mid_stream_drops.retain(|_, q| {
+                while q.front().is_some_and(|t| *t < cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+        }
+        let q = self.mid_stream_drops.entry(uid.to_string()).or_default();
+        while q.front().is_some_and(|t| *t < cutoff) {
+            q.pop_front();
+        }
+        q.push_back(now);
+        let count = q.len();
+        let need = threshold.clamp(1, 3) as usize;
+        if count < need {
+            return (count, None, 0);
+        }
+        q.clear();
+        let until = now + Duration::minutes(demote_mins.clamp(5, 120) as i64);
+        if let Some(acc) = self.accounts.get_mut(uid) {
+            if acc.demoted_until.is_none_or(|prev| until > prev) {
+                acc.demoted_until = Some(until);
+            }
+        }
+        let before = self.sticky.len();
+        self.sticky.retain(|_, (bound_uid, _)| bound_uid != uid);
+        let unbound = before.saturating_sub(self.sticky.len());
+        (count, Some(until), unbound)
+    }
+
     pub fn choose(&mut self, session: Option<&str>, req: RequestProfile) -> Option<String> {
         self.choose_for_model(session, req, "", "")
     }
@@ -302,6 +356,13 @@ impl AccountPool {
             if let Some(uid) = self.sticky_uid(sess_key, req.now).map(str::to_owned) {
                 if let Some(sticky_acc) = self.accounts.get(&uid) {
                     if sticky_acc.eligible_for_model_realm(req.global, model, realm, req.now) {
+                        let sticky_demoted = sticky_acc.is_demoted(req.now);
+                        let has_non_demoted_other = sticky_demoted
+                            && self.accounts.iter().any(|(other_uid, a)| {
+                                other_uid != &uid
+                                    && a.eligible_for_model_realm(req.global, model, realm, req.now)
+                                    && !a.is_demoted(req.now)
+                            });
                         let sticky_conc = sticky_acc.concurrency;
                         let should_spread = self.concurrency_strategy
                             == ConcurrencyStrategy::Spread
@@ -309,9 +370,10 @@ impl AccountPool {
                             && self.accounts.iter().any(|(other_uid, a)| {
                                 other_uid != &uid
                                     && a.eligible_for_model_realm(req.global, model, realm, req.now)
+                                    && !a.is_demoted(req.now)
                                     && a.concurrency < sticky_conc
                             });
-                        if !should_spread {
+                        if !has_non_demoted_other && !should_spread {
                             if let Some(entry) = self.sticky.get_mut(sess_key) {
                                 entry.1 = req.now;
                             }
@@ -327,6 +389,9 @@ impl AccountPool {
             .values()
             .filter(|a| a.eligible_for_model_realm(req.global, model, realm, req.now))
             .collect();
+        if candidates.iter().any(|a| !a.is_demoted(req.now)) {
+            candidates.retain(|a| !a.is_demoted(req.now));
+        }
         if candidates.is_empty() {
             let model_lc = model.to_ascii_lowercase();
             candidates = self
@@ -428,6 +493,9 @@ impl AccountPool {
                     }
                 }
                 w *= a.latency_factor();
+                if a.is_demoted(req.now) {
+                    w *= 0.2;
+                }
                 if a.credits_expiring_soon {
                     w *= 3.0;
                 }
@@ -521,6 +589,7 @@ mod tests {
             current_weight: 0.0,
             model_costs: HashMap::new(),
             model_cooldowns: HashMap::new(),
+            demoted_until: None,
         }
     }
     fn now() -> DateTime<Utc> {
@@ -950,5 +1019,60 @@ mod tests {
         assert!(p.note_model_429_burst("cn:kimi-k3.2-flash", "u3", t0 + Duration::seconds(3)));
         assert!(p.is_model_429_braked("cn:kimi-k3.2-flash", t0 + Duration::seconds(9)));
         assert!(!p.is_model_429_braked("cn:kimi-k3.2-flash", t0 + Duration::seconds(14)));
+    }
+
+    #[test]
+    fn mid_stream_drop_demotes_and_unbinds_sticky_without_cooling() {
+        let t0 = now();
+        let mut p = AccountPool::default();
+        p.accounts.insert("flaky".into(), acct("flaky"));
+        p.accounts.insert("stable".into(), acct("stable"));
+        p.bind_sticky("sess-1", "flaky".into(), t0);
+
+        // Threshold = 2: 1st drop does not demote or unbind
+        let (c1, u1, ub1) = p.note_mid_stream_drop("flaky", t0, 2, 30);
+        assert_eq!(c1, 1);
+        assert!(u1.is_none());
+        assert_eq!(ub1, 0);
+        assert_eq!(p.sticky_uid("sess-1", t0), Some("flaky"));
+
+        // 2nd drop within 15m triggers demotion + unbinds sticky, keeps RoutingStatus::Healthy
+        let (c2, u2, ub2) = p.note_mid_stream_drop("flaky", t0 + Duration::minutes(3), 2, 30);
+        assert_eq!(c2, 2);
+        assert_eq!(u2, Some(t0 + Duration::minutes(33)));
+        assert_eq!(ub2, 1);
+        assert_eq!(p.sticky_uid("sess-1", t0 + Duration::minutes(3)), None);
+        assert_eq!(p.accounts["flaky"].routing, RoutingStatus::Healthy);
+        assert!(p.accounts["flaky"].eligible(false));
+
+        // Non-demoted account wins while demotion is active
+        let picked = p.choose_for_model(
+            Some("sess-1"),
+            RequestProfile { bytes: 100, global: false, now: t0 + Duration::minutes(4) },
+            "cn:kimi-k3.2-flash",
+            "cn",
+        );
+        assert_eq!(picked.as_deref(), Some("stable"));
+
+        // If all non-demoted accounts are full, demoted account still serves as fallback (not cooled)
+        p.accounts.get_mut("stable").unwrap().concurrency = 3;
+        let fallback = p.choose_for_model(
+            None,
+            RequestProfile { bytes: 100, global: false, now: t0 + Duration::minutes(4) },
+            "cn:kimi-k3.2-flash",
+            "cn",
+        );
+        assert_eq!(fallback.as_deref(), Some("flaky"));
+
+        // After demotion expires, flaky is automatically cleared and normal again
+        p.accounts.get_mut("stable").unwrap().concurrency = 0;
+        let after = t0 + Duration::minutes(34);
+        let _ = p.choose_for_model(
+            None,
+            RequestProfile { bytes: 100, global: false, now: after },
+            "cn:kimi-k3.2-flash",
+            "cn",
+        );
+        assert!(p.accounts["flaky"].demoted_until.is_none());
     }
 }

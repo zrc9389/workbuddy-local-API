@@ -1980,6 +1980,12 @@ async fn handle_inference(
                     }
                     let _ = tx.send(Ok(event)).await;
                 }
+                let is_mid_stream_transport = err_msg != "conversation storage failed"
+                    && (st_opt.is_none()
+                        || (st_opt == Some(502)
+                            && (err_msg == "upstream ended without a valid terminal event"
+                                || err_msg == "upstream emitted mid-stream error frame"
+                                || err_msg.starts_with("transport:"))));
                 if err_msg == "conversation storage failed" {
                     record_gateway_failure_with_opts(
                         &state_bg,
@@ -1991,6 +1997,94 @@ async fn handle_inference(
                         false,
                         false,
                     );
+                } else if is_mid_stream_transport {
+                    // 首帧后传输断流：只记录统计并按阈值触发解绑粘性+降权，绝不冷却账号
+                    record_gateway_failure_with_opts(
+                        &state_bg,
+                        &acc.uid,
+                        &canon_bg,
+                        done_now,
+                        st_opt,
+                        &err_msg,
+                        false,
+                        false,
+                    );
+                    let mut sticky_changed = false;
+                    {
+                        let mut rt = state_bg.runtime.write();
+                        let demote_thr = rt.data.settings.mid_stream_demote_threshold.clamp(1, 3);
+                        let demote_mins = rt.data.settings.mid_stream_demote_mins.clamp(5, 120);
+                        let mut acc_name = acc.name.clone();
+                        let mut can_demote = true;
+                        if let Some(a) = rt.data.accounts.iter_mut().find(|a| a.uid == acc.uid) {
+                            a.failed += 1;
+                            a.last_seen_at = Some(done_now);
+                            a.last_seen = crate::state::cst_now_dt(done_now)
+                                .format("%m-%d %H:%M")
+                                .to_string();
+                            acc_name = a.name.clone();
+                            can_demote = !a.disabled
+                                && !matches!(
+                                    a.status.as_str(),
+                                    "locked" | "banned" | "import_cooldown"
+                                );
+                        }
+                        if can_demote {
+                            let (drop_cnt, demote_until_opt, unbound_cnt) = rt
+                                .pool
+                                .note_mid_stream_drop(&acc.uid, done_now, demote_thr, demote_mins);
+                            if let Some(until) = demote_until_opt {
+                                if let Some(a) =
+                                    rt.data.accounts.iter_mut().find(|a| a.uid == acc.uid)
+                                {
+                                    if a.demoted_until.is_none_or(|prev| until > prev) {
+                                        a.demoted_until = Some(until);
+                                    }
+                                }
+                                rt.mark_hot_dirty();
+                                rt.sync_account_pool();
+                                sticky_changed = unbound_cnt > 0;
+                                let until_cst = crate::state::cst_now_dt(until)
+                                    .format("%m-%d %H:%M:%S")
+                                    .to_string();
+                                tracing::warn!(
+                                    account_ref = %observation_ref("acct_", Some(acc.uid.as_str())),
+                                    node_ref = %observation_ref("node_", acc.node_id.as_deref()),
+                                    model = %canon_bg,
+                                    drop_cnt,
+                                    demote_mins,
+                                    unbound_sticky = unbound_cnt,
+                                    demoted_until = %until_cst,
+                                    "account demoted due to mid-stream transport drops"
+                                );
+                                let prefix = format!("断流触发降权 · {acc_name}");
+                                rt.push_log_throttled(
+                                    "账号",
+                                    format!("{prefix} ({drop_cnt}次 / {demote_mins}m)"),
+                                    "告警",
+                                    "s2",
+                                    format!(
+                                        "15 分钟内累计 {drop_cnt} 次首帧后传输断流，已解绑 {unbound_cnt} 个粘性会话并降权 {demote_mins} 分钟（预计 {until_cst} 恢复，仅降权不冷却）。"
+                                    ),
+                                    vec![
+                                        ("账号".into(), acc_name),
+                                        ("模型".into(), canon_bg.clone()),
+                                        ("节点".into(), acc.node_name.clone()),
+                                        ("断流次数".into(), format!("{drop_cnt} 次")),
+                                        ("解绑粘性".into(), format!("{unbound_cnt} 个")),
+                                        ("降权时长".into(), format!("{demote_mins} 分钟")),
+                                        ("恢复时间".into(), until_cst),
+                                    ],
+                                    &prefix,
+                                    60,
+                                    done_now,
+                                );
+                            }
+                        }
+                    }
+                    if sticky_changed {
+                        state_bg.schedule_persist_sticky();
+                    }
                 } else {
                     record_gateway_failure(
                         &state_bg, &acc.uid, &canon_bg, done_now, st_opt, &err_msg,
